@@ -32,25 +32,63 @@ The slots are therefore spent on model diversity:
 - **No link step** — Python
 - **Script-derived with both bytecode and AOT paths** — ArkTS
 
-## The extremes strategy
+## Order: richest first, extremes as validators
 
-The design is proved against **C and ArkTS**, the two furthest apart in the
-range, and they are brought up together rather than in sequence.
+**Swift is studied first**, because it is the most descriptive language in the
+range for the question that matters to us — what can dependents see, and when
+does a change actually matter.
+
+Swift already ships a *module interface*: a generated artifact containing exactly
+a module's public surface, with the implementation stripped out. That is the
+thing we would otherwise have to invent for native code, existing and working
+today. We get to study a correct answer before trying to reconstruct one where it
+is absent.
+
+**Rust is studied second**, having solved the same problem differently: explicit
+visibility, a real module graph, no preprocessor, and change tracking at item
+granularity rather than file granularity.
+
+**C and ArkTS then validate the contract before it is locked.** They remain the
+two furthest apart in the range:
 
 - C: textual inclusion, a preprocessor, no module system, separate compilation,
   native output, no runtime.
 - ArkTS: typed script, module-based, bytecode, a managed runtime, dynamic
   features, both interpreted and ahead-of-time paths.
 
-If the contract survives both simultaneously, everything between them is free.
-Start with the comfortable middle and the extremes break the design in week four,
-when it is expensive to change.
+If the contract survives both, everything between them is free.
 
-This is deliberately not "start with one language." A design built around a
-single first case becomes the shape of the whole system, and every language after
-it arrives as a special case bolted on. Four days of success buys a trap. The
-resistance of working against two extremes from the start is the price of
-something that generalises.
+### Why this order and not the other one
+
+The earlier plan brought C and ArkTS up together, to stop any single easy
+language shaping the system. The instinct was right and the starting point was
+wrong: beginning at C defines the contract against the *poorest* informant, and
+whatever survives is shaped by what C cannot say. That is the C-shaped failure
+reached from a different direction.
+
+Defining against the richest informant first means the contract is complete, and
+every poorer language becomes a question of how much can be recovered. The
+extremes keep their job — they just validate rather than shape.
+
+This is still not "start with one language". It is one language to find the
+answer, immediately followed by the two most hostile cases to find out whether
+the answer is real.
+
+### Recovering what a language does not state
+
+Every language has a unit, a boundary and a notion of what is visible. Some
+simply refuse to write them down. Where those properties must be recovered from
+behaviour rather than read from the source, principle 7 applies: **when certain
+knowledge is not available, the answer is "changed".**
+
+Poorer languages therefore get a more conservative answer, not a worse one —
+fewer things recognised, nothing wrongly recognised.
+
+Python is the honest floor. Anything can be replaced at runtime, so what
+dependents can see is not fully answerable even in principle. That is a property
+of the language, recorded as a measured limit. C is expected to land closer to
+Python than to Swift, which is the uncomfortable part: the language everything
+else is built on is one of the two that tells us least.
 
 ## On the tenth slot
 

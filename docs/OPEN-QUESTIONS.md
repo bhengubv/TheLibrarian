@@ -2,13 +2,6 @@
 
 Not yet decided. Listed so that none of them gets settled by accident.
 
-## Implementation language
-
-TheLibrarian compiles ten languages. It has to be written in one of them, and the
-choice is not neutral — whatever it is written in becomes the language whose
-model the authors think in, which is exactly the bias the extremes strategy
-exists to fight.
-
 ## What an identity actually covers
 
 The hard question, and the one everything else rests on.

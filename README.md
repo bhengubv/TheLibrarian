@@ -68,6 +68,7 @@ relicensing when it is ready.
 - [Assessments](docs/ASSESSMENTS.md) — honest limits versus imposed ones
 - [Benchmarking](docs/BENCHMARKING.md) — the gates that keep the numbers honest
 - [On-device compilation](docs/ON-DEVICE.md) — the manufacturing thesis
+- [Plan 1](docs/PLAN.md) — the first work, as a dependency graph
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
 

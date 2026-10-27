@@ -1,6 +1,48 @@
 # Concept
 
-## Six principles
+## Why this exists
+
+This is not a performance project. The numbers are the argument, not the point.
+
+Three ceilings, found in the same month, none of them physical: a 1976 rebuild
+rule still live in the tools that run our builds, firmware caps hiding
+capability that was present in the silicon all along, and accelerators sitting
+idle for want of a driver path. What they have in common is not a technical
+failure. It is that once a position is held, withholding pays better than
+advancing.
+
+Nokia held the hardware, the operating system and the distribution, so the
+rational move was to ration. That broke open in about eighteen months, and what
+followed moved further in five years than the decade before it had. Then the
+disruptor finished building its own enclosure — no sideloading, a toll on every
+transaction, nothing serviceable — and the phone has been the same phone ever
+since. Twenty years on we are at the same point in the cycle, and this time no
+competitor is coming. The only thing that has forced any opening at all was
+legislation: partial, and in one region.
+
+The graphics unlock is the clue, because it is the first time the gap has been
+*measurable*. Withholding is normally invisible — you cannot measure a
+counterfactual, so you never learn what your machine could have done. Here
+somebody put a number on it. Identical silicon, half the capability, five years.
+
+The loss compounds, which is why it reads as stunting rather than inefficiency.
+Half the rate is not half the work; it is half the iterations, and iterations
+are the unit of progress in anything that advances by trying things. It was also
+means-tested in reverse: pay ten thousand and receive the capability, buy
+second-hand and be denied half of your own hardware. That is the exact inversion
+of how a technology is supposed to spread.
+
+And the deepest cost appears in no benchmark, because it is the work nobody
+started. People calibrate what they attempt against what their equipment appears
+able to do. Cap the equipment and you cap the ambition — the experiment that was
+never run leaves no trace. The limit is put into the firmware first, and then it
+becomes the expectation.
+
+So the purpose is access, not speed. Measure what you already own, take what was
+always yours, and give the method away so that it cannot be enclosed again. The
+licence and the Assessments module are the same decision, made twice.
+
+## Nine principles
 
 ### 1. A machine that knows itself
 
@@ -71,6 +113,44 @@ in a baseline that has never existed: there is no optimal compiler at all, for
 any single language. The honest comparison is universal against specialised, and
 it is not close.
 
+### 7. Never serve a wrong answer
+
+This whole system is a recognition engine, and recognition has two failure modes
+that are not equal.
+
+Failing to recognise something costs a recompile. Recognising something
+*wrongly* serves a stale artifact, says nothing about it, and ships.
+
+Every later decision about identity trades against this asymmetry, so it is
+stated here rather than left to whoever is at the keyboard on the day. A
+librarian who confidently hands you the wrong manuscript is worse than one who
+says the shelf is empty.
+
+The operational form: **when a property is recovered by inference rather than
+read from the source, and certainty is not available, the answer is "changed".**
+Languages that tell us less do not get a worse version of the answer. They get a
+more conservative one — fewer things recognised, nothing wrongly recognised.
+
+### 8. Degrade, never fail closed
+
+A cold catalogue, no network, an unaudited machine, a toolchain that fails the
+determinism gate — in every one of those cases the system still builds. Worse,
+but it builds.
+
+Nothing in this design may become a dependency whose absence stops work. The
+value is additive by construction: with nothing in the catalogue, the behaviour
+is exactly the status quo, and everything above that is earned.
+
+### 9. The system must be cheaper than what it replaces
+
+Hashing, storage, lookup and bookkeeping are real costs. A catalogue that costs
+more to consult than the work it avoids is a loss wearing the clothes of an
+optimisation.
+
+This is a principle rather than an implementation note because it has to be
+measured continuously, not discovered late. The librarian must be cheaper than
+the clerk, with a number attached.
+
 ## The librarian
 
 The specification is better stated as a person than as a system.
@@ -98,6 +178,41 @@ What we have today is the opposite: a clerk who arrives each morning with no
 memory, is handed a stack sorted by the date stamped on the envelope, copies
 every page whether or not an identical copy sits on the shelf behind him, speaks
 one language, and burns the shelf when he leaves.
+
+## Non-goals
+
+Four lines that save a month of scope drift.
+
+- **Not a package manager.** Dependency resolution and distribution are someone
+  else's problem and a famously large one.
+- **Not a new language.** Nothing here requires anybody to write anything
+  differently.
+- **Not a distributed build farm.** Single machine. Sharing a catalogue between
+  machines was considered and dropped: the machine Description is part of an
+  identity, so cross-machine reuse hits almost nothing by construction, and it
+  imports the entire supply-chain trust problem for an unmeasured benefit. It
+  can return later as a proposal with a number attached.
+- **Not a replacement for every toolchain on day one.** Existing compilers are
+  driven as they are, for as long as that answers the question.
+
+## Kill criteria
+
+What result would prove this wrong. Written before building, so that it cannot
+be renegotiated afterwards.
+
+- **Content identity catches almost nothing.** If, measured against the
+  Collection on real change patterns, recognising work by content rather than by
+  time avoids only a marginal share of the work, the central claim is false and
+  no amount of engineering rescues it.
+- **Interface extraction does not hold for native code.** If what dependents can
+  see cannot be separated from what they cannot, with confidence, for C and C++,
+  then the piece that makes this worth building is not available.
+- **The bookkeeping costs more than it saves.** Principle 9, failing.
+- **The toolchains are not deterministic enough to build on.** If the same input
+  cannot be made to produce the same output, identity has nothing to key on.
+
+Any of these is a stop, reported as a FAIL with the measurement attached. Not a
+pivot, not a reframe.
 
 ## What exists, and what does not
 

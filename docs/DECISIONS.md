@@ -6,6 +6,73 @@ quietly edited.
 
 ---
 
+## 2026-10-28 — TheLibrarian is written in Rust
+
+**Rejected:** C++, Go, and the JVM and CLR languages.
+
+On-device compilation is a stated goal, and Rust cross-compiles to handsets with
+no runtime to ship — which on its own rules out the managed languages. The work
+itself is graph traversal, hashing, content-addressed storage and concurrency,
+which is where Rust is strongest. Principle 7 says never serve a wrong answer,
+and that deserves a language where invariants can be encoded in types and where
+memory corruption is not among the failure modes. The nearest prior art to our
+keystone problem — query-driven incremental compilation at item granularity —
+is rustc itself.
+
+C++ was rejected despite being the language of every existing compiler
+infrastructure we will eventually need to link against. Writing a polyglot
+system in C++ guarantees thinking in C-shaped terms, which is the exact failure
+this project documents. Interop is good enough to drive those toolchains as
+processes now and link against them later.
+
+**The honest cost:** the bias does not disappear, it changes shape. Rust is
+strict and module-based, and thinking in it will make us underestimate how
+little C tells us. The mitigation is that the first language we study is Swift,
+not Rust, and that C validates the contract before it is locked. Rust's own
+compile times are also slow, which is a daily irony for a project about build
+speed.
+
+## 2026-10-28 — Swift first, then validate against C and ArkTS
+
+**Supersedes** the extremes decision of 2026-10-27, which said C and ArkTS come
+up together.
+
+Define the contract against the *richest* informant first. Swift already ships
+a module interface: a generated artifact containing exactly a module's public
+surface with the implementation stripped out. That is the thing we would
+otherwise have to invent for native code, existing and working — so we study a
+correct answer before reconstructing one where it is absent.
+
+Starting at C would have defined the contract against the poorest informant, and
+whatever survived would have been shaped by what C cannot say. That is the
+C-shaped failure, arrived at from a different direction.
+
+The extremes insight is kept, moved one step later: C and ArkTS validate the
+contract before it is locked, rather than shaping it. Rust is studied second,
+having solved the same problem differently.
+
+## 2026-10-28 — Inference fails toward "changed"
+
+Where a property is recovered from behaviour rather than read from the source,
+and certainty is not available, the answer is that the thing changed. Recorded
+as principle 7 in [CONCEPT.md](CONCEPT.md).
+
+Python is the honest floor: anything can be replaced at runtime, so what
+dependents can see is not fully answerable even in principle. That is a property
+of the language, recorded as a measured limit rather than hidden. C is expected
+to land closer to Python than to Swift.
+
+## 2026-10-28 — Cross-machine catalogue sharing is dropped, not parked
+
+The machine Description is part of an identity, so a shared shelf hits almost
+nothing by construction, and it contradicts the on-device thesis by reintroducing
+central manufacturing. It also imports the whole supply-chain trust question for
+an unmeasured benefit.
+
+Only the device-independent front of the pipeline — parsing, type checking,
+interface extraction — is shareable in principle. If that ever looks worth it, it
+returns as a proposal with a number attached.
+
 ## 2026-10-27 — MIT, and private for now
 
 MIT licence from the first commit, repository private while the concept settles.
@@ -51,6 +118,10 @@ for diversity of compilation model rather than popularity.
 
 ## 2026-10-27 — Prove against the extremes, not the middle
 
+**Superseded 2026-10-28 by "Swift first, then validate against C and ArkTS".**
+The instinct was kept; the starting point was wrong. Left here because the
+reasoning still explains why C and ArkTS have the job they have.
+
 C and ArkTS are brought up together, being the two furthest apart in the range.
 If the contract survives both simultaneously, everything between them is free.
 Starting with the comfortable middle means the extremes break the design in week
@@ -93,6 +164,9 @@ Identity of content throughout. No layer of this system may use a timestamp to
 decide whether work is needed.
 
 ## 2026-10-27 — Single machine first, shared shelf later
+
+**Superseded 2026-10-28 by "Cross-machine catalogue sharing is dropped, not
+parked".** "Later" was an assumption, not a conclusion.
 
 No remote or distributed catalogue yet. The identity scheme is what makes sharing
 possible, so identity is the prerequisite and distribution is not a parallel
