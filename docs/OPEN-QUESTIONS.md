@@ -1,0 +1,64 @@
+# Open questions
+
+Not yet decided. Listed so that none of them gets settled by accident.
+
+## Implementation language
+
+TheLibrarian compiles ten languages. It has to be written in one of them, and the
+choice is not neutral — whatever it is written in becomes the language whose
+model the authors think in, which is exactly the bias the extremes strategy
+exists to fight.
+
+## What an identity actually covers
+
+The hard question, and the one everything else rests on.
+
+For a unit of work, the identity must include the substance of its inputs, the
+command, the environment, and the machine Description. What counts as
+*substance* differs per language and is the whole difficulty: in C it is roughly
+the preprocessed text, but the interesting case is narrower than that, because a
+change to a function body in a header should not change the identity of anything
+that only sees the declaration.
+
+Getting this wrong in either direction is fatal — too wide and nothing is ever
+recognised, too narrow and we serve a stale result and call it a cache hit. The
+second failure is worse because it is silent.
+
+## Interface extraction for native code
+
+The missing piece that makes the whole thing worth building, and nobody has done
+it for native code. Strip what dependents cannot see, hash what remains, and a
+change confined to the invisible part stops there.
+
+Open: whether this can be done on unmodified C and C++ sources, or whether it
+needs the compiler's own view of the translation unit. The second is more likely
+and is also the version that fits principle 4 — one system, not two that forget
+each other.
+
+## Scheduling
+
+Principle 5 says cost in every dimension. Unresolved: whether the scheduler is
+part of TheLibrarian or a separate consumer of the Catalogue. It cannot be
+measured until the determinism gate passes, so it is not urgent, but the
+interface it needs may constrain the Catalogue's design.
+
+## Where the first measurement runs
+
+The build host, the laptop, or a handset. Each answers a different question, and
+the honest sequence depends on which claim we want evidence for first.
+
+## Editor integration
+
+The query interface is the natural shape, and pairing with an open-source editor
+build is the stated goal. Open: whether TheLibrarian serves the existing language
+server protocol or its own, and whether existing per-language servers are
+consumed or replaced.
+
+## Relationship to existing toolchains
+
+Whether TheLibrarian drives existing compilers as processes to begin with, or
+owns the front ends from the start. Driving them is faster to prove and makes the
+determinism gate testable almost immediately; owning them is the only way to
+reach interface extraction and persistent compiler state.
+
+Most likely both, in that order — but that is not yet a decision.

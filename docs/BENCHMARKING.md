@@ -1,0 +1,82 @@
+# Benchmarking
+
+Before-and-after measurement, for the hardware and for the compiled output.
+
+This module owns three gates. Each of them will sink the project if it is added
+later, so each is in from the first line of code.
+
+## Gate 1: Determinism
+
+**Build the same input twice. Compare the outputs byte for byte.**
+
+If a toolchain is not reproducible, nothing content-based can work at all. An
+identity scheme over non-deterministic outputs is building on sand: the same
+input produces a different artifact, so nothing is ever recognised, and the
+catalogue grows without ever paying for itself.
+
+This is a gate, not a feature. A language whose toolchain fails it is recorded as
+failing and its non-determinism is tracked down before it is onboarded —
+embedded timestamps, absolute paths, hash ordering, parallelism-dependent output
+are the usual sources.
+
+It is also cheap to test, which is the main argument for doing it first.
+
+## Gate 2: Variance, not single numbers
+
+**Every measurement is N runs with a reported distribution.**
+
+On a phone, thermal state changes everything. A single run is not a measurement
+and a single number is noise wearing the clothes of a finding.
+
+- Report the distribution, not only a mean.
+- Record thermal state and governor at the start and end of every run.
+- Discard nothing silently. A discarded run is recorded with its reason.
+
+## Gate 3: Two axes on every change
+
+**Measure the cost of compiling and the speed of the result.**
+
+A change that halves the build and slows the produced binary is a loss.
+Measuring one axis hides it, and the axis people measure is always the one that
+flatters the change.
+
+| Axis | What is measured |
+| --- | --- |
+| **Cost to produce** | Work done to compile: wall time, steps executed, steps avoided, peak memory, energy. |
+| **Quality of output** | How fast and how small the result is, measured by running it. |
+
+Both axes, every time, or the result is not reported.
+
+## Before and after
+
+The only valid comparison is against the [Collection](ARCHITECTURE.md) — frozen,
+versioned inputs. A measurement against a moving input measures nothing.
+
+Every before-and-after pair records:
+
+- The Collection version.
+- The full machine **Description**, including which caps were lifted.
+- The thermal and governor state.
+- The toolchain identity.
+
+A pair whose two halves differ in any of these is not a pair. This is the rule
+that the [Marginalia](ARCHITECTURE.md) exists to enforce, and it is the one most
+likely to be skipped under pressure.
+
+## Hardware measurement
+
+Assessments produces claims about what a unit can do. Benchmarking is what turns
+those into numbers, and the same three gates apply.
+
+One lesson is already banked from the graphics unlock: the headline figure and
+the useful figure are different. Compute-bound stages gained between a sixth and
+a third; the bandwidth-bound stage gained nothing at all. Report the workload
+alongside the number or the number means nothing.
+
+## Reporting
+
+- Only **PASS** or **FAIL**. No measurement means the test was wrong, not that
+  the result is pending.
+- A number is never reported without the workload, the machine state and the
+  distribution it came from.
+- Unfinished work of our own is never labelled as blocked.

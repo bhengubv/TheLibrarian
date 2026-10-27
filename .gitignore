@@ -1,0 +1,17 @@
+# Build and measurement output
+/out/
+/build/
+/catalogue/
+/results/
+
+# Editor and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
