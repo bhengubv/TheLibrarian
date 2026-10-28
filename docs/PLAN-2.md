@@ -484,4 +484,4 @@ it produced.
 
 **Met. PASS**, in [VERDICT-2.md](VERDICT-2.md) — and the word it produced is not
 the one that decides what follows. The hard half works; paying for it on a cold
-native tree does not, and that is what the next plan has to be about.
+native tree does not, and that is what [Plan 3](PLAN-3.md) is about.

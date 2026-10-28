@@ -210,3 +210,10 @@ ground that it would be "polish on something that may not be worth building" —
 that ground has moved, but a scheduler over a native path that costs 62% extra
 to start would be polish on something that is not yet worth running. The honest
 next plan is the one the cold build points at.
+
+That is [Plan 3](PLAN-3.md). It turns out to be smaller than "own the front
+end": clang's `-add-plugin` runs a plugin action *in addition to* the default
+one, so the key can be computed during the same parse that emits the object,
+with no fork and no parser of our own. Plan 3 also puts a question ahead of that
+fix which this verdict cannot answer — **every number in Plans 1 and 2 was
+measured one unit at a time**, and nobody builds that way.

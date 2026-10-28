@@ -108,6 +108,8 @@ relicensing when it is ready.
   extraction first. Complete.
 - [Plan 2's verdict](docs/VERDICT-2.md) — PASS on native interface extraction;
   the bookkeeping criterion fires for C on a cold build. C++ on paper.
+- [Plan 3](docs/PLAN-3.md) — the cold build: one parse producing both the object
+  and the key, and whether any of it survives a parallel build
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
