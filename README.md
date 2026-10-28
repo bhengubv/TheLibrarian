@@ -38,10 +38,11 @@ A translator only converts. A librarian *knows*.
 | **Benchmarking** | Before-and-after measurement, for both the hardware and the compiled output. Owns the determinism gate. |
 | **Compilations** | The front ends and lowering paths for the language range. |
 | **Catalogue** | The memory. Persistent, content-addressed, grows across runs. Never starts empty. |
+| **Citations** | What one piece of work depends on, and what it reads of it: the interface a dependency publishes, never its artifacts. |
 | **Collection** | Frozen, versioned test programs per language. The control. |
 | **Marginalia** | Every measurement, bound to the exact machine state it was taken on. |
 
-The Catalogue is the product. The other five feed it.
+The Catalogue is the product. The others feed it.
 
 ## Language range
 
@@ -63,7 +64,7 @@ relicensing when it is ready.
 ## Documents
 
 - [Concept](docs/CONCEPT.md) — the principles, and what does and does not exist today
-- [Architecture](docs/ARCHITECTURE.md) — the six modules and the contracts between them
+- [Architecture](docs/ARCHITECTURE.md) — the modules and the contracts between them
 - [Languages](docs/LANGUAGES.md) — the range, and why these ten
 - [Assessments](docs/ASSESSMENTS.md) — honest limits versus imposed ones
 - [Benchmarking](docs/BENCHMARKING.md) — the gates that keep the numbers honest

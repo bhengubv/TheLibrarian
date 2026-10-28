@@ -11,10 +11,18 @@ stream over the command, each input's normalised content by path, declared
 environment including toolchain version, and the machine Description. No clock
 anywhere in it.
 
+**Answered for dependents.** A work's identity carries the *interface* each of
+its dependencies publishes, never their artifacts, so a change confined to a
+dependency's invisible part stops at the boundary. Implemented in
+[src/citations.rs](../src/citations.rs) and measured in
+[experiment 006](../experiments/006-propagation/RESULT.md): six of nine change
+patterns rebuilt the dependency and left the dependent on the shelf.
+
 What remains open is the narrower half below — the substance of an input, as
 distinct from its bytes. The scheme currently hashes whole files, so a comment
 edit changes the identity of that project's own build. That is correct and
-conservative, and it is not yet the interesting case.
+conservative, and it is the remaining imprecision: the comment edit stops
+propagating to dependents, but it still recompiles the project it was made in.
 
 The hard question, and the one everything else rests on.
 
@@ -39,6 +47,17 @@ Open: whether this can be done on unmodified C and C++ sources, or whether it
 needs the compiler's own view of the translation unit. The second is more likely
 and is also the version that fits principle 4 — one system, not two that forget
 each other.
+
+[Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
+other side of this question. Consuming a toolchain's own interface artifact works
+and it is imprecise: the .NET reference assembly keeps internal types, because
+the toolchain cannot rule out `InternalsVisibleTo`, so one of the nine change
+patterns propagated when nothing visible had changed. The ceiling for that
+experiment was 7 of 9 and the tool reached 6 — and the missing row was decided by
+the artifact, not by us.
+
+So the choice is not only about native code, where no artifact exists. Even where
+one does, extracting the interface ourselves is worth measurable precision.
 
 ## Scheduling
 

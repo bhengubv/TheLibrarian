@@ -17,6 +17,7 @@ use std::process::Command;
 mod assessments;
 mod build;
 mod catalogue;
+mod citations;
 mod identity;
 mod marginalia;
 mod normalise;
@@ -28,8 +29,13 @@ use report::{Outcome, Replay, Row};
 const USAGE: &str = "\
 librarian build <path-to-csproj> [--catalogue <dir>]
 
-  Build a project, or recognise that it has already been built and take the
-  result from the shelf. The catalogue persists between runs.
+  Build a project and everything it cites, or recognise what has already been
+  built and take it from the shelf. The catalogue persists between runs.
+
+  Projects are visited dependencies first, and each one keys on the interface
+  its dependencies publish rather than on their artifacts. A dependency that
+  was rebuilt without changing its public surface therefore leaves its
+  dependents recognised: the rebuild stops at the boundary.
 
 librarian explain <path-to-csproj>
 
@@ -332,12 +338,7 @@ fn find_artifact(csproj: &Path, which: Artifact) -> Option<PathBuf> {
         .into_iter()
         .filter(|p| p.extension().map(|e| e == "dll").unwrap_or(false))
         .filter(|p| p.file_stem().map(|s| s == stem.as_str()).unwrap_or(false))
-        .find(|p| {
-            let in_ref = p
-                .components()
-                .any(|c| c.as_os_str() == "ref" || c.as_os_str() == "refint");
-            in_ref == want_ref
-        })
+        .find(|p| build::is_interface(p) == want_ref)
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -398,28 +399,60 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         None => build::default_catalogue(),
     };
 
-    let outcome = build::run(&csproj, &catalogue).map_err(|e| e.to_string())?;
+    let outcomes = build::run(&csproj, &catalogue).map_err(|e| e.to_string())?;
+    let last = outcomes.last().ok_or("nothing to build")?;
 
-    println!("identity   {}", outcome.identity.short());
-    println!("machine    {}", outcome.machine.short());
-    println!("inputs     {}", outcome.inputs);
-    if outcome.recognised {
-        println!("verdict    RECOGNISED - already on the shelf, nothing was compiled");
-        println!("outputs    {} restored", outcome.outputs);
-    } else {
-        println!("verdict    built - this work had not been seen before");
-        println!("outputs    {} remembered", outcome.outputs);
+    // Dependencies first, so the column reads in the order the work happened
+    // and a ripple that stopped is visible as the row where it stopped.
+    println!(
+        "{:<16} {:<14} {:<14} {:>6} {:>7} {:>7}  {}",
+        "WORK", "IDENTITY", "PUBLISHES", "IN", "OUT", "MS", "VERDICT"
+    );
+    for o in &outcomes {
+        println!(
+            "{:<16} {:<14} {:<14} {:>6} {:>7} {:>7}  {}",
+            o.name,
+            o.identity.short(),
+            match &o.interface {
+                Some(i) => i.short().to_string(),
+                None => "-".to_string(),
+            },
+            o.inputs,
+            o.outputs,
+            o.millis,
+            if o.recognised {
+                "RECOGNISED - nothing was compiled"
+            } else {
+                "built"
+            }
+        );
+        for (name, interface) in &o.cited {
+            println!("{:<16}   cites {} at {}", "", name, interface.short());
+        }
     }
-    println!("took       {} ms", outcome.millis);
+
+    let recognised = outcomes.iter().filter(|o| o.recognised).count();
+    println!();
+    println!(
+        "works      {} visited, {} recognised, {} compiled",
+        outcomes.len(),
+        recognised,
+        outcomes.len() - recognised
+    );
+    println!("machine    {}", last.machine.short());
+    println!(
+        "took       {} ms",
+        outcomes.iter().map(|o| o.millis).sum::<u128>()
+    );
     println!(
         "shelf      {:.1} MB  {}",
-        outcome.catalogue_bytes as f64 / 1_048_576.0,
+        last.catalogue_bytes as f64 / 1_048_576.0,
         catalogue.display()
     );
     println!(
         "marginalia {} measurements held  {}",
-        outcome.recorded,
-        outcome.ledger.display()
+        last.recorded,
+        last.ledger.display()
     );
     Ok(())
 }
@@ -434,8 +467,20 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
         None => build::default_catalogue(),
     };
     let machine = assessments::saved_description(&catalogue);
-    let (work, _) = build::identify(&csproj, machine).map_err(|e| e.to_string())?;
+    let (known, unknown) =
+        build::known_interfaces(&csproj, &catalogue).map_err(|e| e.to_string())?;
+    let (work, _) = build::identify(&csproj, machine, &known).map_err(|e| e.to_string())?;
     print!("{}", work.canonical());
     println!("\nidentity\t{}", work.identity());
+
+    // A key printed as if it were complete, when a citation's interface is not
+    // held yet, would explain a recognition that cannot happen.
+    if !unknown.is_empty() {
+        println!(
+            "\nincomplete\tnot in the catalogue yet, so this key is not the one a build \
+             would use: {}",
+            unknown.join(", ")
+        );
+    }
     Ok(())
 }

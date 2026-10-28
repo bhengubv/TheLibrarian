@@ -1,5 +1,13 @@
 # Experiment 003 — Swift module interface stability
 
+> **Correction, 2026-10-28.** The `v4-newpublic` row below was a false PASS.
+> That variant has never compiled — it calls a mutating method from a
+> non-mutating one — and this harness checked only whether an interface file
+> existed afterwards, not the compiler's exit status, so it read a stale
+> artifact from the previous variant. The conclusion holds: v4 is the variant
+> that propagates, and it does once the file is valid. But it was right by
+> accident. See [experiment 005](../005-swift-determinism/RESULT.md).
+
 Swift 6.4.1 on Windows, `x86_64-unknown-windows-msvc`, library evolution enabled,
 language mode 5.
 

@@ -1,23 +1,33 @@
-//! Build one project, or recognise that we have already built it.
+//! Build one project and everything it cites, or recognise what is already held.
 //!
 //! This is the whole thesis in one path: work out what the work *is*, ask the
 //! Catalogue whether it is already held, and only if it is not, do it.
 //!
+//! Projects are visited in citation order, dependencies first, because a
+//! dependent's identity depends on what its dependencies publish. Each work
+//! keys on the *interface* of the works it cites and never on their artifacts,
+//! so a dependency whose method bodies were rewritten does not drag its
+//! dependents along with it.
+//!
 //! The clock appears here once, to report how long things took. It is never
 //! consulted to decide whether work is needed. Principle 3.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use crate::assessments;
-use crate::catalogue::{Catalogue, Recall};
+use crate::catalogue::{Catalogue, Manifest, Recall};
+use crate::citations;
 use crate::identity::{hash_bytes, Identity, Work};
 use crate::marginalia::{Ledger, Measurement};
 use crate::normalise::normalise;
 
 pub struct Outcome {
+    /// How the works that cite this one refer to it.
+    pub name: String,
     pub identity: Identity,
     pub recognised: bool,
     pub outputs: usize,
@@ -33,6 +43,10 @@ pub struct Outcome {
     /// Where those measurements live. A number nobody can go and read is not
     /// much of a record.
     pub ledger: PathBuf,
+    /// What this work publishes to the works that cite it.
+    pub interface: Option<Identity>,
+    /// The interfaces this work keyed on, by cited name.
+    pub cited: Vec<(String, Identity)>,
 }
 
 /// Source files that feed the build, relative to the project directory.
@@ -71,8 +85,22 @@ fn inputs(project_dir: &Path) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
+/// Is this output the interface artifact — the one carrying only what
+/// dependents can see?
+///
+/// The .NET SDK writes the reference assembly under a `ref` directory, and the
+/// intermediate copy of it under `refint`. One definition of this question,
+/// used by both the builder and the replay, because two definitions that drift
+/// apart would mean the thing we measure and the thing we key on are not the
+/// same thing.
+pub fn is_interface(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == "ref" || c.as_os_str() == "refint")
+}
+
 /// Files the build produced that are worth keeping: the implementation
-/// assembly and the interface artifact.
+/// assembly, the interface artifact, and anything copied alongside them that a
+/// dependent's build will look for.
 fn outputs(project_dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -96,6 +124,29 @@ fn outputs(project_dir: &Path) -> Vec<String> {
     out
 }
 
+/// Which of this project's outputs is its interface.
+///
+/// The file stem has to match the project: a dependency's assembly copied into
+/// this project's output directory is not this project's interface, and
+/// treating it as one would publish the wrong thing to everything downstream.
+fn interface_output(project: &Path, produced: &[String]) -> Option<String> {
+    let stem = project.file_stem()?.to_string_lossy().to_string();
+    let mine = |rel: &String| {
+        Path::new(rel)
+            .file_stem()
+            .map(|s| s.to_string_lossy() == stem)
+            .unwrap_or(false)
+            && is_interface(Path::new(rel))
+    };
+    // `ref` is the published reference assembly; `refint` is the intermediate
+    // the SDK writes on the way to it. Prefer the published one.
+    produced
+        .iter()
+        .find(|rel| mine(rel) && rel.contains("/ref/"))
+        .or_else(|| produced.iter().find(|rel| mine(rel)))
+        .cloned()
+}
+
 fn toolchain_version() -> String {
     Command::new("dotnet")
         .arg("--version")
@@ -108,13 +159,19 @@ fn toolchain_version() -> String {
 
 /// The flags we build with. Part of the identity, because a different
 /// invocation is different work.
-const FLAGS: [&str; 6] = [
+///
+/// `BuildProjectReferences=false` is here because we schedule the graph
+/// ourselves. Each cited work has already been built or restored by the time
+/// its dependents are reached, and letting MSBuild rebuild it would hand back
+/// the decision this tool exists to make.
+const FLAGS: [&str; 7] = [
     "-c",
     "Release",
     "-p:ProduceReferenceAssembly=true",
     "-p:Deterministic=true",
     "-p:IncludeSourceRevisionInInformationalVersion=false",
     "-p:SourceRevisionId=",
+    "-p:BuildProjectReferences=false",
 ];
 
 /// Work out the identity of building this project.
@@ -122,7 +179,14 @@ const FLAGS: [&str; 6] = [
 /// `machine` is the Description that Assessments saved beside the catalogue.
 /// `None` means the machine has not been measured, and the identity says so
 /// rather than pretending otherwise.
-pub fn identify(csproj: &Path, machine: Option<Identity>) -> io::Result<(Work, usize)> {
+///
+/// `cited` is what each cited work publishes. The interface and not the
+/// artifact: that substitution is the entire saving.
+pub fn identify(
+    csproj: &Path,
+    machine: Option<Identity>,
+    cited: &[(String, Identity)],
+) -> io::Result<(Work, usize)> {
     let dir = csproj
         .parent()
         .ok_or_else(|| io::Error::other("project has no directory"))?;
@@ -141,6 +205,10 @@ pub fn identify(csproj: &Path, machine: Option<Identity>) -> io::Result<(Work, u
         }
     }
 
+    for (name, interface) in cited {
+        work.cites(name.clone(), interface.clone());
+    }
+
     work.environment("toolchain.dotnet", toolchain_version());
     // A result produced for one machine state is not valid for another, so
     // the Description goes in the key. Where a resource could not be read,
@@ -152,35 +220,107 @@ pub fn identify(csproj: &Path, machine: Option<Identity>) -> io::Result<(Work, u
     Ok((work, count))
 }
 
-pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Outcome> {
+/// Build a project and everything it cites, dependencies first.
+///
+/// Returns one outcome per project, in the order they were visited, so the
+/// caller can see where a change stopped.
+pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Vec<Outcome>> {
+    let graph = citations::graph(csproj)?;
+    let machine = assessments::saved_description(catalogue_root);
+    let catalogue = Catalogue::open(catalogue_root);
+    let ledger = Ledger::at(catalogue_root.join("marginalia.txt"));
+
+    let mut published: BTreeMap<String, Identity> = BTreeMap::new();
+    let mut outcomes = Vec::new();
+
+    for project in &graph.order {
+        let direct = graph.cites.get(project).map(Vec::as_slice).unwrap_or(&[]);
+        let keys = resolve(direct, &published);
+
+        // Every cited work precedes this one, so every interface should be
+        // published by the time we get here. One that is not means we cannot
+        // say what this work reads — and work we cannot describe must not be
+        // recognised, however much of it we would avoid.
+        let describable = keys.len() == direct.len();
+
+        let outcome = one(
+            project,
+            &catalogue,
+            &ledger,
+            machine.clone(),
+            keys,
+            describable,
+            graph.is_cited(project),
+        )?;
+
+        if let Some(interface) = &outcome.interface {
+            published.insert(outcome.name.clone(), interface.clone());
+        }
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// Pair each citation with what that work published, dropping the ones nobody
+/// has published yet. The caller checks the count: a short list is a refusal to
+/// recognise, never a shorter key.
+fn resolve(
+    direct: &[citations::Citation],
+    published: &BTreeMap<String, Identity>,
+) -> Vec<(String, Identity)> {
+    direct
+        .iter()
+        .filter_map(|c| published.get(&c.name).map(|id| (c.name.clone(), id.clone())))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one(
+    csproj: &Path,
+    catalogue: &Catalogue,
+    ledger: &Ledger,
+    machine: Option<Identity>,
+    cited: Vec<(String, Identity)>,
+    describable: bool,
+    is_cited: bool,
+) -> io::Result<Outcome> {
     let dir = csproj
         .parent()
         .ok_or_else(|| io::Error::other("project has no directory"))?;
+    let name = citations::name_of(csproj);
     let started = Instant::now();
 
-    let machine = assessments::saved_description(catalogue_root);
-    let (work, input_count) = identify(csproj, machine.clone())?;
+    let (work, input_count) = identify(csproj, machine.clone(), &cited)?;
     let identity = work.identity();
     let machine = machine.unwrap_or_else(|| hash_bytes(b"unmeasured"));
-    let catalogue = Catalogue::open(catalogue_root);
-    let ledger = Ledger::at(catalogue_root.join("marginalia.txt"));
-    let workload = csproj.file_name().unwrap_or_default().to_string_lossy().to_string();
 
-    if let Recall::Recalled(manifest) = catalogue.recall(&identity) {
-        let restored = catalogue.restore(&manifest, dir)?;
-        let millis = started.elapsed().as_millis();
-        record(&ledger, &identity, &machine, &workload, millis, true, input_count);
-        return Ok(Outcome {
-            identity,
-            recognised: true,
-            outputs: restored,
-            millis,
-            inputs: input_count,
-            catalogue_bytes: catalogue.size_on_disk(),
-            machine,
-            recorded: ledger.count(),
-            ledger: ledger.path().to_path_buf(),
-        });
+    if describable {
+        if let Recall::Recalled(manifest) = catalogue.recall(&identity) {
+            // A work something cites owes its dependents an interface. A
+            // manifest that cannot name one — an older scheme, or a build that
+            // produced no reference assembly — cannot be honoured here, because
+            // the dependent would then be keyed on nothing. Rebuilding is the
+            // expensive answer and the only correct one.
+            if manifest.interface.is_some() || !is_cited {
+                let restored = catalogue.restore(&manifest, dir)?;
+                let millis = started.elapsed().as_millis();
+                record(ledger, &identity, &machine, &name, &manifest, millis, true, input_count);
+                return Ok(Outcome {
+                    name,
+                    identity,
+                    recognised: true,
+                    outputs: restored,
+                    millis,
+                    inputs: input_count,
+                    catalogue_bytes: catalogue.size_on_disk(),
+                    machine,
+                    recorded: ledger.count(),
+                    ledger: ledger.path().to_path_buf(),
+                    interface: manifest.interface,
+                    cited,
+                });
+            }
+        }
     }
 
     for stale in ["obj", "bin"] {
@@ -198,15 +338,17 @@ pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Outcome> {
             .lines()
             .find(|l| l.contains("error"))
             .unwrap_or("build failed");
-        return Err(io::Error::other(first.trim().to_string()));
+        return Err(io::Error::other(format!("{name}: {}", first.trim())));
     }
 
     let produced = outputs(dir);
-    catalogue.remember(&identity, dir, &produced)?;
+    let interface = interface_output(csproj, &produced);
+    let manifest = catalogue.remember(&identity, dir, &produced, interface.as_deref())?;
     let millis = started.elapsed().as_millis();
-    record(&ledger, &identity, &machine, &workload, millis, false, input_count);
+    record(ledger, &identity, &machine, &name, &manifest, millis, false, input_count);
 
     Ok(Outcome {
+        name,
         identity,
         recognised: false,
         outputs: produced.len(),
@@ -216,19 +358,70 @@ pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Outcome> {
         machine,
         recorded: ledger.count(),
         ledger: ledger.path().to_path_buf(),
+        interface: manifest.interface,
+        cited,
     })
+}
+
+/// What each work in this graph publishes, as far as the catalogue already
+/// knows. Builds nothing.
+///
+/// For `explain`, which has to show the key without doing the work. A citation
+/// whose interface is not held comes back by name in the second list, because
+/// "we do not know yet" and "it has not changed" are different answers and
+/// printing one for the other is how a tool starts lying.
+pub fn known_interfaces(
+    csproj: &Path,
+    catalogue_root: &Path,
+) -> io::Result<(Vec<(String, Identity)>, Vec<String>)> {
+    let graph = citations::graph(csproj)?;
+    let machine = assessments::saved_description(catalogue_root);
+    let catalogue = Catalogue::open(catalogue_root);
+    let mut published: BTreeMap<String, Identity> = BTreeMap::new();
+
+    for project in &graph.order {
+        let direct = graph.cites.get(project).map(Vec::as_slice).unwrap_or(&[]);
+        let keys = resolve(direct, &published);
+        if keys.len() != direct.len() {
+            continue;
+        }
+        let (work, _) = identify(project, machine.clone(), &keys)?;
+        if let Recall::Recalled(Manifest {
+            interface: Some(interface),
+            ..
+        }) = catalogue.recall(&work.identity())
+        {
+            published.insert(citations::name_of(project), interface);
+        }
+    }
+
+    let root = graph.order.last().cloned().unwrap_or_default();
+    let direct = graph.cites.get(&root).map(Vec::as_slice).unwrap_or(&[]);
+    let known = resolve(direct, &published);
+    let unknown = direct
+        .iter()
+        .filter(|c| !published.contains_key(&c.name))
+        .map(|c| c.name.clone())
+        .collect();
+    Ok((known, unknown))
 }
 
 /// Every run writes to the ledger, hit or miss. A dataset of only the fast
 /// cases would be a flattering lie, and the ratio is the thing worth knowing.
 ///
+/// The interface identity is recorded too. It is the one number that says
+/// whether a rebuild had any business reaching the works downstream of it, and
+/// across runs the ledger is where that gets answered.
+///
 /// A ledger that cannot be written is not a reason to fail a build — principle
 /// 8 — but it is a reason to say so.
+#[allow(clippy::too_many_arguments)]
 fn record(
     ledger: &Ledger,
     work: &Identity,
     machine: &Identity,
     workload: &str,
+    manifest: &Manifest,
     millis: u128,
     recognised: bool,
     inputs: usize,
@@ -237,6 +430,13 @@ fn record(
         .about(work.clone())
         .with("outcome", if recognised { "recognised" } else { "built" })
         .with("inputs", inputs.to_string())
+        .with(
+            "interface",
+            match &manifest.interface {
+                Some(i) => i.short().to_string(),
+                None => "none".to_string(),
+            },
+        )
         .with("toolchain.dotnet", toolchain_version());
     if let Err(e) = ledger.record(&m) {
         eprintln!("warning: measurement not recorded: {e}");
@@ -250,4 +450,84 @@ pub fn default_catalogue() -> PathBuf {
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".librarian").join("catalogue")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dependencys_assembly_is_not_this_projects_interface() {
+        // Library.dll gets copied into App's output. Publishing it as App's
+        // interface would key everything downstream of App on the wrong work.
+        let produced = vec![
+            "bin/Release/net10.0/App.dll".to_string(),
+            "bin/Release/net10.0/Library.dll".to_string(),
+            "obj/Release/net10.0/ref/Library.dll".to_string(),
+            "obj/Release/net10.0/ref/App.dll".to_string(),
+        ];
+        assert_eq!(
+            interface_output(Path::new("x/App/App.csproj"), &produced).as_deref(),
+            Some("obj/Release/net10.0/ref/App.dll")
+        );
+    }
+
+    #[test]
+    fn the_published_reference_assembly_is_preferred_to_the_intermediate() {
+        let produced = vec![
+            "obj/Release/net10.0/refint/Library.dll".to_string(),
+            "obj/Release/net10.0/ref/Library.dll".to_string(),
+        ];
+        assert_eq!(
+            interface_output(Path::new("x/Library/Library.csproj"), &produced).as_deref(),
+            Some("obj/Release/net10.0/ref/Library.dll")
+        );
+    }
+
+    #[test]
+    fn a_project_with_no_reference_assembly_publishes_nothing() {
+        let produced = vec!["bin/Release/net10.0/Tool.dll".to_string()];
+        assert_eq!(interface_output(Path::new("x/Tool/Tool.csproj"), &produced), None);
+    }
+
+    #[test]
+    fn an_implementation_assembly_is_not_an_interface() {
+        assert!(!is_interface(Path::new("bin/Release/net10.0/Library.dll")));
+        assert!(is_interface(Path::new("obj/Release/net10.0/ref/Library.dll")));
+        assert!(is_interface(Path::new("obj/Release/net10.0/refint/Library.dll")));
+    }
+
+    #[test]
+    fn an_unpublished_citation_shortens_the_list_so_the_caller_can_refuse() {
+        let direct = vec![
+            citations::Citation {
+                name: "Core".into(),
+                project: PathBuf::from("Core/Core.csproj"),
+            },
+            citations::Citation {
+                name: "Util".into(),
+                project: PathBuf::from("Util/Util.csproj"),
+            },
+        ];
+        let mut published = BTreeMap::new();
+        published.insert("Core".to_string(), hash_bytes(b"core-iface"));
+
+        let keys = resolve(&direct, &published);
+        assert_eq!(keys.len(), 1);
+        assert_ne!(keys.len(), direct.len(), "the caller must see the shortfall");
+    }
+
+    #[test]
+    fn a_citation_changes_the_identity_it_is_folded_into() {
+        // Not a build: just the arithmetic that makes propagation work.
+        let mut before = Work::new("dotnet build");
+        before.input("Program.cs", hash_bytes(b"unchanged"));
+        before.cites("Library", hash_bytes(b"iface-v1"));
+
+        let mut after = Work::new("dotnet build");
+        after.input("Program.cs", hash_bytes(b"unchanged"));
+        after.cites("Library", hash_bytes(b"iface-v2"));
+
+        assert_ne!(before.identity(), after.identity());
+    }
 }

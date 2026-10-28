@@ -189,3 +189,35 @@ parked".** "Later" was an assumption, not a conclusion.
 No remote or distributed catalogue yet. The identity scheme is what makes sharing
 possible, so identity is the prerequisite and distribution is not a parallel
 track.
+
+## 2026-10-28 — A dependent keys on what its dependencies publish
+
+Not on their artifacts. A work's identity carries a `cite` line per dependency,
+holding the identity of that dependency's **interface** — the artifact that
+contains only what dependents can see.
+
+This was two things at once, and the smaller one was the bug. Before it, a
+dependent's identity did not mention its dependencies at all: change a library,
+rebuild a consumer, and the consumer would be *recognised*, because nothing in
+its own key had moved. A stale artifact served as a hit, which is precisely the
+failure principle 7 exists to prevent.
+
+The larger one is the saving. [Experiment 006](../experiments/006-propagation/RESULT.md)
+measures it: six of nine change patterns rebuilt the library and left the
+consumer on the shelf, against nine of nine under the timestamp rule.
+
+A citation that cannot be resolved is an error, and a dependency whose interface
+the catalogue cannot name forces a rebuild. Both are the expensive direction and
+both are the only correct one: being keyed on a dependency we cannot describe is
+being keyed on nothing.
+
+## 2026-10-28 — A validation gate gets its own catalogue
+
+Proving every frozen input compiles before trusting it as a control — 005's
+lesson — populates the shelf with every answer the experiment is about to ask
+for. Validation and measurement therefore never share a catalogue.
+
+Found by experiment 006's control reporting FAIL on its first run. Recorded as a
+decision rather than a fix because it is a property every future harness needs,
+and the shape of it is general: a measurement must not be contaminated by its
+own setup.

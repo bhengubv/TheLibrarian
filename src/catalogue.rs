@@ -26,22 +26,42 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::{hash_bytes, Identity};
 
-const MANIFEST_SCHEME: &str = "librarian-manifest-v1";
+const MANIFEST_SCHEME: &str = "librarian-manifest-v2";
+/// The first scheme, which recorded outputs but could not say which of them was
+/// the interface. Still read, so a catalogue filled before Citations existed
+/// stays useful for work nothing cites.
+const MANIFEST_SCHEME_V1: &str = "librarian-manifest-v1";
 
 /// What one piece of remembered work produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     /// Output path relative to the project root, and the identity of its bytes.
     pub outputs: Vec<(String, Identity)>,
+    /// Which of those outputs is the interface — what dependents can see.
+    ///
+    /// `None` means this work published no interface, either because the
+    /// toolchain produced none or because the manifest predates the question.
+    /// Dependents must not be recognised against a `None`: being keyed on a
+    /// dependency we cannot describe is being keyed on nothing.
+    pub interface: Option<Identity>,
 }
 
 impl Manifest {
+    /// Lines are labelled for the same reason the identity stream is: an
+    /// unlabelled field is a field that can be mistaken for another one, and a
+    /// manifest is read exactly when something has already gone wrong.
     fn render(&self) -> String {
         let mut entries = self.outputs.clone();
         entries.sort();
         let mut s = String::from(MANIFEST_SCHEME);
         s.push('\n');
+        if let Some(interface) = &self.interface {
+            s.push_str("interface\t");
+            s.push_str(interface.full());
+            s.push('\n');
+        }
         for (path, id) in entries {
+            s.push_str("output\t");
             s.push_str(&path);
             s.push('\t');
             s.push_str(id.full());
@@ -52,9 +72,37 @@ impl Manifest {
 
     fn parse(text: &str) -> Option<Manifest> {
         let mut lines = text.lines();
-        if lines.next()? != MANIFEST_SCHEME {
-            return None;
+        match lines.next()? {
+            MANIFEST_SCHEME => {}
+            MANIFEST_SCHEME_V1 => return Self::parse_v1(lines),
+            _ => return None,
         }
+        let mut outputs = Vec::new();
+        let mut interface = None;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let (label, rest) = line.split_once('\t')?;
+            match label {
+                "interface" => interface = Some(Identity::from_hex(rest)?),
+                "output" => {
+                    let (path, hex) = rest.split_once('\t')?;
+                    outputs.push((path.to_string(), Identity::from_hex(hex)?));
+                }
+                // An unknown label means a newer writer recorded something this
+                // reader does not understand. Refusing is a miss; guessing
+                // would be a wrong answer.
+                _ => return None,
+            }
+        }
+        Some(Manifest {
+            outputs,
+            interface,
+        })
+    }
+
+    fn parse_v1<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Manifest> {
         let mut outputs = Vec::new();
         for line in lines {
             if line.is_empty() {
@@ -63,7 +111,10 @@ impl Manifest {
             let (path, hex) = line.split_once('\t')?;
             outputs.push((path.to_string(), Identity::from_hex(hex)?));
         }
-        Some(Manifest { outputs })
+        Some(Manifest {
+            outputs,
+            interface: None,
+        })
     }
 }
 
@@ -117,11 +168,17 @@ impl Catalogue {
     /// Objects are written before the manifest that names them, so a run
     /// interrupted halfway leaves orphaned objects rather than a manifest
     /// pointing at bytes that are not there. Wasteful, never wrong.
+    ///
+    /// `interface` names which of `outputs` is the interface artifact. The
+    /// interface identity is therefore the identity of that output's bytes and
+    /// not a second, separately computed thing — one fact, recorded once, so
+    /// the two can never disagree.
     pub fn remember(
         &self,
         work: &Identity,
         base: &Path,
         outputs: &[String],
+        interface: Option<&str>,
     ) -> io::Result<Manifest> {
         let mut entries = Vec::with_capacity(outputs.len());
         for rel in outputs {
@@ -130,7 +187,15 @@ impl Catalogue {
             self.write_once(&self.sharded("objects", &object), &bytes)?;
             entries.push((rel.clone(), object));
         }
-        let manifest = Manifest { outputs: entries };
+        let manifest = Manifest {
+            interface: interface.and_then(|want| {
+                entries
+                    .iter()
+                    .find(|(rel, _)| rel == want)
+                    .map(|(_, id)| id.clone())
+            }),
+            outputs: entries,
+        };
         self.write_once(&self.sharded("index", work), manifest.render().as_bytes())?;
         Ok(manifest)
     }
@@ -233,7 +298,7 @@ mod tests {
         let out = s.file("Library.dll", "pretend bytes");
         let id = work("build-1");
 
-        c.remember(&id, &s.0, &[out.clone()]).unwrap();
+        c.remember(&id, &s.0, &[out.clone()], None).unwrap();
         let Recall::Recalled(m) = c.recall(&id) else {
             panic!("should have been recalled");
         };
@@ -253,9 +318,9 @@ mod tests {
         let c = Catalogue::open(s.0.join("catalogue"));
         let a = s.file("a.dll", "same bytes");
         let b = s.file("b.dll", "same bytes");
-        c.remember(&work("w1"), &s.0, &[a]).unwrap();
+        c.remember(&work("w1"), &s.0, &[a], None).unwrap();
         let before = c.size_on_disk();
-        c.remember(&work("w2"), &s.0, &[b]).unwrap();
+        c.remember(&work("w2"), &s.0, &[b], None).unwrap();
         let after = c.size_on_disk();
         // The second manifest costs a manifest, not another copy of the bytes.
         assert!(
@@ -271,7 +336,7 @@ mod tests {
         let c = Catalogue::open(s.0.join("catalogue"));
         let out = s.file("Library.dll", "bytes");
         let id = work("build-2");
-        let m = c.remember(&id, &s.0, &[out]).unwrap();
+        let m = c.remember(&id, &s.0, &[out], None).unwrap();
 
         let (head, rest) = m.outputs[0].1.shard();
         std::fs::remove_file(s.0.join("catalogue").join("objects").join(head).join(rest)).unwrap();
@@ -298,10 +363,72 @@ mod tests {
                 ("b.dll".into(), hash_bytes(b"two")),
                 ("a.dll".into(), hash_bytes(b"one")),
             ],
+            interface: Some(hash_bytes(b"one")),
         };
         let parsed = Manifest::parse(&m.render()).unwrap();
         let mut expected = m.outputs.clone();
         expected.sort();
         assert_eq!(parsed.outputs, expected);
+        assert_eq!(parsed.interface, m.interface);
+    }
+
+    #[test]
+    fn the_interface_is_the_identity_of_the_named_output() {
+        let s = Scratch::new("interface");
+        let c = Catalogue::open(s.0.join("catalogue"));
+        let implementation = s.file("Library.dll", "everything");
+        let interface = s.file("ref.dll", "only what is visible");
+
+        let m = c
+            .remember(
+                &work("build-iface"),
+                &s.0,
+                &[implementation, interface.clone()],
+                Some(&interface),
+            )
+            .unwrap();
+
+        assert_eq!(
+            m.interface,
+            Some(hash_bytes(b"only what is visible")),
+            "the interface identity must be the interface output's own bytes"
+        );
+    }
+
+    #[test]
+    fn an_interface_that_was_not_produced_is_recorded_as_absent() {
+        let s = Scratch::new("no-interface");
+        let c = Catalogue::open(s.0.join("catalogue"));
+        let out = s.file("App.dll", "bytes");
+        // Naming an output that is not there must not invent an identity.
+        let m = c
+            .remember(&work("build-none"), &s.0, &[out], Some("ref/App.dll"))
+            .unwrap();
+        assert_eq!(m.interface, None);
+    }
+
+    #[test]
+    fn a_manifest_written_before_citations_existed_still_reads() {
+        let v1 = format!(
+            "{}\nLibrary.dll\t{}\n",
+            MANIFEST_SCHEME_V1,
+            hash_bytes(b"bytes").full()
+        );
+        let m = Manifest::parse(&v1).expect("v1 must still parse");
+        assert_eq!(m.outputs.len(), 1);
+        assert_eq!(
+            m.interface, None,
+            "an older manifest cannot claim to know an interface"
+        );
+    }
+
+    #[test]
+    fn a_label_this_reader_does_not_know_is_a_miss() {
+        let text = format!(
+            "{}\nprovenance\tsomething-new\noutput\ta.dll\t{}\n",
+            MANIFEST_SCHEME,
+            hash_bytes(b"x").full()
+        );
+        assert_eq!(Manifest::parse(&text), None);
     }
 }

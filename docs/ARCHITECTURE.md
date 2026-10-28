@@ -1,6 +1,6 @@
 # Architecture
 
-Six modules. The Catalogue is the product; the other five exist to fill it and to
+Seven modules. The Catalogue is the product; the others exist to fill it and to
 keep what is in it honest.
 
 ```
@@ -10,9 +10,11 @@ keep what is in it honest.
         Collection ────────────────────────▶ Compilations
      (frozen test inputs)                        │
                                                  │ work units
-                                                 ▼
+                        Citations ───────────────▶│
+                 (who cites whom, and            │
+                  what they read of it)          ▼
                                              Catalogue
-                                        (identity ▸ outputs)
+                                   (identity ▸ outputs + interface)
                                                  │
                                                  ▼
                                            Benchmarking
@@ -67,9 +69,39 @@ A language is onboarded by supplying three things and nothing else:
 If a language cannot be expressed in those three without widening them, the
 contract is wrong and gets fixed. That is the point of running ten.
 
+## Citations
+
+What one piece of work depends on, and what it reads of it.
+
+A scholar citing another work cites the published text, not the author's drafts.
+If the author rewrites a paragraph without touching the sentence you quoted, your
+citation still holds and your own work does not need rewriting.
+
+That is the mechanism. A work's identity carries one `cite` per dependency,
+holding the identity of the **interface** that dependency publishes — never its
+artifacts. A dependency whose method bodies changed publishes the same interface,
+so the dependent's identity does not move and the rebuild stops at the boundary.
+A dependency whose public surface changed publishes a different one, so it does
+move and the change propagates.
+
+Projects are therefore visited dependencies first: a dependent cannot be
+identified until it is known what its dependencies publish.
+
+Two refusals, both expensive and both required. A citation that cannot be
+resolved is an error rather than a shorter key, and a dependency whose interface
+the Catalogue cannot name forces a rebuild. Being keyed on a dependency we cannot
+describe is being keyed on nothing, and principle 7 does not care that the
+alternative was cheaper.
+
+Measured in [experiment 006](../experiments/006-propagation/RESULT.md).
+
 ## Catalogue
 
 The memory. Content-addressed, persistent, grows across runs, never starts empty.
+
+A manifest records what a work produced *and which of those outputs is its
+interface*, because the interface is what dependents key on and a work that
+cannot name one cannot be cited.
 
 Two properties do the work:
 

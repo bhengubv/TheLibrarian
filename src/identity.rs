@@ -8,13 +8,20 @@
 //! to the same bytes, and a collision here is not a performance problem, it is
 //! principle 7 failing silently.
 //!
-//! The stream carries four kinds of fact:
+//! The stream carries five kinds of fact:
 //!
 //! - **command** - what will be run
 //! - **input** - the normalised content of each thing it reads, by path
+//! - **cite** - each work this work depends on, keyed by the *interface* that
+//!   work publishes rather than by its artifacts
 //! - **environment** - declared facts about the world that affect the result,
 //!   including the toolchain's own version
 //! - **machine** - the Description of the hardware this targets
+//!
+//! `cite` is deliberately a kind of its own rather than an input with a made-up
+//! path. It is the one field whose value is not the content of a file on disk,
+//! and conflating the two would make the stream unreadable at exactly the
+//! moment you need to read it: when something propagated that should not have.
 //!
 //! Provenance lives in `environment`, never inside an input's content. That is
 //! the whole lesson of experiments 002 and 003: when a commit hash or a
@@ -85,6 +92,7 @@ pub fn hash_file(path: &Path) -> std::io::Result<Identity> {
 pub struct Work {
     command: String,
     inputs: Vec<(String, Identity)>,
+    cites: Vec<(String, Identity)>,
     environment: Vec<(String, String)>,
     machine: Option<Identity>,
 }
@@ -94,6 +102,7 @@ impl Work {
         Work {
             command: command.into(),
             inputs: Vec::new(),
+            cites: Vec::new(),
             environment: Vec::new(),
             machine: None,
         }
@@ -107,6 +116,19 @@ impl Work {
         self
     }
 
+    /// A work this work depends on, keyed by the interface that work publishes.
+    ///
+    /// The interface and not the artifact, and that choice is the whole point.
+    /// A dependency whose method bodies were rewritten publishes the same
+    /// interface, so this work's identity does not move and the rebuild stops
+    /// at the boundary. A dependency whose public surface changed publishes a
+    /// different interface, so it does move and the change propagates — which
+    /// is the half that must never be lost.
+    pub fn cites(&mut self, name: impl Into<String>, interface: Identity) -> &mut Self {
+        self.cites.push((name.into(), interface));
+        self
+    }
+
     /// A declared fact about the world. Toolchain versions, flags, and any
     /// provenance normalisation lifted out of an input belong here.
     pub fn environment(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
@@ -117,13 +139,8 @@ impl Work {
     /// The machine this work targets, as Assessments measured it.
     ///
     /// A result produced for one machine state is not valid for another, so the
-    /// Description belongs in the key. Absent until Assessments exists, and
-    /// recorded as absent rather than silently omitted.
-    ///
-    /// Unused by the binary on purpose: there is no Description to pass yet.
-    /// Kept, and tested, so that the day Assessments produces one the identity
-    /// scheme does not have to change underneath a populated catalogue.
-    #[allow(dead_code)]
+    /// Description belongs in the key. Absent until Assessments has been run,
+    /// and recorded as absent rather than silently omitted.
     pub fn machine(&mut self, description: Identity) -> &mut Self {
         self.machine = Some(description);
         self
@@ -135,6 +152,8 @@ impl Work {
     pub fn canonical(&self) -> String {
         let mut inputs = self.inputs.clone();
         inputs.sort();
+        let mut cites = self.cites.clone();
+        cites.sort();
         let mut environment = self.environment.clone();
         environment.sort();
 
@@ -149,6 +168,13 @@ impl Work {
             s.push_str(path);
             s.push('\t');
             s.push_str(content.full());
+            s.push('\n');
+        }
+        for (name, interface) in &cites {
+            s.push_str("cite\t");
+            s.push_str(name);
+            s.push('\t');
+            s.push_str(interface.full());
             s.push('\n');
         }
         for (key, value) in &environment {
@@ -230,6 +256,46 @@ mod tests {
         measured.environment("toolchain", "10.0.401");
         measured.machine(hash_bytes(b"uncapped"));
         assert_ne!(work().identity(), measured.identity());
+    }
+
+    #[test]
+    fn citing_a_work_is_part_of_identity() {
+        let mut dependent = work();
+        dependent.cites("Library", hash_bytes(b"interface-v1"));
+        assert_ne!(work().identity(), dependent.identity());
+    }
+
+    #[test]
+    fn a_changed_interface_propagates() {
+        let mut before = work();
+        before.cites("Library", hash_bytes(b"interface-v1"));
+        let mut after = work();
+        after.cites("Library", hash_bytes(b"interface-v2"));
+        assert_ne!(
+            before.identity(),
+            after.identity(),
+            "a dependency's new public surface must reach its dependents"
+        );
+    }
+
+    #[test]
+    fn the_order_citations_are_discovered_in_does_not_matter() {
+        let mut a = work();
+        a.cites("Core", hash_bytes(b"core"));
+        a.cites("Util", hash_bytes(b"util"));
+        let mut b = work();
+        b.cites("Util", hash_bytes(b"util"));
+        b.cites("Core", hash_bytes(b"core"));
+        assert_eq!(a.identity(), b.identity());
+    }
+
+    #[test]
+    fn a_citation_is_not_an_input_with_the_same_name() {
+        let mut cited = Work::new("build");
+        cited.cites("Library", hash_bytes(b"iface"));
+        let mut read = Work::new("build");
+        read.input("Library", hash_bytes(b"iface"));
+        assert_ne!(cited.identity(), read.identity());
     }
 
     #[test]

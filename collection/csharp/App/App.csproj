@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+
+    <!-- Identity requires that the same input produce the same output. -->
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The dependent. This project exists to answer one question: when the
+         Library is rebuilt, does the rebuild have to reach here as well?
+
+         Under the timestamp rule it always does, because the Library's output
+         is newer than this project's. Under identity it does so only when what
+         the Library publishes has actually changed. -->
+    <ProjectReference Include="..\Library\Library.csproj" />
+  </ItemGroup>
+
+</Project>
