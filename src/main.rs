@@ -14,9 +14,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod assessments;
 mod build;
 mod catalogue;
 mod identity;
+mod marginalia;
 mod normalise;
 mod report;
 
@@ -34,6 +36,15 @@ librarian explain <path-to-csproj>
   Print the canonical stream this project's identity is computed from, and the
   identity itself. For when something was recognised, or was not, and you need
   to see why.
+
+librarian assess [--catalogue <dir>]
+
+  Inventory this machine's resources and classify each limit as physical or
+  imposed, and save the Description beside the catalogue. Measures and
+  reports; never lifts anything.
+
+  Until this has been run, builds record the machine as unmeasured - which is
+  a different identity, deliberately.
 
 librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work <dir>]
 
@@ -70,6 +81,28 @@ fn main() {
             if let Err(e) = cmd_explain(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
+            }
+            return;
+        }
+        "assess" => {
+            let catalogue = match args.iter().position(|a| a == "--catalogue") {
+                Some(i) => match args.get(i + 1) {
+                    Some(v) => PathBuf::from(v),
+                    None => {
+                        eprintln!("error: --catalogue needs a value");
+                        std::process::exit(2);
+                    }
+                },
+                None => build::default_catalogue(),
+            };
+            let description = assessments::assess();
+            print!("{}", description.report());
+            match description.save(&catalogue) {
+                Ok(p) => println!("saved        {}", p.display()),
+                Err(e) => {
+                    eprintln!("error: could not save the description: {e}");
+                    std::process::exit(1);
+                }
             }
             return;
         }
@@ -368,6 +401,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let outcome = build::run(&csproj, &catalogue).map_err(|e| e.to_string())?;
 
     println!("identity   {}", outcome.identity.short());
+    println!("machine    {}", outcome.machine.short());
     println!("inputs     {}", outcome.inputs);
     if outcome.recognised {
         println!("verdict    RECOGNISED - already on the shelf, nothing was compiled");
@@ -382,6 +416,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         outcome.catalogue_bytes as f64 / 1_048_576.0,
         catalogue.display()
     );
+    println!(
+        "marginalia {} measurements held  {}",
+        outcome.recorded,
+        outcome.ledger.display()
+    );
     Ok(())
 }
 
@@ -390,7 +429,12 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("explain needs a path to a .csproj")
         .map(PathBuf::from)?;
-    let (work, _) = build::identify(&csproj).map_err(|e| e.to_string())?;
+    let catalogue = match args.iter().position(|a| a == "--catalogue") {
+        Some(i) => PathBuf::from(args.get(i + 1).ok_or("--catalogue needs a value")?),
+        None => build::default_catalogue(),
+    };
+    let machine = assessments::saved_description(&catalogue);
+    let (work, _) = build::identify(&csproj, machine).map_err(|e| e.to_string())?;
     print!("{}", work.canonical());
     println!("\nidentity\t{}", work.identity());
     Ok(())

@@ -5,7 +5,7 @@ public struct Catalogue {
     public mutating func add(key: String, value: String) {
         entries[key] = value
     }
-    public func clear() { entries.removeAll() }
+    public mutating func clear() { entries.removeAll() }
     public func describe() -> String {
         return "Catalogue with \(entries.count) entries"
     }

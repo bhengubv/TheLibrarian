@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use crate::assessments;
 use crate::catalogue::{Catalogue, Recall};
 use crate::identity::{hash_bytes, Identity, Work};
+use crate::marginalia::{Ledger, Measurement};
 use crate::normalise::normalise;
 
 pub struct Outcome {
@@ -24,6 +26,13 @@ pub struct Outcome {
     /// Principle 9: the shelf has to be cheaper than the work it avoids, and
     /// that cannot be argued without a number.
     pub catalogue_bytes: u64,
+    /// The machine this result is valid for.
+    pub machine: Identity,
+    /// Measurements held in the ledger after this run.
+    pub recorded: usize,
+    /// Where those measurements live. A number nobody can go and read is not
+    /// much of a record.
+    pub ledger: PathBuf,
 }
 
 /// Source files that feed the build, relative to the project directory.
@@ -109,7 +118,11 @@ const FLAGS: [&str; 6] = [
 ];
 
 /// Work out the identity of building this project.
-pub fn identify(csproj: &Path) -> io::Result<(Work, usize)> {
+///
+/// `machine` is the Description that Assessments saved beside the catalogue.
+/// `None` means the machine has not been measured, and the identity says so
+/// rather than pretending otherwise.
+pub fn identify(csproj: &Path, machine: Option<Identity>) -> io::Result<(Work, usize)> {
     let dir = csproj
         .parent()
         .ok_or_else(|| io::Error::other("project has no directory"))?;
@@ -129,8 +142,13 @@ pub fn identify(csproj: &Path) -> io::Result<(Work, usize)> {
     }
 
     work.environment("toolchain.dotnet", toolchain_version());
-    // Assessments does not exist yet, and saying so is better than pretending
-    // the machine was measured. `Work` records the absence explicitly.
+    // A result produced for one machine state is not valid for another, so
+    // the Description goes in the key. Where a resource could not be read,
+    // Assessments records it as unmeasured rather than guessing, and that
+    // honesty propagates into the identity.
+    if let Some(m) = machine {
+        work.machine(m);
+    }
     Ok((work, count))
 }
 
@@ -140,19 +158,28 @@ pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Outcome> {
         .ok_or_else(|| io::Error::other("project has no directory"))?;
     let started = Instant::now();
 
-    let (work, input_count) = identify(csproj)?;
+    let machine = assessments::saved_description(catalogue_root);
+    let (work, input_count) = identify(csproj, machine.clone())?;
     let identity = work.identity();
+    let machine = machine.unwrap_or_else(|| hash_bytes(b"unmeasured"));
     let catalogue = Catalogue::open(catalogue_root);
+    let ledger = Ledger::at(catalogue_root.join("marginalia.txt"));
+    let workload = csproj.file_name().unwrap_or_default().to_string_lossy().to_string();
 
     if let Recall::Recalled(manifest) = catalogue.recall(&identity) {
         let restored = catalogue.restore(&manifest, dir)?;
+        let millis = started.elapsed().as_millis();
+        record(&ledger, &identity, &machine, &workload, millis, true, input_count);
         return Ok(Outcome {
             identity,
             recognised: true,
             outputs: restored,
-            millis: started.elapsed().as_millis(),
+            millis,
             inputs: input_count,
             catalogue_bytes: catalogue.size_on_disk(),
+            machine,
+            recorded: ledger.count(),
+            ledger: ledger.path().to_path_buf(),
         });
     }
 
@@ -176,15 +203,44 @@ pub fn run(csproj: &Path, catalogue_root: &Path) -> io::Result<Outcome> {
 
     let produced = outputs(dir);
     catalogue.remember(&identity, dir, &produced)?;
+    let millis = started.elapsed().as_millis();
+    record(&ledger, &identity, &machine, &workload, millis, false, input_count);
 
     Ok(Outcome {
         identity,
         recognised: false,
         outputs: produced.len(),
-        millis: started.elapsed().as_millis(),
+        millis,
         inputs: input_count,
         catalogue_bytes: catalogue.size_on_disk(),
+        machine,
+        recorded: ledger.count(),
+        ledger: ledger.path().to_path_buf(),
     })
+}
+
+/// Every run writes to the ledger, hit or miss. A dataset of only the fast
+/// cases would be a flattering lie, and the ratio is the thing worth knowing.
+///
+/// A ledger that cannot be written is not a reason to fail a build — principle
+/// 8 — but it is a reason to say so.
+fn record(
+    ledger: &Ledger,
+    work: &Identity,
+    machine: &Identity,
+    workload: &str,
+    millis: u128,
+    recognised: bool,
+    inputs: usize,
+) {
+    let m = Measurement::new("build.wall_ms", millis.to_string(), workload, machine.clone())
+        .about(work.clone())
+        .with("outcome", if recognised { "recognised" } else { "built" })
+        .with("inputs", inputs.to_string())
+        .with("toolchain.dotnet", toolchain_version());
+    if let Err(e) = ledger.record(&m) {
+        eprintln!("warning: measurement not recorded: {e}");
+    }
 }
 
 /// Default catalogue location. One per user, not one per project: the whole
