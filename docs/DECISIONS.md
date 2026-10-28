@@ -553,3 +553,50 @@ header, and nothing in the fixture distinguishes O(n) from O(n²) when n is 1.
 The next shared-input hash should be written this way without needing to be
 measured first.
 
+## 2026-10-29 — The timestamp rule's baseline is the stale closure, not the whole graph
+
+Experiment 012 divides by what the timestamp rule would rebuild, so that number
+decides the result and had to be built in the other side's favour.
+
+It is **not** "every project, every commit". `git checkout` only rewrites files
+that differ between the two commits, so what goes stale is the projects the
+commit touched plus every project downstream of them. Claiming the whole graph
+would have roughly tripled the reported saving on this history and would have
+been indefensible.
+
+Two bugs in computing it, both found before the number was believed, and both in
+the direction of understating the result:
+
+- An empty pathspec made `git log --` list the entire history, because
+  `citations::graph` strips the Windows extended-length prefix that
+  `canonicalize` adds and every `strip_prefix` silently failed. It now refuses
+  unless the located directories number exactly the projects in the graph. **A
+  pathspec we failed to build is not a pathspec that matches everything.**
+- `git diff --name-only` reports a renamed file once, at its destination, so a
+  file moved *out* of a project left that project looking untouched. Fixed with
+  `--no-renames`, which is what a timestamp rule actually sees.
+
+The general rule, which both bugs are instances of: **when a measurement cannot
+read what it asked for, it must refuse rather than default.** Each of these
+defaulted to "nothing changed", which is the most dangerous possible default for
+a question about what changed.
+
+## 2026-10-29 — A version number is content, not provenance
+
+Experiment 002 found that SourceLink stamping a commit hash into a .NET assembly
+defeated recognition, and the answer was to lift it into declared environment:
+the fact was real but it was in the wrong place.
+
+`<Version>` is not that. It lands in the assembly's metadata and therefore in
+the reference assembly, so a dependent genuinely can see it, and a bump
+genuinely does change the published surface. Experiment 012 shows the cost
+plainly: "Cut CircleAI.Inference 3.6.0" propagates to all four stale projects
+and avoids nothing.
+
+So it stays in the content, and the consequence is recorded rather than
+engineered around: **a repository that bumps versions on every release will see
+less of this saving than one that does not.** Lifting a version out of content
+the way a commit hash was lifted would be serving a stale artifact to a
+dependent that can read the version, which is principle 7 failing for the sake
+of a better number.
+

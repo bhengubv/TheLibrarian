@@ -69,15 +69,18 @@ What is established, with the measurement attached:
 | Determinism gate | **Passing for C#, Swift and C.** Each needed a different piece of embedded provenance turned off; C's holds without debug information. |
 | Recognition | **4.2 ms** against a 5.5 s compile on a one-project tree — 1313x cheaper, and a build that recognises nothing pays 0.2% for the bookkeeping. |
 | Propagation | **Six of nine** change patterns rebuilt a library and left its dependent on the shelf, with no disagreement against the control. |
+| Real history | **28% of dependent rebuilds avoided** over 30 real commits of an 8-project graph, and identity was never worse than the timestamp rule on any commit. Three commits left the whole graph recognised — one of them in 0.4 s against 25. |
 | C's headers | **Eight of forty-five** unit rebuilds across nine change patterns are genuinely needed — measured by comparing object bytes, not by reasoning about the source. A comment in a shared header rebuilds 49 units and changes none of them. |
 | Native interface extraction | **It works.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160, never missed a change, and was exact over a 49-unit program. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
 | What it costs, cold | **62% extra.** A first build parses every unit twice — once to compile it, once to key it — which fails principle 8's promise that a cold catalogue behaves like the status quo. Open. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
-so that they could not be renegotiated afterwards. Two now have answers and one
-of those answers is a failure:
+so that they could not be renegotiated afterwards. Three now have answers and
+one of those answers is a failure:
 
+- **Content identity catches almost nothing — does not fire.** 28% of dependent
+  rebuilds avoided across real history, never worse than the timestamp rule.
 - **Interface extraction for native code does not fire.** What dependents can
   see is separable from what they cannot, for C, with confidence.
 - **The bookkeeping costs more than it saves — half answered, for C.** Asking
@@ -125,6 +128,7 @@ it does not show.
 | [009](experiments/009-translation-unit-identity/RESULT.md) | Two answers to what a C unit reads; neither reaches the case that costs |
 | [010](experiments/010-native-interface-extraction/RESULT.md) | Interface extraction for C: it works, and it costs more than it saves |
 | [011](experiments/011-when-to-derive/RESULT.md) | Fixing that cost — and finding the cause I had named was 11% of it |
+| [012](experiments/012-real-history-with-dependents/RESULT.md) | Real history over a project graph: 28% of dependent rebuilds avoided |
 
 ## Licence
 

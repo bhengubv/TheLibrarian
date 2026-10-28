@@ -198,7 +198,19 @@ the Catalogue cannot name forces a rebuild. Being keyed on a dependency we canno
 describe is being keyed on nothing, and principle 7 does not care that the
 alternative was cheaper.
 
-Measured in [experiment 006](../experiments/006-propagation/RESULT.md).
+Measured synthetically in
+[experiment 006](../experiments/006-propagation/RESULT.md) — six of nine change
+patterns stopped at the boundary — and on real history in
+[experiment 012](../experiments/012-real-history-with-dependents/RESULT.md),
+where 30 commits over an 8-project graph avoided 28% of the dependent rebuilds
+the timestamp rule would do, and identity was never worse than timestamps on any
+commit.
+
+Two things bound the saving, and neither is a flaw in the mechanism. **Graph
+shape**: a change reaches the leaf consumer almost always, so a narrow chain
+ending in one root avoids less than a wide graph with independent leaves.
+**Packaging churn**: a `<Version>` is genuinely visible to dependents, so a
+version bump propagates correctly and saves nothing.
 
 ## Catalogue
 

@@ -96,6 +96,7 @@ librarian assess [--catalogue <dir>]
   a different identity, deliberately.
 
 librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work <dir>]
+                 [--graph] [--catalogue <dir>]
 
   --repo      repository to read history from. Never modified: it is cloned
               locally and all checkouts happen in the clone.
@@ -103,6 +104,10 @@ librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work 
   --commits   how many of the most recent commits touching that project to
               replay. Default 25.
   --work      where to put the clone. Default: a sibling temp directory.
+  --graph     replay the whole citation graph rather than one project, and
+              count what was avoided: per commit, how many projects the
+              timestamp rule would rebuild against how many identity did.
+              Commits are selected by touching any project in the graph.
 ";
 
 struct Args {
@@ -110,6 +115,10 @@ struct Args {
     project: String,
     commits: usize,
     work: Option<PathBuf>,
+    /// Replay the whole citation graph and count avoided dependent rebuilds,
+    /// rather than one project's interface against its implementation.
+    graph: bool,
+    catalogue: Option<PathBuf>,
 }
 
 fn main() {
@@ -183,7 +192,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(parsed) {
+    let outcome = if parsed.graph {
+        let catalogue = parsed
+            .catalogue
+            .clone()
+            .unwrap_or_else(build::default_catalogue);
+        run_graph(parsed, catalogue)
+    } else {
+        run(parsed)
+    };
+    if let Err(e) = outcome {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -194,6 +212,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut project = None;
     let mut commits = 25usize;
     let mut work = None;
+    let mut graph = false;
+    let mut catalogue = None;
     let mut i = 0;
     while i < args.len() {
         let need = |i: usize| -> Result<&String, String> {
@@ -217,6 +237,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 work = Some(PathBuf::from(need(i)?));
                 i += 2;
             }
+            "--graph" => {
+                graph = true;
+                i += 1;
+            }
+            "--catalogue" => {
+                catalogue = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -225,6 +253,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         project: project.ok_or("--project is required")?,
         commits,
         work,
+        graph,
+        catalogue,
     })
 }
 
@@ -327,6 +357,260 @@ fn run(args: Args) -> Result<(), String> {
     let _ = write!(summary, "{}", replay.summary());
     eprintln!("\n{summary}");
     Ok(())
+}
+
+/// Replay a real history over a whole project graph, counting what was avoided.
+///
+/// Experiment 002 replayed one project and could count commits and nothing
+/// else: with no dependents, "16 of 29 changes were invisible" was as far as it
+/// reached. This counts the avoided work, which needs two numbers per commit.
+///
+/// **STALE** is what the timestamp rule would rebuild. That is not "everything":
+/// `git checkout` only rewrites files that differ between the two commits, so
+/// what goes stale is the projects this commit actually touched, plus every
+/// project downstream of them — their outputs become newer than their
+/// dependents'. Getting this wrong in our own favour would be the easiest way
+/// to report a flattering number.
+///
+/// **REBUILT** is what identity rebuilt, from the same `build::run` that
+/// `librarian build` uses. Not a model of it.
+fn run_graph(args: Args, catalogue: PathBuf) -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let repo = args
+        .repo
+        .canonicalize()
+        .map_err(|e| format!("cannot read --repo: {e}"))?;
+    let work = match args.work {
+        Some(w) => w,
+        None => std::env::temp_dir().join("librarian-replay-graph"),
+    };
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e| format!("cannot clear {work:?}: {e}"))?;
+    }
+
+    eprintln!(
+        "cloning {} (the source repository is never modified)",
+        plain(&repo)
+    );
+    git(
+        Path::new("."),
+        &[
+            "clone",
+            "--local",
+            "--no-checkout",
+            "--quiet",
+            &plain(&repo),
+            &plain(&work),
+        ],
+    )?;
+    // `citations::graph` strips the Windows extended-length prefix from the
+    // paths it reports, and `canonicalize` adds it. Comparing the two forms
+    // makes every `strip_prefix` fail, which left the directory list empty —
+    // and `git log --` with no pathspec lists the whole history, so the first
+    // run replayed three commits that touch nothing in the graph. It reported
+    // zero avoided, which is why it was noticed: a bug of this shape that
+    // flattered the result would have been much harder to see.
+    let clone = PathBuf::from(plain(
+        &work.canonicalize().map_err(|e| e.to_string())?,
+    ));
+    let csproj = clone.join(&args.project);
+
+    // The graph is read once at the tip to decide which commits are worth
+    // replaying. It is re-read at every commit, because it changes.
+    git(&clone, &["checkout", "--force", "--quiet", "HEAD"])?;
+    if !csproj.exists() {
+        return Err(format!("{} is not in this repository", args.project));
+    }
+    let tip = citations::graph(&csproj).map_err(|e| e.to_string())?;
+    let mut dirs: Vec<String> = Vec::new();
+    for project in &tip.order {
+        if let Some(rel) = relative(&clone, project) {
+            if let Some(parent) = Path::new(&rel).parent() {
+                dirs.push(parent.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    // A pathspec we failed to build is not a pathspec that matches everything.
+    if dirs.len() != tip.order.len() {
+        return Err(format!(
+            "located {} of {} project directories under {}; refusing to select commits \
+             from a pathspec that is not the graph",
+            dirs.len(),
+            tip.order.len(),
+            clone.display()
+        ));
+    }
+    eprintln!(
+        "{} projects in the graph at the tip: {}",
+        tip.order.len(),
+        dirs.join(" ")
+    );
+
+    // Commits that touch any project in the graph. A commit elsewhere in the
+    // repository leaves the whole graph recognised, which is true and tells us
+    // nothing, so those are not replayed and the result says so.
+    let mut log_args: Vec<String> = vec![
+        "log".into(),
+        "--format=%H".into(),
+        format!("-n{}", args.commits),
+        "--".into(),
+    ];
+    log_args.extend(dirs.iter().cloned());
+    let refs: Vec<&str> = log_args.iter().map(|s| s.as_str()).collect();
+    let log = git(&clone, &refs)?;
+    let mut shas: Vec<String> = log.lines().map(|s| s.trim().to_string()).collect();
+    shas.reverse();
+    if shas.is_empty() {
+        return Err("no commits touch any project in the graph".into());
+    }
+    eprintln!("{} commits touch it", shas.len());
+
+    let mut replay = report::GraphReplay::new(repo.clone(), args.project.clone());
+    let mut previous: Option<String> = None;
+
+    for (n, sha) in shas.iter().enumerate() {
+        eprint!("[{:>3}/{}] {} ", n + 1, shas.len(), &sha[..8]);
+        git(&clone, &["checkout", "--force", "--quiet", sha])?;
+        if !csproj.exists() {
+            eprintln!("skip - the root project is absent here");
+            replay.push(report::GraphRow::skipped(sha, "root project absent"));
+            previous = Some(sha.clone());
+            continue;
+        }
+
+        let graph = match citations::graph(&csproj) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skip - the graph does not resolve: {e}");
+                replay.push(report::GraphRow::skipped(sha, "graph does not resolve"));
+                previous = Some(sha.clone());
+                continue;
+            }
+        };
+
+        // name -> directory, and name -> what it cites, both at this commit.
+        let mut owner_dirs: Vec<(String, String)> = Vec::new();
+        let mut cited_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for project in &graph.order {
+            let name = citations::name_of(project);
+            if let Some(rel) = relative(&clone, project) {
+                if let Some(parent) = Path::new(&rel).parent() {
+                    let mut dir = parent.to_string_lossy().replace('\\', "/");
+                    if !dir.is_empty() && !dir.ends_with('/') {
+                        dir.push('/');
+                    }
+                    owner_dirs.push((dir, name.clone()));
+                }
+            }
+            let cites = graph
+                .cites
+                .get(project)
+                .map(|c| c.iter().map(|x| x.name.clone()).collect())
+                .unwrap_or_default();
+            cited_by_name.insert(name, cites);
+        }
+        // Longest directory first, so a nested project wins over its parent.
+        owner_dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        // What this commit touched, as project names.
+        let touched: BTreeSet<String> = match &previous {
+            None => cited_by_name.keys().cloned().collect(),
+            Some(prev) => {
+                // --no-renames matters. With rename detection on, --name-only
+                // reports a moved file once, at its destination, so a file
+                // moved *out* of a project leaves that project looking
+                // untouched. One commit here moves Arithmetic.cs from
+                // CircleAI.Tools to CircleAI.Assistant, and Tools was reported
+                // as unchanged while its build genuinely moved. The timestamp
+                // rule sees a deletion and an addition, so we must too.
+                //
+                // The failure was in our own favour to spot and against us in
+                // the number: it under-reported what the timestamp rule would
+                // rebuild, which understates the saving.
+                let diff = git(&clone, &["diff", "--name-only", "--no-renames", prev, sha])
+                    // A diff we cannot read is not a diff that found nothing.
+                    .map_err(|e| format!("cannot diff {prev}..{sha}: {e}"))?;
+                let mut set = BTreeSet::new();
+                for line in diff.lines() {
+                    let path = line.trim().replace('\\', "/");
+                    if let Some((_, name)) = owner_dirs.iter().find(|(d, _)| path.starts_with(d)) {
+                        set.insert(name.clone());
+                    }
+                }
+                set
+            }
+        };
+
+        // Downstream closure: a project whose dependency went stale is stale.
+        let mut stale = touched.clone();
+        loop {
+            let mut grew = false;
+            for (name, cites) in &cited_by_name {
+                if stale.contains(name) {
+                    continue;
+                }
+                if cites.iter().any(|c| stale.contains(c)) {
+                    stale.insert(name.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let subject = git(&clone, &["log", "-1", "--format=%s", sha])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        match build::run(&csproj, &catalogue) {
+            Err(e) => {
+                let why: String = e.to_string().chars().take(70).collect();
+                eprintln!("skip - {why}");
+                replay.push(report::GraphRow::skipped(sha, &why));
+            }
+            Ok(outcomes) => {
+                let rebuilt_names: Vec<String> = outcomes
+                    .iter()
+                    .filter(|o| !o.recognised)
+                    .map(|o| o.name.clone())
+                    .collect();
+                eprintln!(
+                    "{} of {} rebuilt, {} stale by timestamp",
+                    rebuilt_names.len(),
+                    outcomes.len(),
+                    stale.len()
+                );
+                replay.push(report::GraphRow {
+                    sha: sha.clone(),
+                    subject,
+                    projects: outcomes.len(),
+                    stale: stale.len(),
+                    rebuilt: rebuilt_names.len(),
+                    rebuilt_names,
+                    micros: outcomes.iter().map(|o| o.micros).sum(),
+                    note: None,
+                });
+            }
+        }
+        previous = Some(sha.clone());
+    }
+
+    println!("{}", replay.render());
+    eprintln!("\n{}", replay.summary());
+    Ok(())
+}
+
+/// A project's path relative to the clone root, with forward slashes.
+fn relative(root: &Path, project: &Path) -> Option<String> {
+    project
+        .strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
 }
 
 enum Artifact {

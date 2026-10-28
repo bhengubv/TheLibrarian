@@ -18,12 +18,12 @@ order of how badly each would hurt.
 
 | Criterion | Status | What is missing |
 | --- | --- | --- |
-| **Content identity catches almost nothing** | Surviving | Real history, but no dependents. 002 counted commits on one project; nothing has replayed a multi-project tree and counted rebuilds actually avoided. |
+| **Content identity catches almost nothing** | **Does not fire** | Answered by [experiment 012](../experiments/012-real-history-with-dependents/RESULT.md): replaying 30 real commits over an 8-project graph avoided **28%** of the dependent rebuilds the timestamp rule would do, and identity was never worse than timestamps on any commit. Three commits left the whole graph recognised in under half a second each. |
 | **Interface extraction does not hold for native code** | **Does not fire, for C** | Nothing, for C. Answered by [experiment 010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity wastes 2 rebuilds across 290 decisions where reading the whole input wastes 160, never missed a change, and was exact on all five patterns of the 49-unit program. C++ remains, on paper, in item H. |
 | **The bookkeeping costs more than it saves** | **Passing for C#, FIRING for C** | For C# consulting is 1313x cheaper than the work ([007](../experiments/007-variance/RESULT.md)). For C, interface extraction costs **90% of a compile** ([010](../experiments/010-native-interface-extraction/RESULT.md)) — a compiler process per question and a 12 MB JSON AST through a pipe. No hit rate pays. A FAIL until an implementation exists that is measured and does better. |
 | **Toolchains are not deterministic enough** | Passing, 3 of 10 | C passes with one flag, found in [experiment 008](../experiments/008-c-determinism/RESULT.md): clang writes the wall clock into every object file's COFF header. The pass holds at `-O2` **without debug information** — CodeView records embed the object's absolute path and the full command line, which no flag removes. `__DATE__`, archive order and link order were never reached. |
 
-**Items A through F are done. G and H remain.**
+**Items A through G are done. H remains.**
 
 The plan was built to reach F, and F produced two findings rather than one:
 
@@ -47,7 +47,7 @@ units a header change reaches.
 
 ## The graph
 
-Done: A, B, C, D, E, F. Remaining: G, H.
+Done: A, B, C, D, E, F, G. Remaining: H.
 
 ```
   A. Collection v1 ──────┬──▶ D. Determinism gate ──▶ E. Identity for a
@@ -362,7 +362,32 @@ the managed case also wants.
 
 Depends on: E.
 
-### G. Real history, with dependents
+### G. Real history, with dependents — **done**
+
+> **28% of the dependent rebuilds avoided**, in
+> [experiment 012](../experiments/012-real-history-with-dependents/RESULT.md):
+> 29 of 102 project-builds across 29 commits of CircleAI history, over an
+> 8-project graph. Run as `librarian replay --graph`, which drives the same
+> `build::run` that `librarian build` does.
+>
+> **Identity was never worse than the timestamp rule** on any commit, which is
+> not guaranteed by the design and so was checked rather than assumed. Three
+> commits left the entire graph recognised — one of them, a packaging attribute
+> touched in all eight projects, in 0.4 s against about 25.
+>
+> Two limits that matter more than the average. **Version numbers are genuinely
+> public**, so a `<Version>` bump propagates correctly and saves nothing;
+> packaging churn defeats interface-level identity and this window of history is
+> full of it. And **the root absorbs everything** — Hosting rebuilt in 25 of 29
+> commits because every change in the graph reaches the leaf consumer, which
+> makes this fixture close to the worst case for the measurement rather than the
+> best.
+>
+> The comparison is in project-builds, which is what this item asks for. Seconds
+> are not claimed: identity's own wall time was measured at 274.7 s, the
+> timestamp rule's was not, and multiplying an average would be arithmetic
+> rather than evidence.
+
 
 Experiment 002 replayed 30 real commits and found 16 of 29 left the interface
 byte-identical. It had no dependents, so it could count commits and nothing
