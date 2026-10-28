@@ -4,6 +4,18 @@ Not yet decided. Listed so that none of them gets settled by accident.
 
 ## What an identity actually covers
 
+**Partly answered.** `librarian-identity-v1` is implemented in
+[src/identity.rs](../src/identity.rs) and demonstrated in
+[experiment 004](../experiments/004-recognition/RESULT.md): a sorted, labelled
+stream over the command, each input's normalised content by path, declared
+environment including toolchain version, and the machine Description. No clock
+anywhere in it.
+
+What remains open is the narrower half below — the substance of an input, as
+distinct from its bytes. The scheme currently hashes whole files, so a comment
+edit changes the identity of that project's own build. That is correct and
+conservative, and it is not yet the interesting case.
+
 The hard question, and the one everything else rests on.
 
 For a unit of work, the identity must include the substance of its inputs, the

@@ -14,13 +14,27 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build;
+mod catalogue;
 mod identity;
+mod normalise;
 mod report;
 
 use identity::hash_file;
 use report::{Outcome, Replay, Row};
 
 const USAGE: &str = "\
+librarian build <path-to-csproj> [--catalogue <dir>]
+
+  Build a project, or recognise that it has already been built and take the
+  result from the shelf. The catalogue persists between runs.
+
+librarian explain <path-to-csproj>
+
+  Print the canonical stream this project's identity is computed from, and the
+  identity itself. For when something was recognised, or was not, and you need
+  to see why.
+
 librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work <dir>]
 
   --repo      repository to read history from. Never modified: it is cloned
@@ -44,10 +58,28 @@ fn main() {
         print!("{USAGE}");
         return;
     }
-    if args[0] != "replay" {
-        eprintln!("unknown command: {}\n\n{USAGE}", args[0]);
-        std::process::exit(2);
+    match args[0].as_str() {
+        "build" => {
+            if let Err(e) = cmd_build(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "explain" => {
+            if let Err(e) = cmd_explain(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "replay" => {}
+        other => {
+            eprintln!("unknown command: {other}\n\n{USAGE}");
+            std::process::exit(2);
+        }
     }
+
     let parsed = match parse(&args[1..]) {
         Ok(a) => a,
         Err(e) => {
@@ -174,8 +206,10 @@ fn run(args: Args) -> Result<(), String> {
                 replay.push(Row::skipped(sha, &why));
             }
             Ok(()) => {
-                let iface = find_artifact(&csproj, Artifact::Interface).and_then(hash_file);
-                let impl_ = find_artifact(&csproj, Artifact::Implementation).and_then(hash_file);
+                let iface =
+                    find_artifact(&csproj, Artifact::Interface).and_then(|p| hash_file(&p).ok());
+                let impl_ = find_artifact(&csproj, Artifact::Implementation)
+                    .and_then(|p| hash_file(&p).ok());
                 match (iface, impl_) {
                     (Some(i), Some(m)) => {
                         eprintln!("ok");
@@ -319,4 +353,45 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 #[allow(dead_code)]
 fn _outcomes() -> [Outcome; 3] {
     [Outcome::Invisible, Outcome::Propagates, Outcome::Skipped]
+}
+
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    let csproj = args
+        .first()
+        .ok_or("build needs a path to a .csproj")
+        .map(PathBuf::from)?;
+    let catalogue = match args.iter().position(|a| a == "--catalogue") {
+        Some(i) => PathBuf::from(args.get(i + 1).ok_or("--catalogue needs a value")?),
+        None => build::default_catalogue(),
+    };
+
+    let outcome = build::run(&csproj, &catalogue).map_err(|e| e.to_string())?;
+
+    println!("identity   {}", outcome.identity.short());
+    println!("inputs     {}", outcome.inputs);
+    if outcome.recognised {
+        println!("verdict    RECOGNISED - already on the shelf, nothing was compiled");
+        println!("outputs    {} restored", outcome.outputs);
+    } else {
+        println!("verdict    built - this work had not been seen before");
+        println!("outputs    {} remembered", outcome.outputs);
+    }
+    println!("took       {} ms", outcome.millis);
+    println!(
+        "shelf      {:.1} MB  {}",
+        outcome.catalogue_bytes as f64 / 1_048_576.0,
+        catalogue.display()
+    );
+    Ok(())
+}
+
+fn cmd_explain(args: &[String]) -> Result<(), String> {
+    let csproj = args
+        .first()
+        .ok_or("explain needs a path to a .csproj")
+        .map(PathBuf::from)?;
+    let (work, _) = build::identify(&csproj).map_err(|e| e.to_string())?;
+    print!("{}", work.canonical());
+    println!("\nidentity\t{}", work.identity());
+    Ok(())
 }
