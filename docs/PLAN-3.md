@@ -24,29 +24,49 @@ whether the fix generalises.
 
 ## What is already known about the fix, and what is not
 
-The obvious conclusion from Plan 2 was "own the front end". Before writing a
-plan around that, the cheaper routes were checked, because a plan premised on
-the largest possible answer is a plan that cannot be wrong early.
+> **Revised, 2026-10-29.** The first version of this section made a clang plugin
+> item A and the whole plan's first move, on the strength of its being smaller
+> than owning a front end. Asked why that needed an LLVM install, the honest
+> answer turned out to be "to build the plugin", and the question exposed two
+> cheaper routes and one cost of the plugin I had not weighed. **Item A is now
+> deferred derivation; the plugin is the fallback.** The original reasoning is
+> kept below rather than deleted, because a plan that quietly rewrites its own
+> premise is a plan nobody can audit.
 
-**clang already supports what is needed.** `clang -cc1 -add-plugin <name>` runs
-a named plugin action *in addition to the default action* — one invocation, one
-parse, both the object file and whatever the plugin computes. That is exactly
-"one parse, two products", and it needs no fork of clang and no parser of our
-own. This is a much smaller piece of work than owning a front end, and the plan
-is shaped around testing it first.
+**What the cold build actually needs is the question I asserted rather than
+tested.** A cold build compiles every unit regardless — the keys decide nothing
+*during* it. They are needed by the *next* build. So the work can happen after
+the build the user waits for, or alongside it, and principle 8's promise is
+about the build you wait for.
 
-**But not on this host, yet.** The clang in use is the one shipped with the Swift
-toolchain, and it carries `libclang.dll` and no clang or LLVM development
-headers. A plugin has to be built against the headers of the *same* LLVM version
-that loads it — 21.1.6 here — and that ABI match is not negotiable.
+**clang already supports the other answer.** `clang -cc1 -add-plugin <name>`
+runs a named plugin action *in addition to the default action* — one invocation,
+one parse, both the object file and whatever the plugin computes. That genuinely
+removes the second parse rather than moving it, and it needs no fork of clang
+and no parser of our own.
 
-So item A has a precondition that is an environment decision rather than
-engineering, and it is named here rather than discovered halfway: **a clang with
-matching development headers has to exist somewhere, and obtaining one must not
-modify any existing build environment.** That is a decision to be asked for, not
-taken.
+**Its cost is worse than it first looked, and it is not the install.** A plugin
+is ABI-coupled to the exact clang that loads it, so it has to be rebuilt for
+every clang version a user has. For a build system whose whole posture is to
+work with the toolchain already on the machine — and which has spent three
+experiments insisting that toolchain versions be *declared* rather than assumed
+— a component that breaks on a toolchain upgrade is a heavier liability than the
+90% it fixes. That is why it is the fallback and not the first move.
 
-**Two routes already ruled out by measurement:**
+The install is a real precondition too, and it is an environment decision rather
+than engineering: **a clang with matching development headers has to exist
+somewhere, and obtaining one must not modify any existing build environment.**
+Named here rather than discovered halfway, and not to be taken without being
+asked for.
+
+**Three routes ruled out:**
+
+- **A shared catalogue, so that almost no build is cold.** The 90% is a one-time
+  cost per configuration, and if CI or a colleague has already paid it, nobody
+  else's build is cold. But this changes *who pays* rather than what it costs,
+  it does nothing for a first build on a new machine, and distribution is a plan
+  of its own that Plan 2 excluded deliberately. Rejected as an answer to this
+  criterion while remaining a good idea on its own terms.
 
 - **libclang alone.** The C API can parse in-process and hand us an AST, which
   removes the 12 MB of JSON and the subprocess. [011](../experiments/011-when-to-derive/RESULT.md)
@@ -67,8 +87,10 @@ taken.
      (does the problem        │
       exist in parallel?)     │
                               ▼
-  A. One parse, two ──────────┬──────────▶ E. Verdict
-     products (the decider)   │
+  A. Derive off the ──────────┬──────────▶ E. Verdict
+     critical path            │
+     (A' the plugin, only     │
+      if A is not enough)     │
                               │
   C. Real C history ──────────┤
      (012, for the native     │
@@ -148,31 +170,58 @@ is as valuable as one that says it understated it.
 
 Depends on: nothing.
 
-### A. One parse, two products — the decider
+### A. Derive off the critical path
 
-Build a clang plugin that computes a translation unit's declaration-level key
-during the same parse that produces its object file, via `-add-plugin`.
+A cold build compiles every unit regardless, and the keys decide nothing during
+it — they are needed by the next build. So derive them where nobody is waiting:
+after the build completes, or on spare threads alongside it.
 
-Success is specific and already has its number: **a cold C build costing under
-25% extra**, which is the bar `librarian measure` already enforces for C#, and
-ideally near zero because the parse is shared rather than repeated.
+Success is the bar `librarian measure` already enforces for C#: **a cold C build
+costing under 25% extra in the time the user waits**, measured the way
+[013](../experiments/013-concurrency/RESULT.md) measures, at the parallelism the
+machine has.
 
-What has to be established on the way:
+What has to be established:
+
+1. **The build the user waits for is the status-quo build.** Not "faster than
+   before" — the same. Measured as wall time to the last object, with key
+   derivation excluded from that boundary and reported separately.
+2. **The keys are all there before they are needed.** A key derived lazily and
+   then not finished is worse than no key: the next build misses, pays full
+   price, and the catalogue looks broken rather than cold. So the deferred work
+   has to be durable across an interrupted build, and that is a correctness
+   requirement rather than a performance one.
+3. **Total work is reported, not hidden.** This moves the 90% rather than
+   removing it. On CI that is free; on a laptop it is heat and battery, and a
+   result that quotes only wall time would be the two-axes gate failing in a new
+   costume. Both numbers, every time.
+
+**Its honest limit, stated before it is built:** if total CPU matters and not
+just wall time, this is not a fix and A' is the only answer.
+
+Depends on: B, for the target number to be the right one.
+
+### A'. One parse, two products — only if A is not enough
+
+Build a clang plugin that computes the key during the same parse that produces
+the object, via `-add-plugin`. This genuinely removes the second parse instead of
+moving it.
+
+Held as the fallback because of the ABI coupling described above, not because of
+the install. Three things to establish, two of them gates:
 
 1. **A clang with matching development headers**, obtained without touching any
    existing build environment. An environment decision, to be asked for.
 2. **The plugin produces the same key the subprocess path does.** Byte-identical
    against [010](../experiments/010-native-interface-extraction/RESULT.md)'s
-   output on the whole Collection, or the plugin is a second opinion rather than
-   the same mechanism made cheap. This is the gate, and it is cheap: both paths
-   exist, so they can be compared directly.
+   output over the whole Collection, or the plugin is a second opinion rather
+   than the same mechanism made cheap. Cheap to check: both paths exist.
 3. **The object is unaffected.** `-add-plugin` is documented as running in
-   addition to the default action; that it does not perturb codegen must be
-   checked by comparing object bytes with and without the plugin, because
-   [008](../experiments/008-c-determinism/RESULT.md) is what makes that
-   comparison meaningful and it would be absurd not to use it.
+   addition to the default action; that it does not perturb codegen has to be
+   checked by comparing object bytes with and without it, which only means
+   something because [008](../experiments/008-c-determinism/RESULT.md) passes.
 
-Depends on: B, for the target number to be the right one.
+Depends on: A, failing.
 
 ### C. Real C history — 012, for the native path
 
@@ -236,9 +285,10 @@ Depends on: A, B, C.
 Written before the work, in the manner of
 [CONCEPT.md](CONCEPT.md#kill-criteria), so they cannot be renegotiated.
 
-- **The cold build cannot be brought under principle 8's bar.** If one parse
-  cannot produce both the object and the key — or can, and the result is still
-  above 25% — then the native path is a research result and not a build system.
+- **The cold build cannot be brought under principle 8's bar.** If neither
+  deferring the derivation nor sharing the parse brings the build the user waits
+  for under 25% — then the native path is a research result and not a build
+  system.
   The honest form of that is a FAIL with the number, and the project would ship
   for managed languages and say plainly that C is not ready.
 - **Parallelism erases the saving.** If a 16-way build removes identity's

@@ -600,3 +600,30 @@ the way a commit hash was lifted would be serving a stale artifact to a
 dependent that can read the version, which is principle 7 failing for the sake
 of a better number.
 
+## 2026-10-29 — A component ABI-coupled to the user's compiler is a liability, not a fix
+
+Plan 3's first draft made a clang plugin its opening move. `-add-plugin` runs a
+plugin action in addition to the default one, so the key would be computed during
+the same parse that emits the object — which genuinely removes the second parse
+instead of moving it. It is the better fix on the axis it was chosen for.
+
+It was demoted to a fallback on an axis I had not weighed. **A plugin is
+ABI-coupled to the exact clang that loads it**, so it has to be rebuilt for every
+clang version a user has. This project's whole posture is to work with the
+toolchain already on the machine, and it has spent three experiments insisting
+that toolchain versions be *declared* rather than assumed. A component that
+breaks on a toolchain upgrade is a heavier liability than the 90% it fixes.
+
+So item A is now **deferring the derivation off the critical path**: a cold build
+compiles everything regardless and the keys decide nothing during it, so they can
+be computed where nobody is waiting. It is honest about what it does and does not
+do — it moves the work rather than removing it, so both wall time and total CPU
+get reported, and if total CPU is what matters then only the plugin answers.
+
+What prompted this is worth recording with it. The plan was written, committed,
+and then questioned with "why add LLVM?" — and the honest answer, "to build the
+plugin", was enough to expose that I had asserted rather than tested what a cold
+build actually needs. **The install was the visible cost and the ABI coupling was
+the real one.** A plan is not evidence, and this one needed revising within a day
+of being committed.
+
