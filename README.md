@@ -105,7 +105,9 @@ relicensing when it is ready.
 - [On-device compilation](docs/ON-DEVICE.md) — the manufacturing thesis
 - [Plan 1](docs/PLAN.md) — the first work, as a dependency graph. Complete.
 - [Plan 2](docs/PLAN-2.md) — the three untested kill criteria, native interface
-  extraction first
+  extraction first. Complete.
+- [Plan 2's verdict](docs/VERDICT-2.md) — PASS on native interface extraction;
+  the bookkeeping criterion fires for C on a cold build. C++ on paper.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not

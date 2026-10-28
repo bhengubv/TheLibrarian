@@ -232,6 +232,9 @@ and the part nobody worried about — paying for it — is the open problem. It 
 now a smaller problem with a sharper edge: steady-state consulting is cheap, and
 the cold build is not, because we parse every unit twice.
 
+Plan 2 is finished and its verdict is [VERDICT-2.md](VERDICT-2.md), which also
+answers C++ on paper.
+
 ## What exists, and what does not
 
 Being precise about this is practical. Treat the whole field as greenfield and

@@ -248,6 +248,22 @@ has no unit that constructs a struct positionally and no body change the
 optimiser erases. That is a property of the fixture, not an improvement in the
 mechanism, and it is why both sizes are reported rather than the better one.
 
+## Both sizes together
+
+```
+  decisions over both sizes  290
+  units the compiler moved   28
+  closure        moved 286   wasted 258   WRONG 0
+  preprocessed   moved 188   wasted 160   WRONG 0
+  declarations   moved 30    wasted 2     WRONG 0
+```
+
+Added because the headline above quoted these figures while the result showed
+only the two per-size tables, leaving a reader to add them up and take the
+total on trust. `declarations` wasting 2 in both the 45-decision table and the
+290-decision one is not a copy error: `large` wasted none, so the medium total
+is the whole of it.
+
 ## What it costs, and this is the part that fails
 
 ```
