@@ -45,6 +45,27 @@ and a single number is noise wearing the clothes of a finding.
 - Record thermal state and governor at the start and end of every run.
 - Discard nothing silently. A discarded run is recorded with its reason.
 
+### Every duration is serial unless it says otherwise
+
+Added after [experiment 013](../experiments/013-concurrency/RESULT.md), which
+measured what a parallel build does to these figures. Two things it established
+and one it warns about:
+
+- **Ratios transfer, wall times do not.** Extraction and compiling speed up by
+  the same factor, so the ratios in 008 through 012 hold at any parallelism. The
+  seconds in them are one-unit-at-a-time on one laptop, and a real build of the
+  same fixture is about 2.5x faster. No duration in those results should be
+  quoted as what a build costs.
+- **Counts are parallelism-invariant.** A rebuild avoided is avoided whether you
+  run one at a time or sixteen, which is why
+  [012](../experiments/012-real-history-with-dependents/RESULT.md)'s 28% needed
+  no defence.
+- **A loaded machine cannot measure a ratio to 10%.** Five attempts at 013 gave
+  medians that were not reproducible between whole runs, and one point varied by
+  127% across its own five. A band per point and a refusal above 50% spread are
+  now part of the harness, because the alternative is choosing the run that
+  looks tidiest.
+
 ## Gate 3: Two axes on every change
 
 **Measure the cost of compiling and the speed of the result.**

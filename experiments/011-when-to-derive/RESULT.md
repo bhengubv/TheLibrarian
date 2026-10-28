@@ -4,6 +4,12 @@ Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Fixture: the `large` Collection — 49 units over one shared header
 Every figure is the median of 3 runs.
 
+> **Serial, and the ratios survive parallelism.** Every duration below is one
+> unit at a time. [Experiment 013](../013-concurrency/RESULT.md) measured the
+> same arms at 1, 2, 4, 8 and 16 jobs: extraction and compiling speed up by the
+> same factor, so the 62% and the 0.2% hold, while the wall times do not — a
+> real build of this fixture takes about 2.5x less than the seconds here.
+
 [Experiment 010](../010-native-interface-extraction/RESULT.md) found interface
 extraction for C precise and unaffordable: deriving a key cost about as much as
 compiling the unit, so principle 9 fired. This is the attempt to fix that, and

@@ -86,6 +86,11 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
           each with the distribution reported. This is the number that decides
           which scheme is worth paying for.
 
+  --jobs N  with --cost and --scheme declarations: measure the whole batch of
+          units at N-way parallelism and report its wall time, rather than one
+          unit at a time. The baseline to compare against is this same report
+          at --jobs 1, never a sum of per-unit figures.
+
 librarian assess [--catalogue <dir>]
 
   Inventory this machine's resources and classify each limit as physical or
@@ -925,6 +930,7 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     let mut only: Option<units::Scheme> = None;
     let mut declarations = false;
     let mut fresh = false;
+    let mut jobs: Option<usize> = None;
     let mut root = PathBuf::from(".");
     let mut explain = false;
     let mut cost = false;
@@ -957,6 +963,15 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
                     .ok_or("--runs needs a value")?
                     .parse()
                     .map_err(|_| "--runs needs a number")?;
+                i += 2;
+            }
+            "--jobs" => {
+                jobs = Some(
+                    mine.get(i + 1)
+                        .ok_or("--jobs needs a value")?
+                        .parse()
+                        .map_err(|_| "--jobs needs a number")?,
+                );
                 i += 2;
             }
             "--catalogue" => {
@@ -1000,6 +1015,14 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     // a different shape: not one key over a set of files, but a key over this
     // unit's own declarations plus a citation of each declaration it uses.
     if declarations {
+        // --jobs turns the cost report into a whole-batch measurement at that
+        // level of parallelism; without it the per-unit table is unchanged.
+        if let Some(jobs) = jobs {
+            if !cost {
+                return Err("--jobs is only meaningful with --cost".into());
+            }
+            return unit_cost_batch(&sources, &toolchain, &root, jobs, runs);
+        }
         return unit_declarations(
             &sources, &toolchain, &root, &catalogue, machine, explain, cost, runs, fresh,
         );
@@ -1038,6 +1061,127 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
                 println!();
             }
         }
+    }
+    Ok(())
+}
+
+/// What a whole batch of units costs at a given level of parallelism.
+///
+/// Plan 3 item B. Every figure before this was one unit at a time, and the
+/// baseline here is deliberately a batch at **one** job rather than the sum of
+/// per-unit medians: comparing a sum against a wall time would mix two
+/// different things and the ratio would be meaningless.
+fn unit_cost_batch(
+    sources: &[PathBuf],
+    toolchain: &units::Toolchain,
+    root: &Path,
+    jobs: usize,
+    runs: usize,
+) -> Result<(), String> {
+    if runs < 2 {
+        return Err("--runs must be at least 2: one run is not a measurement".into());
+    }
+    let scratch = std::env::temp_dir().join("librarian-unit-batch");
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("cannot create {scratch:?}: {e}"))?;
+    let headers = interface::headers_of(root).map_err(|e| e.to_string())?;
+
+    // Each unit gets its own object and expansion path. Sharing one would be
+    // harmless serially and a race at eight jobs — the kind of defect that
+    // shows up as a number rather than as an error.
+    let object = |s: &Path| -> PathBuf {
+        let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        scratch.join(format!("{stem}.o"))
+    };
+
+    // Min and max as well as the median. The first run of experiment 013
+    // reported cold taxes of 91, 115, 90, 129 and 109 percent across five
+    // levels of parallelism — not monotonic, which is the signature of noise
+    // comparable to the effect. Quoting those medians against each other
+    // without a spread would be exactly the single-figure mistake gate 2
+    // exists to stop, one level up.
+    let series = |what: &str,
+                  f: &(dyn Fn() -> std::io::Result<u128> + Sync)|
+     -> Result<units::Spread, String> {
+        let mut taken = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            taken.push(f().map_err(|e| format!("{what}: {e}"))?);
+        }
+        taken.sort_unstable();
+        Ok(units::Spread {
+            runs,
+            min: taken[0],
+            median: taken[taken.len() / 2],
+            max: taken[taken.len() - 1],
+        })
+    };
+
+    let compile = series("compile", &|| {
+        units::batch(sources, jobs, |s| {
+            units::compile_cost(s, toolchain, &object(s)).map(|_| ())
+        })
+    })?;
+    let syntax = series("syntax", &|| {
+        units::batch(sources, jobs, |s| units::syntax_only_cost(s, toolchain).map(|_| ()))
+    })?;
+    let extract = series("extract", &|| {
+        units::batch(sources, jobs, |s| {
+            interface::view(s, toolchain, root, None).map(|_| ())
+        })
+    })?;
+
+    // The warm arm needs its own index, populated first, so the measurement is
+    // the steady state rather than a first derivation.
+    let index = catalogue::Catalogue::open(scratch.join("fingerprints"));
+    units::batch(sources, 1, |s| {
+        interface::key(s, toolchain, root, &headers, None, Some(&index)).map(|_| ())
+    })
+    .map_err(|e| e.to_string())?;
+    let warm = series("warm", &|| {
+        units::batch(sources, jobs, |s| {
+            interface::key(s, toolchain, root, &headers, None, Some(&index)).map(|_| ())
+        })
+    })?;
+
+    println!(
+        "{:>5} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>8}",
+        "JOBS", "COMPILE", "SYNTAX", "EXTRACT", "WARM", "COLD TAX", "WARM TAX", "SPREAD"
+    );
+    // The spread reported is the worst of the two arms the cold tax is built
+    // from, because that is the one that decides whether a difference between
+    // two rows is a difference at all.
+    let worst_spread = compile.spread_pct().max(extract.spread_pct());
+    println!(
+        "{:>5} {:>7} ms {:>7} ms {:>7} ms {:>6} ms {:>8.0}% {:>8.2}% {:>7.0}%",
+        jobs,
+        benchmarking::ms(compile.median),
+        benchmarking::ms(syntax.median),
+        benchmarking::ms(extract.median),
+        benchmarking::ms(warm.median),
+        if compile.median > 0 {
+            extract.median as f64 / compile.median as f64 * 100.0
+        } else {
+            0.0
+        },
+        if compile.median > 0 {
+            warm.median as f64 / compile.median as f64 * 100.0
+        } else {
+            0.0
+        },
+        worst_spread
+    );
+    // The band the cold tax could be anywhere in, given those spreads. A row
+    // whose band overlaps another row's is not a different number from it.
+    if compile.median > 0 && compile.min > 0 {
+        println!(
+            "{:>5} cold tax band {:.0}%-{:.0}%, from extract {}-{} ms over compile {}-{} ms",
+            "",
+            extract.min as f64 / compile.max as f64 * 100.0,
+            extract.max as f64 / compile.min as f64 * 100.0,
+            benchmarking::ms(extract.min),
+            benchmarking::ms(extract.max),
+            benchmarking::ms(compile.min),
+            benchmarking::ms(compile.max)
+        );
     }
     Ok(())
 }

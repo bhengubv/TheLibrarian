@@ -157,6 +157,55 @@ impl Spread {
     }
 }
 
+/// Run one piece of work per item across `jobs` threads, and report the wall
+/// time for the whole batch.
+///
+/// Every figure this project produced before Plan 3 was measured one unit at a
+/// time, and nobody builds that way. The contention that matters is not only
+/// between compiler processes — a warm consult is a file hash and a directory
+/// read, and several of those against one catalogue is a regime the fingerprint
+/// index has never been in. Measuring it with one process per unit would hide
+/// that behind process startup, so the threads are ours.
+///
+/// Threads take work from a shared counter rather than a fixed slice, because a
+/// fixed slice measures the slowest slice and a real build does not wait for one.
+pub fn batch<T, F>(items: &[T], jobs: usize, work: F) -> io::Result<u128>
+where
+    T: Sync,
+    F: Fn(&T) -> io::Result<()> + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.max(1) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                if let Err(e) = work(&items[i]) {
+                    // First error wins and is reported. A batch that lost work
+                    // must not be timed as if it did all of it.
+                    let mut slot = failed.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(e.to_string());
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    let elapsed = start.elapsed().as_micros();
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(io::Error::other(e)),
+        None => Ok(elapsed),
+    }
+}
+
 /// Run something `runs` times and report the distribution of what it cost.
 ///
 /// Refuses fewer than two runs rather than reporting a mean of one, for the
@@ -629,6 +678,45 @@ mod tests {
     fn a_joined_include_flag_is_dropped_without_eating_the_next_argument() {
         let flags: Vec<String> = ["-Iinclude", "-std=c17"].iter().map(|s| s.to_string()).collect();
         assert_eq!(without_includes(&flags), vec!["-std=c17"]);
+    }
+
+    #[test]
+    fn a_batch_does_every_item_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let items: Vec<usize> = (0..200).collect();
+        let seen: Vec<AtomicUsize> = (0..200).map(|_| AtomicUsize::new(0)).collect();
+        batch(&items, 8, |i| {
+            seen[*i].fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            seen.iter().all(|c| c.load(Ordering::Relaxed) == 1),
+            "every item exactly once"
+        );
+    }
+
+    #[test]
+    fn a_batch_reports_the_first_failure() {
+        let items: Vec<usize> = (0..50).collect();
+        let err = batch(&items, 4, |i| {
+            if *i == 7 {
+                Err(io::Error::other("the seventh went wrong"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("seventh"), "{err}");
+    }
+
+    #[test]
+    fn one_job_is_still_a_batch() {
+        let items: Vec<usize> = (0..10).collect();
+        assert!(batch(&items, 1, |_| Ok(())).is_ok());
+        // Zero would spawn no threads and silently do nothing, timing an empty
+        // batch as if it had run. It is clamped to one.
+        assert!(batch(&items, 0, |_| Ok(())).is_ok());
     }
 
     #[test]

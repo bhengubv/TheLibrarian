@@ -83,9 +83,46 @@ taken.
 exercise: if the problem does not exist in the regime people actually build in,
 the plan is aimed at nothing.
 
+**B is done, and the premise holds.**
+[Experiment 013](../experiments/013-concurrency/RESULT.md): extraction
+parallelises exactly as well as compiling — both 2.5x from 1 job to 8 on four
+physical cores — so the cold tax is flat at 90–97% across every level, with
+every band overlapping. The best case at any parallelism is 83%, against the 25%
+principle 9 allows. Item A is aimed at a real problem.
+
 ## The work
 
-### B. Concurrency — does any of this survive a parallel build?
+### B. Concurrency — does any of this survive a parallel build? — **done**
+
+> **Yes, and nothing published has to be withdrawn.** Measured in
+> [experiment 013](../experiments/013-concurrency/RESULT.md).
+>
+> The cold tax is **unchanged by parallelism**: 90–97% at 1, 2, 4, 8 and 16
+> jobs, every band overlapping, because extraction and compiling speed up by the
+> same 2.5x. That was not a safe assumption — extraction parses megabytes of
+> JSON on our own thread rather than in a compiler process, and could have
+> scaled differently.
+>
+> The **warm consult holds**, which was the thing most at risk: 0.12% to 0.25%
+> of a compile at every level, with wall time improving to 8 jobs. Mild
+> contention is visible past the machine's thread count and is named rather than
+> rounded away. Principle 9's pass for the steady state survives.
+>
+> [012](../experiments/012-real-history-with-dependents/RESULT.md)'s 28% needed
+> no defence: it is a count of project-builds, and a build avoided is avoided at
+> any parallelism. What does change is how **wall times** in 008–012 should be
+> read — all serial, and a real build of the `large` fixture takes 1240 ms
+> rather than 3070.
+>
+> The measurement was harder than the result. Five attempts; the medians are not
+> reproducible between whole runs and one point varied by 127% across its own
+> runs. The harness now carries a band per point and **refuses to report a trend
+> when a point's spread exceeds 50%** — three of the four attempts that produced
+> bands pass that guard and all three reach the same conclusion, which is the
+> claim, rather than any one run's numbers.
+
+
+### B. Concurrency — the original statement
 
 **Every figure this project has produced is one unit or one project at a time.**
 Nobody builds that way. A real build compiles sixteen things at once, and that

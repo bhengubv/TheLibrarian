@@ -133,6 +133,7 @@ it does not show.
 | [010](experiments/010-native-interface-extraction/RESULT.md) | Interface extraction for C: it works, and it costs more than it saves |
 | [011](experiments/011-when-to-derive/RESULT.md) | Fixing that cost — and finding the cause I had named was 11% of it |
 | [012](experiments/012-real-history-with-dependents/RESULT.md) | Real history over a project graph: 28% of dependent rebuilds avoided |
+| [013](experiments/013-concurrency/RESULT.md) | Parallel builds: the ratios hold, and the measurement was harder than the result |
 
 ## Licence
 
