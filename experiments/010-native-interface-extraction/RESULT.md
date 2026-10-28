@@ -1,5 +1,16 @@
 # Experiment 010 — interface extraction for native code
 
+> **Cost figures superseded, 2026-10-29.** This result reports extraction at
+> 90% of a compile with "no hit rate pays", and that was the cost of deriving a
+> key every time. A key is now remembered against a cheap fingerprint of the
+> bytes it came from, so the steady state is **0.2% of a compile** and every
+> change scenario pays. The decomposition also refuted the cause named below:
+> serialising the AST was 11% of extraction, not the bulk of it — parsing alone
+> is 83% of a compile on these units. See
+> [experiment 011](../011-when-to-derive/RESULT.md). **A first build still pays
+> 62% extra, which fails principle 8.** The precision figures in this result are
+> hash comparisons and are unaffected.
+
 Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Flags: `-std=c17 -O2 -mno-incremental-linker-compatible`
 Ground truth: object bytes, which only mean anything because

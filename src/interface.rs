@@ -52,6 +52,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::identity::{hash_bytes, Identity, Work};
+use crate::catalogue::Catalogue;
 use crate::json::{self, Value};
 use crate::units::Toolchain;
 
@@ -88,6 +89,32 @@ pub struct Published {
     pub mentions: BTreeSet<String>,
 }
 
+/// Where extraction's time goes.
+///
+/// Experiment 010 reported extraction at 90% of a compile and named two causes
+/// without separating them: a compiler process per question, and an AST
+/// serialised as JSON. Those call for different fixes, so they are measured
+/// apart. Guessing which one dominates is how experiment 007's 100x defect
+/// survived as long as it did.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Phases {
+    /// The compiler process: parsing the unit and writing its AST out.
+    pub dump: u128,
+    /// Reading that JSON back.
+    pub parse: u128,
+    /// Walking it, hashing declarations, closing the use-set.
+    pub walk: u128,
+}
+
+impl Phases {
+    /// What is ours rather than the compiler's. There is deliberately no
+    /// `total()`: `UnitView::micros` is the measured whole, and two numbers
+    /// that have to agree are a bug waiting to happen.
+    pub fn ours(&self) -> u128 {
+        self.parse + self.walk
+    }
+}
+
 /// What the compiler sees when it reads one translation unit.
 #[derive(Clone, Debug)]
 pub struct UnitView {
@@ -107,6 +134,7 @@ pub struct UnitView {
     /// story, and the reason this is not the shipping design.
     pub dump_bytes: usize,
     pub micros: u128,
+    pub phases: Phases,
 }
 
 /// Extract one unit's view: what it publishes and what it uses.
@@ -122,6 +150,7 @@ pub fn view(
     machine: Option<Identity>,
 ) -> io::Result<UnitView> {
     let start = Instant::now();
+    let mut phases = Phases::default();
     let dump = Command::new(&toolchain.cc)
         .args(&toolchain.flags)
         .arg("-Xclang")
@@ -138,7 +167,9 @@ pub fn view(
             first.chars().take(120).collect::<String>()
         )));
     }
+    phases.dump = start.elapsed().as_micros();
     let dump_bytes = dump.stdout.len();
+    let parse_start = Instant::now();
     let text = String::from_utf8(dump.stdout)
         .map_err(|_| io::Error::other("the AST dump was not UTF-8"))?;
     let root = json::parse(&text).map_err(|e| {
@@ -146,6 +177,9 @@ pub fn view(
         // to a question we cannot answer is never "unchanged".
         io::Error::other(format!("could not read the AST dump: {e}"))
     })?;
+
+    phases.parse = parse_start.elapsed().as_micros();
+    let walk_start = Instant::now();
 
     let decls = root
         .get("inner")
@@ -258,6 +292,8 @@ pub fn view(
         work.machine(m);
     }
 
+    phases.walk = walk_start.elapsed().as_micros();
+
     Ok(UnitView {
         source: source.to_path_buf(),
         own,
@@ -267,8 +303,168 @@ pub fn view(
         canonical: work.canonical(),
         dump_bytes,
         micros: start.elapsed().as_micros(),
+        phases,
     })
 }
+
+/// Where a unit's key came from.
+#[derive(Clone, Debug)]
+pub struct Keyed {
+    pub identity: Identity,
+    /// True when the key came from the fingerprint index and no compiler ran.
+    pub remembered: bool,
+    pub micros: u128,
+    /// Absent on a remembered key: there was no AST to describe.
+    pub view: Option<UnitView>,
+}
+
+/// A cheap fingerprint of everything the key is derived from.
+///
+/// [`view`] costs a compiler process, and
+/// [experiment 010](../experiments/010-native-interface-extraction/RESULT.md)
+/// measured that at 90% of a compile — so no hit rate paid. The decomposition
+/// said why, and it was not what the plan expected: parsing alone is 84% of a
+/// compile on these units, serialising the AST is 10% of extraction, and most
+/// of the parse is starting the process. There is no implementation trick that
+/// makes asking the compiler cheap.
+///
+/// So stop asking it. The key is a deterministic function of the bytes it was
+/// derived from, which [gate 0](../experiments/010-native-interface-extraction/RESULT.md)
+/// checks on every run, so a hash of exactly those bytes determines it. Same
+/// fingerprint, same key, no compiler.
+///
+/// **Deliberately over-broad.** Every project header is included, not only the
+/// ones this unit includes, because finding out which ones it includes costs a
+/// compiler process and that is the cost being avoided. The consequence is
+/// honest and should be stated rather than discovered: editing any project
+/// header invalidates every unit's fingerprint, so the first build after a
+/// header change pays full extraction for every unit. That is the case where
+/// the saving is in the rebuilds avoided rather than in the asking.
+/// Every project header, hashed once.
+///
+/// Shared by every unit in a build, so computing it per unit would make the
+/// cheap path O(units × headers) — the wrong shape for a tree with thousands of
+/// headers, even though it is invisible on a tree with two.
+#[derive(Clone, Debug)]
+pub struct Headers {
+    pub digest: Identity,
+    pub count: usize,
+}
+
+pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
+    let mut found = Vec::new();
+    collect_headers(project_root, &mut found)?;
+    // Sorted, so the order the filesystem hands them over cannot change the
+    // answer. The same rule the identity stream follows.
+    found.sort();
+    let mut stream = String::from("librarian-project-headers-v1\n");
+    for header in &found {
+        stream.push_str(&rel(header));
+        stream.push('\t');
+        stream.push_str(hash_bytes(&std::fs::read(header)?).full());
+        stream.push('\n');
+    }
+    Ok(Headers {
+        digest: hash_bytes(stream.as_bytes()),
+        count: found.len(),
+    })
+}
+
+pub fn fingerprint(
+    source: &Path,
+    toolchain: &Toolchain,
+    headers: &Headers,
+    machine: &Option<Identity>,
+) -> io::Result<Identity> {
+    let mut stream = String::from("librarian-unit-fingerprint-v1\n");
+    stream.push_str("cc\t");
+    stream.push_str(&toolchain.cc);
+    stream.push('\n');
+    stream.push_str("cc.version\t");
+    stream.push_str(&toolchain.version());
+    stream.push('\n');
+    stream.push_str("cc.flags\t");
+    stream.push_str(&toolchain.flags.join(" "));
+    stream.push('\n');
+    stream.push_str("machine\t");
+    stream.push_str(match machine {
+        Some(m) => m.full(),
+        None => "unmeasured",
+    });
+    stream.push('\n');
+    stream.push_str("source\t");
+    stream.push_str(&rel(source));
+    stream.push('\t');
+    stream.push_str(hash_bytes(&std::fs::read(source)?).full());
+    stream.push('\n');
+    stream.push_str("headers\t");
+    stream.push_str(headers.digest.full());
+    stream.push('\n');
+    Ok(hash_bytes(stream.as_bytes()))
+}
+
+fn collect_headers(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_headers(&path, out)?;
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("h") | Some("hh") | Some("hpp") | Some("inc")
+        ) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// A unit's key, from the fingerprint index when the bytes have not moved and
+/// from the compiler when they have.
+pub fn key(
+    source: &Path,
+    toolchain: &Toolchain,
+    project_root: &Path,
+    headers: &Headers,
+    machine: Option<Identity>,
+    catalogue: Option<&Catalogue>,
+) -> io::Result<Keyed> {
+    let start = Instant::now();
+    if let Some(cat) = catalogue {
+        let print = fingerprint(source, toolchain, headers, &machine)?;
+        if let Some(identity) = cat.noted(FINGERPRINTS, &print) {
+            return Ok(Keyed {
+                identity,
+                remembered: true,
+                micros: start.elapsed().as_micros(),
+                view: None,
+            });
+        }
+        let view = view(source, toolchain, project_root, machine)?;
+        // Written after the derivation, so an interrupted run leaves no note
+        // pointing at a key nobody computed.
+        cat.note(FINGERPRINTS, &print, &view.identity)?;
+        return Ok(Keyed {
+            identity: view.identity.clone(),
+            remembered: false,
+            micros: start.elapsed().as_micros(),
+            view: Some(view),
+        });
+    }
+    let view = view(source, toolchain, project_root, machine)?;
+    Ok(Keyed {
+        identity: view.identity.clone(),
+        remembered: false,
+        micros: start.elapsed().as_micros(),
+        view: Some(view),
+    })
+}
+
+/// The index `note`/`noted` kind. Named so a future second index cannot
+/// collide with it by accident.
+const FINGERPRINTS: &str = "unit-fingerprints";
 
 /// Check that a declaration's published identity is a property of the header
 /// and not of whoever read it.
@@ -603,6 +799,112 @@ mod tests {
         assert!(out.contains("4"));
     }
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!("librarian-interface-{name}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("include")).unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("include/shape.h"), "int f(void);\n").unwrap();
+            std::fs::write(dir.join("src/a.c"), "#include \"shape.h\"\nint f(void){return 1;}\n")
+                .unwrap();
+            Scratch(dir)
+        }
+        fn print(&self, tc: &Toolchain) -> Identity {
+            let headers = headers_of(&self.0).unwrap();
+            fingerprint(&self.0.join("src/a.c"), tc, &headers, &None).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_cc() -> Toolchain {
+        // A compiler that is not there. `version()` reports "unknown" rather
+        // than failing, so the fingerprint is computable without one — which is
+        // the whole point of the fingerprint.
+        Toolchain::new("no-such-compiler", vec!["-std=c17".into()])
+    }
+
+    #[test]
+    fn the_same_bytes_fingerprint_the_same() {
+        let s = Scratch::new("same");
+        let tc = fake_cc();
+        assert_eq!(s.print(&tc), s.print(&tc));
+    }
+
+    #[test]
+    fn changing_the_unit_changes_the_fingerprint() {
+        let s = Scratch::new("unit");
+        let tc = fake_cc();
+        let before = s.print(&tc);
+        std::fs::write(s.0.join("src/a.c"), "#include \"shape.h\"\nint f(void){return 2;}\n")
+            .unwrap();
+        assert_ne!(before, s.print(&tc));
+    }
+
+    #[test]
+    fn changing_any_project_header_changes_the_fingerprint() {
+        // Over-broad on purpose: this header is not even included by the unit.
+        // Narrowing it would cost a compiler process, which is the cost being
+        // avoided, so the first build after any header edit pays full price.
+        let s = Scratch::new("header");
+        let tc = fake_cc();
+        let before = s.print(&tc);
+        std::fs::write(s.0.join("include/other.h"), "/* new */\n").unwrap();
+        assert_ne!(before, s.print(&tc));
+    }
+
+    #[test]
+    fn changing_the_flags_changes_the_fingerprint() {
+        let s = Scratch::new("flags");
+        let before = s.print(&fake_cc());
+        let other = Toolchain::new("no-such-compiler", vec!["-std=c11".into()]);
+        assert_ne!(before, s.print(&other));
+    }
+
+    #[test]
+    fn the_machine_is_part_of_the_fingerprint() {
+        let s = Scratch::new("machine");
+        let tc = fake_cc();
+        let unmeasured = s.print(&tc);
+        let headers = headers_of(&s.0).unwrap();
+        let measured =
+            fingerprint(&s.0.join("src/a.c"), &tc, &headers, &Some(hash_bytes(b"uncapped")))
+                .unwrap();
+        assert_ne!(unmeasured, measured);
+    }
+
+    #[test]
+    fn a_missing_source_is_an_error_not_a_fingerprint() {
+        let s = Scratch::new("missing");
+        let tc = fake_cc();
+        let headers = headers_of(&s.0).unwrap();
+        assert!(fingerprint(&s.0.join("src/gone.c"), &tc, &headers, &None).is_err());
+    }
+
+    #[test]
+    fn header_collection_finds_headers_at_any_depth() {
+        let s = Scratch::new("depth");
+        std::fs::create_dir_all(s.0.join("include/deep/deeper")).unwrap();
+        std::fs::write(s.0.join("include/deep/deeper/x.h"), "int g(void);\n").unwrap();
+        std::fs::write(s.0.join("include/not-a-header.txt"), "ignored\n").unwrap();
+        let mut found = Vec::new();
+        collect_headers(&s.0, &mut found).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"shape.h".to_string()));
+        assert!(names.contains(&"x.h".to_string()));
+        assert!(!names.iter().any(|n| n.ends_with(".txt")));
+    }
+
     #[test]
     fn published_consistency_notices_a_disagreement() {
         // Hand-built, because the point is to prove the gate fires.
@@ -659,6 +961,7 @@ mod tests {
             canonical: String::new(),
             dump_bytes: 0,
             micros: 0,
+            phases: Phases::default(),
         }
     }
 }

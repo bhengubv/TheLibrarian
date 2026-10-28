@@ -74,6 +74,11 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
                   ignore a declaration nobody calls. --root says where the
                   project ends and the toolchain's own headers begin.
 
+  A declaration-level key costs a compiler process to derive, so it is also
+  remembered against a cheap fingerprint of the bytes it came from: the
+  compiler is asked only when those bytes move. --fresh bypasses that and
+  always asks, which is what a determinism check has to do.
+
   Everything the compiler needs is declared after `--`, never taken from the
   environment, so the toolchain is a fact in the key rather than ambient state.
 
@@ -635,6 +640,7 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     let mut sources: Vec<PathBuf> = Vec::new();
     let mut only: Option<units::Scheme> = None;
     let mut declarations = false;
+    let mut fresh = false;
     let mut root = PathBuf::from(".");
     let mut explain = false;
     let mut cost = false;
@@ -679,6 +685,13 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
                 explain = true;
                 i += 1;
             }
+            // Bypass the fingerprint index and ask the compiler. For the
+            // stability gate, which has to test that our derivation is
+            // deterministic rather than that our cache agrees with itself.
+            "--fresh" => {
+                fresh = true;
+                i += 1;
+            }
             "--cost" => {
                 cost = true;
                 i += 1;
@@ -703,7 +716,9 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     // a different shape: not one key over a set of files, but a key over this
     // unit's own declarations plus a citation of each declaration it uses.
     if declarations {
-        return unit_declarations(&sources, &toolchain, &root, machine, explain, cost, runs);
+        return unit_declarations(
+            &sources, &toolchain, &root, &catalogue, machine, explain, cost, runs, fresh,
+        );
     }
     if cost {
         return unit_cost(&sources, &toolchain, runs);
@@ -749,16 +764,26 @@ fn unit_declarations(
     sources: &[PathBuf],
     toolchain: &units::Toolchain,
     root: &Path,
+    catalogue_root: &Path,
     machine: Option<identity::Identity>,
     explain: bool,
     cost: bool,
     runs: usize,
+    fresh: bool,
 ) -> Result<(), String> {
     if cost {
-        println!("{:<26} {:>12} {:>10} {:>10} {:>9}", "UNIT", "DECLARATIONS", "COMPILE", "DUMP", "SPREAD");
+        println!(
+            "{:<18} {:>9} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8}",
+            "UNIT", "EXTRACT", "WARM", "PARSE", "WALK", "SYNTAX", "COMPILE", "DUMP KB"
+        );
         let scratch = std::env::temp_dir().join("librarian-unit-cost");
         std::fs::create_dir_all(&scratch).map_err(|e| format!("cannot create {scratch:?}: {e}"))?;
         let (mut extract_total, mut compile_total, mut dump_total) = (0u128, 0u128, 0usize);
+        let (mut syntax_total, mut ours_total, mut warm_total) = (0u128, 0u128, 0u128);
+        // A catalogue of its own, so the warm figure measures this index and
+        // not whatever a previous run happened to leave lying about.
+        let index = catalogue::Catalogue::open(scratch.join("fingerprints"));
+        let headers = interface::headers_of(root).map_err(|e| e.to_string())?;
         for source in sources {
             let extract = units::series(runs, || {
                 interface::view(source, toolchain, root, None).map(|v| v.micros)
@@ -768,26 +793,60 @@ fn unit_declarations(
                 units::compile_cost(source, toolchain, &scratch.join("unit.o"))
             })
             .map_err(|e| e.to_string())?;
-            let bytes = interface::view(source, toolchain, root, None)
-                .map_err(|e| e.to_string())?
-                .dump_bytes;
+            let syntax = units::series(runs, || units::syntax_only_cost(source, toolchain))
+                .map_err(|e| e.to_string())?;
+            let view = interface::view(source, toolchain, root, None)
+                .map_err(|e| e.to_string())?;
+            // Populate, then measure the steady state: what it costs to ask
+            // when the bytes have not moved. This is the figure comparable to
+            // C#'s 4.2 ms recognition, and the one 010 did not have.
+            interface::key(source, toolchain, root, &headers, None, Some(&index))
+                .map_err(|e| e.to_string())?;
+            let warm = units::series(runs, || {
+                interface::key(source, toolchain, root, &headers, None, Some(&index))
+                    .map(|k| k.micros)
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
+            .map_err(|e| e.to_string())?;
+            warm_total += warm.median;
             extract_total += extract.median;
             compile_total += compile.median;
-            dump_total += bytes;
+            syntax_total += syntax.median;
+            ours_total += view.phases.ours();
+            dump_total += view.dump_bytes;
             println!(
-                "{:<26} {:>9} ms {:>7} ms {:>8} KB {:>8.0}%",
+                "{:<18} {:>6} ms {:>5} ms {:>4} ms {:>4} ms {:>5} ms {:>5} ms {:>8}",
                 source.to_string_lossy().replace('\\', "/"),
                 benchmarking::ms(extract.median),
+                benchmarking::ms(warm.median),
+                benchmarking::ms(view.phases.parse),
+                benchmarking::ms(view.phases.walk),
+                benchmarking::ms(syntax.median),
                 benchmarking::ms(compile.median),
-                bytes / 1024,
-                extract.spread_pct()
+                view.dump_bytes / 1024
             );
         }
         println!();
         println!("  units              {}", sources.len());
         println!("  extract total      {} ms", benchmarking::ms(extract_total));
         println!("  compile total      {} ms", benchmarking::ms(compile_total));
+        println!(
+            "  parse only         {} ms   (the compiler understanding the unit, no AST written)",
+            benchmarking::ms(syntax_total)
+        );
+        println!(
+            "  ours of that       {} ms   (reading the JSON back and walking it)",
+            benchmarking::ms(ours_total)
+        );
         println!("  AST read           {} KB of JSON", dump_total / 1024);
+        // The three numbers that say which fix is the right one: what the
+        // compiler has to do anyway, what writing the AST out adds, and what we
+        // spend reading it back.
+        let serialising = extract_total.saturating_sub(syntax_total + ours_total);
+        println!(
+            "  writing it out     {} ms   (extract, less parsing and less our own work)",
+            benchmarking::ms(serialising)
+        );
         if compile_total > 0 {
             let share = extract_total as f64 / compile_total as f64;
             println!("  asking costs       {:.0}% of doing", share * 100.0);
@@ -805,34 +864,93 @@ fn unit_declarations(
                     share * 100.0
                 );
             }
+            let floor = (syntax_total + ours_total) as f64 / compile_total as f64;
+            println!(
+                "  the floor          {:.0}% of a compile, if the AST were never serialised",
+                floor * 100.0
+            );
+            // The steady state, which is the figure C# is measured on. 010
+            // compared C's cold derivation against C#'s warm consult, which
+            // overstated the gap; this is the comparable number.
+            println!();
+            println!(
+                "  warm total         {} ms   (the fingerprint index answering, no compiler)",
+                benchmarking::ms(warm_total)
+            );
+            let warm_share = warm_total as f64 / compile_total as f64;
+            println!(
+                "  consulting costs   {:.2}% of a compile, so it pays above a {:.2}% hit rate",
+                warm_share * 100.0,
+                warm_share * 100.0
+            );
+            if warm_total > 0 {
+                println!(
+                    "  warm is            {:.0}x cheaper than deriving the same key",
+                    extract_total as f64 / warm_total as f64
+                );
+            }
         }
         return Ok(());
     }
 
+    let index = catalogue::Catalogue::open(catalogue_root);
+    // Once for the whole run, not once per unit. The count is printed because
+    // the fingerprint covers every project header whether a unit includes it or
+    // not, and that is the figure that says how broad the invalidation is.
+    let headers = interface::headers_of(root).map_err(|e| e.to_string())?;
+    println!(
+        "fingerprint covers {} project header(s) at {}",
+        headers.count,
+        headers.digest.short()
+    );
     // OWN is the other half of the key, and worth a column of its own: when
     // something propagated that should not have, the first question is whether
     // the change landed in this unit or in a declaration it cites, and these
     // two columns answer it without reading the stream.
     println!(
-        "{:<22} {:<14} {:<14} {:>6} {:>5} {:>8} {:>8}",
-        "UNIT", "IDENTITY", "OWN", "PUBLD", "USES", "DUMP KB", "MS"
+        "{:<20} {:<14} {:<14} {:>5} {:>5} {:>8} {:>8}  {}",
+        "UNIT", "IDENTITY", "OWN", "PUBLD", "USES", "DUMP KB", "MS", "FROM"
     );
     let mut views = Vec::new();
     for source in sources {
-        let v = interface::view(source, toolchain, root, machine.clone())
-            .map_err(|e| e.to_string())?;
+        let keyed = interface::key(
+            source,
+            toolchain,
+            root,
+            &headers,
+            machine.clone(),
+            if fresh { None } else { Some(&index) },
+        )
+        .map_err(|e| e.to_string())?;
+        // A remembered key has no AST behind it, by design — that is the saving.
+        // So the row shows what is actually known rather than re-deriving the
+        // detail just to fill columns.
+        let Some(v) = keyed.view.as_ref() else {
+            println!(
+                "{:<20} {:<14} {:<14} {:>5} {:>5} {:>8} {:>8}  index",
+                source.to_string_lossy().replace('\\', "/"),
+                keyed.identity.short(),
+                "-",
+                "-",
+                "-",
+                "-",
+                benchmarking::ms(keyed.micros)
+            );
+            continue;
+        };
         println!(
-            "{:<22} {:<14} {:<14} {:>6} {:>5} {:>8} {:>8}",
+            "{:<20} {:<14} {:<14} {:>5} {:>5} {:>8} {:>8}  {}",
             v.source.to_string_lossy().replace('\\', "/"),
             v.identity.short(),
             v.own.short(),
             v.published.len(),
             v.uses.len(),
             v.dump_bytes / 1024,
-            benchmarking::ms(v.micros)
+            benchmarking::ms(keyed.micros),
+            if keyed.remembered { "index" } else { "compiler" }
         );
         for (name, id) in &v.uses {
-            println!("{:<22}   uses {} at {}", "", name, id.short());
+            println!("{:<20}   uses {} at {}", "", name, id.short());
         }
         if explain {
             println!("    --- what the project headers publish ---");
@@ -855,7 +973,7 @@ fn unit_declarations(
             }
             println!();
         }
-        views.push(v);
+        views.push(v.clone());
     }
 
     // The gate the mechanism rests on. If a declaration hashes differently
@@ -864,9 +982,22 @@ fn unit_declarations(
     // means anything.
     let disagreements = interface::published_consistently(&views);
     println!();
-    if disagreements.is_empty() {
+    if views.len() < sources.len() {
+        // A remembered key carries no AST, so the gate has nothing to compare
+        // for those units. Saying "consistent" would be claiming a check that
+        // did not run.
         println!(
-            "published consistently: every declaration hashed the same from all {} units",
+            "note: {} of {} keys came from the index, so the consistency gate below              speaks only for the {} that were derived",
+            sources.len() - views.len(),
+            sources.len(),
+            views.len()
+        );
+    }
+    if views.is_empty() {
+        println!("not checked: every key came from the index, so no declaration was read");
+    } else if disagreements.is_empty() {
+        println!(
+            "published consistently: every declaration hashed the same from all {} units read",
             views.len()
         );
     } else {

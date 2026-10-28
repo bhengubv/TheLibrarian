@@ -88,12 +88,17 @@ with zero missed changes, and is exact over the 49-unit program's 245 decisions.
 Each declaration is keyed on its own AST subtree; each unit cites only what it
 uses.
 
-What is now open is not whether it can be done but **what it costs**: 90% of a
-compile, because the question goes through a compiler process and the AST comes
-back as JSON — 12.2 MB of it for a nine-line file that includes `stdio.h`. That
-is principle 9 failing for C, and it is the question this answer replaced itself
-with. C++ is untouched; templates are the case where the separation may not
-apply at all.
+What is now open is not whether it can be done but **what it costs**, and that
+question has moved. The steady state is answered:
+[experiment 011](../experiments/011-when-to-derive/RESULT.md) remembers a key
+against a fingerprint of the bytes it came from, so consulting is 0.2% of a
+compile and every change scenario pays.
+
+**A first build pays 62% extra**, because the object and the AST come from two
+separate compiler invocations and a cold build parses every unit twice. That
+fails principle 8, and the only fix that does not parse twice is producing both
+from one parse — which means owning the front end. C++ is untouched; templates
+are the case where the separation may not apply at all.
 
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works
@@ -137,3 +142,12 @@ determinism gate testable almost immediately; owning them is the only way to
 reach interface extraction and persistent compiler state.
 
 Most likely both, in that order — but that is not yet a decision.
+
+**There is now a measurement on this side of it.** Driving clang as a process
+means a cold C build parses every unit twice, once to compile it and once to key
+it, and that is the 62% tax
+[experiment 011](../experiments/011-when-to-derive/RESULT.md) could not remove.
+One parse producing both the object and the key is not available to a caller of
+`clang -c`. So the argument for owning the front end has stopped being an appeal
+to principle 4 and become a number — which is the form this project said it
+would require.

@@ -236,6 +236,25 @@ pub fn compile_cost(source: &Path, toolchain: &Toolchain, out: &Path) -> io::Res
     Ok(start.elapsed().as_micros())
 }
 
+/// What parsing alone costs: no codegen, no AST written out.
+///
+/// The floor under any scheme that needs the compiler's understanding of a
+/// unit. If this is far below a compile, then a scheme that reads the
+/// compiler's view has headroom and whatever it spends above this is ours to
+/// account for.
+pub fn syntax_only_cost(source: &Path, toolchain: &Toolchain) -> io::Result<u128> {
+    let start = Instant::now();
+    let output = Command::new(&toolchain.cc)
+        .args(&toolchain.flags)
+        .arg("-fsyntax-only")
+        .arg(source)
+        .output()?;
+    if !output.status.success() {
+        return Err(failed("syntax check", source, &output.stderr));
+    }
+    Ok(start.elapsed().as_micros())
+}
+
 /// Preprocess, then compile the preprocessed form rather than the source.
 ///
 /// This is the number that decides whether [`Scheme::Preprocessed`] is an extra

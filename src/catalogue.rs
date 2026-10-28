@@ -200,6 +200,30 @@ impl Catalogue {
         Ok(manifest)
     }
 
+    /// Remember that one identity was derived from another.
+    ///
+    /// For when computing a key is itself expensive. A C translation unit's
+    /// declaration-level key costs a compiler process to derive, but it is a
+    /// deterministic function of the bytes it was derived from — so a cheap
+    /// fingerprint of those bytes can stand in for the question, and the
+    /// compiler is only asked when the bytes actually change.
+    ///
+    /// `kind` separates one index from another; nothing stops two from sharing
+    /// a fingerprint space, and a collision between unrelated questions would
+    /// be a wrong answer rather than a slow one.
+    pub fn note(&self, kind: &str, from: &Identity, to: &Identity) -> io::Result<()> {
+        self.write_once(&self.sharded(kind, from), to.full().as_bytes())
+    }
+
+    /// What was derived from this fingerprint last time, if anything.
+    ///
+    /// Never an error: an unreadable note is a miss, and a miss costs the
+    /// derivation we were trying to avoid. Principle 8.
+    pub fn noted(&self, kind: &str, from: &Identity) -> Option<Identity> {
+        let text = std::fs::read_to_string(self.sharded(kind, from)).ok()?;
+        Identity::from_hex(&text)
+    }
+
     /// Put a recalled manifest's outputs back on disk. Returns how many files
     /// were written.
     pub fn restore(&self, manifest: &Manifest, base: &Path) -> io::Result<usize> {
@@ -485,6 +509,48 @@ mod tests {
         std::fs::write(shard.join("abc.partial"), "half a write").unwrap();
 
         assert_eq!(c.held(), (1, 1), "staging files are not objects");
+    }
+
+    #[test]
+    fn a_note_is_recalled() {
+        let s = Scratch::new("note");
+        let c = Catalogue::open(&s.0);
+        let from = work("cheap-fingerprint");
+        let to = work("expensive-key");
+        c.note("unit-fingerprints", &from, &to).unwrap();
+        assert_eq!(c.noted("unit-fingerprints", &from), Some(to));
+    }
+
+    #[test]
+    fn an_unknown_note_is_a_miss_not_an_error() {
+        let s = Scratch::new("note-miss");
+        let c = Catalogue::open(&s.0);
+        assert_eq!(c.noted("unit-fingerprints", &work("never-seen")), None);
+    }
+
+    #[test]
+    fn notes_of_different_kinds_do_not_collide() {
+        // Two indexes sharing a fingerprint space would answer each other's
+        // questions, which is a wrong answer rather than a slow one.
+        let s = Scratch::new("note-kinds");
+        let c = Catalogue::open(&s.0);
+        let from = work("same-fingerprint");
+        c.note("unit-fingerprints", &from, &work("one")).unwrap();
+        c.note("other-index", &from, &work("two")).unwrap();
+        assert_eq!(c.noted("unit-fingerprints", &from), Some(work("one")));
+        assert_eq!(c.noted("other-index", &from), Some(work("two")));
+    }
+
+    #[test]
+    fn a_corrupt_note_is_a_miss_never_a_wrong_answer() {
+        let s = Scratch::new("note-corrupt");
+        let c = Catalogue::open(&s.0);
+        let from = work("fingerprint");
+        c.note("unit-fingerprints", &from, &work("key")).unwrap();
+        let (head, rest) = from.shard();
+        std::fs::write(s.0.join("unit-fingerprints").join(head).join(rest), "not a digest")
+            .unwrap();
+        assert_eq!(c.noted("unit-fingerprints", &from), None);
     }
 
     #[test]

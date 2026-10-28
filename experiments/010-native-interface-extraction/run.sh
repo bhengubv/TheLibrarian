@@ -71,16 +71,23 @@ mkdir -p "$CAT" || die "cannot create $WORK"
 
 SCHEMES=(closure preprocessed declarations)
 
-# keys <tree> <source...>  ->  "<unit> <scheme> <identity>" lines
+# keys <tree> [--fresh] <source...>  ->  "<unit> <scheme> <identity>" lines
+#
+# A declaration-level key is now remembered against a cheap fingerprint of the
+# bytes it came from, so asking twice normally asks the compiler once. --fresh
+# bypasses that, which the stability gate needs: a cache agreeing with itself is
+# not evidence that a derivation is deterministic.
 keys() {
   local tree="$1"; shift
+  local fresh=""
+  if [ "${1:-}" = "--fresh" ]; then fresh="--fresh"; shift; fi
   (
     cd "$tree" || exit 1
     "$LIBRARIAN" unit "$@" --catalogue "$CAT" \
       -- "$CLANG" "${CFLAGS[@]}" -Iinclude | awk 'NR > 1 { print $1, $2, $3 }'
     # The declarations scheme prints a different shape - a key plus the
     # declarations it cites - so it is asked for separately and reshaped here.
-    "$LIBRARIAN" unit --scheme declarations --root . "$@" --catalogue "$CAT" \
+    "$LIBRARIAN" unit --scheme declarations --root . $fresh "$@" --catalogue "$CAT" \
       -- "$CLANG" "${CFLAGS[@]}" -Iinclude \
       | awk '$1 ~ /\.c$/ { print $1, "declarations", $2 }'
   )
@@ -131,8 +138,8 @@ compile_medium "$WORK/base" || die "the medium program did not compile"
 # confusing way to learn that your own output is not stable.
 echo "######## Gate 0: are our own keys stable between runs? ########"
 echo
-keys "$WORK/base" "${SOURCES[@]}" >"$WORK/stable-1.keys" || die "cannot compute keys"
-keys "$WORK/base" "${SOURCES[@]}" >"$WORK/stable-2.keys" || die "cannot compute keys"
+keys "$WORK/base" --fresh "${SOURCES[@]}" >"$WORK/stable-1.keys" || die "cannot compute keys"
+keys "$WORK/base" --fresh "${SOURCES[@]}" >"$WORK/stable-2.keys" || die "cannot compute keys"
 if cmp -s "$WORK/stable-1.keys" "$WORK/stable-2.keys"; then
   echo "  all three schemes: identical over two runs of the same tree"
 else
@@ -349,15 +356,17 @@ echo
 # this implementation, so it is stated here in the same breath and in the same
 # words the project uses everywhere else.
 echo "  criterion 3: the bookkeeping costs more than it saves"
-echo "     FIRES for C as implemented. Extraction costs 90% of a compile on units of"
-echo "     ordinary header weight and 109% on the Collection's five, so there is no hit"
-echo "     rate at which this implementation pays. The cost is a compiler process per"
-echo "     question and an AST delivered as JSON through a pipe - which is what"
-echo "     principle 4 says not to build - but knowing the cause is not a measurement"
-echo "     and this stands as a FAIL until it is re-measured."
+echo "     Deriving a key costs about as much as compiling the unit - 87% on units of"
+echo "     ordinary header weight, 116% on the Collection's five - so a scheme that"
+echo "     derives every key on every build cannot pay. No implementation trick makes"
+echo "     asking the compiler cheap: parsing alone is most of a compile at this size."
+echo "     So the key is remembered against a cheap fingerprint of the bytes it came"
+echo "     from, and the compiler is asked only when those bytes move. The steady"
+echo "     state is 0.2% of a compile, which is the figure C# is measured on."
+echo "     What that is worth per scenario is experiment 011."
 echo
-echo "So: the mechanism exists and is precise. This way of paying for it is not"
-echo "viable. Those are two findings, not one with a caveat."
+echo "So: the mechanism exists, it is precise, and deriving it is expensive enough"
+echo "that WHEN it is derived matters as much as what it computes."
 echo
 echo "What is NOT shown: real history, C++ templates, conditional compilation,"
 echo "command-line macros, and any implementation that does not serialise an AST."

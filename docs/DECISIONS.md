@@ -494,3 +494,62 @@ failure. It stands as a FAIL until an implementation exists that is measured and
 does better. The alternative — writing "we know how to fix it" into a result —
 is how a project starts believing its own plans.
 
+## 2026-10-29 — An expensive key is remembered against a cheap fingerprint of its inputs
+
+A C declaration-level key costs a compiler process to derive, and experiment 010
+measured that at about the cost of compiling the unit. No implementation trick
+changes it: `-fsyntax-only` alone is 83% of a full compile on these units, so
+the compiler's understanding is most of the work and code generation is the
+cheap part.
+
+So the key is not re-derived when it does not have to be. The catalogue
+remembers `fingerprint → key`, where the fingerprint is a hash of the unit's
+source, every project header and the declared environment. The key is a
+deterministic function of exactly those bytes — a property
+[experiment 010's gate 0](../experiments/010-native-interface-extraction/RESULT.md)
+checks on every run — so the same fingerprint means the same key without asking
+anyone.
+
+Measured in [experiment 011](../experiments/011-when-to-derive/RESULT.md): the
+steady state falls from about a compile to **0.2% of one**, 439x cheaper than
+deriving, and all six change scenarios cost less to decide than they avoid.
+
+The fingerprint is **over-broad on purpose**: it covers every project header,
+not only the ones a unit includes, because finding out which it includes costs
+the process we are avoiding. Editing any header therefore invalidates every
+unit's fingerprint. That is written down here because it is the kind of
+limitation that is obvious in the code and invisible in the numbers.
+
+## 2026-10-29 — I recommended the wrong fix, and the instrumentation said so
+
+Experiment 010 named two causes for extraction's cost — a compiler process per
+question, and an AST serialised as JSON — and I recommended attacking the
+second, on the strength of `main.c` producing 12.2 MB of JSON for nine lines.
+
+Measured apart: serialising is **48 ms of a 440 ms extraction**, and an
+implementation that never serialised anything would still cost **104% of a
+compile**, because parsing is 83% of one. The eliminable overhead was 11% of a
+number that needed to fall by 99%.
+
+Taking that recommendation would have meant a libclang dependency — a C API
+binding in a project with one dependency — bought with 11%.
+
+Third time in this project that instrumenting beat reasoning: Assessments
+shelling out to PowerShell, `dotnet --version` costing 100x of a recognition,
+and now this. The rule is not "measure before optimising", which everybody says.
+It is **measure before believing your own account of a cause**, including one
+you wrote into a result and a plan.
+
+## 2026-10-29 — A shared input is hashed once per build, not once per unit
+
+The first fingerprint hashed every project header for every unit, which made the
+cheap path O(units x headers). On a fixture with one header that is 5.6 ms a
+unit and looks fine. On a tree with thousands it is the whole cost.
+
+Hashing the header set once and folding in a single digest took it to 0.14 ms a
+unit — 40x, from fixing the shape rather than the constant. Recorded because the
+measurement that would have caught it does not exist: the Collection has one
+header, and nothing in the fixture distinguishes O(n) from O(n²) when n is 1.
+The next shared-input hash should be written this way without needing to be
+measured first.
+

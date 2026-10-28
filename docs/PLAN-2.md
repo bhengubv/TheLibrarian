@@ -292,9 +292,17 @@ Depends on: A, D.
 > reached: a declaration added that nothing calls moves nothing, and a
 > declaration changed that two units use moves exactly those two.
 >
-> **Cost: 90% of a compile, so principle 9 fires.** A compiler process per
-> question, and `main.c`'s AST arriving as 12.2 MB of JSON because `stdio.h` is
-> in it. No hit rate pays. Reported as a FAIL rather than as a caveat.
+> **Cost: about a compile, per key derived, so principle 9 fired.** Reported as
+> a FAIL rather than as a caveat, and then addressed in
+> [experiment 011](../experiments/011-when-to-derive/RESULT.md) by not deriving
+> the key when the bytes have not moved: **0.2% of a compile** in the steady
+> state, and every change scenario costs less to decide than it avoids. **A
+> first build still pays 62% extra**, which fails principle 8 and is open.
+>
+> 011 also refuted the cause named here and in my own recommendation.
+> Serialising the AST is 11% of extraction; `-fsyntax-only` alone is 83% of a
+> compile. Attacking the serialisation, as I proposed, would have bought 11% of
+> a number that needed to fall by 99%.
 >
 > The floor below was not built. 009 had already measured that no refinement of
 > *what a unit reads* reaches the money rows, and the floor is a refinement of

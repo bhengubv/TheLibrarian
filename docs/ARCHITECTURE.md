@@ -149,12 +149,24 @@ Measured in
 wasted rebuilds across 290 decisions where hashing the whole preprocessed input
 wastes 160, zero missed changes, and exact over the 49-unit program.
 
-**It costs 90% of a compile, which is principle 9 failing.** The question goes
-through a compiler process and the answer comes back as JSON — 12.2 MB for a
-nine-line file that includes `stdio.h`. Both are what principle 4 says not to
-build, and that is where the module goes next. The precision is a property of the
-mechanism; the cost is a property of this implementation, and neither excuses the
-other.
+**Deriving a key costs about as much as compiling the unit**, and nothing about
+the implementation changes that: `-fsyntax-only` alone is 83% of a compile on
+these units, so the compiler's understanding is the work and code generation is
+the cheap part. Serialising the AST — the cause the first result named — is 11%
+of it.
+
+So the key is not re-derived when it need not be. The Catalogue remembers
+`fingerprint → key` over the bytes the key came from, and the compiler is asked
+only when those bytes move. The steady state is **0.2% of a compile**, and every
+change scenario costs less to decide than it avoids
+([experiment 011](../experiments/011-when-to-derive/RESULT.md)).
+
+**A first build still pays 62% extra**, because the object and the AST come from
+two separate compiler invocations and a cold build therefore parses every unit
+twice. Principle 8 promises that a cold catalogue behaves like the status quo, so
+that is a failure and not a caveat. It is also the first argument in this project
+for owning the front end that rests on a measurement rather than on principle 4
+alone.
 
 Two things it will not do. It drops clang's own `isUsed` bit, which looks exactly
 like the dependency relation and is not set for types, so trusting it would let a
@@ -201,6 +213,12 @@ Two properties do the work:
 - A unit of work is keyed by its **identity** — the substance of its inputs, the
   command, the environment, and the Description of the machine it targets.
   Never by time, never by path, never by order of arrival.
+- An identity that is **expensive to derive** is remembered against a cheap
+  fingerprint of the bytes it was derived from, so the derivation runs only when
+  those bytes move. Not a second cache: the key is a deterministic function of
+  those bytes, so the fingerprint is the same question asked cheaply. Needed
+  because a C translation unit's key costs a compiler process where a C#
+  project's costs a file hash.
 - Something already held is **recognised**, not recomputed. A work unit whose
   identity is present is returned from the shelf.
 
