@@ -253,6 +253,35 @@ impl Catalogue {
         }
         walk(&self.root)
     }
+
+    /// How many distinct pieces of work are held, and how many stored objects
+    /// they share between them.
+    ///
+    /// The other half of principle 9: bytes alone cannot say whether a shelf is
+    /// expensive, because the question is bytes *per work remembered*, and a
+    /// store where many manifests point at few objects is one that is paying
+    /// for itself.
+    pub fn held(&self) -> (usize, usize) {
+        fn count(dir: &Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .map(|e| match e.path() {
+                    p if p.is_dir() => count(&p),
+                    // Staging files are not yet anything; counting them would
+                    // report a shelf that is fuller than it is.
+                    p if p.extension().map(|x| x == "partial").unwrap_or(false) => 0,
+                    _ => 1,
+                })
+                .sum()
+        }
+        (
+            count(&self.root.join("index")),
+            count(&self.root.join("objects")),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +449,42 @@ mod tests {
             m.interface, None,
             "an older manifest cannot claim to know an interface"
         );
+    }
+
+    #[test]
+    fn the_shelf_counts_what_it_holds_and_what_is_shared() {
+        // Principle 9 asks for bytes *per work remembered*, so this count sits
+        // directly under a kill criterion's verdict.
+        let s = Scratch::new("held");
+        let c = Catalogue::open(s.0.join("catalogue"));
+        assert_eq!(c.held(), (0, 0), "an empty shelf holds nothing");
+
+        let a = s.file("a.dll", "same bytes");
+        let b = s.file("b.dll", "same bytes");
+        c.remember(&work("w1"), &s.0, &[a], None).unwrap();
+        c.remember(&work("w2"), &s.0, &[b], None).unwrap();
+
+        // Two works, one object: the two outputs are byte-identical, and a
+        // store where many manifests point at few objects is one that is paying
+        // for itself.
+        assert_eq!(c.held(), (2, 1));
+    }
+
+    #[test]
+    fn a_staged_write_is_not_yet_held() {
+        let s = Scratch::new("staging");
+        let root = s.0.join("catalogue");
+        let c = Catalogue::open(&root);
+        let out = s.file("Library.dll", "bytes");
+        c.remember(&work("w1"), &s.0, &[out], None).unwrap();
+
+        // An interrupted write leaves a .partial behind. Counting it would
+        // report a fuller shelf than exists, and inflate the cost per work.
+        let dir = root.join("objects");
+        let shard = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        std::fs::write(shard.join("abc.partial"), "half a write").unwrap();
+
+        assert_eq!(c.held(), (1, 1), "staging files are not objects");
     }
 
     #[test]

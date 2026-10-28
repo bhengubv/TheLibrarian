@@ -146,6 +146,54 @@ impl Description {
     }
 }
 
+/// The parts of the machine that change between one run and the next.
+///
+/// Gate 2 requires the thermal state and governor recorded at the start and end
+/// of every run, which means this has to be cheap enough to call twice per run:
+/// file reads only, never a shell. `assess()` is not usable here — launching
+/// PowerShell per probe is the four-second mistake already made once.
+///
+/// Where a platform exposes nothing cheaply the fact is recorded as unreadable
+/// rather than left out. A run whose thermal state we could not see is a run
+/// whose spread we cannot explain, and that belongs in the report rather than
+/// in a footnote.
+pub fn volatile_state() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let cpufreq = Path::new("/sys/devices/system/cpu/cpu0/cpufreq");
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+
+    out.push((
+        "cpu.governor".into(),
+        read(cpufreq.join("scaling_governor")).unwrap_or_else(|| "unreadable".into()),
+    ));
+    out.push((
+        "cpu.cur_freq_khz".into(),
+        read(cpufreq.join("scaling_cur_freq")).unwrap_or_else(|| "unreadable".into()),
+    ));
+    out.push(("thermal.max_millicelsius".into(), hottest_zone()));
+
+    out.sort();
+    out
+}
+
+/// The hottest thermal zone the host will show us, which is the figure that
+/// explains a slow run on a handset.
+fn hottest_zone() -> String {
+    let Ok(zones) = std::fs::read_dir("/sys/class/thermal") else {
+        return "unreadable".into();
+    };
+    let hottest = zones
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter_map(|e| std::fs::read_to_string(e.path().join("temp")).ok())
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .max();
+    match hottest {
+        Some(t) => t.to_string(),
+        None => "unreadable".into(),
+    }
+}
+
 /// Measure this machine.
 pub fn assess() -> Description {
     let mut resources = Vec::new();

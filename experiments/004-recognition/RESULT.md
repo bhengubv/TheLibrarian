@@ -1,5 +1,13 @@
 # Experiment 004 — recognition, end to end
 
+> **Timings superseded, 2026-10-28.** The figures below are single runs, and the
+> recognition figure was measuring a subprocess: `identify` asked
+> `dotnet --version` on every build, twice per project, at about 400 ms a call.
+> Cached per process, recognition is **4.2 ms**, not 442 ms. The conclusion — a
+> changed-and-reverted tree with newer timestamps is still recognised — is a
+> comparison of hashes and is unaffected. See
+> [experiment 007](../007-variance/RESULT.md).
+
 The first time TheLibrarian does the thing it exists to do.
 
 `librarian build` works out the identity of a unit of work, asks the Catalogue

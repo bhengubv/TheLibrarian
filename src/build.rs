@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::assessments;
@@ -25,13 +26,48 @@ use crate::identity::{hash_bytes, Identity, Work};
 use crate::marginalia::{Ledger, Measurement};
 use crate::normalise::normalise;
 
+/// Where the time went, split so principle 9 can be argued rather than
+/// asserted.
+///
+/// A single figure for a recognition says it was fast. It does not say whether
+/// the cost is hashing the inputs, consulting the shelf, or copying bytes back
+/// — and those three have different fixes. If hashing dominates, the input set
+/// is the thing to narrow; if transfer dominates, the catalogue's layout is.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Phases {
+    /// Working out what the work is: walking inputs, normalising, hashing.
+    pub identify: u128,
+    /// Asking the Catalogue whether it is held.
+    pub recall: u128,
+    /// Bytes moving: restoring outputs, or storing them.
+    pub transfer: u128,
+    /// The compiler itself. Zero on a recognition, which is the point.
+    pub compile: u128,
+}
+
+impl Phases {
+    pub fn plus(self, other: Phases) -> Phases {
+        Phases {
+            identify: self.identify + other.identify,
+            recall: self.recall + other.recall,
+            transfer: self.transfer + other.transfer,
+            compile: self.compile + other.compile,
+        }
+    }
+
+    /// Everything that is our bookkeeping rather than the work itself.
+    pub fn overhead(&self) -> u128 {
+        self.identify + self.recall + self.transfer
+    }
+}
+
 pub struct Outcome {
     /// How the works that cite this one refer to it.
     pub name: String,
     pub identity: Identity,
     pub recognised: bool,
     pub outputs: usize,
-    pub millis: u128,
+    pub micros: u128,
     pub inputs: usize,
     /// Principle 9: the shelf has to be cheaper than the work it avoids, and
     /// that cannot be argued without a number.
@@ -47,6 +83,8 @@ pub struct Outcome {
     pub interface: Option<Identity>,
     /// The interfaces this work keyed on, by cited name.
     pub cited: Vec<(String, Identity)>,
+    /// Where the time went.
+    pub phases: Phases,
 }
 
 /// Source files that feed the build, relative to the project directory.
@@ -147,14 +185,30 @@ fn interface_output(project: &Path, produced: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// The toolchain's own version, which belongs in every identity.
+///
+/// Asked once per process. `dotnet --version` is a subprocess costing around
+/// 400 ms, and this was being called twice per project per build — once to
+/// build the identity and once to record the measurement. On a recognition that
+/// was the entire cost: 421 ms of a 427 ms "fast path", spent asking a question
+/// whose answer cannot change while we run.
+///
+/// Found by the phase instrumentation in the same commit that added it, which
+/// is the second time our own bookkeeping has been the expensive part. Principle
+/// 9 applies to us before it applies to anyone else.
 fn toolchain_version() -> String {
-    Command::new("dotnet")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".into())
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            Command::new("dotnet")
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|| "unknown".into())
+        })
+        .clone()
 }
 
 /// The flags we build with. Part of the identity, because a different
@@ -289,28 +343,39 @@ fn one(
         .ok_or_else(|| io::Error::other("project has no directory"))?;
     let name = citations::name_of(csproj);
     let started = Instant::now();
+    let mut phases = Phases::default();
 
+    let at = Instant::now();
     let (work, input_count) = identify(csproj, machine.clone(), &cited)?;
     let identity = work.identity();
+    phases.identify = at.elapsed().as_micros();
     let machine = machine.unwrap_or_else(|| hash_bytes(b"unmeasured"));
 
     if describable {
-        if let Recall::Recalled(manifest) = catalogue.recall(&identity) {
+        let at = Instant::now();
+        let recalled = catalogue.recall(&identity);
+        phases.recall = at.elapsed().as_micros();
+        if let Recall::Recalled(manifest) = recalled {
             // A work something cites owes its dependents an interface. A
             // manifest that cannot name one — an older scheme, or a build that
             // produced no reference assembly — cannot be honoured here, because
             // the dependent would then be keyed on nothing. Rebuilding is the
             // expensive answer and the only correct one.
             if manifest.interface.is_some() || !is_cited {
+                let at = Instant::now();
                 let restored = catalogue.restore(&manifest, dir)?;
-                let millis = started.elapsed().as_millis();
-                record(ledger, &identity, &machine, &name, &manifest, millis, true, input_count);
+                phases.transfer = at.elapsed().as_micros();
+                let micros = started.elapsed().as_micros();
+                record(
+                    ledger, &identity, &machine, &name, &manifest, micros, true, input_count,
+                    phases,
+                );
                 return Ok(Outcome {
                     name,
                     identity,
                     recognised: true,
                     outputs: restored,
-                    millis,
+                    micros,
                     inputs: input_count,
                     catalogue_bytes: catalogue.size_on_disk(),
                     machine,
@@ -318,11 +383,13 @@ fn one(
                     ledger: ledger.path().to_path_buf(),
                     interface: manifest.interface,
                     cited,
+                    phases,
                 });
             }
         }
     }
 
+    let at = Instant::now();
     for stale in ["obj", "bin"] {
         let _ = std::fs::remove_dir_all(dir.join(stale));
     }
@@ -340,19 +407,24 @@ fn one(
             .unwrap_or("build failed");
         return Err(io::Error::other(format!("{name}: {}", first.trim())));
     }
+    phases.compile = at.elapsed().as_micros();
 
     let produced = outputs(dir);
     let interface = interface_output(csproj, &produced);
+    let at = Instant::now();
     let manifest = catalogue.remember(&identity, dir, &produced, interface.as_deref())?;
-    let millis = started.elapsed().as_millis();
-    record(ledger, &identity, &machine, &name, &manifest, millis, false, input_count);
+    phases.transfer = at.elapsed().as_micros();
+    let micros = started.elapsed().as_micros();
+    record(
+        ledger, &identity, &machine, &name, &manifest, micros, false, input_count, phases,
+    );
 
     Ok(Outcome {
         name,
         identity,
         recognised: false,
         outputs: produced.len(),
-        millis,
+        micros,
         inputs: input_count,
         catalogue_bytes: catalogue.size_on_disk(),
         machine,
@@ -360,6 +432,7 @@ fn one(
         ledger: ledger.path().to_path_buf(),
         interface: manifest.interface,
         cited,
+        phases,
     })
 }
 
@@ -422,14 +495,19 @@ fn record(
     machine: &Identity,
     workload: &str,
     manifest: &Manifest,
-    millis: u128,
+    micros: u128,
     recognised: bool,
     inputs: usize,
+    phases: Phases,
 ) {
-    let m = Measurement::new("build.wall_ms", millis.to_string(), workload, machine.clone())
+    let m = Measurement::new("build.wall_us", micros.to_string(), workload, machine.clone())
         .about(work.clone())
         .with("outcome", if recognised { "recognised" } else { "built" })
         .with("inputs", inputs.to_string())
+        .with("phase.identify_us", phases.identify.to_string())
+        .with("phase.recall_us", phases.recall.to_string())
+        .with("phase.transfer_us", phases.transfer.to_string())
+        .with("phase.compile_us", phases.compile.to_string())
         .with(
             "interface",
             match &manifest.interface {

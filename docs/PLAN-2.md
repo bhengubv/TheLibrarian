@@ -20,8 +20,13 @@ order of how badly each would hurt.
 | --- | --- | --- |
 | **Content identity catches almost nothing** | Surviving | Real history, but no dependents. 002 counted commits on one project; nothing has replayed a multi-project tree and counted rebuilds actually avoided. |
 | **Interface extraction does not hold for native code** | **Untested** | Everything. Both languages measured so far hand us the artifact. C has no module system and emits nothing of the kind, and that is the case the concept says makes this worth building. |
-| **The bookkeeping costs more than it saves** | **Untested** | Principle 9 has no number at all. `librarian build` prints the shelf as `0.0 MB` and nobody has checked whether that is a small catalogue or a broken measurement. |
+| **The bookkeeping costs more than it saves** | **PASS** | Answered by [experiment 007](../experiments/007-variance/RESULT.md): consulting is 1313x cheaper than the work, and a build that recognises nothing pays 0.2% for our bookkeeping. Untested at real-tree scale, which is item G. |
 | **Toolchains are not deterministic enough** | Passing, 2 of 10 | Nothing native. C has `__DATE__`, absolute paths in debug information, and link order. |
+
+**Items B and C are done.** Gate 2 exists, every number is now a distribution,
+and principle 9 has a verdict. The measurement immediately found a 100x defect
+in our own code — see 007 — and it inverted what the plan expected about where
+recognition's cost sits. Items A, D, E, F and G remain.
 
 ## The graph
 
@@ -72,7 +77,17 @@ that includes the header, which is where the 47,000-step builds come from.
 
 Depends on: nothing.
 
-### B. Variance harness — gate 2, finally
+### B. Variance harness — gate 2, finally — **done**
+
+> Implemented in [src/benchmarking.rs](../src/benchmarking.rs), run as
+> `librarian measure`, measured in
+> [experiment 007](../experiments/007-variance/RESULT.md). The compile arm's
+> spread is 47% and 131% of its median on the two workloads, so single-run
+> compile figures on this host were worth very little — and this project had
+> been quoting them since experiment 001. Satisfied in form and not in
+> substance: the host exposes no governor and no thermal zone, so a wide spread
+> cannot be told from a throttled machine.
+
 
 **Every number Plan 1 produced is a single run.** By
 [BENCHMARKING.md](BENCHMARKING.md)'s own gate that makes each of them an
@@ -96,7 +111,19 @@ later.
 
 Depends on: nothing.
 
-### C. The shelf's cost — principle 9, with a number
+### C. The shelf's cost — principle 9, with a number — **done**
+
+> **PASS**, in [experiment 007](../experiments/007-variance/RESULT.md).
+> Consulting costs 4.2 ms against 5554.9 ms to do the work; a build that
+> recognises nothing pays 12.2 ms, which is 0.2% of it. The shelf holds about
+> 13.6 KB per work and costs roughly 2.5 KB per second of compile avoided.
+>
+> The phase breakdown inverted what this item expected. **Transfer dominates,
+> not hashing** — four fifths of a recognition is copying output bytes back to
+> disk, and hashing the inputs is half a millisecond. Narrowing the input set is
+> worth doing for precision and would buy nothing in time; if recognition ever
+> needs to be faster, the answer is hard links rather than copies.
+
 
 The criterion nobody has looked at. Three things to measure:
 

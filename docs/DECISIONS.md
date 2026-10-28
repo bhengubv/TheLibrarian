@@ -257,3 +257,40 @@ It is deferred on a different ground, recorded here so it can be argued with: a
 scheduler for a system that cannot do interface extraction is polish on
 something that may not be worth building. It becomes the obvious next plan if
 Plan 2 passes.
+
+## 2026-10-28 — Everything is measured in microseconds, reported in milliseconds
+
+The two ends of what this project compares are four orders of magnitude apart:
+a recognition is single-digit milliseconds and a compile is seconds. At an 8 ms
+median, whole-millisecond resolution quantises a figure to within 12% of itself,
+and the reported spread is then the clock's rather than the machine's.
+
+So durations are microseconds internally and printed as milliseconds to one
+decimal. Gate 2 is about reporting a spread that can be trusted, and a harness
+whose resolution floor is a material share of the thing it measures is not one.
+
+## 2026-10-28 — Principle 9 is a verdict in the tool, not a judgment in a document
+
+`librarian measure` returns PASS or FAIL on principle 9 and exits non-zero on a
+FAIL. Two conditions, both of which have to hold:
+
+- Consulting the shelf must cost less than the work it replaces.
+- Our bookkeeping on a build that recognises **nothing** must not be a material
+  share of that build — currently 25%. That cost is paid by every user who never
+  gets a hit, and principle 8 promises them the status quo rather than a tax.
+
+The second condition is the one a cache would normally never check, and it is
+the one that keeps principle 8 honest. Measured at 0.2% in
+[experiment 007](../experiments/007-variance/RESULT.md).
+
+## 2026-10-28 — Transfer dominates recognition, so the input set is a precision question
+
+The phase breakdown says four fifths of a recognition is copying output bytes
+back to the working tree, and that hashing every input file costs half a
+millisecond.
+
+This changes what the open question about an identity's *substance* is for.
+Narrowing it — hashing declarations rather than whole files — is worth doing so
+that fewer things change identity, which is precision. It is not worth doing for
+speed, and the plan had assumed otherwise. If recognition ever needs to be
+faster the answer is hard links or reflinks instead of copies.

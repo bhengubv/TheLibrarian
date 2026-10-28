@@ -1,5 +1,13 @@
 # Experiment 006 — does the rebuild stop at the interface boundary?
 
+> **Timings superseded, 2026-10-28.** The figures below are single runs per
+> pattern, and the recognition figures were dominated by two `dotnet --version`
+> subprocess calls per project. Recognising this two-project tree costs
+> **7.0 ms**, not ~370 ms; compiling it has a median of 10.2 s with a spread of
+> 131% of that median. The result — six of nine ripples stop, with no
+> disagreement against experiment 001's control — is a comparison of hashes and
+> is unaffected. See [experiment 007](../007-variance/RESULT.md).
+
 Toolchain: `dotnet 10.0.401`  |  Target: net10.0  |  Configuration: Release
 Machine Description: `4b84a1069fe3`
 

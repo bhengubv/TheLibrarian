@@ -45,8 +45,24 @@ Owns three gates that the whole project depends on, documented in
 [BENCHMARKING.md](BENCHMARKING.md):
 
 - **Determinism.** Build the same input twice; outputs must be byte-identical.
-- **Variance.** Every number is N runs with a reported distribution.
+  Passing for Swift and C#.
+- **Variance.** Every number is N runs with a reported distribution. Implemented
+  as `librarian measure`: a distribution needs at least two usable runs or it
+  reports no measurement rather than a mean of one, a run that answered a
+  different question than the arm asked is discarded *with its reason printed*,
+  and volatile machine state is probed at both ends of every run — a run whose
+  state moved is flagged and kept, because dropping the unstable ones would
+  select for the quiet ones and report a spread the machine does not have.
 - **Two axes.** Measure the cost of compiling *and* the speed of the result.
+  Satisfied by construction on the recognition path, since what comes off the
+  shelf is the byte-identical artifact the compiler produced — a proof rather
+  than a measurement, and one that expires the moment this project generates
+  anything itself.
+
+It also answers principle 9, because a principle that has to be measured
+continuously belongs in the tool rather than in a document. `librarian measure`
+returns PASS or FAIL on it. See
+[experiment 007](../experiments/007-variance/RESULT.md).
 
 ## Compilations
 

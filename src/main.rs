@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod assessments;
+mod benchmarking;
 mod build;
 mod catalogue;
 mod citations;
@@ -42,6 +43,15 @@ librarian explain <path-to-csproj>
   Print the canonical stream this project's identity is computed from, and the
   identity itself. For when something was recognised, or was not, and you need
   to see why.
+
+librarian measure <path-to-csproj> [--runs N] [--catalogue <dir>]
+
+  Measure compiling this project against recognising it, N runs each, and
+  report the distribution rather than a mean. Default 5 runs.
+
+  Also answers principle 9: whether consulting the shelf costs less than the
+  work it avoids, and what a build that recognises nothing pays for our
+  bookkeeping. PASS or FAIL, with the numbers.
 
 librarian assess [--catalogue <dir>]
 
@@ -78,6 +88,13 @@ fn main() {
     match args[0].as_str() {
         "build" => {
             if let Err(e) = cmd_build(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "measure" => {
+            if let Err(e) = cmd_measure(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -419,7 +436,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             },
             o.inputs,
             o.outputs,
-            o.millis,
+            benchmarking::ms(o.micros),
             if o.recognised {
                 "RECOGNISED - nothing was compiled"
             } else {
@@ -442,7 +459,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     println!("machine    {}", last.machine.short());
     println!(
         "took       {} ms",
-        outcomes.iter().map(|o| o.millis).sum::<u128>()
+        benchmarking::ms(outcomes.iter().map(|o| o.micros).sum())
     );
     println!(
         "shelf      {:.1} MB  {}",
@@ -454,6 +471,112 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         last.recorded,
         last.ledger.display()
     );
+    Ok(())
+}
+
+fn cmd_measure(args: &[String]) -> Result<(), String> {
+    let csproj = args
+        .first()
+        .ok_or("measure needs a path to a .csproj")
+        .map(PathBuf::from)?;
+    let catalogue = match args.iter().position(|a| a == "--catalogue") {
+        Some(i) => PathBuf::from(args.get(i + 1).ok_or("--catalogue needs a value")?),
+        None => build::default_catalogue(),
+    };
+    let runs: usize = match args.iter().position(|a| a == "--runs") {
+        Some(i) => args
+            .get(i + 1)
+            .ok_or("--runs needs a value")?
+            .parse()
+            .map_err(|_| "--runs needs a number")?,
+        None => 5,
+    };
+    if runs < 2 {
+        return Err("--runs must be at least 2: one run is not a measurement".into());
+    }
+
+    let scratch = benchmarking::scratch();
+    eprintln!("compiling {runs} times with a cold shelf, then recognising {runs} times");
+
+    let compile =
+        benchmarking::compile_series(&csproj, runs, &scratch).map_err(|e| e.to_string())?;
+    let recognise =
+        benchmarking::recognise_series(&csproj, &catalogue, runs).map_err(|e| e.to_string())?;
+
+    for series in [&compile, &recognise] {
+        println!("\n=== {} ===", series.what);
+        match &series.distribution {
+            Some(d) => {
+                println!("  runs        {} used of {}", d.used, series.runs.len());
+                println!(
+                    "  min/med/max {} / {} / {} ms",
+                    benchmarking::ms(d.min),
+                    benchmarking::ms(d.median),
+                    benchmarking::ms(d.max)
+                );
+                println!("  spread      {:.1}% of the median", d.spread_pct());
+                println!(
+                    "  phases      identify {}  recall {}  transfer {}  compile {} ms (median)",
+                    benchmarking::ms(d.phases.identify),
+                    benchmarking::ms(d.phases.recall),
+                    benchmarking::ms(d.phases.transfer),
+                    benchmarking::ms(d.phases.compile)
+                );
+            }
+            // Only PASS or FAIL. No measurement means the test was wrong.
+            None => println!(
+                "  NO MEASUREMENT - fewer than two usable runs of {}",
+                series.runs.len()
+            ),
+        }
+        for (n, why) in series.discarded() {
+            println!("  discarded   run {n}: {why}");
+        }
+        if series.unstable() > 0 {
+            println!(
+                "  unstable    {} run(s) saw the machine state move mid-run, kept and flagged",
+                series.unstable()
+            );
+        }
+    }
+
+    println!("\n=== Machine state ===");
+    for (k, v) in &compile.state {
+        println!("  {k:<26} {v}");
+    }
+
+    let (Some(c), Some(r)) = (&compile.distribution, &recognise.distribution) else {
+        return Err("no measurement, so principle 9 is not answered".into());
+    };
+
+    let shelf = benchmarking::Shelf::read(&catalogue, c, r);
+    let (pass, why) = shelf.verdict();
+    println!("\n=== Principle 9: is the shelf cheaper than the clerk? ===");
+    println!("  compile            {} ms (median)", benchmarking::ms(shelf.compile_us));
+    println!("  consult            {} ms (median)", benchmarking::ms(shelf.consult_us));
+    println!(
+        "  saved per hit      {} ms, consulting is {:.0}x cheaper",
+        benchmarking::ms(shelf.saved_us().unsigned_abs()),
+        shelf.cheaper_by()
+    );
+    println!(
+        "  cost of a miss     {} ms of bookkeeping on a build that recognised nothing",
+        benchmarking::ms(shelf.overhead_on_compile_us)
+    );
+    println!(
+        "  shelf              {} bytes over {} works and {} objects",
+        shelf.bytes, shelf.works, shelf.objects
+    );
+    println!("  per work           {} bytes", shelf.bytes_per_work());
+    println!(
+        "  per second saved   {:.0} bytes",
+        shelf.bytes_per_second_saved()
+    );
+    println!("  verdict            {} - {}", if pass { "PASS" } else { "FAIL" }, why);
+
+    if !pass {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

@@ -160,7 +160,10 @@ for v in "${ORDER[@]}"; do
   lib_iface="$(field Library 3)"
   lib_verdict="$(field Library 7)"
   app_verdict="$(field App 7)"
+  # Durations are reported in milliseconds to one decimal since 007; bash
+  # arithmetic is integer only, so the fraction comes off for the totals.
   app_ms="$(field App 6)"
+  app_ms="${app_ms%%.*}"
 
   app_ms_total=$((app_ms_total + app_ms))
   if [ "$app_verdict" = "RECOGNISED" ]; then
