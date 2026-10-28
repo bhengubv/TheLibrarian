@@ -41,6 +41,7 @@ A translator only converts. A librarian *knows*.
 | **Citations** | What one piece of work depends on, and what it reads of it: the interface a dependency publishes, never its artifacts. |
 | **Collection** | Frozen, versioned test programs per language, with the change patterns that language's cost actually hides behind. The control. |
 | **Marginalia** | Every measurement, bound to the exact machine state it was taken on. |
+| **Units** | What one translation unit reads, in a language that will not tell you. Keyed on the preprocessed form, because the cheaper-looking alternative is not cheaper. |
 
 The Catalogue is the product. The others feed it.
 
@@ -75,6 +76,13 @@ That is [Plan 2](docs/PLAN-2.md) item F, and the
 [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code so
 that it could not be renegotiated afterwards.
 
+It is also now known to be unavoidable rather than merely next. The best
+available answer to "what does a C translation unit read" — hashing its exact
+preprocessed text — still rebuilds all 49 units of a 49-unit program when a
+declaration nobody calls is added to the shared header, because every unit's
+text genuinely contains the new line. No refinement of *reads* crosses that;
+only *uses* does.
+
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
 
@@ -108,6 +116,7 @@ it does not show.
 | [006](experiments/006-propagation/RESULT.md) | Does a rebuild stop at the interface boundary? Six of nine |
 | [007](experiments/007-variance/RESULT.md) | Gate 2, principle 9, and a 100x defect in our own code |
 | [008](experiments/008-c-determinism/RESULT.md) | C's determinism gate, and what a header change really costs |
+| [009](experiments/009-translation-unit-identity/RESULT.md) | Two answers to what a C unit reads; neither reaches the case that costs |
 
 ## Licence
 

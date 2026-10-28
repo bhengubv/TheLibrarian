@@ -23,9 +23,11 @@ order of how badly each would hurt.
 | **The bookkeeping costs more than it saves** | **PASS** | Answered by [experiment 007](../experiments/007-variance/RESULT.md): consulting is 1313x cheaper than the work, and a build that recognises nothing pays 0.2% for our bookkeeping. Untested at real-tree scale, which is item G. |
 | **Toolchains are not deterministic enough** | Passing, 3 of 10 | C passes with one flag, found in [experiment 008](../experiments/008-c-determinism/RESULT.md): clang writes the wall clock into every object file's COFF header. The pass holds at `-O2` **without debug information** — CodeView records embed the object's absolute path and the full command line, which no flag removes. `__DATE__`, archive order and link order were never reached. |
 
-**Items A, B, C and D are done.** Gate 2 exists, every number is now a
-distribution, and principle 9 has a verdict; C has a Collection at three sizes
-and a determinism gate that passes. Items E, F and G remain.
+**Items A, B, C, D and E are done.** Gate 2 exists, every number is now a
+distribution, and principle 9 has a verdict; C has a Collection at three sizes,
+a determinism gate that passes, and a decided answer to what a translation
+unit's identity covers. Items F and G remain — and E made F's necessity a
+measurement rather than an argument.
 
 Both measurement items earned their keep by finding defects nobody was looking
 for: B found a 100x cost in our own code and inverted what C expected about
@@ -35,7 +37,7 @@ units a header change reaches.
 
 ## The graph
 
-Done: A, B, C, D. Remaining: E, F, G, H.
+Done: A, B, C, D, E. Remaining: F, G, H.
 
 ```
   A. Collection v1 ──────┬──▶ D. Determinism gate ──▶ E. Identity for a
@@ -53,8 +55,8 @@ Done: A, B, C, D. Remaining: E, F, G, H.
      (principle 9, a number)                                  │
 ```
 
-**Three roots, dependent on nothing: A, B, C.** All three are done, and so is D,
-so E and G are both unblocked. F — the decider — waits on E.
+**Three roots, dependent on nothing: A, B, C.** A, B, C, D and E are done, so F
+— the decider — is unblocked, and so is G.
 
 ## The work
 
@@ -213,7 +215,39 @@ why. It must not modify any existing build environment to do so.
 
 Depends on: A.
 
-### E. Identity for a translation unit — the include closure
+### E. Identity for a translation unit — the include closure — **done**
+
+> **Take the preprocessed form.** Both schemes are implemented in
+> [src/units.rs](../src/units.rs) and measured in
+> [experiment 009](../experiments/009-translation-unit-identity/RESULT.md).
+> Neither ever missed a real change, so both are safe; the decision came down to
+> something the plan did not anticipate.
+>
+> **Cost cannot decide between them.** The conservative scheme's only claimed
+> advantage was being cheaper, and it is not — within 0.5% on 49 units. `-MM`
+> runs the preprocessor too, because `#if` decides which headers are opened and
+> only the preprocessor evaluates `#if`. It pays for an expansion and keeps a
+> list of filenames instead.
+>
+> So precision decides, and the exact scheme wins: across 290 decisions the
+> closure scheme wastes 258 rebuilds and the preprocessed scheme wastes 160.
+> Two patterns it gets exactly right — a comment in a header moves nothing,
+> and a changed macro moves exactly the units that expand it.
+>
+> **And it does not touch rows three and five below.** An added declaration, or
+> a declaration changed that a unit does not use, moves every includer's key
+> under both schemes, because the preprocessed text of every unit contains the
+> whole header. The text really did change; the meaning did not. That is the
+> finding that makes item F compulsory rather than merely next.
+>
+> The affordability number needs its qualifier. A preprocessor run is 1.3x
+> cheaper than a compile, which implies a 77% break-even hit rate — against
+> 0.08% for C#. But an **empty** translation unit costs 52.7 ms to preprocess
+> and 59.2 ms to compile on this host, so nine tenths of both figures is process
+> startup and the real work is 6 ms against 17 ms. The way to make identity
+> cheap in C is not a cheaper question but not paying a process to ask one,
+> which is principle 4 with a number attached.
+
 
 A C source file's real inputs are whatever the preprocessor pulls in,
 transitively, under the macros in force. That set cannot be read from the source
@@ -253,6 +287,14 @@ unit actually references. Both require a parse. So the floor is a real
 improvement on the status quo and it does not touch the case that costs, and
 building it first is worth doing only because it is cheap and it establishes a
 baseline to beat.
+
+[Experiment 009](../experiments/009-translation-unit-identity/RESULT.md) turned
+that paragraph from a prediction into a measurement, and it applies to more than
+the floor: **the best available answer to "what does this unit read" leaves both
+rows untouched.** Hashing the exact preprocessed text of a unit still moves
+every includer's key when a declaration is added, because that declaration is in
+every includer's text. No refinement of *reads* reaches it. Only **uses** does,
+and that is this item.
 
 **The answer: declaration-level identity**, using the compiler's own view of the
 translation unit rather than a parser of our own. That is `ijar` for native

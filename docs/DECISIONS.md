@@ -354,3 +354,68 @@ for the clock to tick. It decodes the field and compares it against `date +%s`.
 The general rule: **a check whose outcome depends on timing is not a check**, and
 where a timestamp is suspected the field is read directly rather than inferred
 from two runs agreeing or disagreeing.
+
+## 2026-10-28 — A C translation unit is keyed on its preprocessed form
+
+Of the two options [CONTRACT-VALIDATION.md](CONTRACT-VALIDATION.md) named, take
+the exact one: hash what the preprocessor produced, not the source plus a list
+of the headers it opened.
+
+The reason is not the one the plan expected. It is not that the exact option is
+worth paying more for — **it does not cost more.** Measured in
+[experiment 009](../experiments/009-translation-unit-identity/RESULT.md), the two
+schemes are within 0.5% of each other on 49 units. `-MM` has to run the
+preprocessor, because `#if` decides which headers are opened and only the
+preprocessor evaluates `#if`, so the conservative scheme pays for an expansion
+and then keeps a list of filenames instead of the answer.
+
+Its entire justification was being cheaper. With that gone, precision is the only
+axis left, and the exact scheme wastes 160 rebuilds across 290 decisions where
+the closure scheme wastes 258.
+
+Both are safe: neither missed a real change in any pattern at either size.
+
+## 2026-10-28 — The cost of asking is a process, not a question
+
+Experiment 009's cost figures look bad for C: a preprocessor run is only 1.3x
+cheaper than a compile, which implies a break-even hit rate of 77%. The
+equivalent figure for C# is 0.08%.
+
+Almost none of that gap is about C. An **empty** translation unit costs 52.7 ms
+to preprocess and 59.2 ms to compile on this host, so of the medium Collection's
+58 ms preprocess and 76 ms compile, roughly 53 and 59 are the fixed cost of
+starting a clang process. The work itself is about 6 ms against 17 ms.
+
+Two consequences, both recorded so they are not rediscovered:
+
+- **Percentages from small translation units are not transferable.** The right
+  form is "one process plus the preprocessing, against one process plus the
+  compiling", which scales; the ratio does not. Quoting 77% without the floor
+  beside it would be the single-run mistake in a new costume.
+- **Principle 4 now has a number.** The way to make identity cheap in a language
+  that needs a compiler to answer "what do I read" is not to find a cheaper
+  question — both questions cost the same — it is to stop paying 53 ms to ask
+  one. That is the persistent-compiler argument, and it is the first time this
+  project has had a figure for it rather than a conviction.
+
+## 2026-10-28 — No refinement of "what a unit reads" reaches C's expensive case
+
+The two identity schemes differ in precision, and both move every includer's key
+when a declaration is **added** to a shared header, or when a declaration that
+one unit uses and another does not is **changed**.
+
+For the exact scheme this is not a limitation to be engineered away. The
+preprocessed text of a unit contains the whole header, so a new line in the
+header is a new line in that unit's text. The text genuinely changed. The
+meaning of a unit that never referred to that declaration did not, and no scheme
+that hashes text can tell those apart.
+
+Plan 2 named those two patterns as the money. So the conclusion is structural:
+**identity over inputs cannot reach them, however exact it is.** Only knowing
+which declarations a unit *uses* can, which is interface extraction, which is
+item F and the criterion that can still kill the project.
+
+Worth stating as a decision rather than a result because it closes a direction:
+there is no third, cleverer answer to "what does this unit read" worth looking
+for. The next work is a different question.
+

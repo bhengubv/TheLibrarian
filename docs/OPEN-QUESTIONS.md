@@ -36,6 +36,19 @@ makes every one of those units change identity, so the conservative scheme
 recognises none of them. Narrowing the substance of an input is not a
 refinement here — for C it is the whole saving.
 
+**Answered for C, and the answer has a boundary.**
+[Experiment 009](../experiments/009-translation-unit-identity/RESULT.md) decided
+it: a translation unit is keyed on its preprocessed form, because the
+conservative alternative is no cheaper and strictly less precise. That recovers
+comment edits and macro definitions exactly — a changed macro moves precisely
+the units that expand it.
+
+It recovers **nothing** on an added declaration, or a declaration changed that a
+unit does not use. The expansion of every includer contains the whole header, so
+its text really did change. This is the boundary of the question: no refinement
+of *what a unit reads* crosses it, only *what a unit uses*, which is the next
+section.
+
 The hard question, and the one everything else rests on.
 
 For a unit of work, the identity must include the substance of its inputs, the
@@ -59,6 +72,14 @@ Open: whether this can be done on unmodified C and C++ sources, or whether it
 needs the compiler's own view of the translation unit. The second is more likely
 and is also the version that fits principle 4 — one system, not two that forget
 each other.
+
+**It is now known to be the only route, rather than the better one.**
+[Experiment 009](../experiments/009-translation-unit-identity/RESULT.md) measured
+the best available answer to "what does this unit read" — hashing the exact
+preprocessed text — and it still rebuilds all 49 units of a 49-unit program when
+a declaration nobody calls is added to the shared header. Identity over inputs
+cannot reach that, however exact, because the text of every unit genuinely
+contains the new line. Only knowing which declarations a unit *uses* can.
 
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works

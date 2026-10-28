@@ -23,6 +23,7 @@ mod identity;
 mod marginalia;
 mod normalise;
 mod report;
+mod units;
 
 use identity::hash_file;
 use report::{Outcome, Replay, Row};
@@ -52,6 +53,25 @@ librarian measure <path-to-csproj> [--runs N] [--catalogue <dir>]
   Also answers principle 9: whether consulting the shelf costs less than the
   work it avoids, and what a build that recognises nothing pays for our
   bookkeeping. PASS or FAIL, with the numbers.
+
+librarian unit <source.c>... [--scheme closure|preprocessed|both] [--explain]
+               [--cost] [--runs N] [--catalogue <dir>] -- <cc> [flags...]
+
+  Compute the identity of one or more C translation units, under either of the
+  two answers to \"what does this unit read\":
+
+    closure       the source plus every project header the compiler says it
+                  opens. Conservative: a change anywhere in a header moves
+                  every includer's key.
+    preprocessed  what the preprocessor actually produced. Exact, and it costs
+                  a preprocessor run to find out.
+
+  Everything the compiler needs is declared after `--`, never taken from the
+  environment, so the toolchain is a fact in the key rather than ambient state.
+
+  --cost  measure what each scheme costs against what a compile costs, N runs
+          each with the distribution reported. This is the number that decides
+          which scheme is worth paying for.
 
 librarian assess [--catalogue <dir>]
 
@@ -95,6 +115,13 @@ fn main() {
         }
         "measure" => {
             if let Err(e) = cmd_measure(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "unit" => {
+            if let Err(e) = cmd_unit(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -576,6 +603,247 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
 
     if !pass {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Both answers to "what does a C translation unit read", side by side.
+///
+/// The compiler and every flag come after `--` rather than from the
+/// environment, deliberately. Experiment 008 established that a toolchain
+/// configured by ambient state is a toolchain whose identity cannot be written
+/// down, and this is the command that writes it down.
+fn cmd_unit(args: &[String]) -> Result<(), String> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("unit needs the compiler and its flags after `--`")?;
+    let (mine, theirs) = (&args[..split], &args[split + 1..]);
+    let cc = theirs
+        .first()
+        .ok_or("nothing after `--`: name the compiler to use")?;
+    let toolchain = units::Toolchain::new(cc.clone(), theirs[1..].to_vec());
+
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut only: Option<units::Scheme> = None;
+    let mut explain = false;
+    let mut cost = false;
+    let mut runs = 5usize;
+    let mut catalogue: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < mine.len() {
+        match mine[i].as_str() {
+            "--scheme" => {
+                let v = mine.get(i + 1).ok_or("--scheme needs a value")?;
+                only = if v == "both" {
+                    None
+                } else {
+                    Some(
+                        units::Scheme::parse(v)
+                            .ok_or_else(|| format!("unknown scheme: {v}"))?,
+                    )
+                };
+                i += 2;
+            }
+            "--runs" => {
+                runs = mine
+                    .get(i + 1)
+                    .ok_or("--runs needs a value")?
+                    .parse()
+                    .map_err(|_| "--runs needs a number")?;
+                i += 2;
+            }
+            "--catalogue" => {
+                catalogue = Some(PathBuf::from(
+                    mine.get(i + 1).ok_or("--catalogue needs a value")?,
+                ));
+                i += 2;
+            }
+            "--explain" => {
+                explain = true;
+                i += 1;
+            }
+            "--cost" => {
+                cost = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}"))
+            }
+            other => {
+                sources.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("unit needs at least one C source file".into());
+    }
+
+    if cost {
+        return unit_cost(&sources, &toolchain, runs);
+    }
+
+    let catalogue = catalogue.unwrap_or_else(build::default_catalogue);
+    let machine = assessments::saved_description(&catalogue);
+    let schemes = match only {
+        Some(s) => vec![s],
+        None => vec![units::Scheme::Closure, units::Scheme::Preprocessed],
+    };
+
+    println!(
+        "{:<28} {:<14} {:<14} {:>5} {:>8}",
+        "UNIT", "SCHEME", "IDENTITY", "FILES", "MS"
+    );
+    for source in &sources {
+        for scheme in &schemes {
+            let u = units::identify(source, &toolchain, *scheme, machine.clone())
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{:<28} {:<14} {:<14} {:>5} {:>8}",
+                u.source.to_string_lossy().replace('\\', "/"),
+                // What the unit says it is, not what we asked for. They cannot
+                // disagree today, and a field nobody reads is how they start to.
+                u.scheme.name(),
+                u.identity.short(),
+                u.inputs.len(),
+                benchmarking::ms(u.micros)
+            );
+            if explain {
+                for line in u.canonical.lines() {
+                    println!("    {line}");
+                }
+                println!();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The deciding number for Plan 2 item E: is a preprocessor run cheaper than
+/// the compile it might avoid?
+fn unit_cost(sources: &[PathBuf], toolchain: &units::Toolchain, runs: usize) -> Result<(), String> {
+    if runs < 2 {
+        return Err("--runs must be at least 2: one run is not a measurement".into());
+    }
+    let scratch = std::env::temp_dir().join("librarian-unit-cost");
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("cannot create {scratch:?}: {e}"))?;
+
+    println!(
+        "{:<26} {:>9} {:>13} {:>10} {:>13} {:>8}",
+        "UNIT", "CLOSURE", "PREPROCESSED", "COMPILE", "COMPILE(.i)", "SPREAD"
+    );
+    let (mut closure_total, mut pre_total, mut compile_total) = (0u128, 0u128, 0u128);
+    let (mut split_pre_total, mut split_compile_total) = (0u128, 0u128);
+    let mut runs_used = 0usize;
+    for source in sources {
+        let object = scratch.join("unit.o");
+        let closure = units::series(runs, || {
+            units::identify(source, toolchain, units::Scheme::Closure, None).map(|u| u.micros)
+        })
+        .map_err(|e| e.to_string())?;
+        let pre = units::series(runs, || {
+            units::identify(source, toolchain, units::Scheme::Preprocessed, None).map(|u| u.micros)
+        })
+        .map_err(|e| e.to_string())?;
+        let compile = units::series(runs, || units::compile_cost(source, toolchain, &object))
+            .map_err(|e| e.to_string())?;
+
+        // The same work, split in two: preprocess to a file, then compile that
+        // instead of the source. On a miss this is what the exact scheme really
+        // costs, because the compile was going to preprocess anyway.
+        let expansion = scratch.join("unit.i");
+        let mut split_pre = Vec::with_capacity(runs);
+        let mut split_compile = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let (a, b) = units::split_compile_cost(source, toolchain, &expansion, &object)
+                .map_err(|e| e.to_string())?;
+            split_pre.push(a);
+            split_compile.push(b);
+        }
+        split_pre.sort_unstable();
+        split_compile.sort_unstable();
+        let split_pre_median = split_pre[split_pre.len() / 2];
+        let split_compile_median = split_compile[split_compile.len() / 2];
+
+        closure_total += closure.median;
+        pre_total += pre.median;
+        compile_total += compile.median;
+        split_pre_total += split_pre_median;
+        split_compile_total += split_compile_median;
+        runs_used = closure.runs.min(pre.runs).min(compile.runs);
+        println!(
+            "{:<26} {:>6} ms {:>10} ms {:>7} ms {:>10} ms {:>7.0}%",
+            source.to_string_lossy().replace('\\', "/"),
+            benchmarking::ms(closure.median),
+            benchmarking::ms(pre.median),
+            benchmarking::ms(compile.median),
+            benchmarking::ms(split_compile_median),
+            compile.spread_pct()
+        );
+    }
+
+    println!();
+    println!("  units              {}", sources.len());
+    // The count the measurement used, not the one the argument asked for.
+    println!("  runs each          {runs_used}, median reported");
+    println!("  closure total      {} ms", benchmarking::ms(closure_total));
+    println!("  preprocessed total {} ms", benchmarking::ms(pre_total));
+    println!("  compile total      {} ms", benchmarking::ms(compile_total));
+    println!();
+
+    if compile_total == 0 || pre_total == 0 || split_compile_total == 0 {
+        return Err("a zero total means the measurement did not run".into());
+    }
+
+    // The two schemes cost about the same, and the reason is worth stating:
+    // -MM runs the preprocessor too. The conservative option was supposed to be
+    // the cheap one, and its only advantage over the exact one was cost.
+    let difference = pre_total as i128 - closure_total as i128;
+    println!(
+        "  the exact scheme costs {} ms {} than the conservative one, {:.1}% of a compile",
+        benchmarking::ms(difference.unsigned_abs()),
+        if difference > 0 { "more" } else { "less" },
+        difference.abs() as f64 / compile_total as f64 * 100.0
+    );
+    println!();
+
+    // Item E's question, asked twice, because the answer depends on whether the
+    // preprocessor run is thrown away or handed to the compiler.
+    let naive = pre_total as f64 / compile_total as f64;
+    println!("  === if the preprocessor run is discarded ===");
+    println!(
+        "  asking costs       {:.0}% of doing, so it only pays above a {:.0}% hit rate",
+        naive * 100.0,
+        naive * 100.0
+    );
+    println!();
+    println!("  === if the compiler is handed the expansion instead ===");
+    println!(
+        "  preprocess         {} ms, then compile the expansion {} ms, total {} ms",
+        benchmarking::ms(split_pre_total),
+        benchmarking::ms(split_compile_total),
+        benchmarking::ms(split_pre_total + split_compile_total)
+    );
+    let marginal = (split_pre_total + split_compile_total) as i128 - compile_total as i128;
+    println!(
+        "  against a straight compile of {} ms: {} {} ms, {:.1}% of a compile",
+        benchmarking::ms(compile_total),
+        if marginal > 0 { "costing" } else { "saving" },
+        benchmarking::ms(marginal.unsigned_abs()),
+        marginal.abs() as f64 / compile_total as f64 * 100.0
+    );
+    let breakeven = marginal as f64 / split_compile_total as f64;
+    if breakeven <= 0.0 {
+        println!(
+            "  verdict            the exact option is FREE: preprocessing separately costs no \
+             more than letting the compile do it, so any hit rate above zero pays"
+        );
+    } else {
+        println!(
+            "  verdict            the exact option pays above a {:.0}% hit rate",
+            breakeven * 100.0
+        );
     }
     Ok(())
 }

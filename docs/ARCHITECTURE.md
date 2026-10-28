@@ -1,6 +1,6 @@
 # Architecture
 
-Seven modules. The Catalogue is the product; the others exist to fill it and to
+Eight modules. The Catalogue is the product; the others exist to fill it and to
 keep what is in it honest.
 
 ```
@@ -9,7 +9,10 @@ keep what is in it honest.
                                                  ▼
         Collection ────────────────────────▶ Compilations
      (frozen test inputs)                        │
-                                                 │ work units
+                            Units ───────────────▶│
+                 (what one unit reads,           │ work units
+                  where the language             │
+                  will not say)                  │
                         Citations ───────────────▶│
                  (who cites whom, and            │
                   what they read of it)          ▼
@@ -78,13 +81,43 @@ not a precedent to follow.
 A language is onboarded by supplying three things and nothing else:
 
 1. **Identity.** How a unit of work in this language is reduced to an identity —
-   what counts as its substance, and what is incidental.
+   what counts as its substance, and what is incidental. For C this is
+   [Units](#units), and the answer took a measurement to settle.
 2. **Interface extraction.** How to separate what dependents can see from what
    they cannot, so a change confined to the invisible part stops there.
 3. **Lowering.** How the language reaches the target, consuming the Description.
 
 If a language cannot be expressed in those three without widening them, the
 contract is wrong and gets fixed. That is the point of running ten.
+
+## Units
+
+What a single translation unit reads, in a language that will not tell you.
+
+Swift and C# hand over a unit's inputs. C does not: a `.c` file's real inputs
+are whatever the preprocessor pulls in, transitively, under the macros in force,
+and `#if` decides that set. Only the preprocessor evaluates `#if`, so the answer
+costs a compiler process however it is obtained.
+
+Two schemes, both implemented, both safe — neither missed a real change in any
+pattern at either Collection size:
+
+- **closure** — the source plus every project header `-MM` says it opens, each
+  hashed whole.
+- **preprocessed** — the expansion itself, hashed as one thing.
+
+The second is used, and the reason is that the first is **not cheaper**. `-MM`
+runs the preprocessor too; it pays for an expansion and keeps a list of
+filenames. With cost equal, precision decides, and the exact scheme wastes 160
+rebuilds across 290 decisions where the conservative one wastes 258. Measured in
+[experiment 009](../experiments/009-translation-unit-identity/RESULT.md).
+
+**What neither scheme reaches is the point of the module's existence.** Add a
+declaration to a shared header and every includer's expansion contains a new
+line, so every key moves although no object does. That is not a flaw to be
+fixed: the text really did change. It is the boundary of identity-over-inputs,
+and crossing it means knowing which declarations a unit *uses* — interface
+extraction, not identity.
 
 ## Citations
 
