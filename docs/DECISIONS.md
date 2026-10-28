@@ -6,6 +6,24 @@ quietly edited.
 
 ---
 
+## 2026-10-28 — First interface study run in C#, not Swift
+
+Neither Swift nor Rust is installed on the Windows machine, and the only other
+toolchain host is the WSL instance that builds AOSP. Installing a compiler into
+that is a change to a build environment, which is not ours to make unasked.
+
+.NET 10 was already present, and C# ships *reference assemblies*: an assembly
+with implementation stripped, carrying only what dependents can see. That is the
+same artifact as Swift's module interface and the same idea as interface-only
+rebuilding for Java — and it is used in production to skip downstream
+compilation, so it is a known-good control rather than a substitute.
+
+Prove the procedure against what is on disk before asking for anything to be
+installed. Swift remains the richest informant and the study still happens; this
+answered the cheapest and most urgent question first.
+
+Result in [experiments/001-interface-stability](../experiments/001-interface-stability/RESULT.md).
+
 ## 2026-10-28 — TheLibrarian is written in Rust
 
 **Rejected:** C++, Go, and the JVM and CLR languages.

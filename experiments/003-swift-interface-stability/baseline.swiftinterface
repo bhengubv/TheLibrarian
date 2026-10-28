@@ -1,0 +1,16 @@
+// swift-interface-format-version: 1.0
+// swift-compiler-version: Swift version 6.4.1 (swift-6.4.1-RELEASE)
+// swift-module-flags: -target x86_64-unknown-windows-msvc -disable-objc-interop -enable-library-evolution -language-mode 5 -module-name Demo
+// swift-module-flags-ignorable:  -formal-cxx-interoperability-mode=off -interface-compiler-version 6.4.1
+import Swift
+import _Concurrency
+import _StringProcessing
+import _SwiftConcurrencyShims
+public struct Catalogue {
+  public init()
+  public var count: Swift::Int {
+    get
+  }
+  public mutating func add(key: Swift::String, value: Swift::String)
+  public func describe() -> Swift::String
+}

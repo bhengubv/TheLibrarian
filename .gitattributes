@@ -1,0 +1,32 @@
+# Normalise everything to LF in the repository.
+#
+# This repo is worked on from Windows but its scripts run in WSL and on Linux.
+# A shell script checked out with CRLF fails with a confusing "bad interpreter"
+# error, and content identity is the whole point here - the same file must not
+# hash differently depending on which machine checked it out.
+* text=auto eol=lf
+
+# Always LF, regardless of platform.
+*.sh      text eol=lf
+*.py      text eol=lf
+*.rs      text eol=lf
+*.cs      text eol=lf
+*.swift   text eol=lf
+*.ts      text eol=lf
+*.go      text eol=lf
+*.kt      text eol=lf
+*.java    text eol=lf
+*.md      text eol=lf
+*.yml     text eol=lf
+*.json    text eol=lf
+*.csproj  text eol=lf
+*.swiftinterface text eol=lf
+
+# Never touched.
+*.dll     binary
+*.pdb     binary
+*.abc     binary
+*.png     binary
+*.zip     binary
+*.tar.gz  binary
+*.p8      binary

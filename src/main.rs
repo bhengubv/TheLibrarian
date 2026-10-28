@@ -1,0 +1,322 @@
+//! librarian - measures how much of a build is work that did not need to happen.
+//!
+//! `replay` walks the real history of a real repository. For each commit that
+//! touched a project it builds that project and records two hashes: the
+//! interface artifact, which is what dependents can see, and the implementation
+//! artifact, which is everything.
+//!
+//! A commit where the implementation changed but the interface did not is a
+//! commit whose dependents were rebuilt for nothing. Counting those is the
+//! whole point. If the count is low, the central claim of this project is false
+//! and we should find that out now.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod identity;
+mod report;
+
+use identity::hash_file;
+use report::{Outcome, Replay, Row};
+
+const USAGE: &str = "\
+librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work <dir>]
+
+  --repo      repository to read history from. Never modified: it is cloned
+              locally and all checkouts happen in the clone.
+  --project   path to the .csproj, relative to the repository root.
+  --commits   how many of the most recent commits touching that project to
+              replay. Default 25.
+  --work      where to put the clone. Default: a sibling temp directory.
+";
+
+struct Args {
+    repo: PathBuf,
+    project: String,
+    commits: usize,
+    work: Option<PathBuf>,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print!("{USAGE}");
+        return;
+    }
+    if args[0] != "replay" {
+        eprintln!("unknown command: {}\n\n{USAGE}", args[0]);
+        std::process::exit(2);
+    }
+    let parsed = match parse(&args[1..]) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(parsed) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut repo = None;
+    let mut project = None;
+    let mut commits = 25usize;
+    let mut work = None;
+    let mut i = 0;
+    while i < args.len() {
+        let need = |i: usize| -> Result<&String, String> {
+            args.get(i + 1)
+                .ok_or_else(|| format!("{} needs a value", args[i]))
+        };
+        match args[i].as_str() {
+            "--repo" => {
+                repo = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--project" => {
+                project = Some(need(i)?.replace('\\', "/"));
+                i += 2;
+            }
+            "--commits" => {
+                commits = need(i)?.parse().map_err(|_| "--commits needs a number")?;
+                i += 2;
+            }
+            "--work" => {
+                work = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Args {
+        repo: repo.ok_or("--repo is required")?,
+        project: project.ok_or("--project is required")?,
+        commits,
+        work,
+    })
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let repo = args
+        .repo
+        .canonicalize()
+        .map_err(|e| format!("cannot read --repo: {e}"))?;
+
+    let work = match args.work {
+        Some(w) => w,
+        None => std::env::temp_dir().join("librarian-replay"),
+    };
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e| format!("cannot clear {work:?}: {e}"))?;
+    }
+
+    eprintln!("cloning {} (the source repository is never modified)", plain(&repo));
+    git(
+        Path::new("."),
+        &[
+            "clone",
+            "--local",
+            "--no-checkout",
+            "--quiet",
+            &plain(&repo),
+            &plain(&work),
+        ],
+    )?;
+
+    let project_dir = Path::new(&args.project)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let log = git(
+        &work,
+        &[
+            "log",
+            "--format=%H",
+            &format!("-n{}", args.commits),
+            "--",
+            &project_dir,
+        ],
+    )?;
+    let mut shas: Vec<String> = log.lines().map(|s| s.trim().to_string()).collect();
+    shas.reverse(); // oldest first, so consecutive pairs read forwards in time
+
+    if shas.is_empty() {
+        return Err(format!("no commits touch {project_dir}"));
+    }
+    eprintln!("{} commits touch {}", shas.len(), project_dir);
+
+    let csproj = work.join(&args.project);
+    let mut replay = Replay::new(repo.clone(), args.project.clone());
+
+    for (n, sha) in shas.iter().enumerate() {
+        eprint!("[{:>3}/{}] {} ", n + 1, shas.len(), &sha[..8]);
+        git(&work, &["checkout", "--force", "--quiet", sha])?;
+
+        if !csproj.exists() {
+            eprintln!("skip - project absent at this commit");
+            replay.push(Row::skipped(sha, "project absent"));
+            continue;
+        }
+
+        let subject = git(&work, &["log", "-1", "--format=%s", sha])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        match build(&csproj) {
+            Err(why) => {
+                eprintln!("skip - {why}");
+                replay.push(Row::skipped(sha, &why));
+            }
+            Ok(()) => {
+                let iface = find_artifact(&csproj, Artifact::Interface).and_then(hash_file);
+                let impl_ = find_artifact(&csproj, Artifact::Implementation).and_then(hash_file);
+                match (iface, impl_) {
+                    (Some(i), Some(m)) => {
+                        eprintln!("ok");
+                        replay.push(Row::built(sha, &subject, i, m));
+                    }
+                    _ => {
+                        eprintln!("skip - artifacts not found after build");
+                        replay.push(Row::skipped(sha, "artifacts not found"));
+                    }
+                }
+            }
+        }
+    }
+
+    let out = replay.render();
+    println!("{out}");
+
+    let mut summary = String::new();
+    let _ = write!(summary, "{}", replay.summary());
+    eprintln!("\n{summary}");
+    Ok(())
+}
+
+enum Artifact {
+    Interface,
+    Implementation,
+}
+
+/// Build one project, asking for the interface artifact explicitly in case the
+/// project does not request it itself.
+fn build(csproj: &Path) -> Result<(), String> {
+    let dir = csproj.parent().unwrap();
+    // A clean build every time. Incremental state would make the hashes a
+    // measurement of the cache rather than of the code.
+    for stale in ["obj", "bin"] {
+        let _ = std::fs::remove_dir_all(dir.join(stale));
+    }
+    let out = Command::new("dotnet")
+        .args([
+            "build",
+            &csproj.to_string_lossy(),
+            "-c",
+            "Release",
+            "--nologo",
+            "-v",
+            "quiet",
+            "-p:ProduceReferenceAssembly=true",
+            "-p:Deterministic=true",
+            // Build metadata defeats content identity, and it does so silently.
+            // SourceLink stamps the commit hash into AssemblyInformationalVersion,
+            // which lands in the interface artifact - so every commit changes the
+            // interface whether or not a single declaration moved. Measured
+            // without this, a real repository reports that nothing is ever
+            // invisible, which is an artifact of the stamp and not a fact about
+            // the code.
+            "-p:IncludeSourceRevisionInInformationalVersion=false",
+            "-p:SourceRevisionId=",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run dotnet: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text
+            .lines()
+            .find(|l| l.contains("error"))
+            .unwrap_or("build failed")
+            .trim();
+        Err(first.chars().take(90).collect())
+    }
+}
+
+/// The interface artifact lands under obj in a `ref` directory; the
+/// implementation under bin. Both are found by walking rather than by assuming
+/// a framework moniker.
+fn find_artifact(csproj: &Path, which: Artifact) -> Option<PathBuf> {
+    let dir = csproj.parent()?;
+    let stem = csproj.file_stem()?.to_string_lossy().to_string();
+    let (root, want_ref) = match which {
+        Artifact::Interface => (dir.join("obj"), true),
+        Artifact::Implementation => (dir.join("bin"), false),
+    };
+    let mut found = Vec::new();
+    walk(&root, &mut found);
+    found
+        .into_iter()
+        .filter(|p| p.extension().map(|e| e == "dll").unwrap_or(false))
+        .filter(|p| p.file_stem().map(|s| s == stem.as_str()).unwrap_or(false))
+        .find(|p| {
+            let in_ref = p
+                .components()
+                .any(|c| c.as_os_str() == "ref" || c.as_os_str() == "refint");
+            in_ref == want_ref
+        })
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// `canonicalize` on Windows returns an extended-length path (`\\?\C:\...`).
+/// Git treats that as a remote with an invalid hostname, so it has to come off
+/// before any path reaches git.
+fn plain(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s,
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+// Keeps the compiler honest about the unused variant warning when only one
+// outcome is constructed in a given run.
+#[allow(dead_code)]
+fn _outcomes() -> [Outcome; 3] {
+    [Outcome::Invisible, Outcome::Propagates, Outcome::Skipped]
+}

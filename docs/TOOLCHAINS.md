@@ -1,0 +1,93 @@
+# Toolchains
+
+Where each of the ten languages lives on the development machine, as of
+2026-10-28. Recorded because finding them again is work, and because two of them
+took real effort to obtain.
+
+| Language | Version | Location |
+| --- | --- | --- |
+| C | gcc 13.3.0 | WSL `/usr/bin/gcc` · Windows MSVC `cl.exe` (BuildTools) |
+| C++ | g++ 13.3.0 | WSL `/usr/bin/g++` · Windows MSVC (BuildTools) |
+| C# | .NET SDK 10.0.401 | Windows `dotnet` |
+| Rust | 1.99.1 | Windows `~/.cargo/bin` (MSVC host) |
+| Swift | 6.4.1 | Windows `%LOCALAPPDATA%\Programs\Swift` · WSL `/usr/local/swift` |
+| Java | OpenJDK 21.0.12 | WSL `/usr/bin/java` |
+| Kotlin | 2.4.21 | WSL `/usr/local/kotlinc` |
+| Go | 1.27.3 | WSL `/usr/local/go` |
+| Python | 3.14 · 3.12 | Windows `C:\Python314` · WSL `/usr/bin/python3` |
+| ArkTS | SDK 26.0.0.38-Beta | WSL `/opt/ohos-sdk/unpacked` — see below |
+
+All ten verified by running them.
+
+## Notes that cost time
+
+### Swift on Windows
+
+- Needs the MSVC environment for its clang headers, or `swiftc` fails building
+  `_Builtin_intrinsics`.
+- The Visual Studio **Community** install on this machine has an incomplete
+  `VC\Auxiliary\Build`: `vcvars64.bat` is there but the `vcvarsall.bat` it calls
+  is not. Use **BuildTools** instead:
+  `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
+- `SDKROOT` is set by the installer as a *user* environment variable, so a shell
+  that does not inherit user variables will not find the standard library.
+- `-emit-module-interface` requires an explicit `-language-mode`.
+
+### Darwin / iOS, via xtool
+
+Building iOS apps needs no Mac. On this machine:
+
+- `xtool` 1.24.0 in WSL at `/usr/local/bin/xtool`
+- Darwin SDK built from `Xcode_27.2_Release_Candidate.xip` →
+  `~/.swiftpm/swift-sdks/darwin.artifactbundle`, giving iPhoneOS 27.2,
+  iPhoneSimulator 27.2 and MacOSX 27.2
+- Authenticated with an App Store Connect **Team Key**, App Manager role. The
+  key is an ECDSA P-256 private key in a `.p8`; it signs short-lived JWTs, so no
+  password is transmitted and the key can be revoked.
+- `xtool sdk install` needs no credentials. `xtool new` and `xtool dev build` do.
+- Build command is `xtool dev build`, not `xtool build`.
+- A plain `swift build --swift-sdk darwin --triple arm64-apple-ios` fails with
+  *unable to find platform for 'iphoneos'*; xtool's own build path works. Not
+  yet investigated.
+
+### ArkTS
+
+Huawei's own command-line tools require a verified Huawei developer account.
+The SDK here came instead from the open `openharmony-rs/ohos-sdk` mirror
+(v7.0), the same source the Servo project uses, and its published SHA-256 was
+verified before extraction.
+
+- Archive: `ohos-sdk-windows_linux-public.tar.gz`, 3.2 GB in two parts
+- Extracted to `/opt/ohos-sdk`; components unzipped to `/opt/ohos-sdk/unpacked`
+- **ArkTS compiler:**
+  `/opt/ohos-sdk/unpacked/ets/build-tools/ets-loader/bin/ark/build/bin/es2abc`
+- **Disassembler:** `/opt/ohos-sdk/unpacked/toolchains/ark_disasm`
+- API stubs: `/opt/ohos-sdk/unpacked/ets/api`
+
+Verified: `es2abc --module --extension=ts --output X.abc X.ts` produces Ark
+bytecode (version 24.0.0.0), and `ark_disasm` reads it back. The binary
+identifies itself as **es2panda** — the current frontend name; `es2abc` is the
+shipped filename.
+
+Worth noting for the project: `es2abc --help` lists `--cache-file: cache file
+for incremental compile`. The ArkTS frontend already carries a notion of
+incremental state across invocations. That is one of the few places a shipping
+toolchain does what principle 4 asks for, and it is worth reading before we
+design our own.
+
+Because this is a mirror of a vendor SDK rather than the vendor, treat ArkTS as
+reference-only for anything that ships until a first-party path exists.
+
+## PATH
+
+WSL entries are installed as login-shell profile fragments, so they apply to
+every user:
+
+```
+/etc/profile.d/swift.sh      → /usr/local/swift/usr/bin
+/etc/profile.d/go.sh         → /usr/local/go/bin
+/etc/profile.d/kotlin.sh     → /usr/local/kotlinc/bin
+```
+
+A non-login shell (`bash script.sh` rather than `bash -lc`) will not pick these
+up. That is worth remembering before concluding a toolchain is missing.

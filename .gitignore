@@ -1,8 +1,14 @@
 # Build and measurement output
+/target/
 /out/
 /build/
 /catalogue/
 /results/
+
+# .NET build output. The collection is source plus change patterns; the
+# artifacts an experiment produces are measurements, not inputs.
+obj/
+bin/
 
 # Editor and OS
 .vscode/
