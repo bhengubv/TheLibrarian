@@ -45,7 +45,8 @@ Owns three gates that the whole project depends on, documented in
 [BENCHMARKING.md](BENCHMARKING.md):
 
 - **Determinism.** Build the same input twice; outputs must be byte-identical.
-  Passing for Swift and C#.
+  Passing for C#, Swift and C — each after turning off a different piece of
+  embedded provenance, and C's pass holds only without debug information.
 - **Variance.** Every number is N runs with a reported distribution. Implemented
   as `librarian measure`: a distribution needs at least two usable runs or it
   reports no measurement rather than a mean of one, a run that answered a
@@ -138,6 +139,23 @@ Frozen, versioned test programs per language, at several sizes. The control.
 Before-and-after is meaningless without an unchanging input. The Collection is
 pinned and changes only deliberately, with a version bump that invalidates
 affected measurements rather than quietly mixing them.
+
+It also carries the **change patterns**, and they are not the same set in every
+language. In Swift and C# the interesting change is a method body, because the
+saving is that the interface does not move. In C that case is already free, and
+the expense is a shared header: a change to any line of it rebuilds every unit
+that includes it, whether or not that unit could care. So C's patterns are
+header-centred — a macro, a struct layout, a `static inline` body, a declaration
+one unit uses and another does not — and the Collection is shaped so that each
+can be attributed to exactly the units it affects.
+
+Once the determinism gate passes for a language, the Collection yields a ground
+truth rather than an assertion: a unit genuinely needs rebuilding if and only if
+its object file would differ, which is a fact on disk. The hand-written
+expectation is kept alongside as a control, and the measurement wins. In
+[experiment 008](../experiments/008-c-determinism/RESULT.md) it won twice, both
+times against the assumption that a change to the source implies a change to the
+object.
 
 ## Marginalia
 

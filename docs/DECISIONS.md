@@ -294,3 +294,63 @@ Narrowing it — hashing declarations rather than whole files — is worth doing
 that fewer things change identity, which is precision. It is not worth doing for
 speed, and the plan had assumed otherwise. If recognition ever needs to be
 faster the answer is hard links or reflinks instead of copies.
+
+## 2026-10-28 — C is compiled by clang with every toolchain path declared
+
+Plan 2 item D had to choose a native toolchain and a host, and record why.
+
+**clang 21.1.6**, the one already installed with the Swift toolchain, targeting
+`x86_64-pc-windows-msvc`, with the MSVC tools directory, the Windows SDK
+directory and the SDK version given as command-line arguments.
+
+The deciding property is that it changes no environment. No developer prompt, no
+`vcvarsall`, no `INCLUDE` or `LIB`, nothing set for any process but the
+compiler's own. A toolchain configured by ambient state is a toolchain whose
+identity cannot be written down, which is an odd foundation for a system built
+on content identity — and every declared path is a fact that can go straight
+into the key, the same resolution this project already reached for SourceLink
+and for the Swift compiler version.
+
+MSVC `cl.exe` was rejected because it needs that environment. The Android NDK's
+clang was rejected more reluctantly: it is entirely self-contained and needs
+nothing declared at all, but its output cannot be executed on the measurement
+host, so every "does the restored artifact actually run" check would acquire a
+device dependency. That belongs to a later item.
+
+## 2026-10-28 — Which units need rebuilding is measured, never asserted
+
+Once the determinism gate passes for a language, "does this unit need
+rebuilding?" stops being a question about semantics and becomes a fact on disk:
+compile the baseline, compile the variant, compare the object bytes.
+
+So the change-pattern tables are measurements with a hand-written expectation
+carried alongside as a control, in the manner of
+[experiment 006](../experiments/006-propagation/RESULT.md). When the two
+disagree, **the measurement wins and the expectation is a finding**.
+
+It won twice on the first run of
+[experiment 008](../experiments/008-c-determinism/RESULT.md), both times against
+the same unexamined assumption — that changing the source changes the object. A
+`static inline` body rewritten to equivalent code moved nothing, because the
+optimiser erases the difference. A struct layout change did not reach a unit
+that builds the struct positionally and never names a field.
+
+Neither is a subtlety a source-level rule would have got right, which is the
+argument for this being the standing method rather than a one-off: object
+identity is strictly more precise than anything we could infer from the text.
+
+## 2026-10-28 — A determinism gate must not be able to pass by luck
+
+The first probe of C's determinism reported byte-identical objects. It was
+wrong: clang writes the wall clock into the COFF header's `TimeDateStamp`, and
+both compilations had simply landed in the same second.
+
+A gate that passes whenever two runs are fast enough is worse than no gate,
+because it produces a PASS that nobody doubts — which is exactly what
+[experiment 003](../experiments/003-swift-interface-stability/RESULT.md) did.
+
+So the harness does not demonstrate the defect by compiling twice and waiting
+for the clock to tick. It decodes the field and compares it against `date +%s`.
+The general rule: **a check whose outcome depends on timing is not a check**, and
+where a timestamp is suspected the field is read directly rather than inferred
+from two runs agreeing or disagreeing.

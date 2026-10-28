@@ -24,6 +24,18 @@ edit changes the identity of that project's own build. That is correct and
 conservative, and it is the remaining imprecision: the comment edit stops
 propagating to dependents, but it still recompiles the project it was made in.
 
+**Now with a number, for C.**
+[Experiment 008](../experiments/008-c-determinism/RESULT.md) measured which
+units a header change genuinely moves, by comparing object bytes rather than by
+reasoning about the source. Eight of forty-five across nine change patterns on a
+five-unit program; on a 49-unit program, a comment added to the shared header
+moves nothing and costs twelve seconds.
+
+That is the size of this question in C: whole-file hashing of a shared header
+makes every one of those units change identity, so the conservative scheme
+recognises none of them. Narrowing the substance of an input is not a
+refinement here — for C it is the whole saving.
+
 The hard question, and the one everything else rests on.
 
 For a unit of work, the identity must include the substance of its inputs, the
@@ -62,9 +74,13 @@ one does, extracting the interface ourselves is worth measurable precision.
 ## Scheduling
 
 Principle 5 says cost in every dimension. Unresolved: whether the scheduler is
-part of TheLibrarian or a separate consumer of the Catalogue. It cannot be
-measured until the determinism gate passes, so it is not urgent, but the
-interface it needs may constrain the Catalogue's design.
+part of TheLibrarian or a separate consumer of the Catalogue. The interface it
+needs may constrain the Catalogue's design, which is the reason it is listed
+here rather than simply postponed.
+
+The old reason for postponing it — that it could not be measured before the
+determinism gate passed — has expired; the gate passes for three languages. See
+[DECISIONS.md](DECISIONS.md) for the ground it is deferred on now.
 
 ## Where the first measurement runs
 

@@ -6,7 +6,7 @@ took real effort to obtain.
 
 | Language | Version | Location |
 | --- | --- | --- |
-| C | gcc 13.3.0 | WSL `/usr/bin/gcc` · Windows MSVC `cl.exe` (BuildTools) |
+| C | clang 21.1.6 · gcc 13.3.0 | Windows Swift toolchain `usr/bin/clang` · WSL `/usr/bin/gcc` · Windows MSVC `cl.exe` (BuildTools) |
 | C++ | g++ 13.3.0 | WSL `/usr/bin/g++` · Windows MSVC (BuildTools) |
 | C# | .NET SDK 10.0.401 | Windows `dotnet` |
 | Rust | 1.99.1 | Windows `~/.cargo/bin` (MSVC host) |
@@ -32,6 +32,35 @@ All ten verified by running them.
 - `SDKROOT` is set by the installer as a *user* environment variable, so a shell
   that does not inherit user variables will not find the standard library.
 - `-emit-module-interface` requires an explicit `-language-mode`.
+
+### C on Windows, without a developer prompt
+
+The C measurements use the clang that ships with the Swift toolchain, targeting
+`x86_64-pc-windows-msvc`, with every toolchain location declared on the command
+line instead of set in the environment:
+
+```
+clang --target=x86_64-pc-windows-msvc -std=c17 -O2       -mno-incremental-linker-compatible       -isystem "<BuildTools>/VC/Tools/MSVC/14.51.36231/include"       -isystem "<WindowsKits>/Include/10.0.26100.0/{ucrt,um,shared}"       -L "<BuildTools>/VC/Tools/MSVC/14.51.36231/lib/x64"       -L "<WindowsKits>/Lib/10.0.26100.0/{ucrt,um}/x64" -fuse-ld=lld
+```
+
+Four things worth not rediscovering:
+
+- `-vctoolsdir`, `-winsdkdir` and `-winsdkversion` are **clang-cl** options. In
+  the gcc-style driver they are rejected as unknown arguments, and passing them
+  to `clang-cl` on this install was accepted and then ignored. Explicit
+  `-isystem` and `-L` work and are the thing we want anyway, because a declared
+  path is a fact that can go into an identity.
+- The Visual Studio **Community** install's MSVC toolset has no `include` or
+  `crt` directory at all — only `bin` and `lib`. **BuildTools** and **Insiders**
+  are complete. Same pattern as the `vcvarsall.bat` gap noted above, and the
+  same answer: use BuildTools.
+- `-mno-incremental-linker-compatible` is required for byte-identical output.
+  Without it clang writes the wall clock into the COFF header's `TimeDateStamp`.
+  See [experiment 008](../experiments/008-c-determinism/RESULT.md).
+- With `-g` the object embeds its own absolute path **and the full command
+  line**, so no flag can make debug builds reproducible across directories —
+  adding `-ffile-prefix-map` makes it worse, because the flag appears in the
+  embedded command line.
 
 ### Darwin / iOS, via xtool
 

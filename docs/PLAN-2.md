@@ -19,16 +19,23 @@ order of how badly each would hurt.
 | Criterion | Status | What is missing |
 | --- | --- | --- |
 | **Content identity catches almost nothing** | Surviving | Real history, but no dependents. 002 counted commits on one project; nothing has replayed a multi-project tree and counted rebuilds actually avoided. |
-| **Interface extraction does not hold for native code** | **Untested** | Everything. Both languages measured so far hand us the artifact. C has no module system and emits nothing of the kind, and that is the case the concept says makes this worth building. |
+| **Interface extraction does not hold for native code** | **Untested** | The mechanism. The floor underneath it is now solid — C reproduces byte for byte and the Collection says how much is on the table — but nothing yet separates what a unit can see from what it cannot. |
 | **The bookkeeping costs more than it saves** | **PASS** | Answered by [experiment 007](../experiments/007-variance/RESULT.md): consulting is 1313x cheaper than the work, and a build that recognises nothing pays 0.2% for our bookkeeping. Untested at real-tree scale, which is item G. |
-| **Toolchains are not deterministic enough** | Passing, 2 of 10 | Nothing native. C has `__DATE__`, absolute paths in debug information, and link order. |
+| **Toolchains are not deterministic enough** | Passing, 3 of 10 | C passes with one flag, found in [experiment 008](../experiments/008-c-determinism/RESULT.md): clang writes the wall clock into every object file's COFF header. The pass holds at `-O2` **without debug information** — CodeView records embed the object's absolute path and the full command line, which no flag removes. `__DATE__`, archive order and link order were never reached. |
 
-**Items B and C are done.** Gate 2 exists, every number is now a distribution,
-and principle 9 has a verdict. The measurement immediately found a 100x defect
-in our own code — see 007 — and it inverted what the plan expected about where
-recognition's cost sits. Items A, D, E, F and G remain.
+**Items A, B, C and D are done.** Gate 2 exists, every number is now a
+distribution, and principle 9 has a verdict; C has a Collection at three sizes
+and a determinism gate that passes. Items E, F and G remain.
+
+Both measurement items earned their keep by finding defects nobody was looking
+for: B found a 100x cost in our own code and inverted what C expected about
+where recognition's time goes, and D found that C's determinism gate can pass by
+luck. A's change patterns then corrected two of my own expectations about which
+units a header change reaches.
 
 ## The graph
+
+Done: A, B, C, D. Remaining: E, F, G, H.
 
 ```
   A. Collection v1 ──────┬──▶ D. Determinism gate ──▶ E. Identity for a
@@ -46,11 +53,29 @@ recognition's cost sits. Items A, D, E, F and G remain.
      (principle 9, a number)                                  │
 ```
 
-**Three roots, dependent on nothing: A, B, C.**
+**Three roots, dependent on nothing: A, B, C.** All three are done, and so is D,
+so E and G are both unblocked. F — the decider — waits on E.
 
 ## The work
 
-### A. Collection v1 — C, and the patterns that actually cost
+### A. Collection v1 — C, and the patterns that actually cost — **done**
+
+> Built as [collection/c](../collection/c/README.md) — `small` (1 unit),
+> `medium` (5 units, 2 shared headers, 9 change patterns) and `large` (49 units
+> over one header, generated and pinned by manifest). Measured in
+> [experiment 008](../experiments/008-c-determinism/RESULT.md).
+>
+> **Eight of forty-five.** Nine change patterns on `medium` cost 45 compiles
+> under the rule every C build uses today; eight of those 45 produce a different
+> object file. On `large`, adding a comment to the shared header rebuilds all 49
+> units and changes none of them, at a median cost of 12.2 seconds.
+>
+> Two rows of the table below were wrong, and the measurement said so. A
+> `static inline` body rewritten to equivalent code moves nobody, because the
+> optimiser erases the difference — so the row was kept as a floor and a second
+> variant added that changes the value. And a struct layout change does not
+> reach a unit that builds the struct positionally and never names a field.
+
 
 Frozen C programs at three sizes, with a dependency structure: several
 translation units including shared headers, so a change has somewhere to
@@ -148,7 +173,29 @@ that is also cheap to test has been untested by choice.
 
 Depends on: nothing.
 
-### D. Determinism gate — C, native
+### D. Determinism gate — C, native — **done**
+
+> **PASS**, in [experiment 008](../experiments/008-c-determinism/RESULT.md),
+> with one flag and one stated precondition.
+>
+> The flag is `-mno-incremental-linker-compatible`: without it clang writes the
+> wall clock into the COFF header's `TimeDateStamp` for MSVC's incremental
+> linker. The first probe reported *identical* because both compilations landed
+> in the same second — a gate that can pass by luck, which is experiment 003's
+> mistake in a new language. The harness now decodes the field instead of
+> compiling twice and hoping the clock ticks.
+>
+> The precondition is **no debug information**. With CodeView records the object
+> embeds its own absolute path and the full command line verbatim, so no flag
+> fixes it — adding `-ffile-prefix-map` makes it worse, because the flag appears
+> in the embedded command line. That is a constraint on the caller rather than a
+> setting, and the Compilations contract has to carry it.
+>
+> The toolchain choice and its reasons are recorded in
+> [DECISIONS.md](DECISIONS.md) and [TOOLCHAINS.md](TOOLCHAINS.md). Nothing in any
+> existing build environment was modified: every path is declared on the
+> compiler's command line.
+
 
 Build the Collection twice with a native toolchain, compare byte for byte.
 
