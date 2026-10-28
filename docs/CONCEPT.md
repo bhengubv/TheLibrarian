@@ -214,6 +214,22 @@ be renegotiated afterwards.
 Any of these is a stop, reported as a FAIL with the measurement attached. Not a
 pivot, not a reframe.
 
+### Where they stand, 2026-10-28
+
+The wording above is not edited — that is the point of writing it first. This is
+a status, recorded here because a reader of this file alone would otherwise not
+know that one of the four has fired.
+
+| Criterion | Status |
+| --- | --- |
+| Content identity catches almost nothing | **Surviving.** [002](../experiments/002-replay-circleai-core/RESULT.md): 16 of 29 real commits left the interface byte-identical. [006](../experiments/006-propagation/RESULT.md): six of nine change patterns stopped a dependent's rebuild. Not yet replayed over a real multi-project tree. |
+| Interface extraction does not hold for native code | **Does not fire, for C.** [010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity over the compiler's own AST wastes 2 rebuilds across 290 decisions against 160 for reading the whole input, with no missed changes. C++ is unanswered, and templates are the case where the separation may not apply. |
+| The bookkeeping costs more than it saves | **Passing for C#. FIRING for C.** Consulting the shelf is 1313x cheaper than the work for C# ([007](../experiments/007-variance/RESULT.md)). For C, extraction costs 90% of a compile, so no hit rate pays. The cause is a compiler process per question and a serialised AST — both of which [ARCHITECTURE.md](ARCHITECTURE.md) names as the wrong design — but a known cause is not a measurement, and this stands as a FAIL until something better is measured. |
+| The toolchains are not deterministic enough | **Passing, 3 of 10.** C#, Swift and C, each after removing a different piece of embedded provenance; C's holds without debug information ([008](../experiments/008-c-determinism/RESULT.md)). |
+
+The honest summary is that the piece everyone expected to be impossible works,
+and the part nobody worried about — paying for it — is the open problem.
+
 ## What exists, and what does not
 
 Being precise about this is practical. Treat the whole field as greenfield and

@@ -42,6 +42,7 @@ A translator only converts. A librarian *knows*.
 | **Collection** | Frozen, versioned test programs per language, with the change patterns that language's cost actually hides behind. The control. |
 | **Marginalia** | Every measurement, bound to the exact machine state it was taken on. |
 | **Units** | What one translation unit reads, in a language that will not tell you. Keyed on the preprocessed form, because the cheaper-looking alternative is not cheaper. |
+| **Interface** | What a header publishes, one identity per declaration, from the compiler's own AST. The piece the concept said did not exist for native code. |
 
 The Catalogue is the product. The others feed it.
 
@@ -69,19 +70,23 @@ What is established, with the measurement attached:
 | Recognition | **4.2 ms** against a 5.5 s compile on a one-project tree — 1313x cheaper, and a build that recognises nothing pays 0.2% for the bookkeeping. |
 | Propagation | **Six of nine** change patterns rebuilt a library and left its dependent on the shelf, with no disagreement against the control. |
 | C's headers | **Eight of forty-five** unit rebuilds across nine change patterns are genuinely needed — measured by comparing object bytes, not by reasoning about the source. A comment in a shared header rebuilds 49 units and changes none of them. |
+| Native interface extraction | **It works.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160, never missed a change, and was exact over a 49-unit program. |
+| What it costs | **It does not pay.** Extraction costs **90% of a compile**, so principle 9 fires for C. A compiler process per question and a 12.2 MB JSON AST for a nine-line file. A FAIL until something better is measured. |
 
-What is **not** established is the one that decides the project: nothing yet
-extracts an interface from native code, so nothing reads the ground truth above.
-That is [Plan 2](docs/PLAN-2.md) item F, and the
-[kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code so
-that it could not be renegotiated afterwards.
+The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
+so that they could not be renegotiated afterwards. Two now have answers and one
+of those answers is a failure:
 
-It is also now known to be unavoidable rather than merely next. The best
-available answer to "what does a C translation unit read" — hashing its exact
-preprocessed text — still rebuilds all 49 units of a 49-unit program when a
-declaration nobody calls is added to the shared header, because every unit's
-text genuinely contains the new line. No refinement of *reads* crosses that;
-only *uses* does.
+- **Interface extraction for native code does not fire.** What dependents can
+  see is separable from what they cannot, for C, with confidence.
+- **The bookkeeping costs more than it saves — fires, for C.** The mechanism
+  that makes the project worth building currently costs about as much as the
+  work it avoids. The cause is a compiler process per question and a serialised
+  AST, both of which the architecture already names as the wrong design, but a
+  known cause is not a measurement.
+
+So the piece everyone said was impossible is the piece that works, and the
+boring part — paying for it — is the open problem.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
@@ -117,6 +122,7 @@ it does not show.
 | [007](experiments/007-variance/RESULT.md) | Gate 2, principle 9, and a 100x defect in our own code |
 | [008](experiments/008-c-determinism/RESULT.md) | C's determinism gate, and what a header change really costs |
 | [009](experiments/009-translation-unit-identity/RESULT.md) | Two answers to what a C unit reads; neither reaches the case that costs |
+| [010](experiments/010-native-interface-extraction/RESULT.md) | Interface extraction for C: it works, and it costs more than it saves |
 
 ## Licence
 

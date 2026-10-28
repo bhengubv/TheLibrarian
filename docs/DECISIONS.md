@@ -419,3 +419,78 @@ Worth stating as a decision rather than a result because it closes a direction:
 there is no third, cleverer answer to "what does this unit read" worth looking
 for. The next work is a different question.
 
+## 2026-10-28 — Interface extraction for C is declaration-level identity over the compiler's AST
+
+A project header publishes one identity per declaration, computed over that
+declaration's own subtree of clang's AST with positions and per-unit flags
+removed. A translation unit's key cites only the declarations it uses, found by
+over-approximating from names and closed transitively.
+
+Measured in
+[experiment 010](../experiments/010-native-interface-extraction/RESULT.md): 2
+wasted rebuilds across 290 decisions against 160 for hashing the whole
+preprocessed input, zero missed changes, and exact on all five patterns of the
+49-unit program.
+
+The citation mechanism is the one [Citations](../src/citations.rs) already used
+between projects, at a finer granularity. Nothing in the identity scheme needed
+widening, which is the Compilations contract surviving its hardest case.
+
+## 2026-10-28 — Clang's `isUsed` bit is not the dependency relation, and taking it would have been silent
+
+A clang AST marks a function declaration `isUsed` in the dump of the unit that
+calls it. It looks exactly like "which declarations does this unit depend on",
+and it is not.
+
+The bit is set for functions and variables that are **called or read**, and not
+for types. `area.c` depends on the layout of `struct rect`; the `rect`
+declaration carries no `isUsed` at all. Keying on the bit would have meant a
+field reordering moved no key and a stale object came off the shelf — principle
+7's silent failure, arriving in the shape of the answer.
+
+So the flag is **dropped** from the canonical form rather than used, for a second
+reason as well: it describes the unit being compiled, not the declaration, so
+keeping it would make a header's published surface depend on which `.c` file
+read it.
+
+Recorded because the next person to look at a clang AST will see that bit and
+think what I thought.
+
+## 2026-10-28 — No value spelled like an address may reach a hash
+
+Position-bearing keys were dropped from the AST by name — `id`, `loc`, `range`,
+`previousDecl` and others. That list turned out to be a list of the addresses we
+had thought of: `referencedMemberDecl` also holds a pointer, and the two units in
+the Collection that reach a struct field through `->` therefore had keys that
+changed on every run.
+
+The rule now is categorical: **any string spelled `0x` followed by hex digits is
+an address and the key holding it is skipped**, whatever the key is called. The
+test for it is written against an invented key name, because the point is that
+it does not depend on having guessed right.
+
+How this was found is the part worth keeping. It appeared as a *precision*
+failure — the pattern table said two units rebuilt for a change to a comment —
+and the real fault was that our own output was not deterministic. So the
+experiment now runs a stability gate on our own keys before it measures anything,
+in the same spirit as 008's gate on the compiler. We require determinism of
+toolchains and had not required it of ourselves.
+
+## 2026-10-28 — Principle 9 fires for C, and that is reported rather than explained away
+
+Interface extraction costs 90% of a compile on units of ordinary header weight
+and 109% on the Collection's five. A hit rate cannot exceed 100%, so there is no
+rate at which this implementation pays, and the tool says so in those words
+rather than printing "pays above a 109% hit rate".
+
+The cause is known: a compiler process per question, and an AST delivered as JSON
+through a pipe — `main.c` produces 12.2 MB of it for nine lines, because
+`stdio.h` is in it. Both are what principle 4 says not to build, and the fix is
+an in-process view that is never serialised.
+
+**A known cause is not a measurement.** Principle 9 is a verdict in the tool
+precisely so that it cannot be argued around, and for C it currently returns a
+failure. It stands as a FAIL until an implementation exists that is measured and
+does better. The alternative — writing "we know how to fix it" into a result —
+is how a project starts believing its own plans.
+

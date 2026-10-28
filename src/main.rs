@@ -20,6 +20,8 @@ mod build;
 mod catalogue;
 mod citations;
 mod identity;
+mod interface;
+mod json;
 mod marginalia;
 mod normalise;
 mod report;
@@ -54,8 +56,9 @@ librarian measure <path-to-csproj> [--runs N] [--catalogue <dir>]
   work it avoids, and what a build that recognises nothing pays for our
   bookkeeping. PASS or FAIL, with the numbers.
 
-librarian unit <source.c>... [--scheme closure|preprocessed|both] [--explain]
-               [--cost] [--runs N] [--catalogue <dir>] -- <cc> [flags...]
+librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
+               [--root <dir>] [--explain] [--cost] [--runs N]
+               [--catalogue <dir>] -- <cc> [flags...]
 
   Compute the identity of one or more C translation units, under either of the
   two answers to \"what does this unit read\":
@@ -65,6 +68,11 @@ librarian unit <source.c>... [--scheme closure|preprocessed|both] [--explain]
                   every includer's key.
     preprocessed  what the preprocessor actually produced. Exact, and it costs
                   a preprocessor run to find out.
+    declarations  interface extraction: each project header declaration keyed
+                  on its own subtree of the compiler's AST, and this unit
+                  keyed on only the ones it uses. The only scheme that can
+                  ignore a declaration nobody calls. --root says where the
+                  project ends and the toolchain's own headers begin.
 
   Everything the compiler needs is declared after `--`, never taken from the
   environment, so the toolchain is a fact in the key rather than ambient state.
@@ -626,6 +634,8 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
 
     let mut sources: Vec<PathBuf> = Vec::new();
     let mut only: Option<units::Scheme> = None;
+    let mut declarations = false;
+    let mut root = PathBuf::from(".");
     let mut explain = false;
     let mut cost = false;
     let mut runs = 5usize;
@@ -633,16 +643,22 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < mine.len() {
         match mine[i].as_str() {
+            "--root" => {
+                root = PathBuf::from(mine.get(i + 1).ok_or("--root needs a value")?);
+                i += 2;
+            }
             "--scheme" => {
                 let v = mine.get(i + 1).ok_or("--scheme needs a value")?;
-                only = if v == "both" {
-                    None
+                if v == "declarations" {
+                    declarations = true;
+                } else if v == "both" {
+                    only = None;
                 } else {
-                    Some(
+                    only = Some(
                         units::Scheme::parse(v)
                             .ok_or_else(|| format!("unknown scheme: {v}"))?,
-                    )
-                };
+                    );
+                }
                 i += 2;
             }
             "--runs" => {
@@ -680,12 +696,19 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
         return Err("unit needs at least one C source file".into());
     }
 
+    let catalogue = catalogue.unwrap_or_else(build::default_catalogue);
+    let machine = assessments::saved_description(&catalogue);
+
+    // Interface extraction is reported on its own, because what it produces is
+    // a different shape: not one key over a set of files, but a key over this
+    // unit's own declarations plus a citation of each declaration it uses.
+    if declarations {
+        return unit_declarations(&sources, &toolchain, &root, machine, explain, cost, runs);
+    }
     if cost {
         return unit_cost(&sources, &toolchain, runs);
     }
 
-    let catalogue = catalogue.unwrap_or_else(build::default_catalogue);
-    let machine = assessments::saved_description(&catalogue);
     let schemes = match only {
         Some(s) => vec![s],
         None => vec![units::Scheme::Closure, units::Scheme::Preprocessed],
@@ -716,6 +739,142 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
                 println!();
             }
         }
+    }
+    Ok(())
+}
+
+/// Interface extraction, per unit: what each project header publishes and which
+/// of those declarations this unit actually uses.
+fn unit_declarations(
+    sources: &[PathBuf],
+    toolchain: &units::Toolchain,
+    root: &Path,
+    machine: Option<identity::Identity>,
+    explain: bool,
+    cost: bool,
+    runs: usize,
+) -> Result<(), String> {
+    if cost {
+        println!("{:<26} {:>12} {:>10} {:>10} {:>9}", "UNIT", "DECLARATIONS", "COMPILE", "DUMP", "SPREAD");
+        let scratch = std::env::temp_dir().join("librarian-unit-cost");
+        std::fs::create_dir_all(&scratch).map_err(|e| format!("cannot create {scratch:?}: {e}"))?;
+        let (mut extract_total, mut compile_total, mut dump_total) = (0u128, 0u128, 0usize);
+        for source in sources {
+            let extract = units::series(runs, || {
+                interface::view(source, toolchain, root, None).map(|v| v.micros)
+            })
+            .map_err(|e| e.to_string())?;
+            let compile = units::series(runs, || {
+                units::compile_cost(source, toolchain, &scratch.join("unit.o"))
+            })
+            .map_err(|e| e.to_string())?;
+            let bytes = interface::view(source, toolchain, root, None)
+                .map_err(|e| e.to_string())?
+                .dump_bytes;
+            extract_total += extract.median;
+            compile_total += compile.median;
+            dump_total += bytes;
+            println!(
+                "{:<26} {:>9} ms {:>7} ms {:>8} KB {:>8.0}%",
+                source.to_string_lossy().replace('\\', "/"),
+                benchmarking::ms(extract.median),
+                benchmarking::ms(compile.median),
+                bytes / 1024,
+                extract.spread_pct()
+            );
+        }
+        println!();
+        println!("  units              {}", sources.len());
+        println!("  extract total      {} ms", benchmarking::ms(extract_total));
+        println!("  compile total      {} ms", benchmarking::ms(compile_total));
+        println!("  AST read           {} KB of JSON", dump_total / 1024);
+        if compile_total > 0 {
+            let share = extract_total as f64 / compile_total as f64;
+            println!("  asking costs       {:.0}% of doing", share * 100.0);
+            if share >= 1.0 {
+                // A hit rate cannot exceed 100%, so there is no rate at which
+                // this pays. Saying "pays above a 110% hit rate" would dress a
+                // loss up as a threshold.
+                println!(
+                    "  verdict            NO HIT RATE PAYS: asking the compiler costs more \
+                     than letting it compile"
+                );
+            } else {
+                println!(
+                    "  verdict            pays above a {:.0}% hit rate",
+                    share * 100.0
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // OWN is the other half of the key, and worth a column of its own: when
+    // something propagated that should not have, the first question is whether
+    // the change landed in this unit or in a declaration it cites, and these
+    // two columns answer it without reading the stream.
+    println!(
+        "{:<22} {:<14} {:<14} {:>6} {:>5} {:>8} {:>8}",
+        "UNIT", "IDENTITY", "OWN", "PUBLD", "USES", "DUMP KB", "MS"
+    );
+    let mut views = Vec::new();
+    for source in sources {
+        let v = interface::view(source, toolchain, root, machine.clone())
+            .map_err(|e| e.to_string())?;
+        println!(
+            "{:<22} {:<14} {:<14} {:>6} {:>5} {:>8} {:>8}",
+            v.source.to_string_lossy().replace('\\', "/"),
+            v.identity.short(),
+            v.own.short(),
+            v.published.len(),
+            v.uses.len(),
+            v.dump_bytes / 1024,
+            benchmarking::ms(v.micros)
+        );
+        for (name, id) in &v.uses {
+            println!("{:<22}   uses {} at {}", "", name, id.short());
+        }
+        if explain {
+            println!("    --- what the project headers publish ---");
+            for p in v.published.values() {
+                println!(
+                    "    {:<16} {}  from {}{}",
+                    p.name,
+                    p.identity.short(),
+                    p.file,
+                    if v.uses.iter().any(|(n, _)| n == &p.name) {
+                        ""
+                    } else {
+                        "   (not used here)"
+                    }
+                );
+            }
+            println!("    --- the key ---");
+            for line in v.canonical.lines() {
+                println!("    {line}");
+            }
+            println!();
+        }
+        views.push(v);
+    }
+
+    // The gate the mechanism rests on. If a declaration hashes differently
+    // depending on which unit the compiler was asked about, then "what this
+    // header publishes" is not a property of the header and nothing above it
+    // means anything.
+    let disagreements = interface::published_consistently(&views);
+    println!();
+    if disagreements.is_empty() {
+        println!(
+            "published consistently: every declaration hashed the same from all {} units",
+            views.len()
+        );
+    } else {
+        println!("INCONSISTENT - a declaration's identity depends on who read it:");
+        for (name, ids) in &disagreements {
+            println!("  {name}: {}", ids.join(", "));
+        }
+        return Err("the published surface is not a property of the header".into());
     }
     Ok(())
 }

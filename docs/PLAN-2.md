@@ -19,15 +19,25 @@ order of how badly each would hurt.
 | Criterion | Status | What is missing |
 | --- | --- | --- |
 | **Content identity catches almost nothing** | Surviving | Real history, but no dependents. 002 counted commits on one project; nothing has replayed a multi-project tree and counted rebuilds actually avoided. |
-| **Interface extraction does not hold for native code** | **Untested** | The mechanism. The floor underneath it is now solid — C reproduces byte for byte and the Collection says how much is on the table — but nothing yet separates what a unit can see from what it cannot. |
-| **The bookkeeping costs more than it saves** | **PASS** | Answered by [experiment 007](../experiments/007-variance/RESULT.md): consulting is 1313x cheaper than the work, and a build that recognises nothing pays 0.2% for our bookkeeping. Untested at real-tree scale, which is item G. |
+| **Interface extraction does not hold for native code** | **Does not fire, for C** | Nothing, for C. Answered by [experiment 010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity wastes 2 rebuilds across 290 decisions where reading the whole input wastes 160, never missed a change, and was exact on all five patterns of the 49-unit program. C++ remains, on paper, in item H. |
+| **The bookkeeping costs more than it saves** | **Passing for C#, FIRING for C** | For C# consulting is 1313x cheaper than the work ([007](../experiments/007-variance/RESULT.md)). For C, interface extraction costs **90% of a compile** ([010](../experiments/010-native-interface-extraction/RESULT.md)) — a compiler process per question and a 12 MB JSON AST through a pipe. No hit rate pays. A FAIL until an implementation exists that is measured and does better. |
 | **Toolchains are not deterministic enough** | Passing, 3 of 10 | C passes with one flag, found in [experiment 008](../experiments/008-c-determinism/RESULT.md): clang writes the wall clock into every object file's COFF header. The pass holds at `-O2` **without debug information** — CodeView records embed the object's absolute path and the full command line, which no flag removes. `__DATE__`, archive order and link order were never reached. |
 
-**Items A, B, C, D and E are done.** Gate 2 exists, every number is now a
-distribution, and principle 9 has a verdict; C has a Collection at three sizes,
-a determinism gate that passes, and a decided answer to what a translation
-unit's identity covers. Items F and G remain — and E made F's necessity a
-measurement rather than an argument.
+**Items A through F are done. G and H remain.**
+
+The plan was built to reach F, and F produced two findings rather than one:
+
+- **The mechanism exists and is precise.** Declaration-level identity over the
+  compiler's own view of a translation unit reaches the two patterns this plan
+  called the money, and is exact over 245 decisions on the 49-unit program.
+- **This way of paying for it is not viable.** It costs 90% of a compile, so
+  principle 9 fires for C. The cause is a compiler process per question and an
+  AST serialised as JSON — both things principle 4 says not to build — but a
+  known cause is not a measurement, and it stands as a FAIL.
+
+So the criterion the plan was written to test does not fire, and a criterion that
+was passing now does. That is not a reframe: it is a different criterion, with
+its own number, reported in the same words.
 
 Both measurement items earned their keep by finding defects nobody was looking
 for: B found a 100x cost in our own code and inverted what C expected about
@@ -37,7 +47,7 @@ units a header change reaches.
 
 ## The graph
 
-Done: A, B, C, D, E. Remaining: F, G, H.
+Done: A, B, C, D, E, F. Remaining: G, H.
 
 ```
   A. Collection v1 ──────┬──▶ D. Determinism gate ──▶ E. Identity for a
@@ -55,8 +65,8 @@ Done: A, B, C, D, E. Remaining: F, G, H.
      (principle 9, a number)                                  │
 ```
 
-**Three roots, dependent on nothing: A, B, C.** A, B, C, D and E are done, so F
-— the decider — is unblocked, and so is G.
+**Three roots, dependent on nothing: A, B, C.** Everything up to and including F
+is done. G is unblocked and H now has most of what it needs.
 
 ## The work
 
@@ -269,7 +279,39 @@ the conservative one and say what it costs us.
 
 Depends on: A, D.
 
-### F. Interface extraction for native code
+### F. Interface extraction for native code — **done**
+
+> Built as [src/interface.rs](../src/interface.rs) on top of a small JSON reader
+> ([src/json.rs](../src/json.rs)), measured in
+> [experiment 010](../experiments/010-native-interface-extraction/RESULT.md).
+>
+> **Precision: 2 wasted rebuilds across 290 decisions**, against 160 for hashing
+> the whole preprocessed input and 258 for whole-file hashing, with a ground
+> truth of 28 and **zero missed changes**. Exact on all five patterns of the
+> 49-unit program — 245 decisions, no waste. Both of this plan's money rows are
+> reached: a declaration added that nothing calls moves nothing, and a
+> declaration changed that two units use moves exactly those two.
+>
+> **Cost: 90% of a compile, so principle 9 fires.** A compiler process per
+> question, and `main.c`'s AST arriving as 12.2 MB of JSON because `stdio.h` is
+> in it. No hit rate pays. Reported as a FAIL rather than as a caveat.
+>
+> The floor below was not built. 009 had already measured that no refinement of
+> *what a unit reads* reaches the money rows, and the floor is a refinement of
+> exactly that, so it would have established a baseline already known to be
+> worse than one we had. Said here rather than silently skipped.
+>
+> Three gates had to hold before precision meant anything, and one of them was
+> added mid-experiment: **our own keys were not stable between runs**, because a
+> clang AST spells node identifiers as pointers and one of the keys holding one
+> was not on our omission list. It showed up as a precision failure. The
+> omission list is now backed by a rule rather than a list of the addresses we
+> thought of.
+>
+> The closest call was clang's own `isUsed` bit, which looks exactly like the
+> relation this item needs and is set for functions but **not for types** — so
+> taking it would have let a struct field reordering move no key at all.
+
 
 The decider. The thing the concept says does not exist.
 

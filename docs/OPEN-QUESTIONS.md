@@ -81,6 +81,20 @@ a declaration nobody calls is added to the shared header. Identity over inputs
 cannot reach that, however exact, because the text of every unit genuinely
 contains the new line. Only knowing which declarations a unit *uses* can.
 
+**Answered for C.** It needs the compiler's own view, and it works:
+[experiment 010](../experiments/010-native-interface-extraction/RESULT.md) gets 2
+wasted rebuilds across 290 decisions where reading the whole input wastes 160,
+with zero missed changes, and is exact over the 49-unit program's 245 decisions.
+Each declaration is keyed on its own AST subtree; each unit cites only what it
+uses.
+
+What is now open is not whether it can be done but **what it costs**: 90% of a
+compile, because the question goes through a compiler process and the AST comes
+back as JSON — 12.2 MB of it for a nine-line file that includes `stdio.h`. That
+is principle 9 failing for C, and it is the question this answer replaced itself
+with. C++ is untouched; templates are the case where the separation may not
+apply at all.
+
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works
 and it is imprecise: the .NET reference assembly keeps internal types, because

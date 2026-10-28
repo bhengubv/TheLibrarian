@@ -1,6 +1,6 @@
 # Architecture
 
-Eight modules. The Catalogue is the product; the others exist to fill it and to
+Nine modules. The Catalogue is the product; the others exist to fill it and to
 keep what is in it honest.
 
 ```
@@ -13,6 +13,9 @@ keep what is in it honest.
                  (what one unit reads,           │ work units
                   where the language             │
                   will not say)                  │
+                        Interface ───────────────▶│
+                 (what a header publishes,       │
+                  per declaration)               │
                         Citations ───────────────▶│
                  (who cites whom, and            │
                   what they read of it)          ▼
@@ -84,7 +87,9 @@ A language is onboarded by supplying three things and nothing else:
    what counts as its substance, and what is incidental. For C this is
    [Units](#units), and the answer took a measurement to settle.
 2. **Interface extraction.** How to separate what dependents can see from what
-   they cannot, so a change confined to the invisible part stops there.
+   they cannot, so a change confined to the invisible part stops there. Swift and
+   C# hand over an artifact; for C it is [Interface](#interface-extraction), and
+   it had to be built.
 3. **Lowering.** How the language reaches the target, consuming the Description.
 
 If a language cannot be expressed in those three without widening them, the
@@ -118,6 +123,44 @@ line, so every key moves although no object does. That is not a flaw to be
 fixed: the text really did change. It is the boundary of identity-over-inputs,
 and crossing it means knowing which declarations a unit *uses* — interface
 extraction, not identity.
+
+## Interface extraction
+
+Separating what dependents can see from what they cannot, where the language
+provides nothing.
+
+Swift emits a module interface and C# a reference assembly. C emits neither: a
+header is pasted in as text, and the language has no statement of a translation
+unit's public surface. This is the module the concept said does not exist, and
+the kill criterion the project was built to test.
+
+It asks two questions of the compiler's own AST rather than of a parser of our
+own, because a second parser is a second opinion and the compiler's is the one
+that counts:
+
+- **What does this header publish?** One identity per declaration, over that
+  declaration's own subtree, with positions and per-unit flags removed so that
+  moving a declaration does not change it.
+- **Which of those does this unit use?** The unit cites only those, so a change
+  to a declaration it never refers to does not reach it.
+
+Measured in
+[experiment 010](../experiments/010-native-interface-extraction/RESULT.md): 2
+wasted rebuilds across 290 decisions where hashing the whole preprocessed input
+wastes 160, zero missed changes, and exact over the 49-unit program.
+
+**It costs 90% of a compile, which is principle 9 failing.** The question goes
+through a compiler process and the answer comes back as JSON — 12.2 MB for a
+nine-line file that includes `stdio.h`. Both are what principle 4 says not to
+build, and that is where the module goes next. The precision is a property of the
+mechanism; the cost is a property of this implementation, and neither excuses the
+other.
+
+Two things it will not do. It drops clang's own `isUsed` bit, which looks exactly
+like the dependency relation and is not set for types, so trusting it would let a
+struct field reordering move no key. And it refuses rather than guessing when a
+type is spelled with its own source position in it, since that would put back
+what dropping positions took out.
 
 ## Citations
 
