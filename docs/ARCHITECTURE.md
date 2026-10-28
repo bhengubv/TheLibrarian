@@ -147,7 +147,11 @@ the other way round.
 ## What is deliberately not here
 
 - No scheduler yet. Cost-in-every-dimension scheduling is principle 5 and it is
-  real work, but it cannot be measured before the determinism gate passes.
+  real work. The original reason for deferring it — that it could not be
+  measured before the determinism gate passed — expired when that gate passed
+  for Swift and C#. It is deferred now because a scheduler for a system that
+  cannot do interface extraction is polish on something that may not be worth
+  building. See [PLAN-2.md](PLAN-2.md).
 - No remote or shared catalogue. Single-machine first; the identity scheme is
   what makes sharing possible later, so getting identity right is the
   prerequisite and distribution is not.

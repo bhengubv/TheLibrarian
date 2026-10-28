@@ -1,5 +1,14 @@
 # Plan 1 — an answer for Swift
 
+> **Complete, 2026-10-28.** All eight items are done and the exit condition is
+> met: identity is specified and implemented, the determinism gate passes for
+> Swift and C#, the contract survives C and ArkTS on paper, and a dependent
+> keyed on what its dependencies publish stops six of nine rebuilds at the
+> boundary ([experiment 006](../experiments/006-propagation/RESULT.md)).
+>
+> Continued in **[Plan 2](PLAN-2.md)**, which takes the three untested kill
+> criteria — native interface extraction above all.
+
 A plan is a graph, not a list. A list hides what could run at the same time and
 flattens real structure into whatever order someone typed it in.
 

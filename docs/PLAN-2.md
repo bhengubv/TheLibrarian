@@ -1,0 +1,263 @@
+# Plan 2 — the plan that tries to kill it
+
+Plan 1 asked whether the idea works where a language is generous. It does.
+Swift and C# both hand you an interface artifact, both are deterministic, and a
+dependent keyed on what its dependency publishes stops six of nine rebuilds at
+the boundary.
+
+That is the easy half, and finishing it earned the right to stop citing it. The
+[kill criteria](CONCEPT.md#kill-criteria) were written before any code, so that
+they could not be renegotiated afterwards. Three of the four are still untested,
+and one of them is the piece the concept itself calls the reason to build this
+at all.
+
+So Plan 2 is not "more languages". It is the three untested criteria, in the
+order of how badly each would hurt.
+
+## Where the kill criteria stand
+
+| Criterion | Status | What is missing |
+| --- | --- | --- |
+| **Content identity catches almost nothing** | Surviving | Real history, but no dependents. 002 counted commits on one project; nothing has replayed a multi-project tree and counted rebuilds actually avoided. |
+| **Interface extraction does not hold for native code** | **Untested** | Everything. Both languages measured so far hand us the artifact. C has no module system and emits nothing of the kind, and that is the case the concept says makes this worth building. |
+| **The bookkeeping costs more than it saves** | **Untested** | Principle 9 has no number at all. `librarian build` prints the shelf as `0.0 MB` and nobody has checked whether that is a small catalogue or a broken measurement. |
+| **Toolchains are not deterministic enough** | Passing, 2 of 10 | Nothing native. C has `__DATE__`, absolute paths in debug information, and link order. |
+
+## The graph
+
+```
+  A. Collection v1 ──────┬──▶ D. Determinism gate ──▶ E. Identity for a
+     (C, header-centred  │       (C, native)             translation unit
+      change patterns)   │                                    │
+                         └────────────────────────────────────▶│
+                                                               ▼
+  B. Variance harness ───┬──────────────────────────▶ F. Interface extraction
+     (gate 2, N runs)    │                               for native code
+                         │                                    │
+                         ├──▶ G. Real history,                │
+                         │       with dependents              │
+                         │                                    │
+  C. The shelf's cost ───┴────────────────────────────────────┼──▶ H. Verdict
+     (principle 9, a number)                                  │
+```
+
+**Three roots, dependent on nothing: A, B, C.**
+
+## The work
+
+### A. Collection v1 — C, and the patterns that actually cost
+
+Frozen C programs at three sizes, with a dependency structure: several
+translation units including shared headers, so a change has somewhere to
+propagate *to*.
+
+The change patterns are the instrument, and for C they are not the same set as
+for Swift. Changing a function body in a `.c` file already propagates to nothing
+— only the link changes. The expensive case is the inverse, and it is the one
+the patterns have to cover:
+
+| Pattern | Who genuinely needs rebuilding |
+| --- | --- |
+| Comment in a shared header | nobody |
+| Reordered declarations in a header | nobody |
+| New declaration added to a header | nobody — no existing unit's meaning changed |
+| `static inline` body changed in a header | only units that call it |
+| Declaration changed that unit A uses and unit B does not | A only |
+| Struct layout changed | every unit that uses the struct |
+| Macro value changed | every unit that expands it |
+| Function body changed in a `.c` file | nobody; the link changes |
+
+Rows three and five are the money. Today every one of these rebuilds every unit
+that includes the header, which is where the 47,000-step builds come from.
+
+Depends on: nothing.
+
+### B. Variance harness — gate 2, finally
+
+**Every number Plan 1 produced is a single run.** By
+[BENCHMARKING.md](BENCHMARKING.md)'s own gate that makes each of them an
+indication and not a measurement, and each result says so — but saying so is not
+the same as fixing it.
+
+N runs, with the distribution reported rather than a mean; machine state
+recorded at the start and end of each run; and every discarded run recorded with
+its reason, never silently dropped.
+
+Then re-run Plan 1's headline figures through it. The 254 ms recognition and the
+5692 ms compile either become measurements with a spread, or they get withdrawn.
+Both outcomes are fine; carrying them forward as they are is not.
+
+Gate 3 — two axes — needs a sentence rather than an item, because the
+recognition path satisfies it by construction: what comes off the shelf is the
+byte-identical artifact the real compiler produced, so output quality cannot
+have changed. That is a proof, not a measurement, and it stops being one the
+moment we generate anything ourselves. Stated here so it is not quietly assumed
+later.
+
+Depends on: nothing.
+
+### C. The shelf's cost — principle 9, with a number
+
+The criterion nobody has looked at. Three things to measure:
+
+- **Bytes held per work remembered**, and how that grows across a real replay.
+  Objects deduplicate, so growth should be sub-linear in commits; if it is
+  linear, the shelf is storing something it should not.
+- **Bytes per second of compile avoided.** This is the actual ratio principle 9
+  is about, and it is the one figure that decides whether the catalogue is an
+  asset or a liability.
+- **The cost of consulting it.** The ~250 ms recognition split into hashing
+  inputs, the recall, and restoring outputs. If hashing dominates, the input set
+  is the thing to narrow; if restoring dominates, the catalogue layout is.
+`size_on_disk` was checked while this plan was being written, because a
+principle 9 claim resting on an unverified measurement would be precisely the
+mistake experiment 003 made. It is correct: 112,300 bytes on disk against
+`0.1 MB` reported, over 19 objects and 14 manifests. The `0.0 MB` that a
+two-project tree prints is a genuinely small catalogue and not a broken walk.
+
+That leaves the three measurements above as the item, and none of them is
+difficult — which is the uncomfortable part, because an untested kill criterion
+that is also cheap to test has been untested by choice.
+
+Depends on: nothing.
+
+### D. Determinism gate — C, native
+
+Build the Collection twice with a native toolchain, compare byte for byte.
+
+C has known sources of non-determinism that Swift and C# do not: `__DATE__` and
+`__TIME__`, absolute paths embedded in debug information, archive member order,
+and link order. Each has a flag or a convention that addresses it, and finding
+out which are needed is the item.
+
+This gate may partially fail, and a partial failure is a finding rather than a
+blocker: it tells us which build settings are a precondition for identity in C,
+which is information the Compilations contract needs anyway.
+
+The item also chooses **which native toolchain, on which host**, and records
+why. It must not modify any existing build environment to do so.
+
+Depends on: A.
+
+### E. Identity for a translation unit — the include closure
+
+A C source file's real inputs are whatever the preprocessor pulls in,
+transitively, under the macros in force. That set cannot be read from the source
+text.
+
+[CONTRACT-VALIDATION.md](CONTRACT-VALIDATION.md) laid out the two honest
+options and left the deciding number untaken:
+
+- **Hash the preprocessed output.** Exact, and it costs a preprocessor run per
+  file before you know whether you needed one.
+- **Hash the file plus its include closure**, discovered from the compiler's own
+  dependency output. Cheaper, and conservative: it includes headers the
+  preprocessor would have skipped, so it over-reports change.
+
+Implement both and measure. The question is specific and answerable: **is a
+preprocessor run cheaper than the compile it might avoid?** If it is, the exact
+option is affordable and the approximation is pointless. If it is not, we take
+the conservative one and say what it costs us.
+
+Depends on: A, D.
+
+### F. Interface extraction for native code
+
+The decider. The thing the concept says does not exist.
+
+Two mechanisms, and the order matters because the cheap one is not a smaller
+version of the expensive one — it answers different patterns:
+
+**The floor: bodies elided.** Emit the header's preprocessed form with function
+bodies stripped, and hash that. Buildable without a parser. It catches comments,
+formatting, and `static inline` body changes.
+
+It catches **none** of rows three and five from A — an added declaration, or a
+changed declaration that this unit does not use. Those need per-declaration
+identity on one side and, on the other, knowledge of which declarations each
+unit actually references. Both require a parse. So the floor is a real
+improvement on the status quo and it does not touch the case that costs, and
+building it first is worth doing only because it is cheap and it establishes a
+baseline to beat.
+
+**The answer: declaration-level identity**, using the compiler's own view of the
+translation unit rather than a parser of our own. That is `ijar` for native
+code, it is what principle 4 asks for — one system, not two that forget each
+other — and it is the only mechanism that reaches the expensive patterns.
+
+This is also where the imprecision found in
+[experiment 006](../experiments/006-propagation/RESULT.md) gets closed rather
+than merely recorded. The .NET reference assembly keeps internal types because
+the toolchain cannot rule out `InternalsVisibleTo`, so one of nine patterns
+propagated when nothing visible had changed; the ceiling was 7 of 9 and we
+reached 6. Declaration-level identity is the same mechanism in both languages,
+which means C is not a detour from the managed case — it is the general answer
+the managed case also wants.
+
+Depends on: E.
+
+### G. Real history, with dependents
+
+Experiment 002 replayed 30 real commits and found 16 of 29 left the interface
+byte-identical. It had no dependents, so it could count commits and nothing
+else.
+
+Replay a real multi-project tree and count what was actually avoided: per
+commit, how many dependent projects' identities did not move. That converts the
+central claim from "55% of commits were of the invisible kind" into "N% of
+dependent rebuilds were avoided across real history", which is the strong form
+of the first kill criterion and the only form a sceptic should accept.
+
+The source repository is cloned and never modified, as the existing replay
+already does.
+
+Depends on: B, so the numbers are distributions rather than single runs.
+
+### H. Verdict
+
+**PASS or FAIL on "interface extraction holds for native code"**, measured for
+C, with the measurement attached. Plus the other two criteria restated with the
+numbers B, C and G produce.
+
+C++ is answered **on paper**, in the manner of Plan 1's contract validation, and
+the verdict says so rather than implying it was measured. The specific question
+is templates: a template body in a header genuinely *is* needed by its
+dependents, so the usual separation does not apply, and the honest answer may be
+that C++ reaches a lower ceiling than C by the nature of the language rather
+than any failing of the mechanism. That is a result, not an excuse, and it
+belongs in the verdict in those words.
+
+If F fails — if what dependents can see cannot be separated from what they
+cannot, with confidence, for C — then the second kill criterion has fired and
+the answer is a FAIL with the measurement attached. Not a pivot, not a reframe.
+
+Depends on: F, B, C.
+
+## What this plan does not include
+
+- **The other seven languages.** [LANGUAGES.md](LANGUAGES.md) says Rust is
+  studied second, and that ordering is deliberately deferred: it was written to
+  put a second *correct* answer in hand before reconstructing one where it is
+  absent, and we now have two. A third generous language tells us less than C's
+  absence does, and every week spent on one is a week the only criterion that
+  can kill the project stays untested. Rust is still read for how it tracks
+  change at item granularity, which informs F — but as reading, not as an
+  onboarding.
+- **The scheduler.** Principle 5 is real and the stated reason for deferring it
+  has expired: it was "cannot be measured before the determinism gate passes",
+  and the gate now passes for two languages. It is deferred on a different
+  ground, stated so it can be argued with — a scheduler for a system that cannot
+  do interface extraction is polish on something that may not be worth building.
+  It becomes the obvious next plan if H passes.
+- **Any lowering of our own.** Existing compilers are still driven as they are.
+  F reads the compiler's view of a translation unit; it does not replace it.
+- **The query and editor interface.** The natural shape, and not on the critical
+  path to a kill criterion.
+
+## Exit condition
+
+A PASS or FAIL on interface extraction for native code, measured on C, with a
+distribution behind every number and a figure for what the shelf costs.
+
+Then this plan is finished, and what follows depends on which of those two words
+it produced.

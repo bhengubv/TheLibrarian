@@ -221,3 +221,39 @@ Found by experiment 006's control reporting FAIL on its first run. Recorded as a
 decision rather than a fix because it is a property every future harness needs,
 and the shape of it is general: a measurement must not be contaminated by its
 own setup.
+
+## 2026-10-28 — Plan 1 is complete, and Plan 2 is the kill criteria
+
+Plan 1's exit condition is met. Plan 2 does not add languages; it takes the
+three [kill criteria](CONCEPT.md#kill-criteria) that are still untested, in the
+order of how badly each would hurt. See [PLAN-2.md](PLAN-2.md).
+
+The reasoning is that the easy half is finished. Both languages measured so far
+hand us an interface artifact, so neither can answer the criterion the concept
+itself calls the reason to build this. Continuing to collect generous languages
+would read as progress while leaving the project's own stated stop condition
+untouched.
+
+## 2026-10-28 — Rust-second is deferred, and the reason is stated
+
+**Supersedes the ordering in [LANGUAGES.md](LANGUAGES.md)**, which puts Rust
+second.
+
+That ordering was written to get a second *correct* answer in hand before trying
+to reconstruct one where it is absent. We now have two — Swift's module
+interface and the .NET reference assembly — so the premise is satisfied. A third
+generous language tells us less than C's absence does.
+
+Rust is still read for how it tracks change at item granularity, because that
+informs declaration-level identity. As reading, not as an onboarding.
+
+## 2026-10-28 — The scheduler's justification expired, and it is deferred anyway
+
+The stated reason for holding back principle 5 was that it "cannot be measured
+before the determinism gate passes". The gate now passes for Swift and C#, so
+that reason is spent and carrying it forward would be dishonest.
+
+It is deferred on a different ground, recorded here so it can be argued with: a
+scheduler for a system that cannot do interface extraction is polish on
+something that may not be worth building. It becomes the obvious next plan if
+Plan 2 passes.
