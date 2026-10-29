@@ -16,6 +16,13 @@ failure Plan 2 left behind.
 > 011 divided by a compile arm measured through a shell loop that was slower
 > than the compiler. Like for like it is 134%, and the premise is worse rather
 > than better. See [014](../experiments/014-deferred-derivation/RESULT.md).
+>
+> **Corrected again, 2026-10-29, and this time downward.** With the baseline
+> measured in the same alternation as the policy it is compared with, eager
+> derivation costs **+107%** rather than 134%, and the deferred policy this plan
+> produced costs **+13% with overlapping bands**. The 134% carried a baseline
+> measured once before any scenario, on the coolest machine of the run. See
+> [VERDICT-3.md](VERDICT-3.md).
 
 Principle 8 promises that a cold catalogue behaves exactly like the status quo.
 `librarian measure`'s own principle 9 verdict allows 25% for a build that
@@ -180,25 +187,37 @@ Depends on: nothing.
 
 > **The build somebody waits for is the status-quo build.** Measured in
 > [experiment 014](../experiments/014-deferred-derivation/RESULT.md): a cold
-> build's wall time is 1708 ms (1408–2219) against a status quo of 1380 ms
-> (1163–1700), bands overlapping, so not measurably different. Eager is 3226 ms
-> (2656–3604) and does not overlap either. Recognition is unchanged on every
+> build's wall time is **1482 ms (1370–1789) against a status quo of 1307 ms
+> (1249–1464)**, bands overlapping, so not measurably different. Eager is
+> 2704 ms and does not overlap. (First published as 1708 against 1380; the
+> baseline was measured outside the alternation, which cost 11 points. See
+> [VERDICT-3.md](VERDICT-3.md).) Recognition is unchanged on every
 > warm scenario, so nothing was given up to get it.
 >
-> **Total processor time still roughly doubles**, and the result reports it:
-> deferred's total is 3304 ms against eager's wall of 3226 — the same work, in a
-> different place. On a build server that is free; on a laptop it is heat.
+> **Total processor time is 2.25x**, and the result reports it: the same work, in
+> a different place. On a build server that is free; on a laptop it is heat.
 >
 > **And it exposed that the header-change case is a loss**, which 011's bad
 > baseline had hidden. Deriving a key costs about one compile of these units, so
-> 49 derivations to avoid 49 compiles cannot win: 1752 ms to decide against 1380
-> ms to rebuild everything. Deferring cannot help there — a header change is
-> exactly where the derivation cannot be skipped. Only A', or units large enough
-> that compiling dominates parsing, which item C is where that would show.
+> 49 derivations to avoid 49 compiles cannot win: a loss of **7% to 25%**,
+> largest on the struct reordering where identity correctly recognises 41 of 49
+> and still loses, because the derivations cost more than the compiles they
+> saved. Deferring cannot help there — a header change is exactly where the
+> derivation cannot be skipped. Only A', or units large enough that compiling
+> dominates parsing, which is what item C would show.
 >
-> Three harness defects found on the way, all of them the harness biasing its
-> own comparison: an `xargs` baseline slower than the work, policies measured in
-> sequence rather than alternating so thermal drift landed on one of them, and
+> **But the common cases were never measured, and they win.** Editing one
+> implementation file leaves every header untouched, so 48 of 49 fingerprints
+> hit: **4.4x cheaper** than rebuilding. A no-change build is 6.3x. Every
+> scenario in 011 and in this item's first version was a header edit, which
+> invalidates every fingerprint by design — so the whole set measured the one
+> case where the index can answer for nothing. Added as `one-unit-body` while
+> writing [the verdict](VERDICT-3.md).
+>
+> Five harness defects found on the way, all of them the harness biasing its own
+> comparison: an `xargs` baseline slower than the work, policies measured in
+> sequence rather than alternating, **the baseline measured outside the
+> alternation entirely**, **a scenario set that was all header edits**, and
 > three python patches that silently did not apply.
 
 
@@ -352,7 +371,30 @@ is less safe than the verdict claims.
 
 Depends on: nothing.
 
-### E. Verdict
+### E. Verdict — **done**
+
+> [VERDICT-3.md](VERDICT-3.md). **All three of this plan's stopping criteria
+> pass, and the plan's exit condition is half met** — those are different
+> things and the verdict keeps them apart.
+>
+> **Written with C missing, and it says so.** Item E depends on A, B and C, and
+> item C never ran: it needs a real C repository that builds at every commit
+> under one declared toolchain, and choosing one is a decision rather than a
+> guess. So the verdict answers "did the plan stop" with no, and "is this
+> proven on real code" with no as well.
+>
+> **The native claim is "native"** — C++ measured, the criterion does not fire
+> — with the ceiling stated rather than buried.
+>
+> **And writing it found that the scenario set was the wrong shape.** Every
+> change scenario in 011 and 014 edited the shared header, which invalidates
+> every unit's fingerprint by design, so the whole set measured only the case
+> where the index can answer for nothing. The commonest change a person makes —
+> editing one implementation file — was absent. Measured, it is the strongest
+> row in the table, and the header-change loss is the uncommon case rather than
+> the typical one.
+
+### E. Verdict — the original statement
 
 Whether principle 9 passes for C on a cold tree, with the measurement attached,
 and whether the native claim is "native" or "C and C-like code".

@@ -96,13 +96,22 @@ compile and every change scenario pays.
 
 **A cold build is at parity**, by deriving its keys off the critical path
 ([014](../experiments/014-deferred-derivation/RESULT.md)) — though total
-processor time still doubles, so the work moved rather than went away.
+processor time is 2.25x, so the work moved rather than went away.
 
-**What is open is the header change.** Deriving costs about one compile of these
-units, so 49 derivations to avoid 49 compiles is a loss on this fixture. Two
-things could fix it: sharing the compiler's parse, or units large enough that
-compiling dominates parsing — and the second cannot be shown on a five-line
-Collection.
+**And the common cases are 4–6x cheaper**, which was unmeasured until
+[Plan 3's verdict](VERDICT-3.md) was written: every change scenario in 011 and
+014 edited the shared header, so the whole set measured the one case where the
+over-broad fingerprint can answer for nothing.
+
+**What is open is the header change**, a loss of 7% to 25%. Deriving costs about
+one compile of these units, so 49 derivations to avoid 49 compiles cannot win on
+this fixture. Two things could fix it: sharing the compiler's parse, or units
+large enough that compiling dominates parsing — and the second cannot be shown
+on a five-line Collection.
+
+**A question that is now the deciding one, and has never been asked**: how often
+is a shared header actually edited? The loss applies only to that case, and its
+frequency in real history is unmeasured. A real tree answers it.
 
 **Answered for C++, and the ceiling has a number.**
 [Experiment 015](../experiments/015-cpp/RESULT.md): 9 wasted rebuilds of 55

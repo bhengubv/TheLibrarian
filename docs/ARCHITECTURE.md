@@ -172,14 +172,20 @@ change scenario costs less to decide than it avoids
 **A cold build is at parity in the time anybody waits**, because the keys it
 derives are needed by the *next* build and are derived off the critical path —
 [experiment 014](../experiments/014-deferred-derivation/RESULT.md). Total
-processor time still roughly doubles: the work moved rather than went away, and
-both numbers are reported for that reason.
+processor time is 2.25x: the work moved rather than went away, and both numbers
+are reported for that reason.
 
-**What remains a loss is the header change.** Deriving a key costs about what
-compiling one of these units costs, so spending 49 derivations to avoid 49
-compiles cannot win. No placement of the work fixes that — only sharing the
-compiler's own parse, or translation units large enough that compiling dominates
-parsing, and a five-line Collection cannot show the second.
+**The two common cases are 4–6x cheaper than rebuilding.** Editing one
+implementation file leaves every project header untouched, so 48 of 49
+fingerprints still hit. That row was missing from every experiment until the
+verdict was written, because all the change scenarios edited the shared header —
+the one case where the over-broad fingerprint can answer for nothing.
+
+**What remains a loss is the header change**, by 7% to 25%. Deriving a key costs
+about what compiling one of these units costs, so spending 49 derivations to
+avoid 49 compiles cannot win. No placement of the work fixes that — only sharing
+the compiler's own parse, or translation units large enough that compiling
+dominates parsing, and a five-line Collection cannot show the second.
 
 Two things it will not do. It drops clang's own `isUsed` bit, which looks exactly
 like the dependency relation and is not set for types, so trusting it would let a

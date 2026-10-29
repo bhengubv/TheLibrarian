@@ -54,3 +54,4 @@ c95287ba72db7360898bf1f6026823c680651b583ae1e8ccdaa05acc1c88eaea  src/u_44.c
 746c9e447113b417b0827b15876b8596b890dad396e7b6fb0b6630b2ab46876d  variants/c3-struct-layout/include/lib.h
 f7dc47821614a1d61e98903268eec280bf8b76cf4b2d6d00f4262e1e471dcabc  variants/c4-macro-value/include/lib.h
 7dde71a1c81d007f2a5465af9c61549d45401e8828bca129b70d6226d1b9a2ec  variants/c5-inline-body/include/lib.h
+d40dab4dd960864f42a489a74a14b336e097baa02979ba00d339e4c6dcb29239  variants/c6-one-unit-body/src/u_20.c

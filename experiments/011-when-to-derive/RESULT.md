@@ -16,7 +16,7 @@ Every figure is the median of 3 runs.
 > | Claim below | Corrected, in [014](../014-deferred-derivation/RESULT.md) |
 > | --- | --- |
 > | "A first build pays 62% extra" | **134%**, like for like |
-> | "All six scenarios cost less to decide than they avoid" | **The header-change cases lose**: 1752 ms to decide against 1380 ms to rebuild all 49 units |
+> | "All six scenarios cost less to decide than they avoid" | **The header-change cases lose**, by 7–25% measured fairly |
 > | "The exact option pays above a 72% hit rate" | Same bad ratio, equally overstated |
 >
 > The 62% was never comparable to 013's 90% either: 90% is extraction *divided
@@ -34,6 +34,16 @@ Every figure is the median of 3 runs.
 > Also serial. Every duration below is one unit at a time, and
 > [013](../013-concurrency/RESULT.md) shows a real build of this fixture is about
 > 2.5x faster.
+>
+> **And every one of the six scenarios below is a header edit**, which
+> invalidates every unit's fingerprint by design — so this table measures only
+> the case where the index can answer for nothing. The commonest change anyone
+> makes, editing one implementation file, is absent from it, and when it was
+> finally measured it came out **4.4x cheaper** than rebuilding
+> ([014](../014-deferred-derivation/RESULT.md)). The scenario set was the wrong
+> shape, which is a worse defect than the baseline: a bad baseline gives you a
+> wrong number, a bad scenario set gives you an answer to a question nobody
+> asked.
 
 [Experiment 010](../010-native-interface-extraction/RESULT.md) found interface
 extraction for C precise and unaffordable: deriving a key cost about as much as

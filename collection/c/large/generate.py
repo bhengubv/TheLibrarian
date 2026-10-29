@@ -109,6 +109,33 @@ VARIANTS = {
     "c5-inline-body": dict(inline="n * 3 + 1"),
 }
 
+# The one pattern here that does not touch lib.h.
+#
+# Added because every other variant is a header edit, and a header edit
+# invalidates every unit's fingerprint by design — so the whole scenario set was
+# measuring the case where the index can answer for nothing. Editing one
+# implementation file is the commonest change a person makes, and it is the case
+# the index exists for: 48 keys come off the shelf and one is re-derived.
+#
+# u_20 is used because units 20..47 read nothing from the header but their own
+# declaration, so this pattern moves exactly one object and the attribution is
+# not shared with any header-centred row.
+SOURCE_VARIANT = "c6-one-unit-body"
+SOURCE_VARIANT_UNIT = 20
+
+
+def unit_changed(i):
+    """`unit(i)` with its body altered and nothing else."""
+    before = unit(i)
+    old = "    return x * %d + 1;" % (i + 1)
+    new = "    return x * %d + 2;" % (i + 1)
+    if before.count(old) != 1:
+        raise SystemExit(
+            "unit %d does not have the expected body, so the source variant "
+            "would not be the change it claims to be" % i
+        )
+    return before.replace(old, new)
+
 
 def tree():
     files = {"include/lib.h": header(), "src/main.c": main_c()}
@@ -117,6 +144,9 @@ def tree():
     for name, kwargs in VARIANTS.items():
         files["variants/%s/include/lib.h" % name] = header(**kwargs)
     files["variants/c0-baseline/include/lib.h"] = header()
+    files["variants/%s/src/u_%02d.c" % (SOURCE_VARIANT, SOURCE_VARIANT_UNIT)] = (
+        unit_changed(SOURCE_VARIANT_UNIT)
+    )
     return files
 
 

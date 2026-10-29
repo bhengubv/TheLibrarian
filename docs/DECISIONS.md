@@ -733,3 +733,37 @@ covered.
 
 It was found by looking at a `FROM index` column and asking why a number had not
 changed. No gate was watching for it.
+
+## 2026-10-29 — A baseline belongs inside the alternation, not before it
+
+The third time a baseline has flattered this project's numbers, and the second
+time in the same experiment.
+
+[014](../experiments/014-deferred-derivation/RESULT.md) already recorded that
+two arms of a comparison must alternate, because four cores under sustained
+load throttle and whichever arm goes second inherits a hotter machine. That fix
+was applied *between the two policies* and not between a policy and the thing it
+is compared against: the status quo was measured once, in its own block, before
+any scenario ran. It therefore got the coolest machine of the run, and every
+policy was measured against a baseline taken under better conditions than
+itself.
+
+It was caught while writing Plan 3's verdict, by running the experiment three
+times and getting cold-build figures of +24%, +19% and +46% for the same code.
+A conclusion that moves by a factor of two between runs is not a conclusion.
+
+**The fixed comparison vindicated the original conclusion and improved it** —
++13% with bands overlapping, against the published +24% — so the defect had been
+inflating the cost rather than hiding it. That is worth recording precisely,
+because the temptation on finding a measurement defect is to assume it was
+flattering. This one was not, and the only way to know which was to fix it.
+
+`--policy compile` now runs inside the same alternation as `eager` and
+`deferred`, so **every scenario carries its own baseline** and the comparison is
+always within one block on one machine state. The figure measured up front is
+still printed, labelled as being for scale and explicitly not the comparator.
+
+The general rule, now stated once rather than rediscovered per experiment: **a
+comparison is only valid between measurements interleaved on the same machine.**
+Not the same host, not the same script — the same alternation. Anything measured
+in its own block is context, not a comparator.

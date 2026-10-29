@@ -111,7 +111,11 @@ relicensing when it is ready.
   the bookkeeping criterion fires for C on a cold build. Its C++ section was
   reasoning, and [015](experiments/015-cpp/RESULT.md) has since measured it.
 - [Plan 3](docs/PLAN-3.md) — the cold build: deriving keys where nobody is
-  waiting, and whether any of it survives a parallel build
+  waiting, and whether any of it survives a parallel build. Complete except for
+  two items blocked on a decision.
+- [Plan 3's verdict](docs/VERDICT-3.md) — all three stopping criteria pass; the
+  exit condition is half met, because no real C tree has been replayed. The
+  common cases are 4–6x cheaper and a shared-header edit is 25% worse.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -136,7 +140,7 @@ it does not show.
 | [011](experiments/011-when-to-derive/RESULT.md) | Fixing that cost — and finding the cause I had named was 11% of it |
 | [012](experiments/012-real-history-with-dependents/RESULT.md) | Real history over a project graph: 28% of dependent rebuilds avoided |
 | [013](experiments/013-concurrency/RESULT.md) | Parallel builds: the ratios hold, and the measurement was harder than the result |
-| [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity — and the correction that 011's baseline was a shell loop |
+| [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity, the common edits 4–6x cheaper — and two defects in how this project measures |
 | [015](experiments/015-cpp/RESULT.md) | C++: the mechanism transfers, after refusing to key it at all until four defects were fixed |
 
 ## Licence

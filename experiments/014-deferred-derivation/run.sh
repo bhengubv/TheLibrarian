@@ -24,8 +24,16 @@
 #   DEFERRED  bookkeeping that followed, which the build did not need
 #   TOTAL     everything the machine did, whether or not anybody waited
 #
-# Four scenarios, because a policy that wins on the cold build by giving up the
-# saving everywhere else would be worse than the problem.
+# Several scenarios, because a policy that wins on the cold build by giving up
+# the saving everywhere else would be worse than the problem.
+#
+# `one-unit-body` was added while writing Plan 3's verdict, and it should have
+# been here from the start. Every other change scenario in this experiment - and
+# in 011 before it - edits the shared header, which invalidates every unit's
+# fingerprint by design. So the whole set measured only the case where the index
+# can answer for nothing, and the commonest change a person makes was absent.
+# A verdict on "is this cheaper than what it replaces" drawn from header edits
+# alone would have answered a question nobody asked.
 #
 set -u
 
@@ -104,7 +112,12 @@ status_quo() {
 
 median() { sort -n | sed -n "$(( (RUNS + 1) / 2 ))p"; }
 
-echo "######## The status quo: compiling, and nothing else ########"
+echo "######## The status quo, for scale only ########"
+echo
+echo "  Measured here, before any scenario, which is exactly why it is NOT the"
+echo "  comparator: a figure taken on the coolest machine of the run flatters"
+echo "  everything measured after it. Each scenario below carries its own compile"
+echo "  row, measured in the same alternation as the policies it is compared with."
 echo
 sq=()
 for r in $(seq "$RUNS"); do sq+=( "$(status_quo "$WORK/sq")" ); done
@@ -132,16 +145,25 @@ printf '  %-22s %-9s %-6s %-8s %-8s %-20s %-10s %s\n' \
 #
 # Alternating does not remove the drift. It applies it to both policies equally,
 # which is what a comparison needs.
+#
+# `compile` is IN the alternation, and was not when this experiment was first
+# published. The status quo was measured once in its own block before any
+# scenario ran, so it got the coolest machine and every policy was compared
+# against a baseline measured under better conditions than itself. That is the
+# same defect this comment describes, left in place one level up: fixed between
+# two policies and missed between a policy and the baseline. It is why the
+# published "bands overlapping, not measurably different" did not replicate -
+# see the correction in RESULT.md.
 run_scenario() {           # run_scenario <label> <variant|same> <cold|warm>
   local label="$1" variant="$2" mode="$3"
   local pol r
-  local eager_walls=() deferred_walls=()
-  local eager_defs=() deferred_defs=()
-  local eager_tots=() deferred_tots=()
-  local eager_cols="" deferred_cols=""
+  local compile_walls=() eager_walls=() deferred_walls=()
+  local compile_defs=() eager_defs=() deferred_defs=()
+  local compile_tots=() eager_tots=() deferred_tots=()
+  local compile_cols="" eager_cols="" deferred_cols=""
 
   for r in $(seq "$RUNS"); do
-    for pol in eager deferred; do
+    for pol in compile eager deferred; do
       local cat="$WORK/cat-$label-$pol-$r"
       rm -rf "$cat"
       if [ "$mode" = warm ]; then
@@ -165,18 +187,24 @@ run_scenario() {           # run_scenario <label> <variant|same> <cold|warm>
       d=$(printf '%s' "$row" | awk '{print $8}' | cut -d. -f1)
       t=$(printf '%s' "$row" | awk '{print $10}' | cut -d. -f1)
       cols="$(printf '%s' "$row" | awk '{print $3, $4, $5}')"
-      if [ "$pol" = eager ]; then
-        eager_walls+=( "$w" ); eager_defs+=( "$d" ); eager_tots+=( "$t" )
-        eager_cols="$cols"
-      else
-        deferred_walls+=( "$w" ); deferred_defs+=( "$d" ); deferred_tots+=( "$t" )
-        deferred_cols="$cols"
-      fi
+      case "$pol" in
+        compile)
+          compile_walls+=( "$w" ); compile_defs+=( "$d" ); compile_tots+=( "$t" )
+          compile_cols="$cols" ;;
+        eager)
+          eager_walls+=( "$w" ); eager_defs+=( "$d" ); eager_tots+=( "$t" )
+          eager_cols="$cols" ;;
+        deferred)
+          deferred_walls+=( "$w" ); deferred_defs+=( "$d" ); deferred_tots+=( "$t" )
+          deferred_cols="$cols" ;;
+      esac
     done
   done
 
+  report_row "$label" compile  "$compile_cols"  "${compile_walls[*]}"  "${compile_defs[*]}"  "${compile_tots[*]}"
   report_row "$label" eager    "$eager_cols"    "${eager_walls[*]}"    "${eager_defs[*]}"    "${eager_tots[*]}"
   report_row "$label" deferred "$deferred_cols" "${deferred_walls[*]}" "${deferred_defs[*]}" "${deferred_tots[*]}"
+  echo
 }
 
 # A band, not a bare median. Experiment 013 took five attempts to learn that on
@@ -197,6 +225,7 @@ report_row() {             # report_row <label> <policy> "<recog comp der>" "<wa
 
 run_scenario "cold-empty-shelf"     same          cold
 run_scenario "nothing-changed"      same          warm
+run_scenario "one-unit-body"        c6-one-unit-body warm
 run_scenario "comment-in-header"    c1-comment    warm
 run_scenario "declaration-added"    c2-new-decl   warm
 run_scenario "struct-reordered"     c3-struct-layout warm
@@ -204,17 +233,19 @@ echo
 
 # ------------------------------------------------------------------- verdict
 
-cold_wall=$(printf '  %s\n' "" >/dev/null; true)
 echo "######## Result ########"
-echo "  status quo, compiling only: ${SQ} ms"
+echo "  reference status quo, measured first and NOT the comparator: ${SQ} ms"
 echo
-echo "  Read the cold row first. Item A succeeds if WALL there is about ${SQ} ms"
-echo "  under the deferred policy and well above it under eager - and if TOTAL"
-echo "  under deferred is honest about the work still being done."
+echo "  Compare WITHIN a scenario block, never across them. Each block holds its"
+echo "  own compile row, so the three policies there saw the same machine."
 echo
-echo "  Then read the other rows. A policy that won the cold build by giving up"
+echo "  Read the cold block first. Item A succeeds if deferred WALL is close to"
+echo "  that block's compile row and eager is well above it - and if deferred"
+echo "  TOTAL is honest about the work still being done."
+echo
+echo "  Then read the warm blocks. A policy that won the cold build by giving up"
 echo "  recognition everywhere else would be worse than the problem it solved,"
-echo "  so RECOG must match between the two policies on every warm row."
+echo "  so RECOG must match between eager and deferred on every warm row."
 echo
 echo "What is NOT shown: a durable deferred worker - the bookkeeping here runs"
 echo "before the command returns, so an interrupted build loses it and the next"
