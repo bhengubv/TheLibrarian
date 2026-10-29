@@ -1,0 +1,235 @@
+# Plan 4 — a real tree
+
+[VERDICT-3.md](VERDICT-3.md) passed all three of Plan 3's stopping criteria and
+left its exit condition **half met**. The missing half was item C: a replay of
+real C history. It never ran, because it needed a repository that builds at
+every commit in range under one declared toolchain, and choosing one was a
+decision rather than a guess.
+
+That decision is made. This plan is the other half.
+
+> **Plan 3 named the scheduler as the obvious Plan 4**, on the grounds that
+> deferring the derivation removed the objection to it. That is still true and
+> this is still not it, because an exit condition that is half met is not met.
+> Recorded rather than quietly reassigned, in the manner of
+> [Plan 3's own revision note](PLAN-3.md#what-is-already-known-about-the-fix-and-what-is-not).
+
+## The one question this plan has to answer
+
+**Does any of this hold on code nobody wrote for us?**
+
+Every precision figure in this repository comes from change patterns chosen by
+hand on programs written to contain them. 2 wasted rebuilds of 290 for C, 9 of
+55 for C++ — both on five-line units in a frozen Collection. The gap between
+"exact on nine hand-chosen patterns" and "N% on real commits" is exactly the gap
+Plan 2 closed for C# and left open for native code.
+
+## What is already known before this plan starts, and it is not encouraging
+
+[Experiment 016](../experiments/016-libuv-fan-in/RESULT.md) answered the
+question Plan 3's verdict named as deciding, before any of this plan was
+written, because it needed no replay machinery and no compiler run.
+
+**Shared headers are edited on 35% to 46% of the commits a Windows build of
+libuv cares about.** Identity loses 7% to 25% on exactly that case. So the loss
+is not a corner to be noted and moved past — it is roughly every other relevant
+commit, and the premise that it was rare is dead.
+
+Two measured facts cut the other way:
+
+- **67.4% of libuv's history touches nothing a Windows build reads**, because
+  the tree carries every platform and most commits are somebody else's. Under a
+  replay that checks out each commit — what CI does, and what switching branches
+  does — every modification time moves, so Make rebuilds all 37 units and
+  identity rebuilds none. Edited in place instead, those commits are a tie.
+- **The units are of ordinary size at last.** Median 8.7 KB, largest 111 KB,
+  against the roughly 200 bytes every published cost figure was measured on.
+  Whether compiling dominates parsing at that size is the single number most
+  likely to change a published conclusion, and 016 does not measure it.
+
+## The fixture
+
+`https://github.com/libuv/libuv`, checked out read-only at
+`C:\Development\repos\reference\libuv`.
+
+| | |
+| --- | --- |
+| Units a Windows build compiles | **37** — 12 common, 25 Windows, from the project's own `CMakeLists.txt` |
+| Project headers reached | 19; **17 shared**, 2 private |
+| History | 5719 commits, merges excluded |
+| External dependencies | **none** — Windows system libraries only |
+| Compile commands | the project already sets `CMAKE_EXPORT_COMPILE_COMMANDS ON` |
+| clang-cl | anticipated by the build, which branches on `CMAKE_C_COMPILER_FRONTEND_VARIANT` |
+
+Chosen over curl (240 units, needs flags to drop every dependency), mbedTLS (no
+CI at all, and its development branch needs a generator run before it builds),
+Lua (no CMake, no CI, slow history) and fmt (C++, and a different question).
+
+**All 37 units preprocess cleanly** under
+`--target=x86_64-pc-windows-msvc -std=c11` with libuv's own defines and the
+declared toolchain — 37 attempts, 0 failures, measured in 016. That answers the
+preprocessor and says nothing about codegen or linking.
+
+**What this fixture cannot measure, stated now.** libuv is one library with no
+internal project graph, so there are no `ProjectReference` edges and no
+dependents. [Experiment 012](../experiments/012-real-history-with-dependents/RESULT.md)'s
+28% is a count of avoided *dependent project* rebuilds across an 8-project
+graph; this plan measures avoided *translation unit* rebuilds inside one
+library. **They are different quantities and this plan may not compare them.**
+The cross-project interface boundary stays proven only on the managed path.
+
+## The graph
+
+```
+  A. Parse against compile ────────▶ (can invalidate the plan's premise)
+     on real unit sizes              │
+     (37 units, no replay)           │
+                                     ▼
+  B. A range that builds ──▶ C. The unit-graph ──▶ D. Replay ──▶ E. Verdict
+     (a gate; may fail)         replay                measured
+```
+
+**Two roots, and A goes first** for the same reason concurrency went first in
+Plan 3: if the loss 016 just priced at 46% of commits turns out to be an
+artefact of 200-byte units, this plan is aimed at a problem that does not exist
+at the sizes people write.
+
+## The work
+
+### A. Parse against compile, on units of ordinary size
+
+Every loss this project has reported is set by one ratio. `-fsyntax-only` is
+**83% of a full compile** on the `large` Collection
+([011](../experiments/011-when-to-derive/RESULT.md)), so deriving a key costs
+about what compiling costs, and 49 derivations can never beat 49 compiles. That
+ratio is 0.83 **by construction**: the units are five lines, so there is nothing
+to generate code for.
+
+`src/win/fs.c` is 111 KB. Measure, per unit and across the 37:
+
+- `-fsyntax-only` against `-c`, which is the ratio itself.
+- The derivation cost against the compile cost, which is what principle 9 reads.
+- Both at the parallelism the machine has, per
+  [013](../experiments/013-concurrency/RESULT.md).
+
+**This needs no replay machinery, no catalogue and no commit range** — it is 37
+units at one commit, and it is the cheapest item in the plan.
+
+If the ratio falls far enough, the header-change loss shrinks or inverts and
+016's 46% stops mattering. If it does not, the loss is structural, A' is the only
+route left, and the honest claim becomes narrower than "native".
+
+Depends on: nothing.
+
+### B. A commit range that builds — a gate, and it may fail
+
+Nothing in 016 was built. Establish the longest contiguous range of commits,
+walking back from `33395d14`, that configures and builds under **one** declared
+toolchain.
+
+This is a real risk rather than a formality. libuv's history reaches back to
+2011; `_WIN32_WINNT=0x0A00`, C11 and a 2024 Windows SDK will stop working some
+distance back, and the range that survives may be shorter than the replay needs.
+
+Two rules for it:
+
+1. **The toolchain is declared once and not moved.** Pinning a historical
+   toolchain per commit would measure a configuration nobody builds and would
+   make every number incomparable with 008 through 015.
+2. **The range is reported as found, not as needed.** If it is 40 commits, the
+   replay is 40 commits and the result says so.
+
+Depends on: nothing.
+
+### C. The unit-graph replay
+
+`replay --graph` is .NET-shaped: it walks `ProjectReference` edges and shells
+`dotnet build`. For C the graph is translation units, the edges come from
+`compile_commands.json` and each unit's include closure, and the stale closure
+becomes per unit rather than per project.
+
+What has to hold:
+
+- **The unit list and flags come from the project**, via
+  `compile_commands.json`, not from a glob. 016 showed a glob of `src/` gives 87
+  units where a Windows build compiles 37.
+- **Identity is never worse than the timestamp rule on any commit.** 012
+  established that on the managed path and it is a correctness claim here, not a
+  performance one.
+- **Link time is reported.** Every figure so far counts compiles. libuv builds a
+  library, and a ratio that excludes the link is not a build system's ratio.
+
+Depends on: B.
+
+### D. The replay, measured
+
+Over the range B establishes: unit rebuilds the timestamp rule performs, unit
+rebuilds identity performs, and the difference, per commit. Wall time and total
+processor time both, every time, per Plan 3's item A.
+
+Two things 016 leaves for this item:
+
+- **Which of those shared-header commits move object bytes.**
+  [008](../experiments/008-c-determinism/RESULT.md) showed a comment in a shared header
+  moves nothing. Some share of the 859 shared-header commits cost identity the
+  derivation and nothing else; some move most objects and identity wins. 016
+  cannot tell them apart and this item must.
+- **Whether the checkout framing holds.** The 67.4% is a win only if the replay
+  checks out each commit. Measure it that way and say so.
+
+Depends on: B, C.
+
+### E. Verdict
+
+Whether identity on real native history is worth running, with the number
+attached, and whether anything published in Plans 1 to 3 has to be restated.
+
+Depends on: A, B, C, D.
+
+## What would make this plan stop
+
+Written before the work, in the manner of
+[CONCEPT.md](CONCEPT.md#kill-criteria), so they cannot be renegotiated
+afterwards.
+
+- **Real history avoids almost nothing.** If the replay avoids a negligible
+  share of unit rebuilds, then the precision measured on the Collection was an
+  artefact of hand-chosen patterns, and the honest form is a FAIL with the
+  number against 010's 2-of-290.
+- **Parse still dominates at real unit sizes.** If deriving a key still costs
+  about a compile on a 111 KB unit, the header-change loss is structural rather
+  than a property of a toy fixture. 016's 46% then makes it the typical case,
+  and the claim narrows to trees that rarely touch shared headers — which is not
+  the claim this project has been making.
+- **No usable commit range exists.** If a real C tree cannot be built across a
+  sequence of commits under one declared toolchain, then this project cannot
+  measure real native history without pinning historical toolchains per commit.
+  That is a different project, and this plan would say so rather than quietly
+  pinning them and reporting a number.
+- **Identity is worse than the timestamp rule on some commit.** One commit where
+  identity rebuilds more than Make is both a cost story and a correctness story,
+  and principle 7 means it gets reported as the headline rather than as an
+  average.
+
+## Exit condition
+
+A replay of real C history with a number in it, and the parse-to-compile ratio
+measured on units of ordinary size.
+
+## What this plan does not include
+
+- **A'. The clang plugin.** Still the fallback, still blocked on the same
+  environment decision: a clang with matching development headers, obtained
+  without touching any existing build environment. Item A decides whether it is
+  needed at all.
+- **Real C++ history.** [015](../experiments/015-cpp/RESULT.md) measured C++ on
+  a Collection and named template-heavy code as the unknown. fmt is the obvious
+  fixture and it answers a different question than this plan asks.
+- **The scheduler.** Deferred a fourth time, and for the first time on grounds
+  that are not about the scheduler: the exit condition above is not met.
+- **The other seven languages.** Unchanged from
+  [LANGUAGES.md](LANGUAGES.md).
+- **A shared or remote catalogue.** Single machine, as in Plan 3.
+- **The cross-project boundary for native code.** The fixture cannot reach it,
+  as stated above. It needs a native tree with a real project graph, and naming
+  one is a decision for a later plan.

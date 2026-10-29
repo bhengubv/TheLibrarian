@@ -109,9 +109,31 @@ this fixture. Two things could fix it: sharing the compiler's parse, or units
 large enough that compiling dominates parsing — and the second cannot be shown
 on a five-line Collection.
 
-**A question that is now the deciding one, and has never been asked**: how often
-is a shared header actually edited? The loss applies only to that case, and its
-frequency in real history is unmeasured. A real tree answers it.
+**Answered, and the answer is the bad one.** The deciding question was how often
+a shared header is actually edited, since the loss applies only to that case.
+[Experiment 016](../experiments/016-libuv-fan-in/RESULT.md) measured it over
+libuv's 5719 commits: **35% to 46% of the commits a Windows build cares about
+touch a shared header** — 46.1% over all history, 35.0% over the last 200. The
+loss is not a corner. It is roughly every other relevant commit.
+
+What is still open is the half of it that decides whether that matters:
+
+- **Does compiling dominate parsing at real unit sizes?** Every loss figure is
+  set by a ratio measured at 0.83 on five-line units, where it is 0.83 by
+  construction. libuv's median unit is 8.7 KB and its largest is 111 KB. This
+  is the cheapest measurement left in the project and the one most likely to
+  change a published conclusion — [Plan 4](PLAN-4.md) item A.
+- **Which of those shared-header commits move object bytes?** A comment in a
+  shared header moves nothing
+  ([008](../experiments/008-c-determinism/RESULT.md)), so some share of them
+  cost identity the derivation and nothing else, and others move most objects
+  and identity wins. 016 counts commits and cannot tell the two apart.
+
+One thing cuts the other way and carries a condition: **67.4% of libuv's
+history touches nothing a Windows build reads.** Under a replay that checks out
+each commit — CI, or switching branches — every modification time moves, so the
+timestamp rule rebuilds all 37 units and identity rebuilds none. Edited in
+place, those commits are a tie rather than a win.
 
 **Answered for C++, and the ceiling has a number.**
 [Experiment 015](../experiments/015-cpp/RESULT.md): 9 wasted rebuilds of 55

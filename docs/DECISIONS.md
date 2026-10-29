@@ -767,3 +767,45 @@ The general rule, now stated once rather than rediscovered per experiment: **a
 comparison is only valid between measurements interleaved on the same machine.**
 Not the same host, not the same script — the same alternation. Anything measured
 in its own block is context, not a comparator.
+
+## 2026-10-29 — libuv is Plan 4's fixture, and the question it answers is not 012's
+
+`https://github.com/libuv/libuv`, read-only at
+`C:\Development\repos\reference\libuv`. Chosen over curl, mbedTLS, Lua and fmt
+on four properties, three of which were measured rather than assumed in
+[016](../experiments/016-libuv-fan-in/RESULT.md): zero external dependencies, a
+unit list the project itself declares, 37 units that all preprocess cleanly
+under the declared toolchain, and a shared-header hierarchy with `uv.h` read by
+35 of those 37.
+
+**It cannot answer the question 012 answered, and the plan says so up front.**
+libuv is one library with no internal project graph, so there are no dependent
+projects to leave on the shelf. 012's 28% counts avoided *project* rebuilds
+across a graph; Plan 4 counts avoided *translation unit* rebuilds inside one
+library. Naming that before the measurement exists is the point — the two
+numbers will look comparable when both are published, and they are not.
+
+The cross-project interface boundary therefore stays proven on the managed path
+only. A native tree with a real project graph is a separate decision.
+
+## 2026-10-29 — Ask the preprocessor what a unit reads, never the text
+
+[016](../experiments/016-libuv-fan-in/RESULT.md) set out to answer the one
+question Plan 3's verdict called deciding — how often a shared header is really
+edited — and its first answer was **51.5%** of relevant commits. Resolving the
+same includes with `clang -MM` gives **46.1%**.
+
+The cause is that `uv.h` picks its platform header with `#if`. A textual scan of
+`#include "..."` lines reaches `include/uv/darwin.h` and `src/unix/internal.h`,
+so a Windows build appeared to share headers with every unix-only commit in
+libuv's history. The textual closure is 30 headers; the real one is 19.
+
+[009](../experiments/009-translation-unit-identity/RESULT.md) already decided
+that a unit is keyed on its *preprocessed* form. This is the same fact arriving
+one level up, in a measurement rather than in a key: **any question of the shape
+"what does this unit read" is a question for the preprocessor**, including the
+ones asked in a harness that never compiles anything.
+
+Caught before publishing rather than after, which is a first for this project —
+and only because the two methods were both run instead of the cheap one being
+trusted.

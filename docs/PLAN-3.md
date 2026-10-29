@@ -274,7 +274,14 @@ the install. Three things to establish, two of them gates:
 
 Depends on: A, failing.
 
-### C. Real C history — 012, for the native path
+### C. Real C history — 012, for the native path — **not run; carried to Plan 4**
+
+> **The decision this item named as a precondition has been made.**
+> `https://github.com/libuv/libuv` is the fixture, characterised in
+> [016](../experiments/016-libuv-fan-in/RESULT.md) and picked up by
+> [Plan 4](PLAN-4.md). The item is left unrun here rather than
+> retrospectively marked done, because Plan 3's verdict was written
+> without it and says so.
 
 [Experiment 012](../experiments/012-real-history-with-dependents/RESULT.md)
 replayed real history and avoided 28% of dependent rebuilds — on the managed

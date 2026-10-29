@@ -74,6 +74,7 @@ What is established, with the measurement attached:
 | Native interface extraction | **It works.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160, never missed a change, and was exact over a 49-unit program. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
 | What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
+| How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. Whether it still costs more on units of ordinary size is unmeasured. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -116,6 +117,8 @@ relicensing when it is ready.
 - [Plan 3's verdict](docs/VERDICT-3.md) — all three stopping criteria pass; the
   exit condition is half met, because no real C tree has been replayed. The
   common cases are 4–6x cheaper and a shared-header edit is 25% worse.
+- [Plan 4](docs/PLAN-4.md) — a real tree, because Plan 3's exit condition was
+  half met. libuv is the fixture, and the loss case turns out to be common.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -142,6 +145,7 @@ it does not show.
 | [013](experiments/013-concurrency/RESULT.md) | Parallel builds: the ratios hold, and the measurement was harder than the result |
 | [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity, the common edits 4–6x cheaper — and two defects in how this project measures |
 | [015](experiments/015-cpp/RESULT.md) | C++: the mechanism transfers, after refusing to key it at all until four defects were fixed |
+| [016](experiments/016-libuv-fan-in/RESULT.md) | A real tree's shared headers: edited on 35–46% of relevant commits, so the loss case is common |
 
 ## Licence
 

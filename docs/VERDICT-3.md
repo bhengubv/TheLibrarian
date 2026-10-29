@@ -242,6 +242,40 @@ more to decide than to rebuild. That is now known to be the *uncommon* case, so
 the objection has weakened — but it has been replaced by a better one. Every
 remaining open question in this project has the same answer: **a real tree.**
 
+> ### Corrected, 2026-10-29, later the same day
+>
+> **"That is now known to be the uncommon case" was not known. It was assumed,
+> and it is wrong.**
+>
+> [Experiment 016](../experiments/016-libuv-fan-in/RESULT.md) measured the
+> frequency over libuv's 5719 commits: **35% to 46% of the commits a Windows
+> build cares about touch a shared header** — 46.1% over all history, 35.0%
+> over the last 200. That is roughly every other relevant commit, not an
+> uncommon case.
+>
+> The error was visible in this document before it was measured. Two paragraphs
+> below, the same section lists "**how often is a shared header actually
+> edited?**" as a question only a real tree can answer, and says that number
+> decides whether the loss matters. A verdict cannot call a case uncommon and
+> name its frequency as unknown and deciding, four lines apart. It did.
+>
+> Where it came from: 014's scenario set was 4 header edits out of 6, and
+> adding `one-unit-body` made the non-header case the strongest row in the
+> table. "The common case wins" is true and was measured. "The losing case is
+> uncommon" does not follow from it, and nothing measured it until 016.
+>
+> **What this changes.** Nothing in the six-row table, and nothing in the three
+> stopping criteria — those are measurements. It changes the *weight* of the
+> loss: principle 9's boundary for C is not a corner to note and move past, and
+> whether it matters now rests entirely on whether compiling dominates parsing
+> at real unit sizes, which is [Plan 4](PLAN-4.md) item A and is still
+> unmeasured.
+>
+> The pattern this verdict names below — that the mechanism has been right more
+> often than the measurement of it — now has one more entry, and this one is
+> not a measurement defect. It is an unmeasured adjective in a document whose
+> whole purpose was to separate the two.
+
 - Is the header-change loss real, or an artifact of five-line units? A real tree.
 - Does identity's 28% on a project graph hold per translation unit? A real tree.
 - Is C++'s four-times-lower ceiling the language or the fixture? A real tree.
