@@ -73,7 +73,7 @@ What is established, with the measurement attached:
 | C's headers | **Eight of forty-five** unit rebuilds across nine change patterns are genuinely needed — measured by comparing object bytes, not by reasoning about the source. A comment in a shared header rebuilds 49 units and changes none of them. |
 | Native interface extraction | **It works.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160, never missed a change, and was exact over a 49-unit program. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
-| What it costs, cold | **62% extra.** A first build parses every unit twice — once to compile it, once to key it — which fails principle 8's promise that a cold catalogue behaves like the status quo. Open. |
+| What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -85,8 +85,9 @@ one of those answers is a failure:
   see is separable from what they cannot, for C, with confidence.
 - **The bookkeeping costs more than it saves — half answered, for C.** Asking
   the shelf is now 0.2% of a compile in the steady state, and every change
-  scenario pays. A *first* build still costs 62% extra, because the object and
-  the AST come from two separate compiler invocations.
+  no-change build is 7x cheaper than compiling, and a cold build is now at
+  parity in the time anybody waits. But total processor time still doubles, and
+  a *header change* costs more to decide than to rebuild on this fixture.
 
 So the piece everyone said was impossible is the piece that works, and the
 boring part — paying for it — is the open problem. It has a sharper edge now:
@@ -134,6 +135,7 @@ it does not show.
 | [011](experiments/011-when-to-derive/RESULT.md) | Fixing that cost — and finding the cause I had named was 11% of it |
 | [012](experiments/012-real-history-with-dependents/RESULT.md) | Real history over a project graph: 28% of dependent rebuilds avoided |
 | [013](experiments/013-concurrency/RESULT.md) | Parallel builds: the ratios hold, and the measurement was harder than the result |
+| [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity — and the correction that 011's baseline was a shell loop |
 
 ## Licence
 

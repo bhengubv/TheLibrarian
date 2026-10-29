@@ -4,11 +4,36 @@ Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Fixture: the `large` Collection — 49 units over one shared header
 Every figure is the median of 3 runs.
 
-> **Serial, and the ratios survive parallelism.** Every duration below is one
-> unit at a time. [Experiment 013](../013-concurrency/RESULT.md) measured the
-> same arms at 1, 2, 4, 8 and 16 jobs: extraction and compiling speed up by the
-> same factor, so the 62% and the 0.2% hold, while the wall times do not — a
-> real build of this fixture takes about 2.5x less than the seconds here.
+> ## Corrected, 2026-10-29. Read this first.
+>
+> **The compile arm below was measured through a shell loop and the loop was
+> slower than the compiler.** `compile_these` spawns one clang per unit from a
+> bash `for`, which costs about 37 ms of MSYS fork per unit on this host — 100 ms
+> a unit against the 63 ms that
+> [013](../013-concurrency/RESULT.md) measures in process. Everything divided by
+> that baseline looked better than it was. Three claims below are withdrawn:
+>
+> | Claim below | Corrected, in [014](../014-deferred-derivation/RESULT.md) |
+> | --- | --- |
+> | "A first build pays 62% extra" | **134%**, like for like |
+> | "All six scenarios cost less to decide than they avoid" | **The header-change cases lose**: 1752 ms to decide against 1380 ms to rebuild all 49 units |
+> | "The exact option pays above a 72% hit rate" | Same bad ratio, equally overstated |
+>
+> The 62% was never comparable to 013's 90% either: 90% is extraction *divided
+> by* compiling, while a cold build does extraction *plus* compiling, so the tax
+> is roughly one plus the ratio.
+>
+> **What stands, unaffected:** the fingerprint index itself; the **0.2%**
+> consulting figure, which is an absolute measurement rather than a ratio against
+> the bad baseline; the phase decomposition showing parsing is 83% of a compile;
+> and the finding that serialising the AST is 11% of extraction, not the bulk of
+> it. One clarification on the 0.2%: that is the cost of *consulting*.
+> Recognising also restores the object to disk, which 014 measures end to end at
+> **14%** of a compile.
+>
+> Also serial. Every duration below is one unit at a time, and
+> [013](../013-concurrency/RESULT.md) shows a real build of this fixture is about
+> 2.5x faster.
 
 [Experiment 010](../010-native-interface-extraction/RESULT.md) found interface
 extraction for C precise and unaffordable: deriving a key cost about as much as

@@ -300,7 +300,8 @@ Depends on: A, D.
 > [experiment 011](../experiments/011-when-to-derive/RESULT.md) by not deriving
 > the key when the bytes have not moved: **0.2% of a compile** in the steady
 > state, and every change scenario costs less to decide than it avoids. **A
-> first build still pays 62% extra**, which fails principle 8 and is open.
+> first build paid 62% extra**, a figure later corrected to 134% and then
+> brought to parity in [Plan 3](PLAN-3.md) item A.
 >
 > 011 also refuted the cause named here and in my own recommendation.
 > Serialising the AST is 11% of extraction; `-fsyntax-only` alone is 83% of a
@@ -416,9 +417,10 @@ Depends on: B, so the numbers are distributions rather than single runs.
 >
 > The other criteria restated there with their numbers: content identity avoids
 > 28% of real dependent rebuilds, determinism passes for 3 of 10 languages, and
-> **the bookkeeping criterion fires for C** — 0.2% of a compile warm, 62% extra
-> cold, which fails principle 8 and is reported as a failure rather than a
-> caveat.
+> **the bookkeeping criterion fires for C** — 0.2% of a compile warm, and cold
+> worse than the 62% quoted at the time; see
+> [014](../experiments/014-deferred-derivation/RESULT.md) for the correction and
+> the fix.
 >
 > C++ is answered on paper and labelled as reasoning. The expectation in this
 > plan was that templates would be the problem; they are one of four, and the

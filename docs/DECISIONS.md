@@ -627,3 +627,42 @@ build actually needs. **The install was the visible cost and the ABI coupling wa
 the real one.** A plan is not evidence, and this one needed revising within a day
 of being committed.
 
+## 2026-10-29 — A baseline must run through the same code as the thing it measures
+
+Twice now a shell loop has flattered this project's numbers.
+[Experiment 011](../experiments/011-when-to-derive/RESULT.md) compared one
+librarian process deriving 49 keys against a bash `for` loop spawning one clang
+per unit. MSYS fork costs about 37 ms a unit on this host, so the baseline ran at
+100 ms a unit where the same compiles in process take 63. Everything divided by
+it looked better than it was, and three published claims were wrong: the cold tax
+was 134% rather than 62%, and the header-change scenarios lose rather than paying
+by 1.3–1.6x.
+
+The first version of
+[014](../experiments/014-deferred-derivation/RESULT.md) repeated the mistake with
+`xargs`, and that time it was caught because the deferred policy came out
+**faster** than the status quo. A policy that does strictly more work than
+compiling cannot beat compiling, so the baseline was wrong rather than the
+policy.
+
+The rule is now in the code rather than in a resolution: **`--policy compile`
+runs the status quo through the same code path**, doing no fingerprint, no lookup
+and no recording, so the difference between it and any other policy is exactly
+the bookkeeping. A baseline that is a different program with a different process
+model is not a baseline.
+
+## 2026-10-29 — Two arms of a comparison alternate, because this machine throttles
+
+014's second version ran five builds under one policy and then five under the
+other. The policy measured second came out 11% worse, and came back when the two
+were alternated within each run — four cores under sustained load throttle, and
+whichever arm goes second inherits a hotter machine.
+
+[Experiment 008](../experiments/008-c-determinism/RESULT.md) established that
+this host exposes no governor and no thermal zone, so Marginalia cannot record
+the drift and it has to be **designed out** instead. Alternating does not remove
+it; it applies it to both arms equally, which is all a comparison needs.
+
+Recorded because the first instinct was to add runs, and more runs of a biased
+order would have produced a tighter wrong answer.
+

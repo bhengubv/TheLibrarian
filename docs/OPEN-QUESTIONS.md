@@ -94,11 +94,16 @@ question has moved. The steady state is answered:
 against a fingerprint of the bytes it came from, so consulting is 0.2% of a
 compile and every change scenario pays.
 
-**A first build pays 62% extra**, because the object and the AST come from two
-separate compiler invocations and a cold build parses every unit twice. That
-fails principle 8, and the only fix that does not parse twice is producing both
-from one parse — which means owning the front end. C++ is untouched; templates
-are the case where the separation may not apply at all.
+**A cold build is at parity**, by deriving its keys off the critical path
+([014](../experiments/014-deferred-derivation/RESULT.md)) — though total
+processor time still doubles, so the work moved rather than went away.
+
+**What is open is the header change.** Deriving costs about one compile of these
+units, so 49 derivations to avoid 49 compiles is a loss on this fixture. Two
+things could fix it: sharing the compiler's parse, or units large enough that
+compiling dominates parsing — and the second cannot be shown on a five-line
+Collection. C++ is untouched; templates are the case where the separation may
+not apply at all.
 
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works
@@ -145,8 +150,9 @@ Most likely both, in that order — but that is not yet a decision.
 
 **There is now a measurement on this side of it.** Driving clang as a process
 means a cold C build parses every unit twice, once to compile it and once to key
-it, and that is the 62% tax
-[experiment 011](../experiments/011-when-to-derive/RESULT.md) could not remove.
+it, and that is the cost
+[experiment 014](../experiments/014-deferred-derivation/RESULT.md) could move off
+the critical path but not remove.
 One parse producing both the object and the key is not available to a caller of
 `clang -c`. So the argument for owning the front end has stopped being an appeal
 to principle 4 and become a number — which is the form this project said it

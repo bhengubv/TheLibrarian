@@ -9,11 +9,17 @@ failure Plan 2 left behind.
 
 ## The one number this plan has to move
 
-**A cold C build costs 62% extra.**
+**A cold C build costs 134% extra.**
+
+> The figure this plan was written around was 62%, from
+> [experiment 011](../experiments/011-when-to-derive/RESULT.md). It was wrong:
+> 011 divided by a compile arm measured through a shell loop that was slower
+> than the compiler. Like for like it is 134%, and the premise is worse rather
+> than better. See [014](../experiments/014-deferred-derivation/RESULT.md).
 
 Principle 8 promises that a cold catalogue behaves exactly like the status quo.
 `librarian measure`'s own principle 9 verdict allows 25% for a build that
-recognises nothing. 62% fails both, and the cause is measured rather than
+recognises nothing. 134% fails both, and the cause is measured rather than
 guessed: the object and the AST come from two separate compiler invocations, so a
 cold build parses every unit twice. `-fsyntax-only` alone is 83% of a full
 compile ([011](../experiments/011-when-to-derive/RESULT.md)), so the parse *is*
@@ -71,7 +77,7 @@ asked for.
 - **libclang alone.** The C API can parse in-process and hand us an AST, which
   removes the 12 MB of JSON and the subprocess. [011](../experiments/011-when-to-derive/RESULT.md)
   priced those at 11% and a process each. It cannot emit an object, so the unit
-  is still parsed twice and the 62% becomes perhaps 50%. Not enough, and worth
+  is still parsed twice, so the tax falls by a fraction of itself. Not enough, and worth
   recording so nobody spends a week finding that out.
 - **Deriving the key from the object instead of the AST.** The object exists
   anyway, and its relocations name the external symbols the unit references —
@@ -156,7 +162,7 @@ Three specific things to measure, on `large` and on the CircleAI graph:
   compiler processes, so plausibly yes — but extraction also reads and parses
   12 MB of JSON per unit that includes a system header, which is our work on our
   thread, and that may not scale the same way.
-- **Does the 62% hold at 16-way?** It could improve, because the second parse
+- **Does the tax hold at 16-way?** It could improve, because the second parse
   overlaps with the first build's tail. It could worsen, because twice the
   processes compete for the same cores.
 - **Does the steady state hold?** A 0.2% consult is a file hash and a lookup.
@@ -170,7 +176,33 @@ is as valuable as one that says it understated it.
 
 Depends on: nothing.
 
-### A. Derive off the critical path
+### A. Derive off the critical path — **done**
+
+> **The build somebody waits for is the status-quo build.** Measured in
+> [experiment 014](../experiments/014-deferred-derivation/RESULT.md): a cold
+> build's wall time is 1708 ms (1408–2219) against a status quo of 1380 ms
+> (1163–1700), bands overlapping, so not measurably different. Eager is 3226 ms
+> (2656–3604) and does not overlap either. Recognition is unchanged on every
+> warm scenario, so nothing was given up to get it.
+>
+> **Total processor time still roughly doubles**, and the result reports it:
+> deferred's total is 3304 ms against eager's wall of 3226 — the same work, in a
+> different place. On a build server that is free; on a laptop it is heat.
+>
+> **And it exposed that the header-change case is a loss**, which 011's bad
+> baseline had hidden. Deriving a key costs about one compile of these units, so
+> 49 derivations to avoid 49 compiles cannot win: 1752 ms to decide against 1380
+> ms to rebuild everything. Deferring cannot help there — a header change is
+> exactly where the derivation cannot be skipped. Only A', or units large enough
+> that compiling dominates parsing, which item C is where that would show.
+>
+> Three harness defects found on the way, all of them the harness biasing its
+> own comparison: an `xargs` baseline slower than the work, policies measured in
+> sequence rather than alternating so thermal drift landed on one of them, and
+> three python patches that silently did not apply.
+
+
+### A. Derive off the critical path — the original statement
 
 A cold build compiles every unit regardless, and the keys decide nothing during
 it — they are needed by the next build. So derive them where nobody is waiting:
@@ -244,7 +276,8 @@ which is a stronger requirement than it sounds and is why this item names it as
 a precondition.
 
 Depends on: nothing technically. Worth more after A, because replaying a path
-that costs 62% to start measures a configuration we intend to change.
+that costs more to start than to compile measures a configuration we intend to
+change.
 
 ### D. C++ measured
 

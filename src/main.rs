@@ -23,6 +23,7 @@ mod identity;
 mod interface;
 mod json;
 mod marginalia;
+mod native;
 mod normalise;
 mod report;
 mod units;
@@ -91,6 +92,23 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
           unit at a time. The baseline to compare against is this same report
           at --jobs 1, never a sum of per-unit figures.
 
+librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
+                  [--policy eager|deferred] -- <cc> [flags...]
+
+  Build C translation units, recognising whatever is already held. Reports the
+  wall time to the last object separately from the bookkeeping that follows it,
+  because principle 8 is about the build somebody waits for and gate 3 will not
+  let only one of the two numbers be quoted.
+
+    deferred  (default) derive a unit's key only when it could hit. A unit
+              never recorded before is compiled at once and its key is
+              derived afterwards, where nobody is waiting.
+    eager     derive whenever the cheap fingerprint misses, before deciding
+              whether to compile. What experiment 011 measured.
+    compile   compile everything and remember nothing: the status quo, run
+              through this same code so that a baseline is not a different
+              program with a different process model.
+
 librarian assess [--catalogue <dir>]
 
   Inventory this machine's resources and classify each limit as physical or
@@ -142,6 +160,13 @@ fn main() {
         }
         "measure" => {
             if let Err(e) = cmd_measure(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "build-c" => {
+            if let Err(e) = cmd_build_c(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -1591,5 +1616,95 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
             unknown.join(", ")
         );
     }
+    Ok(())
+}
+
+/// Build C translation units, reporting what the build cost and what followed
+/// it as two numbers that are never added together for the reader.
+fn cmd_build_c(args: &[String]) -> Result<(), String> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("build-c needs the compiler and its flags after `--`")?;
+    let (mine, theirs) = (&args[..split], &args[split + 1..]);
+    let cc = theirs
+        .first()
+        .ok_or("nothing after `--`: name the compiler to use")?;
+    let toolchain = units::Toolchain::new(cc.clone(), theirs[1..].to_vec());
+
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut root = PathBuf::from(".");
+    let mut catalogue: Option<PathBuf> = None;
+    let mut jobs = 1usize;
+    let mut policy = native::Policy::Deferred;
+    let mut i = 0;
+    while i < mine.len() {
+        let need = |i: usize| -> Result<&String, String> {
+            mine.get(i + 1).ok_or_else(|| format!("{} needs a value", mine[i]))
+        };
+        match mine[i].as_str() {
+            "--root" => {
+                root = PathBuf::from(need(i)?);
+                i += 2;
+            }
+            "--catalogue" => {
+                catalogue = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--jobs" => {
+                jobs = need(i)?.parse().map_err(|_| "--jobs needs a number")?;
+                i += 2;
+            }
+            "--policy" => {
+                let v = need(i)?;
+                policy = native::Policy::parse(v)
+                    .ok_or_else(|| format!("unknown policy: {v}"))?;
+                i += 2;
+            }
+            other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
+            other => {
+                sources.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("build-c needs at least one C source file".into());
+    }
+    let catalogue_root = catalogue.unwrap_or_else(build::default_catalogue);
+    let shelf = catalogue::Catalogue::open(&catalogue_root);
+    let machine = assessments::saved_description(&catalogue_root);
+
+    let outcome = native::build(
+        &sources,
+        &toolchain,
+        &root,
+        &shelf,
+        machine,
+        jobs,
+        policy,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "{:<8} {:>6} {:>11} {:>9} {:>8} {:>11} {:>11} {:>11}",
+        "POLICY", "UNITS", "RECOGNISED", "COMPILED", "DERIVED", "WALL", "DEFERRED", "TOTAL"
+    );
+    println!(
+        "{:<8} {:>6} {:>11} {:>9} {:>8} {:>8} ms {:>8} ms {:>8} ms",
+        outcome.policy.name(),
+        outcome.units.len(),
+        outcome.recognised(),
+        outcome.compiled(),
+        outcome.derived_on_path(),
+        benchmarking::ms(outcome.wall_us),
+        benchmarking::ms(outcome.deferred_us),
+        benchmarking::ms(outcome.total_us())
+    );
+    println!();
+    println!("WALL is the build somebody waits for: the time to the last object on disk.");
+    println!("DEFERRED is bookkeeping that followed it and that the build did not need.");
+    println!("DERIVED counts units where a compiler process was spent on a key before the");
+    println!("build could proceed - the cost this policy exists to avoid paying twice.");
     Ok(())
 }

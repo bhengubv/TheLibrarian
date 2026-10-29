@@ -161,12 +161,17 @@ only when those bytes move. The steady state is **0.2% of a compile**, and every
 change scenario costs less to decide than it avoids
 ([experiment 011](../experiments/011-when-to-derive/RESULT.md)).
 
-**A first build still pays 62% extra**, because the object and the AST come from
-two separate compiler invocations and a cold build therefore parses every unit
-twice. Principle 8 promises that a cold catalogue behaves like the status quo, so
-that is a failure and not a caveat. It is also the first argument in this project
-for owning the front end that rests on a measurement rather than on principle 4
-alone.
+**A cold build is at parity in the time anybody waits**, because the keys it
+derives are needed by the *next* build and are derived off the critical path —
+[experiment 014](../experiments/014-deferred-derivation/RESULT.md). Total
+processor time still roughly doubles: the work moved rather than went away, and
+both numbers are reported for that reason.
+
+**What remains a loss is the header change.** Deriving a key costs about what
+compiling one of these units costs, so spending 49 derivations to avoid 49
+compiles cannot win. No placement of the work fixes that — only sharing the
+compiler's own parse, or translation units large enough that compiling dominates
+parsing, and a five-line Collection cannot show the second.
 
 Two things it will not do. It drops clang's own `isUsed` bit, which looks exactly
 like the dependency relation and is not set for types, so trusting it would let a

@@ -59,9 +59,13 @@ with the measurement attached rather than as a pivot.
 - Steady state: **0.2% of a compile**, 439x cheaper than deriving the key, and
   all six change scenarios cost less to decide than they avoid
   ([011](../experiments/011-when-to-derive/RESULT.md)).
-- A first build: **62% extra**. Principle 8 promises that a cold catalogue
-  behaves exactly like the status quo, and `librarian measure`'s own principle 9
-  verdict allows 25% for a build that recognises nothing. 62% fails both.
+- A first build: **62% extra** as written here, and that figure was wrong. It
+  was measured against a shell loop slower than the compiler; like for like it
+  is **134%**, corrected in [011](../experiments/011-when-to-derive/RESULT.md).
+  A cold build was then brought to parity by deriving the keys off the critical
+  path ([014](../experiments/014-deferred-derivation/RESULT.md)) — but the
+  header-change case costs more to decide than to rebuild, which the original
+  figure had hidden.
 
 The cause is measured, not guessed: the object and the AST come from two
 separate compiler invocations, so a cold C build parses every unit twice.
@@ -207,8 +211,9 @@ currently returns a failure for C on a cold tree.
 What follows depends on that, not on this verdict. A scheduler
 ([principle 5](CONCEPT.md)) is the obvious next plan and was deferred on the
 ground that it would be "polish on something that may not be worth building" —
-that ground has moved, but a scheduler over a native path that costs 62% extra
-to start would be polish on something that is not yet worth running. The honest
+that ground has moved, but a scheduler over a native path whose header-change
+case costs more to decide than to rebuild would be polish on something that is
+not yet worth running. The honest
 next plan is the one the cold build points at.
 
 That is [Plan 3](PLAN-3.md). It turns out to be smaller than "own the front

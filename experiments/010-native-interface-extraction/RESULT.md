@@ -8,7 +8,9 @@
 > serialising the AST was 11% of extraction, not the bulk of it — parsing alone
 > is 83% of a compile on these units. See
 > [experiment 011](../011-when-to-derive/RESULT.md). **A first build still pays
-> 62% extra, which fails principle 8.** The precision figures in this result are
+> 134% extra like for like — 62% as first reported, measured against a shell
+> loop, see [011](../011-when-to-derive/RESULT.md) — and since brought to parity
+> in [014](../014-deferred-derivation/RESULT.md).** The precision figures in this result are
 > hash comparisons and are unaffected.
 
 Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
