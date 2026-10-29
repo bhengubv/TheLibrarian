@@ -809,3 +809,53 @@ ones asked in a harness that never compiles anything.
 Caught before publishing rather than after, which is a first for this project —
 and only because the two methods were both run instead of the cheap one being
 trusted.
+
+## 2026-10-29 — A floor is a baseline, and that is the third disguise
+
+[014](../experiments/014-deferred-derivation/RESULT.md) learned that two arms of
+a comparison must alternate. The entry above learned that a *baseline* is one of
+those arms. [017](../experiments/017-parse-against-compile/RESULT.md) found the
+same fact wearing a third costume: a **floor probe** — what every unit pays
+before its own first line — is also a baseline, and it was measured in its own
+block at the end of the run.
+
+It reported that parsing `uv.h` alone costs **174% of a whole unit's parse**,
+which cannot be true, since that unit includes `uv.h` and then its own code. The
+companion figure at `-O2` was 96%, which is plausible, and which would have been
+published without the impossible one sitting next to it.
+
+The impossibility is the only reason it was caught. A baseline outside the
+alternation does not usually produce a number you can refute from first
+principles — it produces one that is merely wrong.
+
+The rule stands as written and now has a wider reading: **anything a measurement
+is divided by is an arm of that comparison, and every arm alternates.** Not the
+status quo only, not the policy only — whatever sits in the denominator. The
+harness now carries the floor as a third arm in the same rotation and refuses to
+print a share above 100%.
+
+## 2026-10-29 — The C mechanism cannot key the commonest struct idiom in C
+
+Pointed at its first real tree, interface extraction **refused to key libuv at
+all**. `include/uv/win.h` contains `typedef union { ... } uv_cond_t;` — a record
+with no name of its own, named by the typedef that follows it —
+and [interface.rs](../src/interface.rs) returns an error rather than publish a
+declaration it cannot cite.
+
+**The refusal is correct and the gap is ours.** An unnamed declaration cannot be
+named in anybody's use-set, so it cannot be excluded from anybody's key; keying
+around it would be a silent false negative, which is the one failure principle 7
+exists to prevent. It failed loudly, which is what it is supposed to do.
+
+But `typedef struct { ... } name;` is one of the most common constructions in C.
+Every Collection program this project has ever used writes `struct rect { ... }`
+with a tag, so nine change patterns, 290 decisions and five experiments never
+reached it. **010's "interface extraction works for C" was measured on a fixture
+that happens to avoid the idiom most C headers are written in.**
+
+Recorded now, before it is fixed, because the shape of the lesson is older than
+the bug: a Collection written to exercise a mechanism will exercise the
+mechanism its author was thinking about. 007's `isUsed`, 010's
+`referencedMemberDecl`, 015's four reader-dependence defects and this are the
+same finding five times — **the list of things we thought of is not a rule**,
+and only code nobody wrote for us can say so.

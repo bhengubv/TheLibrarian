@@ -74,7 +74,8 @@ What is established, with the measurement attached:
 | Native interface extraction | **It works.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160, never missed a change, and was exact over a 49-unit program. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
 | What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
-| How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. Whether it still costs more on units of ordinary size is unmeasured. |
+| How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. |
+| Why bigger units do not help | **They do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. The loss is structural on this platform; whether it is structural on Linux is untested. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -146,6 +147,7 @@ it does not show.
 | [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity, the common edits 4–6x cheaper — and two defects in how this project measures |
 | [015](experiments/015-cpp/RESULT.md) | C++: the mechanism transfers, after refusing to key it at all until four defects were fixed |
 | [016](experiments/016-libuv-fan-in/RESULT.md) | A real tree's shared headers: edited on 35–46% of relevant commits, so the loss case is common |
+| [017](experiments/017-parse-against-compile/RESULT.md) | Real unit sizes do not amortise the parse, because 88–94% of it is `windows.h` |
 
 ## Licence
 

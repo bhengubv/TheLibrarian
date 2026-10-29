@@ -96,7 +96,40 @@ at the sizes people write.
 
 ## The work
 
-### A. Parse against compile, on units of ordinary size
+### A. Parse against compile, on units of ordinary size — **done, and it fails**
+
+> **The ratio does not fall with unit size.** Measured in
+> [experiment 017](../experiments/017-parse-against-compile/RESULT.md) over
+> three whole runs: libuv at `-O2` gives **0.77, 0.77, 0.84** against a control
+> of **0.80, 0.83, 0.81** on 200-byte units. A 75-fold range of unit size and
+> parsing is about four fifths of a compile in both.
+>
+> **So 0.83 was never an artefact of a toy fixture**, and with
+> [016](../experiments/016-libuv-fan-in/RESULT.md)'s 35–46% the header-change
+> loss is structural rather than a corner.
+>
+> **The cause is measured, not reasoned.** Every unit includes `uv.h` →
+> `uv/win.h` → `windows.h`, and parsing that and nothing else costs 434 ms
+> against a median unit's whole parse of 495 ms: **88% to 94% of a unit's parse
+> is the system headers.** Unit size cannot amortise a cost that does not scale
+> with unit size.
+>
+> **Two routes remain and the plan did not name the second.** A′, the plugin,
+> as stated below. And **precompiled headers**, which this experiment makes the
+> obvious candidate and does not test: paying the floor once per build rather
+> than once per unit would leave compiling dominated by codegen, which
+> derivation has none of.
+>
+> **The largest caveat is that this may be a Windows result rather than a C
+> one.** The floor is `windows.h`. The same library against glibc includes a
+> handful of small POSIX headers, and the ratio could genuinely fall there.
+>
+> **And a harness defect of the kind this project keeps finding**: the floor
+> probe was measured in its own block and reported `-O0`'s floor as 174% of a
+> whole unit's parse, which is impossible. Same cause as 014's, third disguise.
+> It is now a third arm inside the same rotation.
+
+### A. Parse against compile — the original statement
 
 Every loss this project has reported is set by one ratio. `-fsyntax-only` is
 **83% of a full compile** on the `large` Collection
@@ -201,6 +234,15 @@ afterwards.
   than a property of a toy fixture. 016's 46% then makes it the typical case,
   and the claim narrows to trees that rarely touch shared headers — which is not
   the claim this project has been making.
+
+  **Fires, on Windows.**
+  [017](../experiments/017-parse-against-compile/RESULT.md): 0.77–0.84 on units
+  up to 111 KB against 0.80–0.83 on 200-byte units, because 88–94% of a unit's
+  parse is `windows.h` rather than the unit. The criterion is **not** renegotiated
+  to exclude this — it fires, and the narrowed claim is the honest one until
+  either A′ or a precompiled header changes the number. What stops it being
+  final is stated rather than assumed: this is one platform, and the floor is a
+  property of the Windows SDK.
 - **No usable commit range exists.** If a real C tree cannot be built across a
   sequence of commits under one declared toolchain, then this project cannot
   measure real native history without pinning historical toolchains per commit.
