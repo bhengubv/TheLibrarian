@@ -8,7 +8,7 @@ popularity, because the range exists to stress the contract.
 | Language | Model | Unit of compilation | Notes |
 | --- | --- | --- | --- |
 | **C** | Ahead-of-time native | Translation unit | Textual inclusion, preprocessor, no module system. The hardest case for interface extraction. |
-| **C++** | Ahead-of-time native | Translation unit | As C, plus template instantiation in headers. Modules exist but adoption is thin. |
+| **C++** | Ahead-of-time native | Translation unit | As C, plus template instantiation in headers. Modules exist but adoption is thin. Measured in [015](../experiments/015-cpp/RESULT.md): templates turned out to be exact, and the cost is a class being published whole and an overload set folding under its name. |
 | **Rust** | Ahead-of-time native | Crate | Already has its own query-driven incremental engine — worth learning from, not copying. |
 | **Swift** | Ahead-of-time native | Module | Module-based rather than textual; has a whole-module optimisation mode that changes the unit. |
 | **Go** | Ahead-of-time native | Package | Self-hosted toolchain, and its build cache is already keyed on content rather than time. **The control.** |

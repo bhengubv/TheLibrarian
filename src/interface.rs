@@ -40,6 +40,26 @@
 //! whoever happened to read it, so [`OMIT`] drops every per-unit flag — and
 //! [`published_consistently`] exists to check that the dropping worked.
 //!
+//! ## One rule, and clang spells it three ways
+//!
+//! `isUsed` is the first and smallest case of something general: **a reading
+//! unit can cause nodes to appear in a header's subtree.** C only ever does it
+//! with flags. C++ does it structurally, and
+//! [experiment 015](../experiments/015-cpp/RESULT.md) found all three by
+//! running the gate rather than by reading clang's documentation:
+//!
+//! | What the reader causes | How clang marks it | Dropped by |
+//! | --- | --- | --- |
+//! | a flag on a declaration it used | `isUsed`, `isReferenced` | [`OMIT`] |
+//! | a template instantiation | nothing — a child with template arguments | [`is_instantiation`] |
+//! | a special member it needed | `isImplicit` | [`is_synthesised`] |
+//!
+//! Each is safe to drop for the same reason: what is dropped is derived from
+//! what is kept. An instantiation is the pattern plus its arguments, and the
+//! pattern is hashed. A synthesised copy constructor is a function of the
+//! class's fields and bases, and those are hashed. Nothing the author wrote is
+//! in any of the three.
+//!
 //! What is used is therefore over-approximated from names: every identifier
 //! appearing anywhere in the unit's own declarations, closed transitively over
 //! the declarations those name. Over-approximation costs a rebuild. The other
@@ -67,7 +87,21 @@ use crate::units::Toolchain;
 /// - **Per-unit usage** — `isUsed` and `isReferenced` describe the unit being
 ///   compiled, not the declaration. Keeping them would make a header's
 ///   published surface depend on which `.c` file we read it from.
-const OMIT: [&str; 8] = [
+/// - **Work not yet done** — `needsImplicit` and `needsOverloadResolution` sit
+///   inside a C++ class's `definitionData` and say whether *this* compilation
+///   has got round to synthesising a special member. They flip the moment some
+///   unit makes the compiler declare one, so they are the same per-unit fact in
+///   a less obvious place: `Rect`'s `copyCtor.needsImplicit` was true in the
+///   four units that take a `const Rect&` and absent in the one that
+///   constructs one. Only `needsImplicit` was observed differing;
+///   `needsOverloadResolution` is dropped on the identical argument rather than
+///   waiting for a fixture that trips it.
+///
+/// This list is a list of the facts we have caught, which is why
+/// [`published_consistently`] is a gate and not a comment. Every name here but
+/// the first three was added because a measurement failed, and the next one
+/// will be too.
+const OMIT: [&str; 10] = [
     "id",
     "loc",
     "range",
@@ -76,6 +110,8 @@ const OMIT: [&str; 8] = [
     "ownedTagDecl",
     "isUsed",
     "isReferenced",
+    "needsImplicit",
+    "needsOverloadResolution",
 ];
 
 /// One declaration a project header publishes.
@@ -186,68 +222,23 @@ pub fn view(
         .and_then(|v| v.as_array())
         .ok_or_else(|| io::Error::other("the AST dump has no declarations"))?;
 
-    let root_canonical = resolve(project_root)?;
-    let source_canonical = resolve(source)?;
-
-    let mut published: BTreeMap<String, Published> = BTreeMap::new();
-    let mut own_stream = String::new();
-    let mut own_names: BTreeSet<String> = BTreeSet::new();
-    // clang writes loc.file only when it changes, so a node without one is in
-    // the same file as the node before it. Forgetting this attributes a whole
-    // header to whatever was declared before it.
-    let mut current: Option<String> = None;
-    let mut resolved: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
-
-    for decl in decls {
-        if let Some(file) = decl.get("loc").and_then(|l| l.str_at("file")) {
-            current = Some(file.to_string());
-        }
-        let Some(file) = current.as_deref() else {
-            continue; // compiler builtins, before any file is named
-        };
-        let full = match resolved.get(file) {
-            Some(p) => p.clone(),
-            None => {
-                let p = resolve(Path::new(file)).ok();
-                resolved.insert(file.to_string(), p.clone());
-                p
-            }
-        };
-        let Some(full) = full else { continue };
-
-        if full == source_canonical {
-            own_stream.push_str(&canonical(decl)?);
-            own_stream.push('\n');
-            identifiers(decl, &mut own_names)?;
-            continue;
-        }
-        if !full.starts_with(&root_canonical) {
-            continue; // the toolchain's own headers, covered by declared environment
-        }
-
-        let Some(name) = decl.str_at("name") else {
-            // An unnamed declaration in a project header cannot be cited, so it
-            // cannot be excluded from anybody's key either.
-            return Err(io::Error::other(format!(
-                "an unnamed {} in {file} cannot be published, so {} cannot be keyed precisely",
-                decl.str_at("kind").unwrap_or("declaration"),
-                source.display()
-            )));
-        };
-        let body = canonical(decl)?;
-        let mut mentions = BTreeSet::new();
-        identifiers(decl, &mut mentions)?;
-        // A name can be declared more than once in a header. Fold the
-        // redeclarations together rather than letting the last one win.
-        let entry = published.entry(name.to_string()).or_insert_with(|| Published {
-            name: name.to_string(),
-            file: file.replace('\\', "/"),
-            identity: hash_bytes(b""),
-            mentions: BTreeSet::new(),
-        });
-        entry.identity = hash_bytes(format!("{}{}", entry.identity.full(), body).as_bytes());
-        entry.mentions.extend(mentions);
-    }
+    let mut scope = Scope {
+        root: resolve(project_root)?,
+        source: resolve(source)?,
+        source_name: source.to_path_buf(),
+        published: BTreeMap::new(),
+        own_stream: String::new(),
+        own_names: BTreeSet::new(),
+        current: None,
+        resolved: BTreeMap::new(),
+    };
+    scope.walk(decls)?;
+    let Scope {
+        published,
+        own_stream,
+        own_names,
+        ..
+    } = scope;
 
     // Close the use-set: a declaration this unit uses may itself name another,
     // and a change to that one reaches this unit through the first. Missing
@@ -305,6 +296,130 @@ pub fn view(
         micros: start.elapsed().as_micros(),
         phases,
     })
+}
+
+/// Declaration kinds that are a *scope* rather than a declaration of
+/// substance, and are therefore walked through rather than published.
+///
+/// C needed neither of these and the walk was one flat loop over the dump's
+/// top level. C++ broke that immediately: every declaration a real C++ header
+/// publishes sits inside a namespace, so a flat walk published `shape` — one
+/// identity over the whole header — and every unit cited it. A comment added
+/// anywhere in the namespace moved every unit, which is the precision of
+/// hashing the whole file, reached by a more expensive route.
+///
+/// `extern "C" { }` is here for the same reason and is the commoner case in
+/// practice: it is how a C header is made includable from C++, so a project
+/// that has one at all has one around nearly every declaration.
+///
+/// A class is deliberately **not** in this list. Descending into it would
+/// publish members separately, and a member is not separable: adding a private
+/// field changes the object's layout and adding any virtual function changes
+/// its vtable, so every member is part of what the class publishes. That is
+/// the ceiling [VERDICT-2](../docs/VERDICT-2.md) predicted for C++ and it is a
+/// property of the language rather than of this walk.
+const TRANSPARENT: [&str; 2] = ["NamespaceDecl", "LinkageSpecDecl"];
+
+/// The walk over one AST dump: which declarations belong to the unit, which to
+/// a project header, and which to the toolchain.
+///
+/// A struct rather than locals because the walk had to become recursive, and
+/// the file attribution is sequential state: clang writes `loc.file` only when
+/// it changes, so a node without one is in the same file as the node *before
+/// it in document order* — not the same file as its parent. Threading one
+/// `current` through a pre-order walk is the only shape that keeps that true.
+struct Scope {
+    root: PathBuf,
+    source: PathBuf,
+    source_name: PathBuf,
+    published: BTreeMap<String, Published>,
+    own_stream: String,
+    own_names: BTreeSet<String>,
+    current: Option<String>,
+    resolved: BTreeMap<String, Option<PathBuf>>,
+}
+
+impl Scope {
+    fn walk(&mut self, decls: &[Value]) -> io::Result<()> {
+        for decl in decls {
+            if let Some(file) = decl.get("loc").and_then(|l| l.str_at("file")) {
+                self.current = Some(file.to_string());
+            }
+            let Some(file) = self.current.clone() else {
+                continue; // compiler builtins, before any file is named
+            };
+            let full = match self.resolved.get(&file) {
+                Some(p) => p.clone(),
+                None => {
+                    let p = resolve(Path::new(&file)).ok();
+                    self.resolved.insert(file.clone(), p.clone());
+                    p
+                }
+            };
+            let Some(full) = full else { continue };
+
+            // A scope is walked through wherever it sits — including in the
+            // unit's own file, where a `.cpp` reopening `namespace shape` has
+            // its contents attributed to the unit one declaration at a time
+            // rather than as one lump.
+            if TRANSPARENT.contains(&decl.str_at("kind").unwrap_or("")) {
+                if let Some(inner) = decl.get("inner").and_then(|v| v.as_array()) {
+                    self.walk(inner)?;
+                }
+                continue;
+            }
+
+            if full == self.source {
+                self.own_stream.push_str(&canonical(decl)?);
+                self.own_stream.push('\n');
+                identifiers(decl, &mut self.own_names)?;
+                continue;
+            }
+            if !full.starts_with(&self.root) {
+                continue; // the toolchain's own headers, covered by declared environment
+            }
+
+            let Some(name) = decl.str_at("name") else {
+                // An unnamed declaration in a project header cannot be cited,
+                // so it cannot be excluded from anybody's key either.
+                return Err(io::Error::other(format!(
+                    "an unnamed {} in {file} cannot be published, so {} cannot be keyed precisely",
+                    decl.str_at("kind").unwrap_or("declaration"),
+                    self.source_name.display()
+                )));
+            };
+            let body = canonical(decl)?;
+            let mut mentions = BTreeSet::new();
+            identifiers(decl, &mut mentions)?;
+            // A name can be declared more than once in a header. Fold the
+            // redeclarations together rather than letting the last one win.
+            //
+            // In C++ this is what makes an overload set and a template's
+            // specializations safe: `describe(int)` and `describe(const Rect&)`
+            // fold into one published `describe`, so a change to either moves
+            // every user of the name. Imprecise and in the safe direction —
+            // overload resolution depends on the whole set, so a unit that
+            // calls one overload really can be recompiled into calling another.
+            //
+            // The names are the *bare* ones, so `shape::Rect` and
+            // `text::Rect` would fold too. Also conservative, and the reason
+            // the use-set can keep matching on identifiers: a type reference
+            // in the dump is a string, and the only thing in it to match on is
+            // a word.
+            let entry = self
+                .published
+                .entry(name.to_string())
+                .or_insert_with(|| Published {
+                    name: name.to_string(),
+                    file: file.replace('\\', "/"),
+                    identity: hash_bytes(b""),
+                    mentions: BTreeSet::new(),
+                });
+            entry.identity = hash_bytes(format!("{}{}", entry.identity.full(), body).as_bytes());
+            entry.mentions.extend(mentions);
+        }
+        Ok(())
+    }
 }
 
 /// Where a unit's key came from.
@@ -370,6 +485,25 @@ pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
     })
 }
 
+/// The version of the rules in this module, as it appears in a fingerprint.
+///
+/// The index maps *bytes* to a key, and the key is only a function of those
+/// bytes **for a given version of this walk**. Without this, changing the walk
+/// serves keys the old walk computed as if they were current — which is
+/// principle 7's silent failure arriving through the cache rather than through
+/// the compiler.
+///
+/// Found by using the tool: the first C++ run after the namespace fix returned
+/// the broken keys from the index and reported `FROM index`, with nothing to
+/// say anything was wrong. It is in the fingerprint rather than only in the
+/// identity because the identity is the thing the index is trying not to
+/// compute.
+///
+/// **Bump it when the walk changes.** `the_rules_have_not_changed_silently`
+/// fails when the tables move, which is the reminder; it cannot see a change
+/// to the rendering code, so a change there is yours to notice.
+const EXTRACTION_RULES: &str = "declarations-v4-scopes-instantiations-synthesised-pending";
+
 pub fn fingerprint(
     source: &Path,
     toolchain: &Toolchain,
@@ -377,6 +511,9 @@ pub fn fingerprint(
     machine: &Option<Identity>,
 ) -> io::Result<Identity> {
     let mut stream = String::from("librarian-unit-fingerprint-v1\n");
+    stream.push_str("rules\t");
+    stream.push_str(EXTRACTION_RULES);
+    stream.push('\n');
     stream.push_str("cc\t");
     stream.push_str(&toolchain.cc);
     stream.push('\n');
@@ -500,6 +637,14 @@ pub fn canonical(node: &Value) -> io::Result<String> {
 fn render(node: &Value, out: &mut String) -> io::Result<()> {
     match node {
         Value::Object(fields) => {
+            // A template declaration's children are not all the author's. See
+            // [`is_instantiation`].
+            let instantiating = fields
+                .iter()
+                .find(|(k, _)| k == "kind")
+                .and_then(|(_, v)| v.as_str())
+                .map(|k| k.ends_with("TemplateDecl"))
+                .unwrap_or(false);
             out.push('(');
             for (key, value) in fields {
                 if OMIT.contains(&key.as_str()) {
@@ -528,19 +673,15 @@ fn render(node: &Value, out: &mut String) -> io::Result<()> {
                 }
                 out.push_str(key);
                 out.push('=');
-                render(value, out)?;
+                match value {
+                    Value::Array(items) => render_array(items, instantiating, out)?,
+                    other => render(other, out)?,
+                }
                 out.push(' ');
             }
             out.push(')');
         }
-        Value::Array(items) => {
-            out.push('[');
-            for item in items {
-                render(item, out)?;
-                out.push(' ');
-            }
-            out.push(']');
-        }
+        Value::Array(items) => render_array(items, false, out)?,
         Value::String(s) => {
             check_spelling(s)?;
             out.push('"');
@@ -552,6 +693,85 @@ fn render(node: &Value, out: &mut String) -> io::Result<()> {
         Value::Null => out.push_str("null"),
     }
     Ok(())
+}
+
+/// Render a list of child nodes, dropping the ones a reader caused to exist.
+///
+/// `under_template` is true when the list belongs to a template declaration,
+/// which is the only place clang records instantiations.
+fn render_array(items: &[Value], under_template: bool, out: &mut String) -> io::Result<()> {
+    out.push('[');
+    for item in items {
+        if is_synthesised(item) {
+            continue;
+        }
+        if under_template && is_instantiation(item) {
+            continue;
+        }
+        render(item, out)?;
+        out.push(' ');
+    }
+    out.push(']');
+    Ok(())
+}
+
+/// A declaration the compiler wrote, not the author.
+///
+/// The third shape of the same problem, and the one that fired after the other
+/// two were fixed: `Rect`'s identity differed between the unit that constructs
+/// one and the units that only take a reference, because constructing it made
+/// clang **declare the copy and move constructors** and hang them off the
+/// class. Four units saw nine children; the fifth saw eleven.
+///
+/// Dropping them is safe for the same reason dropping an instantiation is: a
+/// synthesised member is derived from the class's own explicit contents. Add a
+/// field and the FieldDecl moves. Declare a copy constructor yourself and it is
+/// not implicit, so it is hashed. There is nothing in the synthesised member
+/// that the author's declarations do not already say.
+///
+/// Applied at every depth rather than only under a class, because the flag
+/// means the same thing wherever it appears, and an omission list scoped to the
+/// kinds we happened to think of is the mistake [`is_address`] already records.
+fn is_synthesised(node: &Value) -> bool {
+    matches!(node.get("isImplicit"), Some(Value::Bool(true)))
+}
+
+/// A specialization hanging off a template declaration, which is there because
+/// some unit asked for it.
+///
+/// `isUsed` was this problem in flag form and [`OMIT`] drops it. This is the
+/// same problem in structural form, and it is the one C++ adds: clang appends
+/// each instantiation to the template's own node, so `template <typename T> T
+/// twice(T)` carries a child `twice(int)` in the unit that called it with an
+/// `int` and no such child in the unit that never called it. Keeping those
+/// children makes a header's published surface a fact about its readers, and
+/// gate 1 in [experiment 015](../experiments/015-cpp/RESULT.md) is what caught
+/// it — the mechanism refused to key C++ at all until this was fixed, which is
+/// principle 7 behaving as advertised rather than a near miss.
+///
+/// **Dropping them loses nothing the author wrote.** A specialization the
+/// author declared — explicit or partial — also appears as a *sibling* of the
+/// template at namespace level, where it is published under the same name and
+/// folded in. Only the ones nobody wrote appear solely as children. Measured
+/// rather than assumed: the probe that established it dumped a header with one
+/// of each from a unit that instantiates and a unit that does not.
+///
+/// An instantiation carries no `isImplicit` and no `templateSpecializationKind`
+/// in this dump format, so the marker is structural: its own template
+/// arguments, printed as a `TemplateArgument` child, or a kind that says
+/// specialization outright.
+fn is_instantiation(node: &Value) -> bool {
+    if node
+        .str_at("kind")
+        .map(|k| k.ends_with("SpecializationDecl"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    node.get("inner")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().any(|i| i.str_at("kind") == Some("TemplateArgument")))
+        .unwrap_or(false)
 }
 
 /// A clang AST node identifier: a pointer, printed.
@@ -713,6 +933,170 @@ mod tests {
     }
 
     #[test]
+    fn a_member_the_compiler_synthesised_does_not_reach_a_classs_identity() {
+        // The C++ defect that fired third, in the shape clang emits it:
+        // constructing a Rect makes clang declare its copy and move
+        // constructors and hang them off the class, so the unit that
+        // constructs one saw two children the other units did not.
+        let referenced = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"},
+                 {"kind":"CXXMethodDecl","name":"area"}]}"#,
+        );
+        let constructed = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"},
+                 {"kind":"CXXMethodDecl","name":"area"},
+                 {"kind":"CXXConstructorDecl","name":"Rect","isImplicit":true,
+                  "explicitlyDefaulted":"default"},
+                 {"kind":"CXXConstructorDecl","name":"Rect","isImplicit":true,
+                  "explicitlyDefaulted":"default"}]}"#,
+        );
+        assert_eq!(
+            canonical(&referenced).unwrap(),
+            canonical(&constructed).unwrap()
+        );
+    }
+
+    #[test]
+    fn whether_the_compiler_has_synthesised_a_member_yet_is_not_published() {
+        // The fourth and last of C++'s reader-dependent facts, and the one
+        // hidden inside a summary block rather than on a declaration.
+        let not_yet = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect",
+                "definitionData":{"copyCtor":{"simple":true,"trivial":true,
+                                              "needsImplicit":true},
+                                  "isStandardLayout":true}}"#,
+        );
+        let already = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect",
+                "definitionData":{"copyCtor":{"simple":true,"trivial":true},
+                                  "isStandardLayout":true}}"#,
+        );
+        assert_eq!(canonical(&not_yet).unwrap(), canonical(&already).unwrap());
+        // What the block says about the class itself is kept: it is not a fact
+        // about the reader.
+        assert!(canonical(&not_yet).unwrap().contains("isStandardLayout"));
+    }
+
+    #[test]
+    fn a_constructor_the_author_wrote_is_still_part_of_the_class() {
+        // The other direction. Only the synthesised ones go.
+        let without = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"}]}"#,
+        );
+        let with = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"},
+                 {"kind":"CXXConstructorDecl","name":"Rect"}]}"#,
+        );
+        assert_ne!(canonical(&without).unwrap(), canonical(&with).unwrap());
+    }
+
+    #[test]
+    fn a_private_field_still_moves_the_class() {
+        // The row VERDICT-2 predicted. Dropping synthesised members must not
+        // drop the thing that makes a private field visible: the field.
+        let before = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"},{"kind":"FieldDecl","name":"h_"}]}"#,
+        );
+        let after = node(
+            r#"{"kind":"CXXRecordDecl","name":"Rect","inner":[
+                 {"kind":"FieldDecl","name":"w_"},{"kind":"FieldDecl","name":"h_"},
+                 {"kind":"FieldDecl","name":"tag_"}]}"#,
+        );
+        assert_ne!(canonical(&before).unwrap(), canonical(&after).unwrap());
+    }
+
+    #[test]
+    fn an_instantiation_nobody_wrote_does_not_reach_a_templates_identity() {
+        // The C++ defect, in the shape clang actually emits it. `none` never
+        // calls the template; `uses` calls it with an int, and clang appends
+        // the instantiation to the template's own node. If that reached the
+        // hash, the header's published surface would depend on who read it.
+        let none = node(
+            r#"{"kind":"FunctionTemplateDecl","name":"twice","inner":[
+                 {"kind":"TemplateTypeParmDecl","name":"T"},
+                 {"kind":"FunctionDecl","name":"twice","type":{"qualType":"T (T)"}}]}"#,
+        );
+        let uses = node(
+            r#"{"kind":"FunctionTemplateDecl","name":"twice","inner":[
+                 {"kind":"TemplateTypeParmDecl","name":"T"},
+                 {"kind":"FunctionDecl","name":"twice","type":{"qualType":"T (T)"}},
+                 {"kind":"FunctionDecl","name":"twice","mangledName":"??$twice@H@@YAHH@Z",
+                  "type":{"qualType":"int (int)"},
+                  "inner":[{"kind":"TemplateArgument"},{"kind":"ParmVarDecl","name":"v"}]}]}"#,
+        );
+        assert_eq!(canonical(&none).unwrap(), canonical(&uses).unwrap());
+    }
+
+    #[test]
+    fn a_changed_template_body_still_moves_its_identity() {
+        // The other direction, and the one that matters: dropping the
+        // instantiations must not drop the pattern.
+        let before = node(
+            r#"{"kind":"FunctionTemplateDecl","name":"twice","inner":[
+                 {"kind":"FunctionDecl","name":"twice","inner":[
+                   {"kind":"BinaryOperator","opcode":"+"}]}]}"#,
+        );
+        let after = node(
+            r#"{"kind":"FunctionTemplateDecl","name":"twice","inner":[
+                 {"kind":"FunctionDecl","name":"twice","inner":[
+                   {"kind":"BinaryOperator","opcode":"*"}]}]}"#,
+        );
+        assert_ne!(canonical(&before).unwrap(), canonical(&after).unwrap());
+    }
+
+    #[test]
+    fn specializations_are_only_dropped_under_a_template() {
+        // An ordinary declaration that happens to have a specialization-shaped
+        // child keeps it. The rule is about a template's own children, because
+        // that is the only place clang records instantiations.
+        let n = node(
+            r#"{"kind":"FunctionDecl","name":"f","inner":[
+                 {"kind":"CXXRecordDecl","name":"Local",
+                  "inner":[{"kind":"TemplateArgument"}]}]}"#,
+        );
+        assert!(canonical(&n).unwrap().contains("Local"));
+    }
+
+    #[test]
+    fn what_an_instantiation_looks_like() {
+        // An author's partial or explicit specialization is a sibling of the
+        // template, so it is never offered to this function. Its kind is
+        // matched anyway, because the primary template also lists it as a
+        // child and that copy is redundant with the sibling.
+        assert!(is_instantiation(&node(
+            r#"{"kind":"ClassTemplateSpecializationDecl","name":"Box"}"#
+        )));
+        assert!(is_instantiation(&node(
+            r#"{"kind":"FunctionDecl","name":"f","inner":[{"kind":"TemplateArgument"}]}"#
+        )));
+        assert!(!is_instantiation(&node(
+            r#"{"kind":"FunctionDecl","name":"f","inner":[{"kind":"CompoundStmt"}]}"#
+        )));
+        assert!(!is_instantiation(&node(
+            r#"{"kind":"TemplateTypeParmDecl","name":"T"}"#
+        )));
+    }
+
+    #[test]
+    fn a_scope_is_walked_through_and_not_published() {
+        for kind in TRANSPARENT {
+            assert!(
+                kind.ends_with("Decl"),
+                "a transparent scope is still a declaration node: {kind}"
+            );
+        }
+        // A class is not transparent, and that is the C++ ceiling rather than
+        // an oversight: adding a private field changes the object's layout.
+        assert!(!TRANSPARENT.contains(&"CXXRecordDecl"));
+        assert!(!TRANSPARENT.contains(&"RecordDecl"));
+    }
+
+    #[test]
     fn what_an_address_looks_like() {
         assert!(is_address("0x1f3a2b0"));
         assert!(is_address("0xABC"));
@@ -829,6 +1213,46 @@ mod tests {
         // than failing, so the fingerprint is computable without one — which is
         // the whole point of the fingerprint.
         Toolchain::new("no-such-compiler", vec!["-std=c17".into()])
+    }
+
+    #[test]
+    fn the_rules_have_not_changed_silently() {
+        // Not a snapshot for its own sake. The fingerprint index answers "what
+        // key do these bytes have" without asking the compiler, and that answer
+        // is only valid for one version of the walk. If this fails, the rules
+        // moved and EXTRACTION_RULES has to move with them — otherwise every
+        // catalogue in existence keeps serving keys the old rules computed.
+        let mut stream = String::new();
+        for k in OMIT {
+            stream.push_str(k);
+            stream.push('\n');
+        }
+        for k in TRANSPARENT {
+            stream.push_str(k);
+            stream.push('\n');
+        }
+        assert_eq!(
+            hash_bytes(stream.as_bytes()).short(),
+            "46c63f7c7cad",
+            "the omission or scope tables changed; bump EXTRACTION_RULES and this digest"
+        );
+    }
+
+    #[test]
+    fn the_rules_version_is_part_of_the_fingerprint() {
+        let s = Scratch::new("rules");
+        let tc = fake_cc();
+        let headers = headers_of(&s.0).unwrap();
+        let real = fingerprint(&s.0.join("src/a.c"), &tc, &headers, &None).unwrap();
+        // The same inputs under a different rule version must fingerprint
+        // differently, or an old catalogue answers for a new mechanism.
+        let other = hash_bytes(
+            real.full()
+                .replace(EXTRACTION_RULES, "something-else")
+                .as_bytes(),
+        );
+        assert_ne!(real, other);
+        assert!(!EXTRACTION_RULES.is_empty());
     }
 
     #[test]

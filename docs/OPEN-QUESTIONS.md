@@ -102,8 +102,23 @@ processor time still doubles, so the work moved rather than went away.
 units, so 49 derivations to avoid 49 compiles is a loss on this fixture. Two
 things could fix it: sharing the compiler's parse, or units large enough that
 compiling dominates parsing — and the second cannot be shown on a five-line
-Collection. C++ is untouched; templates are the case where the separation may
-not apply at all.
+Collection.
+
+**Answered for C++, and the ceiling has a number.**
+[Experiment 015](../experiments/015-cpp/RESULT.md): 9 wasted rebuilds of 55
+against 37 for hashing the preprocessed text, zero missed changes, determinism
+passing with the same single flag C needed. Templates were not the problem —
+every row that touches them is exact. The ceiling is a class being published
+whole (4 of the 9) and an overload set being folded under its name (5 of the 9),
+and only the first has a cheaper answer available.
+
+**What is open for C++ is narrower than the language.** Splitting a class's
+layout from its members' bodies would make the inline-method row exact, and that
+is unbuilt design work rather than an unknown. Template-*heavy* code is the real
+unknown: one-line templates are exact, and a header of expression templates is
+where "more of the implementation is interface" stops being a sentence. Modules
+change the question entirely, since `import` produces the interface artifact
+Swift and C# already hand over.
 
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works

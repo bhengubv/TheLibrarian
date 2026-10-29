@@ -223,17 +223,19 @@ know that one of the four has fired.
 | Criterion | Status |
 | --- | --- |
 | Content identity catches almost nothing | **Does not fire.** [012](../experiments/012-real-history-with-dependents/RESULT.md) replayed 30 real commits over an 8-project graph and avoided 28% of the dependent rebuilds the timestamp rule would do — 29 of 102 project-builds — with identity never worse than timestamps on any commit. Three commits left the whole graph recognised. The ceiling is set by graph shape and by packaging churn: a `<Version>` bump is genuinely public and propagates. |
-| Interface extraction does not hold for native code | **Does not fire, for C.** [010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity over the compiler's own AST wastes 2 rebuilds across 290 decisions against 160 for reading the whole input, with no missed changes. C++ is unanswered, and templates are the case where the separation may not apply. |
+| Interface extraction does not hold for native code | **Does not fire, for C or C++.** [010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity over the compiler's own AST wastes 2 rebuilds across 290 decisions against 160 for reading the whole input, with no missed changes. [015](../experiments/015-cpp/RESULT.md) measured C++ and the criterion does not fire there either — 9 wasted of 55 against 37 for reading the whole input, zero missed changes — but the ceiling is about four times C's, and templates were not the cause: a class is published whole and an overload set folds under its name. Template-*heavy* code remains unmeasured. |
 | The bookkeeping costs more than it saves | **Passing for C#. Half passing for C.** Consulting the shelf is 1313x cheaper than the work for C# ([007](../experiments/007-variance/RESULT.md)). For C, a key is remembered against a fingerprint of the bytes it came from, so the steady state is 0.2% of a compile and a no-change build is 7x cheaper than compiling. A cold build is at parity in the time anybody waits, by deriving its keys off the critical path ([014](../experiments/014-deferred-derivation/RESULT.md)) — but **total processor time still doubles, and a header change costs more to decide than to rebuild** on this fixture, because deriving a key costs about one compile of a five-line unit. |
-| The toolchains are not deterministic enough | **Passing, 3 of 10.** C#, Swift and C, each after removing a different piece of embedded provenance; C's holds without debug information ([008](../experiments/008-c-determinism/RESULT.md)). |
+| The toolchains are not deterministic enough | **Passing, 4 of 10.** C#, Swift, C and C++, each after removing a different piece of embedded provenance; C's holds without debug information ([008](../experiments/008-c-determinism/RESULT.md)) and C++ needed the same single flag C did, with vague linkage and template instantiation contributing nothing ([015](../experiments/015-cpp/RESULT.md)). |
 
 The honest summary is that the piece everyone expected to be impossible works,
 and the part nobody worried about — paying for it — is the open problem. It is
 now a smaller problem with a sharper edge: steady-state consulting is cheap, and
 the cold build is not, because we parse every unit twice.
 
-Plan 2 is finished and its verdict is [VERDICT-2.md](VERDICT-2.md), which also
-answers C++ on paper.
+Plan 2 is finished and its verdict is [VERDICT-2.md](VERDICT-2.md), whose C++
+section was reasoning and has since been measured by
+[015](../experiments/015-cpp/RESULT.md) — which found its conclusions right and
+its premise about templates wrong.
 
 ## What exists, and what does not
 

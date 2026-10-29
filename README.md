@@ -108,7 +108,8 @@ relicensing when it is ready.
 - [Plan 2](docs/PLAN-2.md) — the three untested kill criteria, native interface
   extraction first. Complete.
 - [Plan 2's verdict](docs/VERDICT-2.md) — PASS on native interface extraction;
-  the bookkeeping criterion fires for C on a cold build. C++ on paper.
+  the bookkeeping criterion fires for C on a cold build. Its C++ section was
+  reasoning, and [015](experiments/015-cpp/RESULT.md) has since measured it.
 - [Plan 3](docs/PLAN-3.md) — the cold build: deriving keys where nobody is
   waiting, and whether any of it survives a parallel build
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
@@ -123,7 +124,7 @@ it does not show.
 | | |
 | --- | --- |
 | [001](experiments/001-interface-stability/RESULT.md) | Which changes leave a C# interface byte-identical |
-| [002](experiments/002-replay-circleai-core/RESULT.md) | 30 real commits replayed: 16 of 29 left it identical |
+| [002](experiments/002-replay-circleai-core/REPLAY.md) | 30 real commits replayed: 16 of 29 left it identical |
 | [003](experiments/003-swift-interface-stability/RESULT.md) | The same for Swift — and a **false PASS**, corrected by 005 |
 | [004](experiments/004-recognition/RESULT.md) | The catalogue recognising work end to end |
 | [005](experiments/005-swift-determinism/RESULT.md) | Swift's determinism gate, and what 003 got wrong |
@@ -136,6 +137,7 @@ it does not show.
 | [012](experiments/012-real-history-with-dependents/RESULT.md) | Real history over a project graph: 28% of dependent rebuilds avoided |
 | [013](experiments/013-concurrency/RESULT.md) | Parallel builds: the ratios hold, and the measurement was harder than the result |
 | [014](experiments/014-deferred-derivation/RESULT.md) | A cold build at parity — and the correction that 011's baseline was a shell loop |
+| [015](experiments/015-cpp/RESULT.md) | C++: the mechanism transfers, after refusing to key it at all until four defects were fixed |
 
 ## Licence
 

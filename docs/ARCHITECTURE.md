@@ -95,6 +95,14 @@ A language is onboarded by supplying three things and nothing else:
 If a language cannot be expressed in those three without widening them, the
 contract is wrong and gets fixed. That is the point of running ten.
 
+**C++ was the first real test of that, and the contract held.** Onboarding it
+needed no fourth thing: identity and lowering came over unchanged, and interface
+extraction needed four new rules inside the existing module rather than a new
+shape ([015](../experiments/015-cpp/RESULT.md)). What it did expose is that
+"interface extraction" has a part nobody had named — **which declarations in the
+compiler's view are the author's, and which the reading unit caused to exist.**
+C answers that with two flags. C++ answers it four ways.
+
 ## Units
 
 What a single translation unit reads, in a language that will not tell you.
@@ -179,6 +187,30 @@ struct field reordering move no key. And it refuses rather than guessing when a
 type is spelled with its own source position in it, since that would put back
 what dropping positions took out.
 
+**C++ turned `isUsed` from a special case into the module's central problem.**
+A reading unit can cause nodes to appear in a header's subtree, and C only ever
+does it with flags. C++ does it structurally, and
+[experiment 015](../experiments/015-cpp/RESULT.md) found four shapes of the same
+fact — a usage flag, a template instantiation recorded as a child of its
+template, a special member the compiler synthesised because some unit needed
+one, and a `needsImplicit` bit saying it had not synthesised it yet. Each is
+dropped, and each is safe to drop for one reason: what is dropped is derived
+from what is kept. An instantiation is the pattern plus its arguments; a
+synthesised copy constructor is a function of the fields. Nothing the author
+wrote is in any of them.
+
+All four were caught by the gate rather than by reading the compiler's
+documentation, and until all four were fixed the tool **refused to key C++ at
+all**. That is the intended behaviour and the reason the gate is a gate.
+
+The walk therefore distinguishes a *scope* from a *declaration*. `namespace` and
+`extern "C"` are walked through, so what a C++ header publishes is its
+declarations rather than one identity per namespace. A class is not: `private`
+controls name lookup rather than object layout, so a private field changes the
+object's size and a virtual function changes its vtable. Every member is part of
+what a class publishes, which is the ceiling for C++ and a property of the
+language rather than of this module.
+
 ## Citations
 
 What one piece of work depends on, and what it reads of it.
@@ -236,6 +268,14 @@ Two properties do the work:
   those bytes, so the fingerprint is the same question asked cheaply. Needed
   because a C translation unit's key costs a compiler process where a C#
   project's costs a file hash.
+  The fingerprint therefore has to cover **the version of the rules that derive
+  the key**, and did not until
+  [experiment 015](../experiments/015-cpp/RESULT.md) caught it: a key is only a
+  function of those bytes for a given version of the walk, so changing the walk
+  served keys the old walk had computed and reported them as hits. Principle 7's
+  silent failure arriving through the cache rather than through the compiler,
+  and the second time in this project that a cache was the most dangerous
+  component in it.
 - Something already held is **recognised**, not recomputed. A work unit whose
   identity is present is returned from the shelf.
 
@@ -259,6 +299,19 @@ that includes it, whether or not that unit could care. So C's patterns are
 header-centred — a macro, a struct layout, a `static inline` body, a declaration
 one unit uses and another does not — and the Collection is shaped so that each
 can be attributed to exactly the units it affects.
+
+C++ is where "not the same set" stops being a caveat. Its patterns are a
+template body, a private member, an overload added to an existing name, a
+`constexpr` body and a virtual function added to a class template — five cases
+C has no vocabulary for. See [the C++ Collection](../collection/cpp/README.md).
+
+**A fixture has to be checked for exercising the case it was built for.** The
+C++ Collection was built to exercise vague linkage through a function template,
+and at `-O2` the optimiser inlined it and emitted nothing, so the determinism
+gate passed without ever asking the question
+([015](../experiments/015-cpp/RESULT.md)). A polymorphic class template is what
+survives, and the harness now verifies that some symbol really is defined in
+more than one object rather than taking the fixture's word for it.
 
 Once the determinism gate passes for a language, the Collection yields a ground
 truth rather than an assertion: a unit genuinely needs rebuilding if and only if

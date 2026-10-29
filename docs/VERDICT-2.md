@@ -83,6 +83,28 @@ The plan requires C++ to be answered in the manner of Plan 1's contract
 validation, and to say plainly that it was reasoned about rather than measured.
 **Nothing in this section was measured. No C++ was compiled.**
 
+> **Measured since, and this section held.**
+> [Experiment 015](../experiments/015-cpp/RESULT.md) compiled C++ against the
+> three gates and eleven change patterns. The mechanism transfers, nothing
+> missed a real change, and the ceiling is lower with a number on it: **9 wasted
+> rebuilds of 55**, against 37 for hashing the preprocessed text. Both
+> predictions this section wrote down to be wrong about were right — the
+> private-member row moved every unit that constructs the class and no other,
+> and the overload row moved every user of the name and no object at all.
+>
+> Two things it did not anticipate, both in the same direction. **The fold on an
+> overload name propagates a type dependency**: a unit that names no class at
+> all cites `Rect` through `describe`'s folded identity, and moves with it.
+> And **templates were not the problem** — all three rows that touch them are
+> exact. The ceiling is set by a class being published whole and an overload set
+> being folded, which is this section's third and first bullets rather than its
+> premise about templates.
+>
+> It also cost four defects in the walk, none of which this section foresaw. The
+> reasoning about *what C++ publishes* was sound; what it missed was that a
+> reading unit can cause nodes to appear in a header's AST, and that C does that
+> only with flags.
+
 ### The mechanism transfers without widening
 
 Declaration-level identity asks the compiler for its view of a translation unit,

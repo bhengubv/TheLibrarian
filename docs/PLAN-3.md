@@ -279,7 +279,53 @@ Depends on: nothing technically. Worth more after A, because replaying a path
 that costs more to start than to compile measures a configuration we intend to
 change.
 
-### D. C++ measured
+### D. C++ measured — **done**
+
+> **The mechanism transfers, the verdict's reasoning held, and the ceiling has
+> a number.** Measured in [experiment 015](../experiments/015-cpp/RESULT.md).
+>
+> Declaration-level identity wastes **9 rebuilds of 55** where hashing the
+> preprocessed text wastes 37 and the include closure 42, with **zero missed
+> changes**. The compiler moved 9; identity moved 18, exactly twice what it had
+> to. C wastes 2 of 45 on the same five-unit shape, so **C++ is about four times
+> as imprecise as C and still five times better than the best alternative.** All
+> 11 patterns agreed with the control, so nothing had to be corrected.
+>
+> **Both written predictions held.** The private-member row moved every unit
+> that constructs the class and no other; the overload row moved every user of
+> the name and no object at all.
+>
+> **The ceiling is three rows and two causes.** A class is published whole, which
+> costs 4 of the 9 — and that one has a clear next move, splitting a class's
+> layout from its members' bodies. An overload set is folded under its name,
+> which costs the other 5, and that one does not: overload resolution is a
+> property of the whole candidate set, so keying on anything narrower means
+> reproducing resolution.
+>
+> **The determinism gate passes with the same single flag C needed**, and the
+> first version of the vague-linkage check was worthless: it named one mangled
+> symbol and reported NOT EXERCISED, because at -O2 clang inlines a one-line
+> template and emits no COMDAT at all. Asked generally — which symbols are
+> defined in more than one object — the answer across the fixture was none. A
+> polymorphic class template is what survives -O2, so the Collection gained one,
+> and the gate now covers 8 shared symbols.
+>
+> **The mechanism refused to key C++ at all until four defects were fixed**, each
+> the same fact in a different disguise: a reading unit can cause nodes to
+> appear in a header's subtree. C does it only with flags. And the fingerprint
+> index served keys derived by the old rules as if they were current, which was
+> found by looking at a `FROM index` column rather than by any gate.
+>
+> **Cost is the same regime as C**, not a worse one: deriving a key is 121–122%
+> of a compile over two runs, consulting the index 0.11–0.17%. The precision
+> figures reproduced exactly across both runs; the cost figures did not, and are
+> reported as bands.
+>
+> Not shown: cost at scale, real C++ history, modules, and templates at the
+> depth where "more of the implementation is interface" stops being a sentence.
+
+
+### D. C++ measured — the original statement
 
 [VERDICT-2.md](VERDICT-2.md#c-on-paper) answers C++ on paper and says so. It
 concludes that the mechanism transfers without widening and that **the ceiling
@@ -330,6 +376,15 @@ Written before the work, in the manner of
 - **C++ reaches a ceiling that makes the mechanism pointless there.** If
   template-heavy code gains essentially nothing, the claim is not "native code",
   it is "C and code written like C", and the verdict says so in those words.
+
+  **Does not fire**, measured in
+  [experiment 015](../experiments/015-cpp/RESULT.md): 9 wasted rebuilds of 55
+  against 37 for the best alternative. The ceiling is real and four times C's,
+  and it is set by a class being published whole and an overload set being
+  folded — not by templates, which were exact on all three rows that touch
+  them. What remains untested is template-heavy code rather than templates, and
+  the kill criterion is not renegotiated to cover that: it is named as not
+  shown.
 
 ## Exit condition
 

@@ -666,3 +666,70 @@ it; it applies it to both arms equally, which is all a comparison needs.
 Recorded because the first instinct was to add runs, and more runs of a biased
 order would have produced a tighter wrong answer.
 
+
+## 2026-10-29 — A published surface excludes everything the reader caused to exist
+
+Four times in one experiment, C++ broke the published surface in the same way
+and wore a different disguise each time. The gate caught all four, and the tool
+refused to key C++ at all until they were fixed
+([015](../experiments/015-cpp/RESULT.md)).
+
+| What the reading unit causes | How clang marks it |
+| --- | --- |
+| a usage flag on a declaration it used | `isUsed`, `isReferenced` |
+| a template instantiation | nothing — a child carrying template arguments |
+| a special member it needed synthesised | `isImplicit` |
+| the absence of one it has not synthesised yet | `needsImplicit` |
+
+The rule is one sentence: **a header's published identity covers what the author
+wrote and nothing the reader caused.** Each of the four is safe to drop for the
+same reason — what is dropped is derived from what is kept. An instantiation is
+the pattern plus its arguments and the pattern is hashed; a synthesised copy
+constructor is a function of the fields and the fields are hashed.
+
+Recorded as a decision rather than four fixes because the fourth took five
+minutes once the rule was written down and the first took an afternoon. C only
+ever does this with flags, which is why the C implementation had an omission list
+rather than a principle.
+
+## 2026-10-29 — A check that names a symbol can only answer about the construct you guessed
+
+Plan 3 named vague linkage as a C++ determinism source, so
+[015](../experiments/015-cpp/RESULT.md)'s gate looked for one mangled symbol —
+`??$twice@H@shape@@YAHH@Z` — in two objects. It found it in neither, because at
+`-O2` clang inlines a one-line function template and emits no COMDAT at all.
+
+Asked generally — *which symbols are defined in more than one object* — the
+answer across the whole fixture was none, other than `@feat.00`, a COFF feature
+flag. The byte comparison had been passing the entire time without ever covering
+the case the plan said to cover.
+
+So the check asks the general question and knows exactly one name, the one it
+excludes. A probe then established by measurement which construct survives
+`-O2`: a polymorphic class template does, taking the address of a function
+template instantiation does not, and a large `inline` function is inlined
+anyway.
+
+The same shape as 007's `isUsed` lesson and 010's `referencedMemberDecl`
+lesson: a list of the things we thought of is not a rule.
+
+## 2026-10-29 — The fingerprint covers the version of the rules that derive the key
+
+The index maps bytes to a key and skips the compiler, which is sound because a
+key is a deterministic function of those bytes — **for a given version of the
+walk**. It did not cover the walk's version, so the first run after fixing the
+C++ namespace defect returned the broken keys and reported them as hits.
+
+Nothing was wrong with the cache. It answered exactly the question it had been
+asked, which was the wrong question. Principle 7's silent failure arriving
+through the cache rather than through the compiler, and the second time in this
+project that a cache was the most dangerous component in it.
+
+`EXTRACTION_RULES` is now part of every fingerprint, and a test fails when the
+omission or scope tables move so the version cannot be forgotten. The test
+cannot see a change to the rendering code and says so — that part is still a
+human remembering, which is recorded as a weakness rather than claimed as
+covered.
+
+It was found by looking at a `FROM index` column and asking why a number had not
+changed. No gate was watching for it.

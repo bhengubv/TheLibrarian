@@ -21,18 +21,31 @@ are the usual sources.
 
 It is also cheap to test, which is the main argument for doing it first.
 
-**Passing for three of ten: C#, Swift and C.** Each one needed something turned
-off first, and the three sources were different every time — a commit hash
+**Passing for four of ten: C#, Swift, C and C++.** Each of the first three needed
+something turned off, and the sources were different every time — a commit hash
 stamped in by SourceLink, a compiler version written into the module interface,
 and in C a wall clock written into every object file's header. The flag that
 each one needs is part of the language's onboarding, not a detail of the
 experiment that found it.
+
+**C++ needed nothing C had not already needed**, which was not the expected
+answer: vague linkage, template instantiation order and inline emission all
+contributed nothing, and the same single flag carried the gate
+([experiment 015](../experiments/015-cpp/RESULT.md)).
 
 A gate can also pass only under conditions, and those conditions are part of the
 result rather than a footnote to it. C reproduces at `-O2` **without debug
 information**; with CodeView debug records the object embeds its own absolute
 path and the full command line, which no flag removes. See
 [experiment 008](../experiments/008-c-determinism/RESULT.md).
+
+**And a gate has to be checked for covering what it claims.** 015's first
+version verified vague linkage by looking for one mangled symbol in two objects
+and found it in neither, because `-O2` inlines a one-line template and emits no
+COMDAT. The byte comparison was passing throughout without ever reaching the
+case. A gate now asks the general question — is any symbol defined in more than
+one object — because a check that names what it is looking for can only answer
+about the construct its author guessed.
 
 ## Gate 2: Variance, not single numbers
 

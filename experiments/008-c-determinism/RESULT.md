@@ -250,7 +250,7 @@ Rejected, with reasons:
   than buried here, but worth repeating: the gate holds for the configuration
   that ships, not for the configuration a developer debugs in.
 - **Synthetic changes.** Nine hand-chosen edits on a five-unit program and five
-  on a 49-unit one. [Experiment 002](../002-replay-circleai-core/RESULT.md) is
+  on a 49-unit one. [Experiment 002](../002-replay-circleai-core/REPLAY.md) is
   what says how often changes of the invisible kind occur in real history, and
   it has not been run against a C project.
 - **Nothing about interface extraction.** The hard criterion is untouched. This

@@ -12,6 +12,15 @@
 > loop, see [011](../011-when-to-derive/RESULT.md) — and since brought to parity
 > in [014](../014-deferred-derivation/RESULT.md).** The precision figures in this result are
 > hash comparisons and are unaffected.
+>
+> **The walk has changed since, and C's figures have not.**
+> [Experiment 015](../015-cpp/RESULT.md) added four rules for C++ — two scope
+> kinds walked through, template instantiations dropped, synthesised members
+> dropped, and two `definitionData` flags omitted. None of them is reachable
+> from C, which has no namespaces, templates or special members, and the whole
+> of this experiment was re-run afterwards to check rather than to assume: the
+> figures below reproduce exactly. The keys themselves are different, because
+> the rules version is now part of the fingerprint.
 
 Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Flags: `-std=c17 -O2 -mno-incremental-linker-compatible`
@@ -319,7 +328,7 @@ starts believing its own plans.
 ## What this does not show
 
 - **Real history.** Nine hand-chosen patterns on five units and five on 49.
-  [Experiment 002](../002-replay-circleai-core/RESULT.md) is what says how often
+  [Experiment 002](../002-replay-circleai-core/REPLAY.md) is what says how often
   invisible changes occur in practice, and it has never been run on a C project.
   That is item G.
 - **C++.** Not touched. Templates are the hard case and the honest expectation is
