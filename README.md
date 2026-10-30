@@ -82,7 +82,7 @@ What is established, with the measurement attached:
 | How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. |
 | And the commits that touch nothing | **A wash, not the win it was counted as.** 67.4% of libuv's history touches nothing a Windows build reads, and that was called a win on the assumption that a checkout moves every modification time. Measured: **git rewrote 254 files across 99 checkouts of a 483-file tree**. Ninja decides there is nothing to do in 85 ms; identity asks for 147 ms. |
 | Why bigger units do not help | **On Windows they do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. **On Linux they do** — parse/compile falls 0.72x → 0.21x from an 8 KB unit to a 75 KB one, because glibc's headers are a third of the size. The reason generalises; the conclusion was platform-bound. |
-| Is the cost a Windows problem | **No.** Measured against glibc with a clang already on the machine: the AST is 3x smaller and the ratio does not improve, because the compile shrank too — 61 ms against 580 ms on the same unit. A derivation is **0.90–2.54x** a compile on Linux against 1.41–2.06x on Windows, all above the 0.77 bar. **But the plugin route is 0.21–0.72x on Linux** where it straddles the bar on Windows, so it is marginal there and comfortable here. |
+| Is the cost a Windows problem | **No.** Measured against glibc with a clang already on the machine: the AST is 3x smaller and the ratio does not improve, because the compile shrank too — 61 ms against 580 ms on the same unit. A full derivation is **300.6%** of a compile on Linux against 268.8% on Windows, and the JSON round trip is **86%** of it against 70–80%. **But the plugin route clears the bar at 43% of a compile on Linux** where it straddles it at 76–80% on Windows, so it is marginal there and comfortable here. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -129,10 +129,11 @@ plugin together with a precompiled header has room — 18% of a compile against 
 bar of 77%.
 
 **And it is not a Windows problem.** Against glibc the AST is three times
-smaller and the ratio does not improve, because the compile shrinks too. What
-*does* change is the plugin's margin: **0.21–0.72x of a compile on Linux against
-0.76–0.80x on Windows**, so the route that is a marginal call on one platform is
-a comfortable win on the other.
+smaller and the ratio does not improve, because the compile shrinks too — a full
+derivation is 300.6% of a compile there against 268.8% here, and the JSON round
+trip is *more* dominant, at 86%. What **does** change is the plugin's margin:
+**43% of a compile on Linux against 76–80% on Windows**, so the route that is a
+coin flip on one platform clears the bar comfortably on the other.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.

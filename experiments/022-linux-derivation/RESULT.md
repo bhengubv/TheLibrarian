@@ -45,20 +45,62 @@ both.
 So Plan 4's FAIL generalises. **The claim that has to be restated is the caveat,
 not the result.**
 
-## But the plugin route is clearly better here, and that is the useful half
+## The full decomposition, ours included — and the plugin clears the bar here
 
-The plugin removes the serialisation and our read-back, leaving the parse and
-the walk. The parse against a compile:
+`librarian` was a Windows binary, so the figures above are the compiler's side
+only. It is not any more: **AOSP ships prebuilt cargo and rustc 1.88.0**, and
+every crate the lockfile needs for x86_64-linux was already in the Windows cargo
+cache, so it builds here offline in under 13 seconds with **nothing installed
+and nothing downloaded**. (`libc 0.2.191` is in the lockfile and not the cache,
+because `cpufeatures` only wants it for aarch64-linux and android. An x86_64
+build never asks.)
+
+So the same four shares 021 measured on Windows, measured here:
+
+| | ms | of a derivation | of a compile | Windows, for comparison |
+| --- | --- | --- | --- | --- |
+| parse `P` | 167.1 | **9.2%** | 27.7% | 25.8% |
+| serialise `S` | 941.2 | 51.8% | 155.8% | 25.7% |
+| read back `R` | 614.5 | 33.8% | 101.7% | 44.5% |
+| walk `W` | 93.6 | 5.2% | 15.5% | 4.1% |
+| derivation `D` | 1816.4 | 100% | **300.6%** | 268.8% |
+| compile `C` | 604.3 | | | |
+
+**The JSON round trip is 86% of a derivation here, against 70-80% on Windows** —
+*more* dominant, not less, because the compile is nine times faster while the
+AST is only three times smaller. And **the parse is 9.2%**, against 25.8% on
+Windows, so a precompiled header is even less use here than there.
+
+The routes, computed by the harness rather than by hand:
+
+| route | removes | cost | of a compile | |
+| --- | --- | --- | --- | --- |
+| **A** share the published surface | the walk | 1722.8 ms | 285.1% | loss |
+| **B** discard 90% of the JSON unread | 90% of the read-back | 1263.3 ms | 209.1% | loss |
+| **C** a precompiled header | 90% of the parse | 1666.0 ms | 275.7% | loss |
+| **E** the plugin — no JSON at all | `S` and `R` | **260.7 ms** | **43.1%** | **clears** |
+| **C and E together** | 90% of the parse, `S`, `R` | **110.3 ms** | **18.3%** | **clears** |
+
+**The plugin alone clears the bar on Linux at 43% of a compile**, where
+[021](../021-derivation-phases/RESULT.md) measured it straddling at 76-80% on
+Windows. Across runs here it reads 43% to 51%. So the plugin is a marginal call
+on Windows and a comfortable win on Linux, and **the difference is entirely how
+big the system headers are.** It no longer needs a precompiled header beside it
+to pay; C and E together are better still, at 18%.
+
+**And the GNU driver path works on real code for the first time.** 019 split the
+dialect because clang-cl needed `/clang:-MM`, `/EP` and `/clang:-MD`, and found
+two of three MSVC spellings failing silently. The GNU spellings - `-MM`,
+`-E -P`, `-MD -MF` - had only ever run against the Collection. Here they keyed
+all three units and the warm path answered in **0.03% of a compile**, 14784x
+cheaper than deriving.
+
+## The parse amortises with unit size here, which 017 hoped and could not show
 
 | | 8 KB unit | mid | largest |
 | --- | --- | --- | --- |
 | **Linux** parse/compile | **0.72x** | 0.32x | **0.21x** |
 | **Windows** parse/compile | 0.76x | — | 0.50x |
-
-**On Linux all three units clear the 0.77 bar; on Windows
-[021](../021-derivation-phases/RESULT.md) measured the plugin route straddling
-it at 76–80%.** So the plugin is a marginal call on Windows and a comfortable
-win on Linux, and the difference is entirely how big the system headers are.
 
 **And unit size amortises the parse on Linux the way 017 hoped it would.**
 0.72x → 0.21x as units grow from 8 KB to 75 KB, against Windows' 0.76x → 0.50x.
@@ -103,13 +145,19 @@ publish.
 
 ## What this does not show
 
-- **Our own side is not measured here.** `librarian` is a Windows binary and
-  was not run. 021's decomposition includes **reading the JSON back** (44.5% of
-  a derivation) and **the walk** (4.1%); this measures the compiler's side only.
-  The read-back scales with the size of the dump, so a 3x smaller AST shrinks
-  it — and the compile shrank 9x, which is the whole point of the result above.
-  A full Linux decomposition needs `librarian` built for Linux, which needs Rust
-  in that environment, which is another install and another decision.
+- **Determinism is not established on this platform.** 008's gate is green for
+  C on Windows with `-mno-incremental-linker-compatible`, which exists to stop
+  clang writing a clock into a COFF header. ELF objects carry no such field and
+  the flag is not passed here, but **that is a reason to expect the gate to
+  pass, not a measurement that it does.** Nothing in this result compares two
+  compiles of the same input, so nothing here supports a recognition claim on
+  Linux - only a cost one.
+- **No replay, no precision figures.** Three units at one commit, no object
+  bytes compared. Nothing here is a cost verdict over history the way
+  [020](../020-replay-measured/RESULT.md) is.
+- **The route costs for C and E are still arithmetic on measured shares.** No
+  plugin exists and nothing built a precompiled header; what is measured is the
+  decomposition they would act on.
 - **A different clang build.** Android's `+pgo +bolt +lto +mlgo` 21.0.0 against
   the Windows side's Swift-toolchain 21.1.6 `+Asserts`. An assertions build is
   slower and a BOLT-optimised build is faster, so the absolute times are not
@@ -118,22 +166,54 @@ publish.
 - **WSL 2, not bare metal.** A virtual machine with its own scheduler.
 - **Different units.** libuv's unix files, not its win files. `fs-poll.c` is the
   one unit common to both, and it is the row the comparison rests on.
-- **Three units, no replay.** No precision figures, no commits, no catalogue.
-  Nothing here is a cost verdict over history the way
-  [020](../020-replay-measured/RESULT.md) is.
+- **Three units.** Enough for a size range, not a distribution. The absolute
+  figures move between runs - `unix/linux.c`'s compile read 280.8 ms in one run
+  and 443.7 ms in another - so the **shares** are what this supports.
+
+## Two things about running it, both of which cost a run
+
+**`/tmp` does not survive between `wsl.exe` invocations.** The distro shuts down
+and comes back empty, so `decompose.sh` rebuilds the binary and re-stages the
+units every time. That is why it is written to do both rather than assume them,
+and it is how a silent rebuild hid an earlier failure for two runs.
+
+**A CRLF shell script fails in a way that never mentions line endings, and the
+obvious cause is the wrong one.** `decompose.sh` was rewritten through Python's
+text mode, which turns every newline into CRLF on Windows; bash then reported
+`set: -: invalid option` and a missing command whose name was a carriage
+return.
+
+The reflex was that `.gitattributes` must be missing a rule. It was not —
+this repository has carried `* text=auto eol=lf` and an explicit
+`*.sh text eol=lf` from the start. **Git normalises on checkout and on commit;
+it does not police a write to a file already in the working tree.** So no
+attribute could have prevented this, and the fix is to write shell scripts as
+bytes rather than through a text-mode writer. Recorded because the wrong
+diagnosis was acted on first, and acting on it meant overwriting a 33-line
+`.gitattributes` with a 6-line one.
 
 ## Run it
 
 ```bash
-bash experiments/022-linux-derivation/phases.sh
+bash experiments/022-linux-derivation/phases.sh      # the compiler's side
+bash experiments/022-linux-derivation/decompose.sh   # the whole derivation
 ```
 
-Inside WSL, or on any Linux with a clang. Override `CC`, `LIBUV`, `OUT` or
-`RUNS`. It installs nothing, reads one binary from the AOSP prebuilts and libuv
-read-only, and writes only under `/tmp`.
+Inside WSL, or on any Linux with a clang. `decompose.sh` also needs a cargo -
+it uses the AOSP prebuilt - and builds `librarian` offline from the Windows
+cargo cache. Override `CC`, `AOSP_RUST`, `LIBUV`, `REPO`, `OUT` or `RUNS`. They
+install nothing, read two binaries from the AOSP prebuilts and libuv read-only,
+and write only under `/tmp`.
 
-The attribution refuses rather than trusts: clang delta-encodes source
-locations, so the declaration list is walked in order with the current file
-carried forward, and if the per-file counts do not sum to the top-level count
-the script exits. Getting that wrong attributes every declaration to the first
-file and yields a precise-looking number that means nothing.
+Both refuse rather than trust, and both refusals fired on their own author:
+
+- **The attribution.** clang delta-encodes source locations, so the declaration
+  list is walked in order with the current file carried forward, and the script
+  exits if the per-file counts do not sum to the top-level count. Getting that
+  wrong attributes every declaration to the first file and yields a
+  precise-looking number that means nothing.
+- **The decomposition.** `P + S + R + W` must equal the measured derivation,
+  because `S` is a residual. It caught **two** field-index bugs in the route
+  arithmetic in succession - first reading the warm column as the read-back,
+  then reading the literal `ms` as the parse, which awk coerces to zero. Either
+  would have published a route table that looked entirely reasonable.

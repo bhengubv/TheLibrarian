@@ -1379,3 +1379,78 @@ knowing that.
 The figures in that result are the local-disk ones for that reason. The lesson
 is narrow and worth keeping: a control run on one point of a three-point
 measurement tests the harness, not the thing the harness is about to claim.
+
+## 2026-10-31 — The plugin clears the bar on Linux, and that needed no install either
+
+[Experiment 022](../experiments/022-linux-derivation/RESULT.md), second half.
+`librarian` was a Windows binary, so 022's first figures were the compiler's
+side only and left nearly half a derivation unmeasured. **AOSP ships prebuilt
+cargo and rustc 1.88.0**, and every crate the lockfile needs for x86_64-linux
+was already in the Windows cargo cache, so it builds there offline in 13 seconds
+with nothing installed and nothing downloaded. `libc 0.2.191` is in the lockfile
+and not the cache because `cpufeatures` only wants it for aarch64-linux and
+android; an x86_64 build never asks.
+
+| | Linux | Windows |
+| --- | --- | --- |
+| parse | **9.2%** | 25.8% |
+| serialise | 51.8% | 25.7% |
+| read back | 33.8% | 44.5% |
+| walk | 5.2% | 4.1% |
+| derivation / compile | **300.6%** | 268.8% |
+
+**The JSON round trip is 86% of a derivation here against 70-80% on Windows** -
+*more* dominant, because the compile is nine times faster while the AST is only
+three times smaller. The parse is 9.2%, so a precompiled header is even less use
+here than there.
+
+**And the plugin alone clears the bar: 43% of a compile against 77%**, where 021
+measured it straddling at 76-80% on Windows. 43% to 51% across runs. So the
+route that is a coin flip on Windows is comfortable on Linux, it no longer needs
+a precompiled header beside it to pay, and the difference is entirely how big
+the system headers are.
+
+**The GNU driver path ran on real code for the first time.** 019 split the
+dialect because clang-cl needed `/clang:-MM`, `/EP` and `/clang:-MD`, and found
+two of three MSVC spellings failing silently. The GNU spellings had only ever
+run against the Collection. All three units keyed, and the warm path answered in
+0.03% of a compile.
+
+What is **not** established on Linux: determinism. 008's gate is green for C on
+Windows with `-mno-incremental-linker-compatible`, which stops clang writing a
+clock into a COFF header; ELF carries no such field and the flag is not passed,
+but that is a reason to expect the gate to pass rather than a measurement that
+it does. Nothing there compares two compiles of one input, so 022 supports a
+cost claim on Linux and not a recognition one.
+
+## 2026-10-31 — A reconciliation guard is worth more than the number it guards
+
+022's route arithmetic is computed by the harness, and `P + S + R + W` must equal
+the measured derivation because `S` is a residual. That guard refused the run
+**twice in succession**, both times on its author: first reading the warm column
+as the read-back, then reading the literal `ms` as the parse, which awk coerces
+to zero so the gap was exactly `P`.
+
+Either would have printed a route table that looked entirely reasonable - the
+same shape, the same verdicts, plausible percentages. Neither is the kind of
+mistake a reader could catch. **The guard is the only reason this result is not
+wrong**, and it cost four lines.
+
+Two further things cost a run each and are worth writing down:
+
+- **`/tmp` does not survive between `wsl.exe` invocations.** The distro shuts
+  down and comes back empty. `decompose.sh` rebuilds and re-stages every time
+  for that reason - and a silent rebuild hid an earlier failure for two runs.
+- **A CRLF shell script fails without mentioning line endings, and I fixed the
+  wrong thing.** A script rewritten through Python's text mode came back CRLF,
+  and bash reported `set: -: invalid option` and a missing command whose name
+  was a carriage return. The reflex was that `.gitattributes` lacked a rule —
+  so it was overwritten with a six-line file. It had carried
+  `* text=auto eol=lf` and an explicit `*.sh text eol=lf` from the start, in 33
+  lines that also covered every source extension and the binary types. **Git
+  normalises on checkout and on commit; it does not police a write to a file
+  already in the working tree**, so no attribute could have prevented this.
+  Restored from HEAD. The actual fix is to write shell scripts as bytes, never
+  through a text-mode writer — and the actual lesson is the one already in this
+  file: look at the target before overwriting it, especially when the change is
+  a guess at a cause.

@@ -99,7 +99,8 @@ measured, not in order to be believed.
      the FAIL holds    │        platform-specific, but the plugin
                        │        route clears the bar on Linux
   E. A', the plugin  ──┘ blocked on an environment decision
-     priced at 80% on Windows, 21-72% on Linux
+     priced at 80% on Windows (straddles the bar),
+     43% on Linux (clears it)
 ```
 
 A, B and C need nothing this machine does not have. D and E need a decision that
@@ -207,11 +208,36 @@ Depends on: nothing.
 > unit. Both are dominated by the system headers, so shrinking those shrinks
 > both. Every row is above the 0.77 bar.
 >
-> **The plugin route is clearly better here**, which is the useful half:
-> parse/compile is **0.21x to 0.72x** on Linux against the straddling
-> 0.76–0.80x 021 measured on Windows, so it clears the bar on all three units.
-> And unit size amortises the parse the way 017 hoped — 0.72x to 0.21x — because
-> glibc is a third of `windows.h`.
+> **And the full decomposition was measured too, which needed no install
+> either.** AOSP ships prebuilt cargo and rustc 1.88.0, and every crate the
+> lockfile needs for x86_64-linux was already in the Windows cargo cache, so
+> `librarian` builds there offline in 13 seconds. The four shares, against
+> Windows:
+>
+> | | Linux | Windows |
+> | --- | --- | --- |
+> | parse | **9.2%** | 25.8% |
+> | serialise | 51.8% | 25.7% |
+> | read back | 33.8% | 44.5% |
+> | walk | 5.2% | 4.1% |
+> | derivation / compile | **300.6%** | 268.8% |
+>
+> **The JSON round trip is 86% of a derivation here against 70–80% on Windows** —
+> *more* dominant, because the compile is nine times faster while the AST is
+> only three times smaller.
+>
+> **And the plugin alone clears the bar: 43% of a compile**, against the
+> straddling 76–80% on Windows. 43–51% across runs. It no longer needs a
+> precompiled header beside it to pay, though C and E together are better at
+> 18%. Item A still removes 5%.
+>
+> Unit size also amortises the parse the way 017 hoped — parse/compile 0.72x to
+> 0.21x — because glibc is a third of `windows.h`.
+>
+> **The GNU driver path ran on real code for the first time.** 019 split the
+> dialect after finding two of three MSVC spellings failing silently; the GNU
+> ones had only ever seen the Collection. All three units keyed and the warm
+> path answered in 0.03% of a compile.
 >
 > libuv is **25.34%** of its own unit's AST here against 10.46% on Windows, and
 > `math.h` is the largest single contributor. Still three quarters foreign.
