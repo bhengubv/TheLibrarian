@@ -1454,3 +1454,48 @@ Two further things cost a run each and are worth writing down:
   through a text-mode writer — and the actual lesson is the one already in this
   file: look at the target before overwriting it, especially when the change is
   a guess at a cause.
+
+## 2026-10-31 - C's determinism gate passes on Linux, with no flag
+
+[Experiment 023](../experiments/023-linux-determinism/RESULT.md). 022 measured
+what a derivation costs against glibc and stated what it could not claim:
+nothing there compared two compiles of one input, so it supported a cost claim
+and not a recognition one.
+
+**The gate passes on all three libuv unix units - byte-identical, two compiles
+more than a second apart, from two different working directories - and it needed
+no determinism flag.** On Windows it needs
+`-mno-incremental-linker-compatible`, because clang writes the wall clock into
+the COFF header's `TimeDateStamp`. ELF has no such field. So on Linux the
+configuration this project keys on is the project's own flags unmodified, which
+is one fewer departure from "the flags come from the project" than the Windows
+path has.
+
+**Debug information leaks the working directory on both platforms.** With `-g`,
+two objects compiled from different directories differ in `.debug_str`, and the
+directory is in there as a whole entry. Not a gate failure - `-g` is absent from
+the configuration that is keyed - but a build that wants debug information needs
+`-ffile-prefix-map` first.
+
+## 2026-10-31 - A gate that can only say PASS is not a gate
+
+023's first arm is a positive control: a unit containing `__TIME__`, which is
+genuinely nondeterministic across a second boundary. **If the gate reports it
+identical, the run stops and reports nothing else.** It caught it - one byte, in
+`.rodata.str1.1`, because 1.2 seconds apart changes one digit of the seconds.
+
+This is written down because the alternative has happened twice here.
+[003](../experiments/003-swift-interface-stability/RESULT.md) reported a PASS
+for an input that never compiled, because it looked for an output file instead
+of checking an exit status. 008's own first probe reported two objects identical
+because both compiles landed inside the same second - a gate that passes most of
+the time and fails at random.
+
+So three things are machinery rather than comments: the positive control runs
+first and aborts on success, every pair's separation is **asserted** to exceed
+one second rather than hoped for, and every exit status is checked with a
+missing object treated as a failure.
+
+One byte of signal is also the useful figure to keep. A real nondeterminism can
+be that small, which is why a gate comparing file sizes, or spot-checking a
+header, would have passed.

@@ -145,13 +145,13 @@ publish.
 
 ## What this does not show
 
-- **Determinism is not established on this platform.** 008's gate is green for
-  C on Windows with `-mno-incremental-linker-compatible`, which exists to stop
-  clang writing a clock into a COFF header. ELF objects carry no such field and
-  the flag is not passed here, but **that is a reason to expect the gate to
-  pass, not a measurement that it does.** Nothing in this result compares two
-  compiles of the same input, so nothing here supports a recognition claim on
-  Linux - only a cost one.
+- **Determinism was not established here, and now is.** This result compares
+  no two compiles of one input, so on its own it supported a cost claim and not
+  a recognition one. [023](../023-linux-determinism/RESULT.md) ran the gate:
+  **PASS on all three units, with no determinism flag**, where Windows needs
+  `-mno-incremental-linker-compatible` to stop clang writing a clock into the
+  COFF header. So these figures do carry a recognition claim — there is such a
+  thing as *the object this input produces* on this platform.
 - **No replay, no precision figures.** Three units at one commit, no object
   bytes compared. Nothing here is a cost verdict over history the way
   [020](../020-replay-measured/RESULT.md) is.

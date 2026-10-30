@@ -66,7 +66,7 @@ What is established, with the measurement attached:
 
 | | |
 | --- | --- |
-| Determinism gate | **Passing for C#, Swift and C.** Each needed a different piece of embedded provenance turned off; C's holds without debug information. |
+| Determinism gate | **Passing for C#, Swift and C — on Windows and on Linux.** Each language needed a different piece of embedded provenance turned off; C's holds without debug information. On Linux C needs **no flag at all**, where Windows needs `-mno-incremental-linker-compatible` to stop clang writing a clock into the COFF header. Debug information leaks the working directory on both. |
 | Recognition | **4.2 ms** against a 5.5 s compile on a one-project tree — 1313x cheaper, and a build that recognises nothing pays 0.2% for the bookkeeping. |
 | Propagation | **Six of nine** change patterns rebuilt a library and left its dependent on the shelf, with no disagreement against the control. |
 | Real history | **28% of dependent rebuilds avoided** over 30 real commits of an 8-project graph, and identity was never worse than the timestamp rule on any commit. Three commits left the whole graph recognised — one of them in 0.4 s against 25. |
@@ -203,6 +203,7 @@ it does not show.
 | [020](experiments/020-replay-measured/RESULT.md) | Both rules run over 99 commits: identity is 3x as precise, costs 4.5x, and a 43% bias in our own favour found in the harness |
 | [021](experiments/021-derivation-phases/RESULT.md) | Where a derivation's time goes: a JSON round trip is 70–80% of it, so the plan's own first item removes 4% |
 | [022](experiments/022-linux-derivation/RESULT.md) | The same question against glibc: the FAIL is not a Windows result, but the plugin route clears the bar on Linux |
+| [023](experiments/023-linux-determinism/RESULT.md) | C's determinism gate on Linux: PASS with no flag, and a positive control that is the only reason the PASS means anything |
 
 ## Licence
 
