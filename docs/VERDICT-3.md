@@ -113,15 +113,21 @@ is cheaper than what it replaces in the two cases a developer spends their day
 in, indistinguishable from it in two more, and **measurably worse when a shared
 header is edited in a way that moves objects.**
 
-> **Three of these rows are below this machine's resolution, measured
+> **The four small rows are below this machine's resolution, measured
 > 2026-10-31.** [025](../experiments/025-machine-resolution/RESULT.md) ran one
-> unchanging configuration 25 times: **20.7% spread**, worst pair 1.24x apart.
-> The +7%, +10% and +13% rows are inside that floor and the +25% is marginally
-> above it; the 6.3x and 4.4x rows clear it by two orders of magnitude. So the
-> two rows this table calls indistinguishable are indistinguishable, and the
-> word "measurably" belongs only to the struct reordering - and even there, only
-> just. What the table says about the **shape** of principle 9 for C stands; the
-> small percentages were never resolvable on this machine.
+> unchanging configuration repeatedly and found the floor is **not a constant**:
+> 20.7% in the morning, **129.2%** the same evening, same harness and same
+> parallelism. The +7%, +10%, +13% and +25% rows are all inside the evening
+> figure, and on a re-run the comment-in-header row **changed sign** - +7%, then
+> +23%, then -6.5%. The 6.3x and 4.4x rows clear every floor measured by two
+> orders of magnitude.
+>
+> So **the shape of principle 9 for C stands and the percentages do not.** The
+> two rows this table calls indistinguishable are indistinguishable; the word
+> "measurably" does not belong to any of the loss rows on this machine. What
+> survives is the real-tree figure, which is a ratio of totals summed over 99
+> commits rather than two single builds: [020](../experiments/020-replay-measured/RESULT.md)'s
+> **4.53x**.
 
 ### The row that was missing, and what it changed
 

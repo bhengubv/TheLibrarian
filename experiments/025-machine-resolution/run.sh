@@ -36,6 +36,11 @@ C="$ROOT/collection/c"
 LIBRARIAN="${LIBRARIAN:-$ROOT/target/release/librarian.exe}"
 WORK="${WORK:-${TMPDIR:-/tmp}/librarian-025}"
 RUNS="${RUNS:-25}"
+# The parallelism is a parameter because it turned out to BE the floor: 014
+# runs at 8 on a machine with 4 physical cores and measured 62.8%, where this
+# experiment at 4 measured 20.7%. Two harnesses is not a comparison, so the
+# same one runs both.
+JOBS="${JOBS:-4}"
 
 die() { echo "ABORTED: $*" >&2; exit 1; }
 
@@ -80,7 +85,7 @@ echo "######## Experiment 025: this machine's resolution limit ########"
 echo "toolchain: $("$CLANG" --version | head -1)"
 echo "workload:  librarian build-c --policy compile, ${#SOURCES[@]} units,"
 echo "           no catalogue touched, so every run is identical work"
-echo "runs:      $RUNS"
+echo "runs:      $RUNS at --jobs $JOBS"
 echo "machine:   $(nproc) logical processors"
 echo
 
@@ -95,15 +100,68 @@ done
 echo
 
 mkdir -p "$WORK/obj"
+
+one_run() {                # one_run <jobs> -> wall ms
+  local j="$1" t0 t1
+  t0=$(date +%s%N)
+  ( cd "$WORK/tree" && "$LIBRARIAN" build-c "${SOURCES[@]}" --root . \
+      --policy compile --jobs "$j" -- "$CLANG" "${CFLAGS[@]}" -Iinclude ) >/dev/null \
+    || die "a run at --jobs $j failed"
+  t1=$(date +%s%N)
+  echo $(( (t1 - t0) / 1000000 ))
+}
+
+# SWEEP alternates the parallelism levels round-robin rather than running one
+# level to completion and then the next.
+#
+# The first version of this swept them sequentially and produced a table that
+# looked like a parallelism result: 64.8%, 80.6%, 54.1%, 116.4% at 1, 2, 4 and
+# 8 jobs. It is not one. The jobs=1 block alone put four minutes of sustained
+# load on the machine before jobs=2 started, and the jobs=4 median came out
+# 3881 ms against 1471 ms for the identical configuration measured hours
+# earlier - so the sequence measured parallelism and thermal drift confounded.
+#
+# 014's own harness carries a comment warning about exactly this, about exactly
+# this machine, and it was made again here one experiment later. Alternating
+# does not remove the drift; it applies it to every level equally, which is
+# what a comparison needs.
+SWEEP="${SWEEP:-}"
+if [ -n "$SWEEP" ]; then
+  declare -A SAMPLES=()
+  for j in $SWEEP; do SAMPLES[$j]=""; done
+  echo "  sweeping --jobs $SWEEP, round-robin, $RUNS rounds"
+  echo
+  printf '  %-7s' ROUND
+  for j in $SWEEP; do printf '%10s' "j=$j"; done
+  printf '\n'
+  for i in $(seq "$RUNS"); do
+    printf '  %-7s' "$i"
+    for j in $SWEEP; do
+      ms=$(one_run "$j")
+      SAMPLES[$j]="${SAMPLES[$j]} $ms"
+      printf '%10s' "$ms"
+    done
+    printf '\n'
+  done
+  echo
+  printf '  %-7s %10s %10s %10s %10s %10s\n' JOBS MIN MED MAX SPREAD WORST
+  for j in $SWEEP; do
+    printf '%s\n' ${SAMPLES[$j]} | sort -n > "$WORK/s-$j"
+    mn=$(head -1 "$WORK/s-$j"); mx=$(tail -1 "$WORK/s-$j")
+    md=$(awk '{a[NR]=$1} END {print (NR%2) ? a[(NR+1)/2] : int((a[NR/2]+a[NR/2+1])/2)}' "$WORK/s-$j")
+    awk -v j="$j" -v mn="$mn" -v md="$md" -v mx="$mx" 'BEGIN {
+      printf "  %-7s %7d ms %7d ms %7d ms %9.1f%% %9.2fx\n",
+             j, mn, md, mx, (mx-mn)/md*100, mx/mn }'
+  done
+  echo
+  echo "  Every level saw the same drift, because every round ran every level."
+  exit 0
+fi
+
 TIMES=()
 printf '  %-5s %10s\n' RUN "WALL ms"
 for i in $(seq "$RUNS"); do
-  t0=$(date +%s%N)
-  ( cd "$WORK/tree" && "$LIBRARIAN" build-c "${SOURCES[@]}" --root . \
-      --policy compile --jobs 4 -- "$CLANG" "${CFLAGS[@]}" -Iinclude ) >/dev/null \
-    || die "run $i failed"
-  t1=$(date +%s%N)
-  ms=$(( (t1 - t0) / 1000000 ))
+  ms=$(one_run "$JOBS")
   TIMES+=("$ms")
   printf '  %-5s %10s\n' "$i" "$ms"
 done

@@ -80,17 +80,25 @@ apart.** Two bands of three runs each can fail to overlap by chance, and
 printing both bands reveals nothing about that - the reader sees two intervals
 that do not touch and concludes a difference.
 
-[025](../experiments/025-machine-resolution/RESULT.md) measured the floor: one
-unchanging configuration, 25 runs, **20.7% spread**, worst pair 1.24x apart.
-[007](../experiments/007-variance/RESULT.md) independently reported 22.9% on a
-different language the same day. So on this machine, in ordinary use, a claimed
-difference under about 21% is a claim about the machine.
+[025](../experiments/025-machine-resolution/RESULT.md) measured the floor on
+one unchanging configuration, and **it is not a constant**: 20.7% in the
+morning and **129.2%** the same evening, same harness, same `--jobs 4`, with
+the median moving from 1471 ms to 3990 ms. A floor measured once is a sample
+too.
 
-**So before claiming a difference, measure the spread of the unchanged
-configuration and check the difference exceeds it.** One extra block in a
-harness. Nothing this project rests on is affected - Plan 4's FAIL is 4.53x,
-twenty times the floor - but the bottom of one published range is, and 014's
-cold-build question turns out never to have been measurable here at all.
+**So the gate is not "measure the floor once and cite it". It is: measure the
+floor in the same run, from the same unchanged configuration, and report every
+difference against it.** 014 now does, which is why its own run reported 62.8%
+rather than inheriting a stale 20.7%, and why three of its six rows came back
+marked *not measurable*.
+
+**And the floor is per build.** It is measured on one build of a few seconds. A
+figure summed over many builds averages the noise down, which is why 020's
+4.53x over **99 commits** is far better conditioned than any single-build
+comparison and is not bounded by this at all. What is bounded is 014's loss
+column: single builds, 7-35%, and the comment-in-header row **changed sign**
+across three runs - +7%, +23%, -6.5%. A quantity that changes sign is not a
+small effect measured imprecisely.
 
 ## Gate 2: Variance, not single numbers
 

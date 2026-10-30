@@ -1691,6 +1691,10 @@ machine, which is what 014 already does by design and is not what today was.
 
 ## 2026-10-31 - This machine resolves 21%, so three published rows never meant anything
 
+> **The 21% is superseded, later the same day.** The method below stands and the
+> number does not: the same harness on the same configuration measured **129.2%**
+> hours later. See *The floor is not a constant, and I published it as one*.
+
 Re-running 014 did not reproduce its cold-build claim: published +13% with
 overlapping bands, re-measured +9% with disjoint ones. The reflex is to decide
 which run was right.
@@ -1749,3 +1753,56 @@ prevented a verdict resting on a 13% overlap.
 What it cost to find: a session long enough to load the machine, a re-run that
 disagreed with a committed figure, and the discipline not to pick a winner
 between two runs that were both measuring noise.
+
+## 2026-10-31 - The floor is not a constant, and I published it as one
+
+An hour after committing "this machine resolves 21%", the same harness on the
+same unchanging configuration at the same `--jobs 4` measured **129.2%**. The
+median moved from 1471 ms to 3990 ms: not slightly noisier, **2.7x slower and
+six times less repeatable**, within one day.
+
+So the entry above was right about the method and wrong about the result. **A
+floor measured once is a sample of a quantity that varies as much as the things
+it was meant to bound.** 025's result no longer claims a number.
+
+**What this changes.** The companion gate is not "measure the floor once and
+cite it" - a stale floor is worse than none, because it reads as authority. It
+is **measure the floor in the same run, from the same unchanged configuration,
+and report every difference against it.** 014 now does exactly that, and its own
+run reported 62.8% and marked three of its six rows *not measurable* rather than
+inheriting this morning's 20.7%.
+
+**And the floor is per build, which is what keeps the load-bearing figures
+intact for the right reason.** It is measured on one build of a few seconds. A
+ratio of totals summed over many builds averages that noise down, so
+[020](../experiments/020-replay-measured/RESULT.md)'s 4.53x over **99 commits**
+is a fundamentally better-conditioned measurement and is not bounded by this.
+What is bounded is 014's whole loss column: single builds at 7-35%, and the
+comment-in-header row **changed sign across three runs** - +7%, +23%, -6.5%. A
+quantity that changes sign is not a small effect measured imprecisely.
+
+## 2026-10-31 - I made 014's documented mistake, one experiment after writing it down
+
+025 swept `--jobs` 1, 2, 4, 8 to test whether 014's oversubscription explains
+its noise. Sequentially: 64.8%, 80.6%, 54.1%, 116.4% - 8 jobs clearly worst, the
+hypothesis apparently confirmed.
+
+Round-robin, the ordering **inverted**: 72.0%, 42.7%, **129.2%**, 62.1%. `jobs=4`
+worst, `jobs=2` best, no trend. **The hypothesis is withdrawn.** The sequential
+sweep was measuring thermal drift - the `jobs=1` block alone put four minutes of
+sustained load on the machine before `jobs=2` started.
+
+014's harness carries a comment warning about precisely this, about precisely
+this machine: *"running one policy entirely after the other measures the machine
+warming up as much as the policy... alternating does not remove the drift, it
+applies it to both equally."*
+
+That makes three: 014's first version, 013's five attempts, and this one -
+committed one experiment after a decision entry titled "a lesson recorded in one
+experiment is not applied to the others". **Reading the warning is not the same
+as applying it**, and the sequential form is the one that feels natural every
+time, because it is easier to write and the output looks like a trend.
+
+The only defence that has worked here is structural: alternation built into the
+harness, as 014 and 020 have it, so the natural thing to write is also the
+correct one. `SWEEP` in 025 is round-robin and there is no sequential option.

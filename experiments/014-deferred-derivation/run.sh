@@ -51,6 +51,12 @@ WINSDK="${WINSDK:-/c/Program Files (x86)/Windows Kits/10}"
 SDKVER="${SDKVER:-10.0.26100.0}"
 JOBS="${JOBS:-8}"
 RUNS="${RUNS:-3}"
+# The floor: how much two runs of ONE UNCHANGING configuration differ here.
+# More runs than a scenario gets, because three samples of a distribution
+# rarely reach its extremes and a thin band is exactly what makes a difference
+# look real. 025 measured 20.7% on this machine with 25; 15 is the compromise
+# between that and the time this experiment already takes.
+FLOOR_RUNS="${FLOOR_RUNS:-15}"
 
 [ -x "$LIBRARIAN" ] || die "no librarian at $LIBRARIAN - cargo build --release first"
 command -v "$CLANG" >/dev/null || die "no clang on PATH"
@@ -132,13 +138,30 @@ echo "  everything measured after it. Each scenario below carries its own compil
 echo "  row, measured in the same alternation as the policies it is compared with."
 echo
 sq=()
-for r in $(seq "$RUNS"); do sq+=( "$(status_quo "$WORK/sq")" ); done
-SQ="$(printf '%s\n' "${sq[@]}" | median)"
-SQ_LO="$(printf '%s\n' "${sq[@]}" | sort -n | head -1)"
-SQ_HI="$(printf '%s\n' "${sq[@]}" | sort -n | tail -1)"
+for r in $(seq "$FLOOR_RUNS"); do sq+=( "$(status_quo "$WORK/sq")" ); done
+printf '%s\n' "${sq[@]}" | sort -n > "$WORK/floor"
+SQ="$(awk '{a[NR]=$1} END {print (NR%2) ? a[(NR+1)/2] : int((a[NR/2]+a[NR/2+1])/2)}' "$WORK/floor")"
+SQ_LO="$(head -1 "$WORK/floor")"
+SQ_HI="$(tail -1 "$WORK/floor")"
+# The resolution floor, in percent. Every difference this experiment reports is
+# measured against it below.
+FLOOR=$(awk -v lo="$SQ_LO" -v hi="$SQ_HI" -v md="$SQ" \
+  'BEGIN { printf "%.1f", (hi - lo) / md * 100 }')
 echo "  ${#SOURCES[@]} units compiled at --jobs $JOBS, --policy compile"
-echo "  ${SQ} ms (median of $RUNS, ${SQ_LO}-${SQ_HI} ms)"
+echo "  ${SQ} ms (median of $FLOOR_RUNS, ${SQ_LO}-${SQ_HI} ms)"
 echo "  This is what WALL has to match. Not beat - match."
+echo
+echo "  THE RESOLUTION FLOOR: ${FLOOR}% of the median."
+echo
+echo "  That is the spread of ONE UNCHANGING configuration over $FLOOR_RUNS runs, and"
+echo "  it bounds every difference below. Gate 2 asks for a distribution instead"
+echo "  of a single number and this experiment has always given one - but a"
+echo "  distribution describes the runs it contains, it does not say what the"
+echo "  instrument can tell apart. Two bands of $RUNS runs can fail to overlap by"
+echo "  chance when the floor is this wide, and printing both reveals nothing"
+echo "  about that. This experiment published a cold build at +13% with"
+echo "  overlapping bands; a re-run gave +9% with disjoint ones; 025 then"
+echo "  measured the floor at 20.7% and neither figure survived it."
 echo
 
 # ------------------------------------------------------------------ scenarios
@@ -227,6 +250,10 @@ report_row() {             # report_row <label> <policy> "<recog comp der>" "<wa
   wmed=$(printf '%s\n' $4 | median)
   wlo=$(printf '%s\n' $4 | sort -n | head -1)
   whi=$(printf '%s\n' $4 | sort -n | tail -1)
+  # Kept so each difference can be measured against the floor after the table.
+  # Without this the reader has to do that arithmetic by hand, which is how a
+  # 13% difference got published as a result.
+  printf '%s %s %s\n' "$label" "$pol" "$wmed" >> "$WORK/medians"
   # shellcheck disable=SC2086
   printf '  %-22s %-9s %-6s %-8s %-8s %-20s %-10s %s\n' \
     "$label" "$pol" $cols \
@@ -245,8 +272,36 @@ echo
 
 # ------------------------------------------------------------------- verdict
 
+echo "######## Every difference, against the floor ########"
+echo
+echo "  deferred against the compile row measured beside it, per scenario."
+printf '  %-22s %10s %10s %9s  %s\n' SCENARIO COMPILE DEFERRED DIFF VERDICT
+awk -v floor="$FLOOR" '
+  { med[$1 " " $2] = $3; if (!seen[$1]++) order[++n] = $1 }
+  END {
+    for (i = 1; i <= n; i++) {
+      s = order[i]
+      c = med[s " compile"]; d = med[s " deferred"]
+      if (c + 0 == 0) continue
+      diff = (d - c) / c * 100
+      a = (diff < 0) ? -diff : diff
+      # A ratio is the honest form once a difference is large; a percentage is
+      # the honest form when it is near the floor. Both are printed so neither
+      # flatters.
+      if (a >= floor + 0) v = sprintf("above the %.1f%% floor", floor)
+      else                v = sprintf("BELOW the %.1f%% floor - not measurable", floor)
+      printf "  %-22s %7d ms %7d ms %+8.1f%%  %s\n", s, c, d, diff, v
+    }
+  }' "$WORK/medians"
+echo
+echo "  A row below the floor is not a row where the policies are equal. It is a"
+echo "  row where this machine cannot tell, and saying so is the difference"
+echo "  between a measurement and a number."
+echo
+
 echo "######## Result ########"
 echo "  reference status quo, measured first and NOT the comparator: ${SQ} ms"
+echo "  resolution floor over $FLOOR_RUNS runs of it: ${FLOOR}%"
 echo
 echo "  Compare WITHIN a scenario block, never across them. Each block holds its"
 echo "  own compile row, so the three policies there saw the same machine."
