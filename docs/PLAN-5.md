@@ -95,9 +95,11 @@ measured, not in order to be believed.
   C. The precompiled header ─────┘
      priced at 206%
 
-  D. Linux        ──┐ both blocked on an environment decision,
-  E. A', the plugin ┘ both named rather than quietly excluded
-     priced at 80%, on the bar; with C, 18%
+  D. Linux          ──┐ DONE - no install needed; the FAIL is not
+     the FAIL holds    │        platform-specific, but the plugin
+                       │        route clears the bar on Linux
+  E. A', the plugin  ──┘ blocked on an environment decision
+     priced at 80% on Windows, 21-72% on Linux
 ```
 
 A, B and C need nothing this machine does not have. D and E need a decision that
@@ -186,7 +188,40 @@ aimed at the wrong thing.
 
 Depends on: nothing.
 
-### D. Linux — is the cost problem a Windows problem?
+### D. Linux — **done, and the answer is no**
+
+> **The FAIL is not a Windows artefact.** Measured in
+> [experiment 022](../experiments/022-linux-derivation/RESULT.md) against glibc
+> with an AOSP prebuilt clang 21.0.0 that was **already on this machine** — no
+> install, nothing configured, the AOSP tree read for one binary and not
+> modified.
+>
+> | | compile | ast-dump | AST | (ast+pre)/compile |
+> | --- | --- | --- | --- | --- |
+> | `fs-poll.c` 8 KB | 61 ms | 128 ms | 26.7 MB | **2.54x** |
+> | `unix/core.c` 52 KB | 139 ms | 150 ms | 33.5 MB | **1.27x** |
+> | `unix/linux.c` 75 KB | 230 ms | 179 ms | 48.2 MB | **0.90x** |
+>
+> The AST is three times smaller than on Windows and **the ratio does not
+> improve**, because the compile shrank too — 61 ms against 580 ms on the same
+> unit. Both are dominated by the system headers, so shrinking those shrinks
+> both. Every row is above the 0.77 bar.
+>
+> **The plugin route is clearly better here**, which is the useful half:
+> parse/compile is **0.21x to 0.72x** on Linux against the straddling
+> 0.76–0.80x 021 measured on Windows, so it clears the bar on all three units.
+> And unit size amortises the parse the way 017 hoped — 0.72x to 0.21x — because
+> glibc is a third of `windows.h`.
+>
+> libuv is **25.34%** of its own unit's AST here against 10.46% on Windows, and
+> `math.h` is the largest single contributor. Still three quarters foreign.
+>
+> **A control changed which column to publish.** The ratio moves 10% between the
+> `/mnt/c` mount and local disk, because the mount slows the compile more than
+> the dump. A first pass compared one unit, read 2.18x against 2.23x, and
+> concluded the mount did not matter.
+
+### D. Linux — the original statement
 
 **The largest open flank in Plan 4's verdict.** Every ratio in it is dominated
 by `windows.h` being 90% of the AST of all 37 units. The same library against

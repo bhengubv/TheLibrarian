@@ -13,6 +13,16 @@ compiling costs and 49 derivations can never beat 49 compiles. That 0.83 is 0.83
 *by construction* — the Collection's units are five lines, so there is nothing
 to generate code for. The hope was that real units would amortise the parse.
 
+> **The caveat this experiment named was right, measured 2026-10-31.** Its
+> largest stated caveat was that this may be a Windows result because the floor
+> is `windows.h`. [022](../022-linux-derivation/RESULT.md) measured the same
+> library against glibc: **parse/compile falls from 0.72x on an 8 KB unit to
+> 0.21x on a 75 KB one**, where on Windows it falls only from 0.76x to 0.50x. So
+> **unit size does amortise the parse** when the system headers are a third of
+> the size. The reason this experiment gives generalises better than its
+> conclusion does: the parse is dominated by the system headers, so whether size
+> helps depends on how big those are. The ratio below stands for Windows.
+>
 > **This measures the cheaper half of a derivation. Restated 2026-10-31.**
 > `-fsyntax-only` against `-c` is the ratio this experiment set out to find and
 > the figures below stand. But a derivation is a parse **plus writing the AST out

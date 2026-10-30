@@ -1331,3 +1331,51 @@ item E is not a postscript, it is the plan.
 
 What follows for items B and C is **not** recorded as settled here. Repricing an
 item is a measurement; dropping one is a change to an agreed plan.
+
+## 2026-10-31 — The cost FAIL is not a Windows result, and it needed no install
+
+[Experiment 022](../experiments/022-linux-derivation/RESULT.md), Plan 5 item D.
+The largest open flank [Plan 4's verdict](VERDICT-4.md) named was that every
+ratio in it is dominated by `windows.h`, and that against glibc the numbers
+could be genuinely different.
+
+**They are not.** A derivation in compiler time alone is **0.90x to 2.54x** a
+compile on Linux against 1.41x to 2.06x on Windows. Every row is above the 0.77
+bar. The AST against glibc is about three times smaller — 27–48 MB against
+85–126 MB — and the ratio does not improve, because **the compile shrank too**:
+61 ms against 580 ms on the same unit. Both the derivation and the compile are
+dominated by reading and processing the system headers, so making those smaller
+shrinks both.
+
+**One thing does change, and it is the useful half.** The plugin route — parse
+and walk, no JSON — is **0.21x to 0.72x** on Linux against the straddling
+0.76–0.80x 021 measured on Windows. It clears the bar on all three Linux units.
+So the plugin is a marginal call on Windows and a comfortable win on Linux, and
+the difference is entirely how big the system headers are.
+
+**And 017's conclusion was platform-bound in exactly the way 017 said it might
+be.** It concluded that unit size does not amortise the parse; on Linux
+parse/compile falls 0.72x → 0.21x as units grow 8 KB → 75 KB, against Windows'
+0.76x → 0.50x. **Its reason generalises better than its conclusion**: the parse
+is dominated by the system headers, so whether size helps depends on how big
+those are. Its own largest stated caveat was this, and it was right.
+
+**It cost nothing to find out.** An AOSP prebuilt clang 21.0.0 was already on
+the machine — a near match for the Windows side's 21.1.6, and far closer than
+Ubuntu 24.04's apt clang, which is 18. So the apt install that was authorised
+was not performed, because it was not needed and would have modified the
+environment AOSP builds in for a worse version match. Nothing was installed,
+nothing configured, and the AOSP tree was read for one binary and not modified.
+
+## 2026-10-31 — A control on one unit is not a control
+
+022's first pass at its filesystem control compared a single unit over `/mnt/c`
+against a local copy, read **2.18x against 2.23x**, and concluded the mount did
+not affect the ratio. The full run over three units reads **2.31x against
+2.54x** — the mount slows the compile more than it slows the dump, so it
+*flatters* the ratio by about 10%, and which column gets published depends on
+knowing that.
+
+The figures in that result are the local-disk ones for that reason. The lesson
+is narrow and worth keeping: a control run on one point of a three-point
+measurement tests the harness, not the thing the harness is about to claim.

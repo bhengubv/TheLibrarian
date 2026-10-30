@@ -187,6 +187,22 @@ produce.
   of the AST of all 37 units. Against glibc the same library includes a handful
   of small POSIX headers, and the 4.53x could be genuinely different. **This is
   a Windows result**, and it is the largest open question this verdict leaves.
+
+  > **Answered, 2026-10-31: it is not a Windows result.**
+  > [022](../experiments/022-linux-derivation/RESULT.md) measured the same
+  > question against glibc with an AOSP prebuilt clang 21.0.0. The AST is about
+  > three times smaller — 27–48 MB against 85–126 MB — and the ratio **does not
+  > improve**, because the compile shrank too: 61 ms against 580 ms on the same
+  > unit. A derivation in compiler time alone is **0.90x to 2.54x** a compile on
+  > Linux against 1.41x to 2.06x on Windows, and every row is above the 0.77
+  > bar. The FAIL generalises; what had to be restated was the caveat.
+  >
+  > **One thing does change, and it is the useful half.** The plugin route —
+  > parse and walk, no JSON — is **0.21x to 0.72x** on Linux against the
+  > straddling 0.76–0.80x [021](../experiments/021-derivation-phases/RESULT.md)
+  > measured on Windows. It clears the bar on all three Linux units. So the
+  > plugin is a marginal call on Windows and a comfortable win on Linux, and the
+  > difference is entirely the size of the system headers.
 - **The whole range.** 100 of the 1,753 commits 018 established — 5.7%, about
   7.5 hours for all of them with the verification gate on. Contiguity across
   the 1,753 is sampled at 20 points and not proven.

@@ -81,7 +81,8 @@ What is established, with the measurement attached:
 | What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
 | How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. |
 | And the commits that touch nothing | **A wash, not the win it was counted as.** 67.4% of libuv's history touches nothing a Windows build reads, and that was called a win on the assumption that a checkout moves every modification time. Measured: **git rewrote 254 files across 99 checkouts of a 483-file tree**. Ninja decides there is nothing to do in 85 ms; identity asks for 147 ms. |
-| Why bigger units do not help | **They do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. The loss is structural on this platform; whether it is structural on Linux is untested. |
+| Why bigger units do not help | **On Windows they do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. **On Linux they do** — parse/compile falls 0.72x → 0.21x from an 8 KB unit to a 75 KB one, because glibc's headers are a third of the size. The reason generalises; the conclusion was platform-bound. |
+| Is the cost a Windows problem | **No.** Measured against glibc with a clang already on the machine: the AST is 3x smaller and the ratio does not improve, because the compile shrank too — 61 ms against 580 ms on the same unit. A derivation is **0.90–2.54x** a compile on Linux against 1.41–2.06x on Windows, all above the 0.77 bar. **But the plugin route is 0.21–0.72x on Linux** where it straddles the bar on Windows, so it is marginal there and comfortable here. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -127,6 +128,12 @@ three plans on an environment decision, is the necessary one, and only the
 plugin together with a precompiled header has room — 18% of a compile against a
 bar of 77%.
 
+**And it is not a Windows problem.** Against glibc the AST is three times
+smaller and the ratio does not improve, because the compile shrinks too. What
+*does* change is the plugin's margin: **0.21–0.72x of a compile on Linux against
+0.76–0.80x on Windows**, so the route that is a marginal call on one platform is
+a comfortable win on the other.
+
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
 
@@ -159,9 +166,9 @@ relicensing when it is ready.
   improves; a derivation has to get 5.6x cheaper, and 90% of what one moves is
   an AST the key never reads.
 - [Plan 5](docs/PLAN-5.md) — one subject: can a derivation cost less than a
-  compile? Its first item is answered and the answer is no: sharing a header's
-  surface removes 4%. The cost is a JSON round trip, and the only route with
-  room in it is the one the plan deferred.
+  compile? Two items are answered. Sharing a header's surface removes 4%, and
+  the cost problem is not a Windows artefact — but the clang plugin, which
+  straddles the bar on Windows, clears it comfortably on Linux.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -194,6 +201,7 @@ it does not show.
 | [019](experiments/019-libuv-replay/RESULT.md) | Real C history replayed: 60.4% of unit rebuilds avoided, no change missed, and 47% of the wall time spent on commits that avoided nothing |
 | [020](experiments/020-replay-measured/RESULT.md) | Both rules run over 99 commits: identity is 3x as precise, costs 4.5x, and a 43% bias in our own favour found in the harness |
 | [021](experiments/021-derivation-phases/RESULT.md) | Where a derivation's time goes: a JSON round trip is 70–80% of it, so the plan's own first item removes 4% |
+| [022](experiments/022-linux-derivation/RESULT.md) | The same question against glibc: the FAIL is not a Windows result, but the plugin route clears the bar on Linux |
 
 ## Licence
 
