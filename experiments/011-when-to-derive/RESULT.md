@@ -4,6 +4,39 @@ Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Fixture: the `large` Collection — 49 units over one shared header
 Every figure is the median of 3 runs.
 
+> ## Gated against this machine's floor, 2026-10-31: 2 of 6 margins survive.
+>
+> This result's headline is that **every change scenario costs less to decide
+> than it avoids**. The harness now measures its own resolution floor - the
+> spread of the same 49-unit build repeated 12 times - and reports every margin
+> against it. On this machine the floor came out **35%**, and:
+>
+> | scenario | decide | avoided | margin | |
+> | --- | --- | --- | --- | --- |
+> | header touched, same bytes | 473 ms | 16690 ms | **+97%** | clear |
+> | declaration added | 10783 ms | 16720 ms | **+36%** | clear, barely |
+> | struct reordered | 10753 ms | 16260 ms | +34% | **below the floor** |
+> | macro changed | 10311 ms | 15198 ms | +32% | **below** |
+> | comment added | 10351 ms | 14624 ms | +29% | **below** |
+> | inline body changed | 10919 ms | 13950 ms | +22% | **below** |
+>
+> So **two scenarios pay measurably and four are statements about the machine.**
+>
+> **What that does not mean.** "Below the floor" is not "does not pay". And all
+> six margins point the **same way** - six of six positive - which is collective
+> evidence that the direction is real even where no single magnitude is. It is
+> weak evidence and not a test: these scenarios share one baseline compile
+> figure and their avoided-sets overlap, so they are not independent samples.
+> The honest form is that the *direction* is consistent across six scenarios and
+> the *magnitudes* are resolvable in two.
+>
+> **One thing this corroborates.** The floor here is 35% on an 18-second
+> workload, where [025](../025-machine-resolution/RESULT.md) measured 21-129% on
+> a 1.5-4 second one. A longer build averages the noise down, which is the
+> mechanism 025 names and the reason
+> [020](../020-replay-measured/RESULT.md)'s 4.53x over 99 commits is far better
+> conditioned than any of the rows above.
+>
 > ## Restated, 2026-10-31: the 11% is a property of this fixture's AST.
 >
 > This experiment reports serialising the AST as **11% of extraction**, and that

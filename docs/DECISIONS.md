@@ -1806,3 +1806,47 @@ time, because it is easier to write and the output looks like a trend.
 The only defence that has worked here is structural: alternation built into the
 harness, as 014 and 020 have it, so the natural thing to write is also the
 correct one. `SWEEP` in 025 is round-robin and there is no sequential option.
+
+## 2026-10-31 - 011 gated: two of six margins survive, and a null result reread
+
+The floor gate was added to 014 and then, one entry later, to exactly one
+experiment. 011 and 013 make timing claims too. Applying it:
+
+**011's headline was "every change scenario costs less to decide than it
+avoids".** Its harness now measures the spread of the same 49-unit build
+repeated 12 times - **35% on this machine** - and reports every margin against
+it:
+
+| scenario | margin | |
+| --- | --- | --- |
+| header touched, same bytes | **+97%** | clear |
+| declaration added | **+36%** | clear, barely |
+| struct reordered | +34% | below the floor |
+| macro changed | +32% | below |
+| comment added | +29% | below |
+| inline body changed | +22% | below |
+
+**Two pay measurably; four are statements about the machine.**
+
+**What it does not mean, and the distinction matters.** "Below the floor" is not
+"does not pay", and **all six margins point the same way** - six of six
+positive. That is collective evidence the direction is real even where no single
+magnitude is. It is weak evidence and not a test: the scenarios share one
+baseline compile figure and their avoided-sets overlap, so they are not
+independent. The honest form is that the *direction* is consistent across six
+and the *magnitudes* resolve in two.
+
+**013 needed a different correction, not a gate.** Its conclusion is that
+extraction parallelises exactly as well as compiling, read off bands that all
+overlap. **An overlapping band is a null result, and a null result from a wide
+instrument is not equality - it is an absence of resolution.** With bands 100
+points wide a genuine 50% difference would also overlap. So it now reads "not
+distinguishable from flat on this machine", which is weaker than flat and is
+what the data support. The shape - both speed up, both saturate at the thread
+count - survives, because a wide instrument still sees a shape.
+
+**And one number corroborated the whole per-build argument.** 011's floor is 35%
+on an 18-second workload where 025 measured 21-129% on a 1.5-4 second one. A
+longer build averages the noise down. That is the mechanism that keeps 020's
+4.53x over 99 commits well conditioned, and it was predicted by 025 before 011
+measured it - the first thing in this sequence to go the way it was expected to.

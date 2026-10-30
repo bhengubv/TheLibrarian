@@ -92,11 +92,18 @@ What is now open is not whether it can be done but **what it costs**, and that
 question has moved. The steady state is answered:
 [experiment 011](../experiments/011-when-to-derive/RESULT.md) remembers a key
 against a fingerprint of the bytes it came from, so consulting is 0.2% of a
-compile and every change scenario pays.
+compile and every change scenario pays — **two of those six margins are
+measurable**, and the other four are inside this machine's 35% resolution
+floor, which 011's harness now measures in the same run and reports against.
+All six point the same way, which is evidence about the direction and not about
+any one magnitude.
 
 **A cold build is at parity**, by deriving its keys off the critical path
 ([014](../experiments/014-deferred-derivation/RESULT.md)) — though total
-processor time is 2.25x, so the work moved rather than went away.
+processor time is 2.25x, so the work moved rather than went away. That parity
+is also below the floor: 014 now measures its own and marks the cold row
+*not measurable*, so "at parity" means this machine cannot tell the two apart
+rather than that they are equal.
 
 **And the common cases are 4–6x cheaper**, which was unmeasured until
 [Plan 3's verdict](VERDICT-3.md) was written: every change scenario in 011 and

@@ -15,13 +15,25 @@ serially is not a finding.
 **Answer: parallelism changes nothing about the ratio, and Plan 3's premise
 holds.**
 
-> **The bands widen under load, 2026-10-31.** Re-run after hours of continuous
-> work on this machine, the cold tax bands came back **92-119%, 81-112%,
-> 81-219%, 78-117%, 44-215%** against the 83-106% below. The conclusion holds -
-> every band still overlaps, so extraction still parallelises as well as
-> compiling - but the tight figure does not. Gate 2 asks for a distribution
-> instead of a single number; this is a reminder that the distribution itself
-> belongs to the machine state it was taken in.
+> **The bands widen under load, and that cuts at the conclusion too.
+> 2026-10-31.** Re-run after hours of continuous work, the cold tax bands came
+> back **92-119%, 81-112%, 81-219%, 78-117%, 44-215%** against the 83-106%
+> below.
+>
+> Every band still overlaps, which is what this result reads as "extraction
+> parallelises exactly as well as compiling". **But an overlapping band is a
+> null result, and a null result from a wide instrument is not a finding of
+> equality - it is an absence of resolution.** With bands 100 points wide, a
+> genuine difference of 50% between two job counts would also show as
+> overlapping. So the honest statement is **not distinguishable from flat on
+> this machine**, which is weaker than flat and is all the data support.
+>
+> What does survive unchanged is the direction and the mechanism: extraction and
+> compiling both speed up with jobs and both saturate where the machine runs out
+> of threads. That is a shape, not a ratio, and a wide instrument still sees it.
+>
+> [025](../025-machine-resolution/RESULT.md) measured the floor behind this and
+> found it is not a constant - 21% to 129% in one day.
 
 ## The sweep
 

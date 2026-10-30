@@ -134,14 +134,36 @@ cold_decide="$(decide "$WORK/base" "$WORK/base.keys")" || die "the deciding pass
 unit_keys "$WORK/base.keys" >"$WORK/base.units"
 n_keys=$(wc -l <"$WORK/base.units")
 [ "$n_keys" -eq "$UNITS" ] || die "expected $UNITS keys, got $n_keys"
+# FLOOR_RUNS repetitions of compiling all the units, which is this experiment's
+# one unchanging configuration. More than a scenario gets, because three samples
+# of a distribution rarely reach its extremes and a thin band is exactly what
+# makes a margin look real.
+#
+# This block already repeated the same build; it was just reporting the median
+# and throwing the spread away. The spread is the number that says which of the
+# verdicts below mean anything. 025 found it ranging from 21% to 129% on this
+# machine within one day, so it is measured here, in this run, rather than cited.
+FLOOR_RUNS="${FLOOR_RUNS:-12}"
 full_times=()
-for r in $(seq "$RUNS"); do
+for r in $(seq "$FLOOR_RUNS"); do
   full_times+=( "$(compile_these "$WORK/base" "${SOURCES[@]}")" ) || die "the build failed"
 done
-full_compile="$(printf '%s\n' "${full_times[@]}" | median)"
+printf '%s\n' "${full_times[@]}" | sort -n >"$WORK/floor"
+full_compile="$(awk '{a[NR]=$1} END {print (NR%2) ? a[(NR+1)/2] : int((a[NR/2]+a[NR/2+1])/2)}' "$WORK/floor")"
+FLOOR_LO="$(head -1 "$WORK/floor")"
+FLOOR_HI="$(tail -1 "$WORK/floor")"
+FLOOR=$(awk -v lo="$FLOOR_LO" -v hi="$FLOOR_HI" -v md="$full_compile" \
+  'BEGIN { printf "%.0f", (hi - lo) / md * 100 }')
 echo "  deciding, nothing remembered   ${cold_decide} ms   ($UNITS keys derived)"
-echo "  compiling all $UNITS units        ${full_compile} ms   (median of $RUNS)"
+echo "  compiling all $UNITS units        ${full_compile} ms   (median of $FLOOR_RUNS, ${FLOOR_LO}-${FLOOR_HI} ms)"
 echo "  so a first build pays           $(( cold_decide * 100 / full_compile ))% extra to learn the keys"
+echo
+echo "  THE RESOLUTION FLOOR: ${FLOOR}% of the median."
+echo
+echo "  That is the spread of the same build repeated $FLOOR_RUNS times. A scenario"
+echo "  below only pays by a margin larger than this; a thinner margin is a"
+echo "  statement about the machine. Deciding and avoiding are both timed"
+echo "  quantities, so a margin has to clear the noise in both."
 echo
 
 # Snapshot the catalogue now that it holds the baseline's notes, so each
@@ -169,6 +191,7 @@ echo
 printf '  %-26s %-9s %-9s %-10s %-10s %s\n' \
        SCENARIO MOVED DECIDE AVOIDED TIMESTAMP VERDICT
 pays=0
+unmeasurable=0
 loses=0
 
 # scenario <slug> <label> <variant|touch>
@@ -232,9 +255,27 @@ scenario() {
   fi
   timestamp="$full_compile"
 
-  local verdict
-  if [ "$ms" -lt "$avoided" ]; then verdict="pays"; pays=$((pays + 1));
-  else verdict="LOSES"; loses=$((loses + 1)); fi
+  # Three verdicts, not two. "Pays" and "loses" both assert a difference, and a
+  # difference smaller than the floor measured above is not one. The margin is
+  # taken against the larger of the two, which is the conservative direction.
+  local verdict margin
+  margin=$(awk -v d="$ms" -v a="$avoided" -v f="$FLOOR" 'BEGIN {
+    big = (d > a) ? d : a
+    if (big == 0) { print "0 flat"; exit }
+    m = (a - d) / big * 100
+    am = (m < 0) ? -m : m
+    printf "%.0f %s", m, (am >= f + 0) ? "clear" : "noise"
+  }')
+  local pct="${margin% *}" resolved="${margin#* }"
+  if [ "$resolved" = "noise" ]; then
+    verdict="pays by ${pct}%, BELOW the ${FLOOR}% floor"
+    unmeasurable=$((unmeasurable + 1))
+    [ "$ms" -lt "$avoided" ] || verdict="loses by ${pct}%, BELOW the ${FLOOR}% floor"
+  elif [ "$ms" -lt "$avoided" ]; then
+    verdict="pays by ${pct}%"; pays=$((pays + 1))
+  else
+    verdict="LOSES by ${pct}%"; loses=$((loses + 1))
+  fi
   printf '  %-26s %-9s %-9s %-10s %-10s %s\n' \
          "$label" "$n of $UNITS" "${ms} ms" "${avoided} ms" "${timestamp} ms" "$verdict"
 }
@@ -247,8 +288,9 @@ scenario macro    "macro changed"              c4-macro-value
 scenario inline   "inline body changed"        c5-inline-body
 echo
 
-echo "  scenarios that pay    $pays"
-echo "  scenarios that lose   $loses"
+echo "  scenarios that pay measurably    $pays"
+echo "  scenarios below the floor        $unmeasurable   (this machine cannot tell)"
+echo "  scenarios that lose measurably   $loses"
 echo
 
 # ------------------------------------------------------------------- verdict
