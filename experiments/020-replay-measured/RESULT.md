@@ -77,13 +77,18 @@ half of one.
 
 Through the binary that actually does it, on one unit with a fresh catalogue:
 
-| | processor time |
-| --- | --- |
-| compile `src/fs-poll.c` | 406 ms |
-| `librarian build-c` on the same unit, cold | **2234 ms — 5.50x** |
-| the same unit, warm | 78 ms — 0.19x |
+| processor time | run 1 | run 2 |
+| --- | --- | --- |
+| compile `src/fs-poll.c` | 406 ms | 500 ms |
+| `librarian build-c` on the same unit, cold | **2234 ms — 5.50x** | **2531 ms — 5.06x** |
+| the same unit, warm | 78 ms — 0.19x | 78 ms — 0.16x |
 
-1828 ms of that is the derivation. The compiler probes account for about 1200 ms
+**5.06x and 5.50x**, so the figure carried forward is **5.1–5.5x** and not
+either sample on its own. Two runs are not a distribution either, and the spread
+is 8% on a single-shot measurement of one unit; what the pair supports is the
+order of magnitude, which is all the argument needs.
+
+About 1830–2030 ms of that is the derivation. The compiler probes account for about 1200 ms
 of it; the remaining ~630 ms is librarian **reading back** the 85 MB of JSON the
 compiler just wrote. That matches the whole-build figure: the cold build of all
 37 units is **6.26x** the rule's processor time, at **1.06x** its wall time.
@@ -270,6 +275,19 @@ build and nothing else here.
 ```bash
 COMMITS=100 VERIFY_OBJECTS=1 python experiments/020-replay-measured/measure.py
 ```
+
+Two of the figures above are single-unit measurements the replay cannot take, so
+they have their own script rather than living in a shell history:
+
+```bash
+python experiments/020-replay-measured/probes.py
+```
+
+`cold` is one unit's derivation through the binary against one compile of it —
+one unit and not 37, because 37 at `--jobs 4` hides the per-unit cost behind the
+scheduler. `ast` attributes a unit's AST to the source files its declarations
+came from, which is what says a precompiled header addresses the smaller half.
+Pass either name to run one.
 
 `VERIFY_OBJECTS` defaults to **on** here, unlike 019: this range is four times
 longer, and leaving it off would extend a precision claim onto commits the gate

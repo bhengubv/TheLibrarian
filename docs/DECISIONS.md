@@ -1138,7 +1138,7 @@ unit that includes `windows.h` that JSON is **83 MB** on the median unit and
 **126 MB** on the largest. Serialising it costs more than parsing it: 906 ms
 against 453 ms, where the whole compile is 593 ms.
 
-Through the binary, one unit cold is **5.50x** the processor time of compiling
+Through the binary, one unit cold is **5.1–5.5x** the processor time of compiling
 it; the whole 37-unit cold build is **6.26x**, at 1.06x the wall time. About
 two thirds of the excess is the compiler, the rest is librarian reading that
 JSON back.

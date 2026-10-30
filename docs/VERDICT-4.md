@@ -113,7 +113,7 @@ meets it rather than only here.
 | "editing a shared header is **7–25% worse**" | [CONCEPT](CONCEPT.md#where-they-stand-2026-10-31), VERDICT-3 | **4.56x worse** on real history. |
 | "Total processor time on a cold build is **2.25x**" | CONCEPT, VERDICT-3, [014](../experiments/014-deferred-derivation/RESULT.md) | **6.26x** on a real cold build of 37 real units. |
 | "serialising the AST was **11% of extraction**, not the bulk of it" | [011](../experiments/011-when-to-derive/RESULT.md) | True of a fixture whose ASTs are a few KB. On a real tree, handling the JSON is roughly **59% of a derivation**. The plugin was declined to avoid buying 11%; it is buying most of the cost. |
-| "deriving a key costs **87%–116%** of a compile" | [010](../experiments/010-native-interface-extraction/RESULT.md) | An understatement on a real tree: one unit cold is **5.50x** a compile in processor time. |
+| "deriving a key costs **87%–116%** of a compile" | [010](../experiments/010-native-interface-extraction/RESULT.md) | An understatement on a real tree: one unit cold is **5.1–5.5x** a compile in processor time, over two runs. |
 | "**67.4%** of libuv's history touches nothing a Windows build reads" — counted as identity's largest win | [016](../experiments/016-libuv-fan-in/RESULT.md) | The count stands; the win does not. **git rewrote 254 files across 99 checkouts of a ~483-file tree.** A checkout writes only what differs, so those commits are a wash, not a sweep. |
 
 **Nothing in the precision figures is restated.** 010's 2-of-290, 015's 9-of-55,

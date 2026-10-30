@@ -21,7 +21,7 @@ to generate code for. The hope was that real units would amortise the parse.
 > against a 593 ms compile** on libuv's median unit, and emits **83 MB** — 126 MB
 > on the largest — because the AST holds `windows.h`'s declarations. So the cost
 > a derivation actually pays is **1.92x a compile** in compiler time alone and
-> **5.50x** through the binary, not the 0.77–0.84 below. **The conclusion is
+> **5.1–5.5x** through the binary over two runs, not the 0.77–0.84 below. **The conclusion is
 > unchanged and stronger**: unit size does not amortise the parse, and it does
 > not amortise the serialisation either, because neither scales with the unit.
 

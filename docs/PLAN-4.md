@@ -319,9 +319,9 @@ Depends on: B.
 > half.** `-ast-dump=json` is 906 ms against a 593 ms compile on the median unit
 > and emits **83 MB** — 126 MB on the largest — because the AST holds
 > `windows.h`'s declarations. 017's 0.77–0.84 reproduces here (0.76) and is not
-> what a derivation costs. One unit cold through the binary is **5.50x** a
-> compile in processor time; the 37-unit cold build is **6.26x**, at 1.06x the
-> wall. 010's 87%–116% was measured where the AST was a few KB. **Both are
+> what a derivation costs. One unit cold through the binary is **5.1–5.5x** a
+> compile in processor time over two runs; the 37-unit cold build is **6.26x**,
+> at 1.06x the wall. 010's 87%–116% was measured where the AST was a few KB. **Both are
 > understatements on a real tree.**
 >
 > **Which commits move object bytes: almost none.** 24 of 99 commits made

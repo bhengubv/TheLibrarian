@@ -12,7 +12,7 @@
 > [020](../020-replay-measured/RESULT.md) measured the AST at 83–126 MB a unit
 > and the JSON at roughly 59% of a derivation, so the cause named below was
 > right about a real tree and wrong about the Collection it was tested on. The
-> 87%–116% figure is an understatement there: one unit cold is 5.50x a compile
+> 87%–116% figure is an understatement there: one unit cold is 5.1–5.5x a compile
 > in processor time.** **A first build still pays
 > 134% extra like for like — 62% as first reported, measured against a shell
 > loop, see [011](../011-when-to-derive/RESULT.md) — and since brought to parity
