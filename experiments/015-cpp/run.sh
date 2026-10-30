@@ -38,7 +38,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CPP="$ROOT/collection/cpp"
 LIBRARIAN="$ROOT/target/release/librarian.exe"
-WORK="${TMPDIR:-/tmp}/librarian-015"
+WORK="${WORK:-${TMPDIR:-/tmp}/librarian-015}"
 CAT="$WORK/catalogue"
 
 die() { echo "ABORTED: $*" >&2; exit 1; }
@@ -83,7 +83,20 @@ echo "flags:     -std=c++20 -O2 -mno-incremental-linker-compatible"
 echo "schemes:   closure, preprocessed, declarations"
 echo
 
+# A run lock. This experiment clears $WORK and then measures inside it, so two
+# concurrent runs delete each other's trees mid-flight - and the symptom is not
+# an error about collisions but empty variables and a plausible-looking table.
+# 018 recorded this as "my probe raced itself"; 010 rediscovered it. Set WORK to
+# run two of these at once on purpose.
+LOCK="$WORK/run.lock"
+if [ -e "$LOCK" ]; then
+  die "$LOCK exists: another run is using $WORK, or one was killed. Remove it, \
+or set WORK to a directory of your own."
+fi
 rm -rf "$WORK" || die "cannot clear $WORK"
+mkdir -p "$WORK" || die "cannot create $WORK"
+printf '%s' "$$" > "$LOCK" || die "cannot write $LOCK"
+trap 'rm -f "$LOCK"' EXIT
 mkdir -p "$CAT" || die "cannot create $WORK"
 
 # ====================================================================== small

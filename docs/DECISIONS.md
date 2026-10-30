@@ -1594,3 +1594,44 @@ fixing it everywhere it applies.
 for.** It was run to check that parameterising had not moved a published figure.
 It had not. What it actually found was a race that would otherwise have stayed
 in the harness, waiting for the next person to run two experiments at once.
+
+## 2026-10-31 - The lock audit: nine harnesses had the same defect
+
+010 raced itself because it clears `$WORK` and then measures inside it, with
+nothing stopping a second run. 018 had recorded that defect and 019 and 020 were
+given locks for it. The obvious next question is how many other harnesses are
+the same shape, and the answer is **nine**.
+
+| | |
+| --- | --- |
+| Locked now | 006, 007, 008, 009, 010, 011, 013, 014, 015, 023 |
+| Already locked | 018, 019, 020's `measure.py` |
+| Safe by construction | 005 - `WORK="$(mktemp -d)"`, unique per run |
+| Nothing to clear | 001, 016, 017, 021, 024 |
+
+Every one of the nine had a fixed scratch path, cleared it, and then measured
+inside it. `$WORK` is now overridable in each, so two runs can be given separate
+directories on purpose, and the lock is checked **before** the clear with the
+trap installed **after** it - so a refusing run cannot delete the lock of the
+run it collided with. Verified: all ten refuse with a message naming the
+collision, exit 1, and leave the other run's lock in place.
+
+Two things this audit says beyond the fix:
+
+**A lesson recorded in one experiment does not apply itself to the others.**
+018's entry says exactly what went wrong and what to do about it. Nothing
+carried it back to the eight harnesses that already had the same shape, and 010
+had to rediscover it two plans later. Writing it down is not fixing it.
+
+**The symptom does not point at the cause.** A collision shows up as empty
+variables and a plausible-looking table, or - as it did here - as
+`syntax error near unexpected token ')'` from an arithmetic expression two
+hundred lines from anything that changed. The first conclusion was that a
+parameterisation had broken the harness. It had not.
+
+What was **not** done, stated rather than implied: of the ten, 008, 009, 010 and
+015 were run end to end afterwards and reproduce their published figures. 006,
+007, 011, 013 and 014 were syntax-checked and lock-verified but not re-run,
+because each is a multi-run cost measurement of many minutes and the change is
+character-identical to the four that were. That is a judgement about cost, not a
+claim that they are verified.

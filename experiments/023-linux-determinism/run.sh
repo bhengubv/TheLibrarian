@@ -47,7 +47,21 @@ LIBUV="$WORK/libuv"
 die() { echo "ABORTED: $*" >&2; exit 1; }
 
 [ -x "$CC" ] || die "no clang at $CC"
-rm -rf "$WORK"; mkdir -p "$WORK/a" "$WORK/b" || die "cannot create $WORK"
+# A run lock. This experiment clears $WORK and then measures inside it, so two
+# concurrent runs delete each other's trees mid-flight - and the symptom is not
+# an error about collisions but empty variables and a plausible-looking table.
+# 018 recorded this as "my probe raced itself"; 010 rediscovered it. Set WORK to
+# run two of these at once on purpose.
+LOCK="$WORK/run.lock"
+if [ -e "$LOCK" ]; then
+  die "$LOCK exists: another run is using $WORK, or one was killed. Remove it, \
+or set WORK to a directory of your own."
+fi
+rm -rf "$WORK" || die "cannot clear $WORK"
+mkdir -p "$WORK" || die "cannot create $WORK"
+printf '%s' "$$" > "$LOCK" || die "cannot write $LOCK"
+trap 'rm -f "$LOCK"' EXIT
+mkdir -p "$WORK/a" "$WORK/b" || die "cannot create $WORK"
 
 # The units are staged locally. 022's filesystem control measured the /mnt/c
 # mount distorting timings; it would not change a byte comparison, but the same

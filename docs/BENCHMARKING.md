@@ -5,6 +5,21 @@ Before-and-after measurement, for the hardware and for the compiled output.
 This module owns three gates. Each of them will sink the project if it is added
 later, so each is in from the first line of code.
 
+## The run lock
+
+Every harness that clears a scratch directory and then measures inside it holds
+a lock file in that directory for the duration, checked before the clear. Two
+concurrent runs of one experiment would otherwise delete each other's trees
+mid-flight, and the symptom is not an error about collisions - it is empty
+variables, a plausible-looking table, and in one case a bash syntax error two
+hundred lines from anything that had changed.
+
+018 recorded this as "my probe raced itself". It recurred in 010 two plans
+later, because the lesson had been written down in one experiment and applied to
+two. Ten harnesses hold locks now; `WORK` is overridable in each, so running two
+at once is a matter of giving them separate directories rather than of removing
+a safeguard.
+
 ## Gate 1: Determinism
 
 **Build the same input twice. Compare the outputs byte for byte.**

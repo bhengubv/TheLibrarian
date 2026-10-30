@@ -26,7 +26,7 @@ set -u
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LIBRARIAN="$REPO/target/release/librarian.exe"
-WORK="${TMPDIR:-/tmp}/librarian-006"
+WORK="${WORK:-${TMPDIR:-/tmp}/librarian-006}"
 CAT="$WORK/catalogue"
 # Validating the Collection means building every variant, which would leave
 # every answer already on the shelf before the first measurement. So the gate
@@ -58,8 +58,20 @@ die() { echo "ABORTED: $*" >&2; exit 1; }
 [ -x "$LIBRARIAN" ] || die "no librarian at $LIBRARIAN - build it first: cargo build --release"
 command -v dotnet >/dev/null || die "dotnet is not on PATH"
 
+# A run lock. This experiment clears $WORK and then measures inside it, so two
+# concurrent runs delete each other's trees mid-flight - and the symptom is not
+# an error about collisions but empty variables and a plausible-looking table.
+# 018 recorded this as "my probe raced itself"; 010 rediscovered it. Set WORK to
+# run two of these at once on purpose.
+LOCK="$WORK/run.lock"
+if [ -e "$LOCK" ]; then
+  die "$LOCK exists: another run is using $WORK, or one was killed. Remove it, \
+or set WORK to a directory of your own."
+fi
 rm -rf "$WORK" || die "cannot clear $WORK"
 mkdir -p "$WORK" || die "cannot create $WORK"
+printf '%s' "$$" > "$LOCK" || die "cannot write $LOCK"
+trap 'rm -f "$LOCK"' EXIT
 cp -r "$REPO/collection/csharp" "$TREE" || die "cannot copy the Collection"
 rm -rf "$TREE/Library/obj" "$TREE/Library/bin" "$TREE/App/obj" "$TREE/App/bin"
 
