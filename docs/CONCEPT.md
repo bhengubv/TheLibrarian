@@ -214,7 +214,7 @@ be renegotiated afterwards.
 Any of these is a stop, reported as a FAIL with the measurement attached. Not a
 pivot, not a reframe.
 
-### Where they stand, 2026-10-29
+### Where they stand, 2026-10-31
 
 The wording above is not edited — that is the point of writing it first. This is
 a status, recorded here because a reader of this file alone would otherwise not
@@ -224,15 +224,20 @@ know that one of the four has fired.
 | --- | --- |
 | Content identity catches almost nothing | **Does not fire.** [012](../experiments/012-real-history-with-dependents/RESULT.md) replayed 30 real commits over an 8-project graph and avoided 28% of the dependent rebuilds the timestamp rule would do — 29 of 102 project-builds — with identity never worse than timestamps on any commit. Three commits left the whole graph recognised. The ceiling is set by graph shape and by packaging churn: a `<Version>` bump is genuinely public and propagates. |
 | Interface extraction does not hold for native code | **Does not fire, for C or C++.** [010](../experiments/010-native-interface-extraction/RESULT.md): declaration-level identity over the compiler's own AST wastes 2 rebuilds across 290 decisions against 160 for reading the whole input, with no missed changes. [015](../experiments/015-cpp/RESULT.md) measured C++ and the criterion does not fire there either — 9 wasted of 55 against 37 for reading the whole input, zero missed changes — but the ceiling is about four times C's, and templates were not the cause: a class is published whole and an overload set folds under its name. Template-*heavy* code remains unmeasured. |
-| The bookkeeping costs more than it saves | **Passing for C# and for C, with a boundary.** Consulting the shelf is 1313x cheaper than the work for C# ([007](../experiments/007-variance/RESULT.md)). For C, a key is remembered against a fingerprint of the bytes it came from, so the steady state is 0.2% of a compile. Measured against rebuilding on the same machine state ([014](../experiments/014-deferred-derivation/RESULT.md)): a no-change build is **6.3x cheaper**, editing one implementation file is **4.4x cheaper**, a cold build is not measurably different (+13%, bands overlapping), and **editing a shared header is 7–25% worse** because deriving a key costs about one compile of a five-line unit. Total processor time on a cold build is **2.25x** — the work moved off the critical path rather than going away. |
+| The bookkeeping costs more than it saves | **FIRES, for C on real history. Passing for C#.** For C# consulting the shelf is 1313x cheaper than the work ([007](../experiments/007-variance/RESULT.md)) and 28% of dependent rebuilds are avoided over real history ([012](../experiments/012-real-history-with-dependents/RESULT.md)). For C, measured over 99 real commits of libuv with both rules run and alternated ([020](../experiments/020-replay-measured/RESULT.md)): identity costs **4.53x the wall time and 4.89x the processor time**, and a shared-header edit is **4.56x worse** rather than the 7–25% measured on the Collection. Precision is not the problem and cannot be the fix — identity wastes 34.7% of its rebuilds where the timestamp rule wastes 82.4%, and still loses, because the cost is paid per question asked. **A derivation must get 5.6x cheaper.** The earlier figures from [014](../experiments/014-deferred-derivation/RESULT.md) hold for the Collection and are restated in [Plan 4's verdict](VERDICT-4.md#what-has-to-be-restated-from-plans-1-to-3). |
 | The toolchains are not deterministic enough | **Passing, 4 of 10.** C#, Swift, C and C++, each after removing a different piece of embedded provenance; C's holds without debug information ([008](../experiments/008-c-determinism/RESULT.md)) and C++ needed the same single flag C did, with vague linkage and template instantiation contributing nothing ([015](../experiments/015-cpp/RESULT.md)). |
 
 The honest summary is that the piece everyone expected to be impossible works,
-and the part nobody worried about — paying for it — turned out to be a narrower
-problem than it looked. The cold build is at parity in the time anybody waits
-and the common edits are 4–6x cheaper; what is left is one case, editing a
-shared header, and one unmeasured question, whether that case behaves the same
-on units larger than five lines.
+and the part nobody worried about — paying for it — is where this fails. One of
+the four criteria now fires.
+
+**The unmeasured question has been measured, and it went the wrong way.** This
+paragraph previously called the loss "a narrower problem than it looked" and
+named one open question: whether editing a shared header behaves the same on
+units larger than five lines. It does not behave the same — it is **four times
+worse**, because a derivation is a parse *plus* serialising an AST that is 90%
+Windows SDK, and neither half scales down with the unit.
+[Plan 4's verdict](VERDICT-4.md) is the FAIL with the measurement attached.
 
 **What has been consistently wrong is the measurement rather than the
 mechanism.** Across three plans: a lucky run read as a determinism pass, a

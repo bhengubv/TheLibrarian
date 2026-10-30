@@ -1208,3 +1208,52 @@ per-process reading of work done in children *is* zero — which is exactly the
 figure this experiment exists to produce. The control refuses to proceed unless
 N children each burning T seconds account for about N·T and processor time comes
 apart from wall time.
+
+## 2026-10-31 — Kill criterion 3 fires, and it is recorded as a FAIL
+
+[Plan 4's verdict](VERDICT-4.md). CONCEPT.md says of the four kill criteria:
+"Any of these is a stop, reported as a FAIL with the measurement attached. Not a
+pivot, not a reframe." **The bookkeeping criterion fires for C on real native
+history**, and the measurement is 4.53x the wall time and 4.89x the processor
+time over 99 commits of libuv with both rules run and alternated.
+
+It does **not** fire for C#, where consulting is 1313x cheaper than the work and
+28% of dependent rebuilds are avoided over real history. The other three
+criteria do not fire, and the one everybody expected to — interface extraction
+for native code — is stronger than when Plan 4 began: 3588 objects served from
+the shelf over real history, every one byte-identical to a fresh compile.
+
+So the claim narrows, openly and with the number attached, rather than quietly:
+**content identity is proven correct and precise on real C history, and it is
+not yet worth running there.** The criterion's status table in
+[CONCEPT.md](CONCEPT.md#where-they-stand-2026-10-31) now says so, because a
+reader of that file alone would otherwise not know that one of the four has
+fired.
+
+What is *not* restated is every precision figure. 010's 2-of-290, 015's 9-of-55,
+008's eight-of-forty-five and 012's 28% are hash and byte comparisons; the first
+two reproduced exactly after all of this plan's changes.
+
+## 2026-10-31 — The next plan is not a cheaper parse, it is not moving the SDK
+
+Plan 3 framed A′, the clang plugin, as *one parse, two products* — worth about
+the cost of a second parse. Measured, that undersells it by most of its value.
+
+The AST of `src/win/stream.c` holds **11,025 top-level declarations. 903 are the
+project's** — 4.35 MB of 40.6 MB attributed, **10.46%**. `winnt.h` alone is 2,331
+declarations and 6.97 MB, larger than every libuv header put together.
+
+**So 90% of what every derivation serialises, pipes and parses back is the
+Windows SDK — and the key already declines to cover it.** 019's sixth safety
+case is explicit that a header outside the project is not covered, because the
+compiler and SDK versions stand for that tree. The pipeline moves 75 MB a unit
+of declarations the design has already decided not to read, 37 times a build.
+
+That is the whole 5.6x, in plain view, and it reframes what to build next: not
+*share the parse*, which is the smaller half, but **ask the compiler for the 903
+declarations instead of all 11,025.**
+
+The precompiled header stays the cheap control to run first, because it tests
+the half that needs no LLVM install — and because this reasoning predicts it
+will not be enough, which is exactly the kind of prediction this project has a
+poor record on and should therefore measure.

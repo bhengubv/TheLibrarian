@@ -153,6 +153,16 @@ Two things change that, and neither is an implementation detail:
   derivation is a fraction of it and every losing row flips. **This fixture
   cannot show that.** Item C can.
 
+  > **Measured, 2026-10-31, and this was wrong in the other direction.** Nothing
+  > flips. [017](../experiments/017-parse-against-compile/RESULT.md) found the
+  > parse is 0.77–0.84 of a compile on units up to 111 KB, because 88–94% of it
+  > is `windows.h`, and [020](../experiments/020-replay-measured/RESULT.md)
+  > found the step 017 left out: a derivation is a parse **plus** 83 MB of AST
+  > JSON, of which 90% is the Windows SDK. Over 99 real commits the losing row
+  > does not flip, it widens — **+25% becomes +356%** — and the whole range
+  > costs **4.53x**. Neither half of a derivation scales down with the unit, so
+  > unit size was never going to rescue it.
+
 ## What this verdict had to correct on its way out
 
 Writing it changed three things that were already committed, which is recorded

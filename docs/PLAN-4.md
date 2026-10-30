@@ -94,8 +94,10 @@ The cross-project interface boundary stays proven only on the managed path.
      (37 units, no replay)           │
                                      ▼
   B. A range that builds ──▶ C. The unit-graph ──▶ D. Replay ──▶ E. Verdict
-     DONE - 1,753 commits       replay                measured
-                                DONE - 60.4% avoided
+     DONE - 1,753 commits       replay             measured      DONE - FAIL
+                                DONE - 60.4%       DONE -        on cost;
+                                avoided            4.53x dearer  criterion 3
+                                                                 fires
 ```
 
 **Two roots, and A goes first** for the same reason concurrency went first in
@@ -370,7 +372,36 @@ Two things 016 leaves for this item:
 
 Depends on: B, C.
 
-### E. Verdict
+### E. Verdict — **done, and it is a FAIL on cost**
+
+> [VERDICT-4.md](VERDICT-4.md). **The mechanism holds on code nobody wrote for
+> us; the economics do not.** Precision transferred and improved — 73.1% of unit
+> rebuilds avoided, 34.7% of identity's own rebuilds wasted against the
+> timestamp rule's 82.4%, 0 commits worse, 3588 objects verified byte-identical.
+> Cost failed and got four times worse than the Collection predicted: **4.53x
+> wall, 4.89x processor.**
+>
+> **Kill criterion 3 fires for C on real native history**, reported as a FAIL
+> with the measurement attached, as CONCEPT.md requires. It does not fire for
+> C#. The other three do not fire.
+>
+> **Precision cannot rescue it**, and that is the finding to carry forward: even
+> a perfect recogniser needs a derivation cheaper than a compile, and one costs
+> **4.3** of them. Break-even needs **5.6x**.
+>
+> **Where the 5.6x is sitting:** the project's own declarations are **10.46% of
+> its unit's AST** — 903 of 11,025 top-level declarations, 4.35 MB of 40.6 MB,
+> where `winnt.h` alone is 6.97 MB. Ninety percent of what every derivation
+> serialises, pipes and parses back is the Windows SDK, which the key
+> **already declines to cover** by 019's sixth safety case.
+>
+> **Six published figures restated**, each where a reader meets it, including
+> VERDICT-3's prediction that a larger unit would make every losing row flip —
+> it widens instead, +25% to +356% — and CONCEPT.md's kill-criteria table.
+>
+> **Exit condition met, both halves**, where Plan 3's was an honest incomplete.
+
+### E. Verdict — the original statement
 
 Whether identity on real native history is worth running, with the number
 attached, and whether anything published in Plans 1 to 3 has to be restated.

@@ -84,27 +84,34 @@ What is established, with the measurement attached:
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
-one of those answers is a failure:
+**one of the four fires**:
 
 - **Content identity catches almost nothing — does not fire.** 28% of dependent
   rebuilds avoided across real history, never worse than the timestamp rule.
 - **Interface extraction for native code does not fire.** What dependents can
   see is separable from what they cannot, for C, with confidence.
-- **The bookkeeping costs more than it saves — it fires, on real C history.**
-  Asking the shelf is cheap and recognition is excellent: 73.1% of unit rebuilds
-  avoided over 99 commits of libuv, with identity wasting 34.7% of its rebuilds
-  against the timestamp rule's 82.4%. It still costs **4.53x the wall time and
-  4.89x the processor time**, because a derivation is a parse plus 83 MB of AST
-  JSON and costs about four compiles. **Precision is not the problem and cannot
-  be the fix** — the cost is paid per question asked. A derivation has to get
-  **5.6x cheaper**, which is what a precompiled header or the clang plugin would
-  have to deliver.
+- **The bookkeeping costs more than it saves — FIRES, for C on real history.**
+  Recognition is excellent: 73.1% of unit rebuilds avoided over 99 commits of
+  libuv, identity wasting 34.7% of its rebuilds against the timestamp rule's
+  82.4%, nothing missed. It still costs **4.53x the wall time and 4.89x the
+  processor time**, because a derivation is a parse plus 83 MB of AST JSON.
+  **Precision is not the problem and cannot be the fix** — even a perfect
+  recogniser needs a derivation cheaper than a compile, and one costs 4.3 of
+  them. Break-even needs **5.6x**. It does not fire for C#.
+  [Plan 4's verdict](docs/VERDICT-4.md) is the FAIL with the measurement
+  attached.
 
 So the piece everyone said was impossible is the piece that works, and the
-boring part — paying for it — is the open problem. On real native history it is
-now a measured failure rather than an open question: recognition is right about
-three units in four that the timestamp rule rebuilds for nothing, and asking
-costs four and a half times what it saves.
+boring part — paying for it — is where this fails. On real native history that
+is now measured rather than open: recognition is right about three units in four
+that the timestamp rule rebuilds for nothing, and asking costs four and a half
+times what it saves.
+
+**And the 5.6x is sitting in plain view.** The project's own declarations are
+**10.46% of its unit's AST** — 903 of 11,025, where `winnt.h` alone is bigger
+than every libuv header put together. Ninety percent of what each derivation
+serialises, pipes and reads back is the Windows SDK, which the key already
+declines to cover. The next plan is the one that stops moving it.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
@@ -132,7 +139,11 @@ relicensing when it is ready.
 - [Plan 4](docs/PLAN-4.md) — a real tree, because Plan 3's exit condition was
   half met. libuv is the fixture, the loss case turns out to be common, 1,753
   commits of it build under one 2026 toolchain, and the replay measured says
-  identity is precise and four and a half times too dear.
+  identity is precise and four and a half times too dear. Complete.
+- [Plan 4's verdict](docs/VERDICT-4.md) — **FAIL on cost for C on real native
+  history**, the first kill criterion to fire. The recognition holds and
+  improves; a derivation has to get 5.6x cheaper, and 90% of what one moves is
+  an AST the key never reads.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
