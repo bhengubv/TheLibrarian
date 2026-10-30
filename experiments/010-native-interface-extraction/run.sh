@@ -38,8 +38,12 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 C="$ROOT/collection/c"
-LIBRARIAN="$ROOT/target/release/librarian.exe"
-WORK="${TMPDIR:-/tmp}/librarian-010"
+# Overridable so this experiment can run on a platform other than the one it
+# was written on. Experiment 024 runs it against glibc with a Linux build of the
+# binary; the defaults here are untouched, so the Windows figures this result
+# publishes come out of the same command they always did.
+LIBRARIAN="${LIBRARIAN:-$ROOT/target/release/librarian.exe}"
+WORK="${WORK:-${TMPDIR:-/tmp}/librarian-010}"
 CAT="$WORK/catalogue"
 
 die() { echo "ABORTED: $*" >&2; exit 1; }
@@ -50,23 +54,52 @@ WINSDK="${WINSDK:-/c/Program Files (x86)/Windows Kits/10}"
 SDKVER="${SDKVER:-10.0.26100.0}"
 
 [ -x "$LIBRARIAN" ] || die "no librarian at $LIBRARIAN - cargo build --release first"
-command -v "$CLANG" >/dev/null || die "no clang on PATH"
-[ -d "$VCTOOLS/include" ] || die "no MSVC headers at $VCTOOLS/include"
+command -v "$CLANG" >/dev/null || die "no clang at $CLANG"
 
-# Experiment 008's flags exactly, so the object-byte ground truth transfers.
-CFLAGS=(--target=x86_64-pc-windows-msvc -std=c17 -O2
-        -mno-incremental-linker-compatible
-        -isystem "$VCTOOLS/include"
-        -isystem "$WINSDK/Include/$SDKVER/ucrt"
-        -isystem "$WINSDK/Include/$SDKVER/um"
-        -isystem "$WINSDK/Include/$SDKVER/shared")
+if [ -n "${CFLAGS_OVERRIDE:-}" ]; then
+  # Another platform's toolchain, supplied whole. The MSVC checks below are
+  # about this experiment's default toolchain rather than about the experiment,
+  # so they do not apply. 023 established that C on Linux needs no determinism
+  # flag, which is why an override is allowed to omit one.
+  read -r -a CFLAGS <<< "$CFLAGS_OVERRIDE"
+else
+  [ -d "$VCTOOLS/include" ] || die "no MSVC headers at $VCTOOLS/include"
+  # Experiment 008's flags exactly, so the object-byte ground truth transfers.
+  CFLAGS=(--target=x86_64-pc-windows-msvc -std=c17 -O2
+          -mno-incremental-linker-compatible
+          -isystem "$VCTOOLS/include"
+          -isystem "$WINSDK/Include/$SDKVER/ucrt"
+          -isystem "$WINSDK/Include/$SDKVER/um"
+          -isystem "$WINSDK/Include/$SDKVER/shared")
+fi
 
 echo "toolchain: $("$CLANG" --version | head -1)"
-echo "flags:     -std=c17 -O2 -mno-incremental-linker-compatible"
+echo "flags:     ${CFLAGS[*]}"
 echo "schemes:   closure and preprocessed (009), declarations (new)"
 echo
 
+# A run lock, because this experiment clears $WORK and then measures inside it.
+#
+# Two concurrent runs sharing one $WORK is not a theory: it happened while 024
+# was being written. The second run's `rm -rf` deleted the first's tree
+# mid-flight, the key lookups came back empty, and bash reported
+# `syntax error near unexpected token ')'` from an arithmetic expression whose
+# array subscript had become the empty string. Nothing in that message points
+# at a collision, and the run had already printed two thirds of a plausible
+# table before it died.
+#
+# 018 recorded the same defect - "my probe raced itself" - and 019 and 020 were
+# given locks because of it. This one was not, and the lesson had to be learned
+# twice.
+LOCK="$WORK/run.lock"
+if [ -e "$LOCK" ]; then
+  die "$LOCK exists: another run of this experiment is using $WORK, or one was \
+killed. Remove it, or set WORK to a directory of your own."
+fi
 rm -rf "$WORK" || die "cannot clear $WORK"
+mkdir -p "$WORK" || die "cannot create $WORK"
+printf '%s' "$$" > "$LOCK" || die "cannot write $LOCK"
+trap 'rm -f "$LOCK"' EXIT
 mkdir -p "$CAT" || die "cannot create $WORK"
 
 SCHEMES=(closure preprocessed declarations)
@@ -223,7 +256,11 @@ echo
 echo "######## The same, over 49 units and one shared header ########"
 echo
 L="$WORK/large"
-python "$C/large/generate.py" "$L/tree" >/dev/null || die "the generator failed"
+# `python` on Windows, where `python3` is a Store alias stub; `python3` on
+# Ubuntu, where `python` does not exist at all. Defaulted rather than detected,
+# so the Windows arm runs the command it always did.
+"${PYTHON:-python}" "$C/large/generate.py" "$L/tree" >/dev/null \
+  || die "the generator failed: ${PYTHON:-python} is not on PATH, or it is"
 ( cd "$L/tree" && sha256sum -c "$C/large/MANIFEST.sha256" --quiet ) \
   || die "the generated tree does not match its manifest"
 echo "  generated tree verified against MANIFEST.sha256"

@@ -19,6 +19,18 @@
 > in [014](../014-deferred-derivation/RESULT.md).** The precision figures in this result are
 > hash comparisons and are unaffected.
 >
+> **Reproduced against glibc, 2026-10-31.** Every figure below was a Windows
+> measurement. [024](../024-linux-precision/RESULT.md) ran this harness - the
+> same change patterns, the same object-byte ground truth - against glibc with
+> an AOSP clang 21.0.0, and the numbers are **identical to the unit**: 28 of 290
+> units moved, closure 286/258/0, preprocessed 188/160/0, declarations
+> **30/2/0**. The ground truth agrees too, so the same units genuinely needed
+> rebuilding on both platforms. **The caveat is bigger than the result**: the
+> Collection's only system include is `<stdio.h>`, so the platforms differ by
+> almost nothing here, and this is not evidence about code that leans on the
+> system headers. That harness is parameterised now - `LIBRARIAN`, `CLANG`,
+> `CFLAGS_OVERRIDE`, `PYTHON` - with these defaults untouched.
+>
 > **The walk has changed since, and C's figures have not.**
 > [Experiment 015](../015-cpp/RESULT.md) added four rules for C++ — two scope
 > kinds walked through, template instantiations dropped, synthesised members

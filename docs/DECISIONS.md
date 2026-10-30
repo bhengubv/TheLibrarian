@@ -1499,3 +1499,98 @@ missing object treated as a failure.
 One byte of signal is also the useful figure to keep. A real nondeterminism can
 be that small, which is why a gate comparing file sizes, or spot-checking a
 header, would have passed.
+
+## 2026-10-31 - 010 reproduces against glibc to the unit, and the caveat is bigger
+
+[Experiment 024](../experiments/024-linux-precision/RESULT.md). Every precision
+figure this project had published was a Windows measurement. 010's harness, run
+against glibc with an AOSP clang 21.0.0:
+
+| over 290 decisions | Linux | Windows |
+| --- | --- | --- |
+| units the compiler moved | **28** | 28 |
+| closure | 286 / 258 / 0 | 286 / 258 / 0 |
+| preprocessed | 188 / 160 / 0 | 188 / 160 / 0 |
+| **declarations** | **30 / 2 / 0** | 30 / 2 / 0 |
+
+Identical, including the ground truth: the same 28 units genuinely needed
+rebuilding on both platforms, measured by object bytes.
+
+**Only runnable because of 023.** 010 decides whether a rebuild was needed by
+comparing object bytes, so it needs the same input to give the same object. 023
+established that on Linux with no flag. Without it there is nothing to compare.
+
+**And the caveat is bigger than the result.** Every `#include` in the C
+Collection is one of its own except `<stdio.h>`, so swapping the Windows SDK for
+glibc swaps one header and the fixtures' own dominate every key. Exact agreement
+is close to what should be expected, and it is **not** evidence about code that
+leans on the system headers - which is where 020 and 022 measured the project's
+own declarations at 10.46% and 25.34% of a unit's AST. The strong form of this
+question is libuv's 37 units replayed on Linux, and it is not done.
+
+That is 010's own restatement arriving a fourth time: a Collection exercises its
+author's imagination.
+
+## 2026-10-31 - Parameterise the harness, do not copy it
+
+024 needed 010 run against another toolchain. Copying 372 lines of change
+patterns and object-byte comparison to change a target triple would leave two
+harnesses drifting, and the first figure that disagreed would be impossible to
+attribute - platform, or divergence?
+
+So 010 is parameterised in three places, with its Windows defaults untouched:
+`LIBRARIAN`, `CLANG`/`CFLAGS_OVERRIDE`, and `PYTHON`. 024 supplies the Linux
+toolchain and nothing else, so any difference in the numbers is the platform.
+**And the Windows arm was re-run afterwards rather than assumed intact**, because
+a parameterisation that quietly changes a default is how a published figure moves
+without anybody noticing.
+
+Two harness lessons, each of which cost a run:
+
+- **`python` is not `python3`, in both directions.** 010 generates its large
+  fixture with `python`, which is right on Windows where `python3` is a Store
+  alias stub, and absent on Ubuntu 24.04 where `python` does not exist at all.
+  Now `"${PYTHON:-python}"`, defaulted rather than detected.
+- **A WSL run's stderr can arrive before its stdout.** The generator's failure
+  was on lines **1 and 2** of an 87-line log, above everything that preceded it
+  in time, because stderr is unbuffered while stdout through a pipe is
+  block-buffered. `tail` and a `sed` range from the end both showed a run that
+  merely stopped, with no error anywhere. The instinct on a truncated log is to
+  read the end; here the answer was at the top.
+
+## 2026-10-31 - 010 raced itself, and 018 had already written this down
+
+While 024 was being written, 010's Windows arm failed with
+`syntax error near unexpected token ')'` from an arithmetic expression two
+hundred lines from anything that had been edited. The obvious reading was that
+the parameterisation had broken it.
+
+**It had not.** HEAD's copy and the edited one were run side by side, placed in
+the same directory so their relative paths resolved identically, and both
+completed cleanly with identical output; `bash -n` parsed both without
+complaint.
+
+The cause was **two concurrent runs sharing one `$WORK`**. 010 clears that
+directory and then measures inside it, so the second run's `rm -rf` deleted the
+first's tree mid-flight: key lookups came back empty, an array subscript became
+the empty string inside `$(( ))`, and bash reported a syntax error. Nothing in
+that message points at a collision, and the run had already printed two thirds
+of a plausible table.
+
+**018 recorded this defect under "my probe raced itself", and 019 and 020 were
+given run locks because of it. 010 was not.** It has one now - a lock file in
+`$WORK`, checked before the directory is cleared, removed on exit - verified
+both ways: the Windows arm completes to its published figures, and a second run
+against a locked `$WORK` exits 1.
+
+Two things worth keeping from this:
+
+**A lesson recorded in one experiment is not applied to the others.** 018's
+entry says what went wrong and what to do; nothing carried it back to the
+harness that already had the same shape. Writing it down is not the same as
+fixing it everywhere it applies.
+
+**The control was worth running for a reason other than the one it was run
+for.** It was run to check that parameterising had not moved a published figure.
+It had not. What it actually found was a race that would otherwise have stayed
+in the harness, waiting for the next person to run two experiments at once.
