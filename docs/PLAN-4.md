@@ -400,6 +400,8 @@ Depends on: B, C.
 > it widens instead, +25% to +356% — and CONCEPT.md's kill-criteria table.
 >
 > **Exit condition met, both halves**, where Plan 3's was an honest incomplete.
+> The work that follows is [Plan 5](PLAN-5.md), which has one subject: can a
+> derivation cost less than a compile?
 
 ### E. Verdict — the original statement
 

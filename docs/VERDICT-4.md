@@ -218,7 +218,8 @@ this project now waits on one number: **a derivation has to get 5.6x cheaper**,
 and 90% of what a derivation moves is an AST the key has already decided not to
 read.
 
-So the next plan is the one that stops serialising it. That is A′ by a new
+So the next plan is the one that stops serialising it, and it is written:
+[Plan 5](PLAN-5.md). That is A′ by a new
 route — not *share the parse*, which buys the smaller half, but *ask the
 compiler for the project's 903 declarations instead of all 11,025*. The
 precompiled header is the cheap control to run first, because it tests the half

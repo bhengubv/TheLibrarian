@@ -111,7 +111,13 @@ times what it saves.
 **10.46% of its unit's AST** — 903 of 11,025, where `winnt.h` alone is bigger
 than every libuv header put together. Ninety percent of what each derivation
 serialises, pipes and reads back is the Windows SDK, which the key already
-declines to cover. The next plan is the one that stops moving it.
+declines to cover.
+
+[Plan 5](docs/PLAN-5.md) is the one inequality that is left. Its main route is
+not a faster derivation — the compiler's AST dump alone is 906 ms against a bar
+of 457 ms, so no amount of fixing our own side reaches it — but **one extraction
+per header instead of one per reading unit.** When `uv-common.h` moves, 32 units
+read it and this project currently extracts that one header's surface 32 times.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
@@ -144,6 +150,9 @@ relicensing when it is ready.
   history**, the first kill criterion to fire. The recognition holds and
   improves; a derivation has to get 5.6x cheaper, and 90% of what one moves is
   an AST the key never reads.
+- [Plan 5](docs/PLAN-5.md) — one subject: can a derivation cost less than a
+  compile? Not by making one faster — the compiler's AST dump alone exceeds the
+  bar — but by asking for one per *header* instead of one per reading unit.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
