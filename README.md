@@ -103,6 +103,13 @@ so that they could not be renegotiated afterwards. Three now have answers and
   [Plan 4's verdict](docs/VERDICT-4.md) is the FAIL with the measurement
   attached.
 
+**And one number bounds all the others: 20.7%.** That is this machine's spread
+on a single unchanging workload over 25 runs
+([025](experiments/025-machine-resolution/RESULT.md)). Every figure the
+conclusions rest on clears it widely — Plan 4's FAIL is 4.53x — but a claimed
+difference under about 21% is a claim about the machine, and three published rows
+were under it.
+
 So the piece everyone said was impossible is the piece that works, and the
 boring part — paying for it — is where this fails. On real native history that
 is now measured rather than open: recognition is right about three units in four
@@ -205,6 +212,7 @@ it does not show.
 | [022](experiments/022-linux-derivation/RESULT.md) | The same question against glibc: the FAIL is not a Windows result, but the plugin route clears the bar on Linux |
 | [023](experiments/023-linux-determinism/RESULT.md) | C's determinism gate on Linux: PASS with no flag, and a positive control that is the only reason the PASS means anything |
 | [024](experiments/024-linux-precision/RESULT.md) | 010's precision question against glibc: identical to the unit, and the caveat is bigger than the result |
+| [025](experiments/025-machine-resolution/RESULT.md) | What this machine can resolve: 20.7%, so three published rows were never measurable |
 
 ## Licence
 

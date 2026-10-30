@@ -1688,3 +1688,64 @@ is that **a conclusion resting on two bands overlapping is a property of the
 machine state it was measured in**, and "not measurably different" is the most
 fragile sentence in this repository. Settling it needs an alternation on a quiet
 machine, which is what 014 already does by design and is not what today was.
+
+## 2026-10-31 - This machine resolves 21%, so three published rows never meant anything
+
+Re-running 014 did not reproduce its cold-build claim: published +13% with
+overlapping bands, re-measured +9% with disjoint ones. The reflex is to decide
+which run was right.
+
+[Experiment 025](../experiments/025-machine-resolution/RESULT.md) asked the
+prior question instead - how much do two runs of ONE UNCHANGING configuration
+differ here? One workload, 49 units, no catalogue touched, 25 runs:
+
+| | |
+| --- | --- |
+| min / median / max | **1276 / 1471 / 1581 ms** |
+| spread | **20.7% of the median** |
+| worst pair | **1.24x apart** |
+
+**So neither 014 run measured anything.** +13% and +9% are both inside a 21%
+floor, and three runs apiece cannot tell a real difference from a tight sample
+sitting next to a loose one - which is exactly the shape today's run had, with
+compile at 1541-1591 and deferred at 1679-2790. The two runs do not disagree;
+they are two samples from a distribution wider than the effect.
+
+014's *wording* turns out to be exactly right for a reason it did not give.
+"Not measurably different" is literally true: not that the policies are equal,
+but that this instrument cannot resolve them.
+
+**007 corroborated it the same day**, independently: its own re-run reported a
+**22.9% spread** on a C# workload - different language, different toolchain,
+same machine, same floor.
+
+**What is affected, and what is not.** Nothing load-bearing: Plan 4's FAIL is
+4.53x, twenty times the floor, and every figure the project's conclusions rest
+on clears it widely. What is affected is the bottom of one range - CONCEPT and
+VERDICT-3 describe a shared-header edit as "7-25% worse", and the 7%, 10% and
+13% rows are below resolution while the 25% is marginal. VERDICT-3 already said
+"bands overlap" for the +10% row, which was the right call for the right reason;
+the +7% row said "worse" without it, and now does not.
+
+The direction of this correction is worth noticing: **it weakens the
+Collection's figures and leaves the real tree's untouched.** The marginal numbers
+were always the ones measured on 200-byte units.
+
+## 2026-10-31 - Gate 2 needs a companion, and it is one block
+
+Gate 2 requires a distribution rather than a single number, and 013 and 014 both
+honour it - every figure ships with a band. It did not catch this.
+
+**A distribution describes the runs it contains. It does not say what the
+instrument can tell apart.** Two bands of three runs each can fail to overlap by
+chance when the floor is 21%, and printing both bands reveals nothing about
+that: a reader sees two intervals that do not touch and concludes a difference.
+
+So the gate gains a companion, now in BENCHMARKING: **before claiming a
+difference, measure the spread of the unchanged configuration and check the
+difference exceeds it.** One extra block in a harness, and it would have
+prevented a verdict resting on a 13% overlap.
+
+What it cost to find: a session long enough to load the machine, a re-run that
+disagreed with a committed figure, and the discipline not to pick a winner
+between two runs that were both measuring noise.

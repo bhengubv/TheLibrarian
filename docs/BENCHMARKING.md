@@ -72,6 +72,26 @@ case. A gate now asks the general question — is any symbol defined in more tha
 one object — because a check that names what it is looking for can only answer
 about the construct its author guessed.
 
+## The resolution floor, which gate 2 does not give you
+
+Gate 2 asks for a distribution instead of a single number. **A distribution
+describes the runs it contains; it does not say what the instrument can tell
+apart.** Two bands of three runs each can fail to overlap by chance, and
+printing both bands reveals nothing about that - the reader sees two intervals
+that do not touch and concludes a difference.
+
+[025](../experiments/025-machine-resolution/RESULT.md) measured the floor: one
+unchanging configuration, 25 runs, **20.7% spread**, worst pair 1.24x apart.
+[007](../experiments/007-variance/RESULT.md) independently reported 22.9% on a
+different language the same day. So on this machine, in ordinary use, a claimed
+difference under about 21% is a claim about the machine.
+
+**So before claiming a difference, measure the spread of the unchanged
+configuration and check the difference exceeds it.** One extra block in a
+harness. Nothing this project rests on is affected - Plan 4's FAIL is 4.53x,
+twenty times the floor - but the bottom of one published range is, and 014's
+cold-build question turns out never to have been measurable here at all.
+
 ## Gate 2: Variance, not single numbers
 
 **Every measurement is N runs with a reported distribution.**

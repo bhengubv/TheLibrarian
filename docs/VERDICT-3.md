@@ -104,7 +104,7 @@ measured beside it on the same machine state**
 | nothing | 215 ms | 1360 ms | **6.3x cheaper** |
 | one implementation file | 351 ms | 1533 ms | **4.4x cheaper** |
 | a declaration added to the shared header | 1416 ms | 1289 ms | +10%, bands overlap |
-| a comment in the shared header | 1421 ms | 1330 ms | +7% worse |
+| a comment in the shared header | 1421 ms | 1330 ms | +7%, **below the floor** |
 | a struct's layout in the shared header | 1713 ms | 1366 ms | **+25% worse** |
 | nothing on the shelf at all (cold) | 1482 ms | 1307 ms | +13%, bands overlap |
 
@@ -112,6 +112,16 @@ measured beside it on the same machine state**
 is cheaper than what it replaces in the two cases a developer spends their day
 in, indistinguishable from it in two more, and **measurably worse when a shared
 header is edited in a way that moves objects.**
+
+> **Three of these rows are below this machine's resolution, measured
+> 2026-10-31.** [025](../experiments/025-machine-resolution/RESULT.md) ran one
+> unchanging configuration 25 times: **20.7% spread**, worst pair 1.24x apart.
+> The +7%, +10% and +13% rows are inside that floor and the +25% is marginally
+> above it; the 6.3x and 4.4x rows clear it by two orders of magnitude. So the
+> two rows this table calls indistinguishable are indistinguishable, and the
+> word "measurably" belongs only to the struct reordering - and even there, only
+> just. What the table says about the **shape** of principle 9 for C stands; the
+> small percentages were never resolvable on this machine.
 
 ### The row that was missing, and what it changed
 
