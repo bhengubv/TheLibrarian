@@ -107,14 +107,21 @@ compile before any of our own work is added does not get there.
   PCH routinely. This experiment says why that is the thing to try; it does not
   try it.
 - **Nothing was keyed.** This measures `clang -fsyntax-only` against `clang -c`.
-  It does not measure derivation, because the mechanism currently refuses to key
-  libuv at all — `include/uv/win.h` uses `typedef union { ... } uv_cond_t;`, an
-  unnamed record named by its typedef, and
-  [interface.rs](../../src/interface.rs) refuses rather than produce a key it
-  cannot cite. That refusal is principle 7 working, and it is a defect of its
-  own: `typedef struct { ... } name;` is the commonest struct idiom in C, and
-  the Collection happens to use named `struct rect { ... }` throughout, so no
-  experiment before this one reached it.
+  It does not measure derivation at all, and the ratio above is a property of
+  the compiler rather than of this project's mechanism.
+
+  > **Correction, same day.** This bullet originally said the mechanism
+  > "currently refuses to key libuv at all", over `typedef union { ... }
+  > uv_cond_t;`. That was true when it was written and it is no longer: the
+  > refusal was fixed, and fixing it found **three more defects, two of them
+  > wrong answers rather than refusals** — an enum published under a name no
+  > unit writes, so a changed constant moved no key while the object bytes
+  > moved; and a macro-located declaration that made the walk attribute 1,187
+  > of `signal.c`'s definitions to a header. All 37 units now key and the
+  > consistency gate passes across them. See
+  > [DECISIONS](../../docs/DECISIONS.md) for the four and what they cost.
+  >
+  > Nothing above this bullet changes — none of it came from the mechanism.
 - **One machine, four physical cores, and a noisy one.** Serial throughout.
 - **No link.** Compiles only, as in every experiment before it.
 

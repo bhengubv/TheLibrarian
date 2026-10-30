@@ -64,6 +64,36 @@
 //! appearing anywhere in the unit's own declarations, closed transitively over
 //! the declarations those name. Over-approximation costs a rebuild. The other
 //! direction ships a wrong answer.
+//!
+//! ## What a declaration is called, which is not the same as its `name`
+//!
+//! A unit cites what it uses **by name**, so a declaration this walk cannot
+//! name is a declaration nobody can cite. Clang's `name` field is not that
+//! name, in two directions, and both were found by pointing the mechanism at
+//! libuv in [experiment 017](../experiments/017-parse-against-compile/RESULT.md)
+//! rather than by reading C:
+//!
+//! - **A tag can have no name of its own and still be nameable.**
+//!   `typedef union { ... } uv_cond_t;` is the commonest struct idiom in C and
+//!   produces an unnamed `RecordDecl` followed by the `TypedefDecl` that names
+//!   it. Clang states the relation itself, as `ownedTagDecl`, so
+//!   [`typedef_owners`] takes it from the compiler instead of pairing them by
+//!   position. 26 of libuv's published declarations are this shape, and the
+//!   walk refused the whole library over the first of them.
+//! - **A name can be published and still be uncitable.** An enum is published
+//!   under its tag, and *nothing refers to an enum by its tag*: a unit writes
+//!   `UV_HANDLE_CLOSING`, and clang reports that reference as an
+//!   `EnumConstantDecl` named `UV_HANDLE_CLOSING` whose type is plain `int`.
+//!   The enum's own name appears nowhere in the reading unit. So the enum was
+//!   published, nobody cited it, and **changing a constant's value moved no
+//!   unit's key while the object bytes changed** — measured, not reasoned, on a
+//!   two-file fixture. That is principle 7's silent failure, shipped, and it
+//!   survived because every program in the Collection is enum-free.
+//!
+//! So a declaration is published under **every** name a unit could write to
+//! reach it: its own, the typedef's if it has none, and each of its
+//! enumerators'. [`publish_names`] is that list, and the refusal now fires only
+//! when the list is empty.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -341,8 +371,12 @@ struct Scope {
 
 impl Scope {
     fn walk(&mut self, decls: &[Value]) -> io::Result<()> {
+        // Per list rather than per file, because a tag and the typedef that
+        // names it are siblings — including inside an `extern "C" { }`, which
+        // recurses with its own list and so gets its own map.
+        let owners = typedef_owners(decls);
         for decl in decls {
-            if let Some(file) = decl.get("loc").and_then(|l| l.str_at("file")) {
+            if let Some(file) = decl.get("loc").and_then(file_of) {
                 self.current = Some(file.to_string());
             }
             let Some(file) = self.current.clone() else {
@@ -379,15 +413,20 @@ impl Scope {
                 continue; // the toolchain's own headers, covered by declared environment
             }
 
-            let Some(name) = decl.str_at("name") else {
-                // An unnamed declaration in a project header cannot be cited,
-                // so it cannot be excluded from anybody's key either.
+            let names = publish_names(decl, &owners);
+            if names.is_empty() {
+                // A declaration no unit can name cannot be cited, so it cannot
+                // be excluded from anybody's key either. Narrower than it was —
+                // a typedef'd tag and an enum's constants are names now — and
+                // still a refusal rather than a shrug, because what is left
+                // genuinely publishes nothing to cite.
                 return Err(io::Error::other(format!(
-                    "an unnamed {} in {file} cannot be published, so {} cannot be keyed precisely",
+                    "an unnamed {} in {file} publishes no name a unit could cite, so {} \
+                     cannot be keyed precisely",
                     decl.str_at("kind").unwrap_or("declaration"),
                     self.source_name.display()
                 )));
-            };
+            }
             let body = canonical(decl)?;
             let mut mentions = BTreeSet::new();
             identifiers(decl, &mut mentions)?;
@@ -406,19 +445,129 @@ impl Scope {
             // the use-set can keep matching on identifiers: a type reference
             // in the dump is a string, and the only thing in it to match on is
             // a word.
-            let entry = self
-                .published
-                .entry(name.to_string())
-                .or_insert_with(|| Published {
-                    name: name.to_string(),
-                    file: file.replace('\\', "/"),
-                    identity: hash_bytes(b""),
-                    mentions: BTreeSet::new(),
-                });
-            entry.identity = hash_bytes(format!("{}{}", entry.identity.full(), body).as_bytes());
-            entry.mentions.extend(mentions);
+            //
+            // One declaration, several names: the same body is folded under
+            // each, so every name a reader could write reaches the same change.
+            // `cond_t` gets the tag's body and then the typedef's; every
+            // constant of a flag enum gets the whole enum. Imprecise in the
+            // direction that costs a rebuild — touch one constant and every
+            // constant moves — which is the trade [`identifiers`] already makes.
+            for name in names {
+                let entry = self
+                    .published
+                    .entry(name.clone())
+                    .or_insert_with(|| Published {
+                        name: name.clone(),
+                        file: file.replace('\\', "/"),
+                        identity: hash_bytes(b""),
+                        mentions: BTreeSet::new(),
+                    });
+                entry.identity =
+                    hash_bytes(format!("{}{}", entry.identity.full(), body).as_bytes());
+                entry.mentions.extend(mentions.iter().cloned());
+            }
         }
         Ok(())
+    }
+}
+
+/// Every name a unit could write to reach this declaration.
+///
+/// Empty means uncitable, which is a refusal rather than a declaration quietly
+/// left out of everybody's key. What reaches empty after this: a
+/// `_Static_assert`, a stray `;`, file-scope asm — things that publish nothing
+/// a reader names. A variable of anonymous struct type gets there too, but
+/// [`check_spelling`] refuses it first, because its type is spelled with the
+/// source position in it.
+///
+/// Sorted and deduplicated so the set is a property of the declaration and not
+/// of the order the fields came out of the dump. Order between *different*
+/// names does not affect any identity — each name's fold starts from the same
+/// empty hash — so this is for the report and for the tests.
+pub fn publish_names(decl: &Value, owners: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names = Vec::new();
+    match decl.str_at("name") {
+        Some(name) if !name.is_empty() => names.push(name.to_string()),
+        // No name of its own: the typedef that owns the tag speaks for it.
+        _ => {
+            if let Some(name) = decl.str_at("id").and_then(|id| owners.get(id)) {
+                names.push(name.clone());
+            }
+        }
+    }
+    // An enum is reached through its constants and essentially never through
+    // its tag, so the constants are published names whether the enum has a tag
+    // of its own or not. This is the half that was a wrong answer rather than a
+    // refusal.
+    if decl.str_at("kind") == Some("EnumDecl") {
+        if let Some(inner) = decl.get("inner").and_then(|v| v.as_array()) {
+            for child in inner {
+                if child.str_at("kind") == Some("EnumConstantDecl") {
+                    if let Some(name) = child.str_at("name") {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Which unnamed tags a typedef in this list names, by the compiler's own say.
+///
+/// `typedef union { ... } uv_cond_t;` is two sibling declarations, and pairing
+/// them by position would be a parser of our own — principle 4's mistake. Clang
+/// writes the link as `ownedTagDecl` on the typedef's `ElaboratedType`, so the
+/// link is taken from there.
+///
+/// **This reads an `id`, which is an address.** That is deliberate and it is
+/// the one legitimate use for one: an address identifies a node *within a
+/// single dump*, which is the only question asked here. Nothing from this map
+/// reaches a hash — [`is_address`] still drops every id on the way to an
+/// identity — and the map's values are source-level names.
+///
+/// Only tags with no name of their own are collected. `typedef struct pair
+/// { ... } pair_t;` names its tag, so the tag publishes `pair` and the typedef
+/// publishes `pair_t`, exactly as before this existed.
+pub fn typedef_owners(decls: &[Value]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for decl in decls {
+        if decl.str_at("kind") != Some("TypedefDecl") {
+            continue;
+        }
+        let Some(name) = decl.str_at("name") else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        owned_tags(decl, &mut ids);
+        for id in ids {
+            out.entry(id).or_insert_with(|| name.to_string());
+        }
+    }
+    out
+}
+
+/// The ids of unnamed tags a subtree says it owns.
+fn owned_tags(node: &Value, out: &mut Vec<String>) {
+    match node {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "ownedTagDecl" && value.str_at("name").unwrap_or("").is_empty() {
+                    if let Some(id) = value.str_at("id") {
+                        out.push(id.to_string());
+                    }
+                }
+                owned_tags(value, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                owned_tags(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -502,7 +651,15 @@ pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
 /// **Bump it when the walk changes.** `the_rules_have_not_changed_silently`
 /// fails when the tables move, which is the reminder; it cannot see a change
 /// to the rendering code, so a change there is yours to notice.
-const EXTRACTION_RULES: &str = "declarations-v4-scopes-instantiations-synthesised-pending";
+///
+/// v5 is the case that proves the sentence above is not a formality: publishing
+/// a tag under its typedef and an enum under its constants changed what the
+/// walk produces without touching either table, so the digest test stayed green
+/// and the bump was a judgment rather than a failing test. The behaviour tests
+/// named after [`publish_names`] are the durable guard; this constant is what
+/// stops an existing catalogue answering for them.
+const EXTRACTION_RULES: &str =
+    "declarations-v5-typedef-tags-enum-constants-anonymous-positions-macro-locations";
 
 pub fn fingerprint(
     source: &Path,
@@ -683,9 +840,12 @@ fn render(node: &Value, out: &mut String) -> io::Result<()> {
         }
         Value::Array(items) => render_array(items, false, out)?,
         Value::String(s) => {
-            check_spelling(s)?;
+            // Normalised before it is hashed, not after: this is the only place
+            // a string becomes part of an identity.
+            let s = normalise_spelling(s);
+            check_spelling(&s)?;
             out.push('"');
-            out.push_str(s);
+            out.push_str(&s);
             out.push('"');
         }
         Value::Number(n) => out.push_str(n),
@@ -781,13 +941,130 @@ fn is_address(s: &str) -> bool {
         && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Some type spellings carry a source position inside them, which would put
-/// back exactly what dropping `loc` took out.
+/// Strip the source position out of an anonymous type's spelling.
+///
+/// C11 lets a member have a type with no name — `struct { ... } unused_;` inside
+/// `uv_cond_t` — and clang spells such a type with the position it was declared
+/// at: `struct uv_cond_t::(unnamed at …\uv\win.h:251:3)`. That is a `loc` hiding
+/// inside a string, and [`check_spelling`] used to refuse it outright, which
+/// refused all 37 of libuv's units: there are 11,939 such spellings across them
+/// in four forms, most of them Windows SDK types like `_OVERLAPPED`'s anonymous
+/// union reaching in through a field.
+///
+/// **Removing the position loses nothing.** Where an anonymous type's contents
+/// matter they are in the same subtree, hashed field by field — the spelling is
+/// a label on top of structure that is already keyed. What the label still
+/// carries after this is the enclosing type and the tag word, so
+/// `uv_cond_t::(unnamed)` is still distinct from `uv_rwlock_t::(unnamed)`. So
+/// this is the same treatment `loc` and `range` already get, arriving late
+/// because the Collection has no anonymous members either.
+///
+/// The terminator is `:<line>:<col>)` rather than the first `)`, because the
+/// path in between is a Windows path and contains `C:\Program Files (x86)\`.
+/// Scanning to the first `)` truncated the rewrite and left half a path in the
+/// identity — found by running it, not by reading it.
+fn normalise_spelling(s: &str) -> String {
+    const KINDS: [&str; 3] = ["unnamed", "anonymous", "lambda"];
+    if !s.contains(" at ") {
+        return s.to_string(); // the overwhelming majority: no scan at all
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    'scan: while i < bytes.len() {
+        if bytes[i] == b'(' {
+            for kind in KINDS {
+                let opened = i + 1;
+                if !s[opened..].starts_with(kind) {
+                    continue;
+                }
+                // The kind, then any further words of it — "unnamed struct",
+                // "unnamed union" — then " at ", then the position.
+                let mut j = opened + kind.len();
+                loop {
+                    if s[j..].starts_with(" at ") {
+                        if let Some(end) = position_ends(bytes, j + 4) {
+                            out.push('(');
+                            out.push_str(&s[opened..j]);
+                            out.push(')');
+                            i = end;
+                            continue 'scan;
+                        }
+                        break;
+                    }
+                    match word_ends(bytes, j) {
+                        Some(k) => j = k,
+                        None => break,
+                    }
+                }
+            }
+        }
+        let c = s[i..].chars().next().expect("i is a char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// One index past the `)` that closes a `… at <file>:<line>:<col>)`.
+fn position_ends(bytes: &[u8], from: usize) -> Option<usize> {
+    (from..bytes.len()).find(|&p| bytes[p] == b')' && line_and_column_before(bytes, p))
+        .map(|p| p + 1)
+}
+
+/// Whether `:<digits>:<digits>` sits immediately before `paren`.
+fn line_and_column_before(bytes: &[u8], paren: usize) -> bool {
+    let mut i = paren;
+    for _ in 0..2 {
+        let mut digits = 0;
+        while i > 0 && bytes[i - 1].is_ascii_digit() {
+            i -= 1;
+            digits += 1;
+        }
+        if digits == 0 || i == 0 || bytes[i - 1] != b':' {
+            return false;
+        }
+        i -= 1;
+    }
+    true
+}
+
+/// One index past ` <word>` at `at`, for the extra words in "unnamed struct".
+fn word_ends(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b' ') {
+        return None;
+    }
+    let mut i = at + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == at + 1 {
+        None
+    } else {
+        Some(i)
+    }
+}
+
+/// The net behind [`normalise_spelling`]: a position still in a type spelling.
+///
+/// Reached only when a spelling carries one of the markers in a shape the
+/// normaliser does not recognise. That is a question we cannot answer, and the
+/// answer to a question we cannot answer is never "unchanged".
+///
+/// `(lambda at` is on the list although nothing in C can produce one. It was
+/// absent before, so a C++ lambda's position reached an identity unchallenged —
+/// a hole found while closing this one, not a case anybody measured.
 fn check_spelling(s: &str) -> io::Result<()> {
-    if s.contains("(unnamed at") || s.contains("(anonymous at") {
+    if s.contains("(unnamed at")
+        || s.contains("(anonymous at")
+        || s.contains("(lambda at")
+        || s.contains("(unnamed struct at")
+        || s.contains("(unnamed union at")
+    {
         return Err(io::Error::other(format!(
-            "a type is spelled with its source position in it ({s}), so its identity \
-             would move when the file above it changed"
+            "a type is spelled with its source position in it ({s}), in a shape the \
+             normaliser does not recognise, so its identity would move when the file \
+             above it changed"
         )));
     }
     Ok(())
@@ -812,8 +1089,12 @@ pub fn identifiers(node: &Value, out: &mut BTreeSet<String>) -> io::Result<()> {
                     }
                     "qualType" | "desugaredQualType" => {
                         if let Some(s) = value.as_str() {
-                            check_spelling(s)?;
-                            words(s, out);
+                            // The same normalisation as the rendering, or the
+                            // name set and the identity would disagree about
+                            // what the same string says.
+                            let s = normalise_spelling(s);
+                            check_spelling(&s)?;
+                            words(&s, out);
                         }
                     }
                     _ => {}
@@ -831,7 +1112,7 @@ pub fn identifiers(node: &Value, out: &mut BTreeSet<String>) -> io::Result<()> {
                 identifiers(item, out)?;
             }
         }
-        Value::String(s) => check_spelling(s)?,
+        Value::String(s) => check_spelling(&normalise_spelling(s))?,
         _ => {}
     }
     Ok(())
@@ -849,6 +1130,31 @@ fn words(text: &str, out: &mut BTreeSet<String>) {
     if !current.is_empty() {
         out.insert(current);
     }
+}
+
+/// Which file a declaration is in, when a macro has hidden the answer.
+///
+/// Clang writes `loc.file` only when the file changes, so the walk carries the
+/// last one it saw. A declaration that came out of a macro breaks that: its
+/// `loc` has no `file` at all, only `spellingLoc` and `expansionLoc`. Because
+/// clang then never writes `file` again — from its point of view the file has
+/// not changed — **every declaration after it inherits the wrong file for the
+/// rest of the unit.**
+///
+/// That is what happened to `src/win/signal.c`, whose first declaration comes
+/// from `RB_HEAD(...)`: all 1,187 of its own definitions were published as
+/// `src/win/req-inl.h`'s surface, so `uv_signal_start` hashed one way in
+/// signal.c and another way everywhere else. [`published_consistently`] caught
+/// it with ten disagreeing names, which is the gate doing the one job it has.
+///
+/// `expansionLoc` first, because that is where the declaration lands in *this*
+/// unit, which is the question. `spellingLoc` second, for the case that
+/// actually occurs here: `uv_signal_tree_s` is a macro *argument*, so it is
+/// spelled in signal.c and its expansion carries no file of its own.
+fn file_of(loc: &Value) -> Option<&str> {
+    loc.str_at("file")
+        .or_else(|| loc.get("expansionLoc").and_then(|l| l.str_at("file")))
+        .or_else(|| loc.get("spellingLoc").and_then(|l| l.str_at("file")))
 }
 
 /// Paths come out of the dump as the compiler was given them — relative for
@@ -1096,6 +1402,194 @@ mod tests {
         assert!(!TRANSPARENT.contains(&"RecordDecl"));
     }
 
+    /// `typedef union { ... } cond_t;` as clang emits it, trimmed to the keys
+    /// that matter. Two siblings: an unnamed tag, then the typedef that owns
+    /// it. Taken from a dump rather than imagined.
+    fn libuvs_idiom() -> Vec<Value> {
+        vec![
+            node(
+                r#"{"id":"0xAAA","kind":"RecordDecl","tagUsed":"union",
+                    "completeDefinition":true,"inner":[
+                      {"id":"0xA1","kind":"FieldDecl","name":"handle",
+                       "type":{"qualType":"void *"}},
+                      {"id":"0xA2","kind":"FieldDecl","name":"waiters",
+                       "type":{"qualType":"int"}}]}"#,
+            ),
+            node(
+                r#"{"id":"0xBBB","kind":"TypedefDecl","name":"cond_t",
+                    "type":{"desugaredQualType":"cond_t","qualType":"union cond_t"},
+                    "inner":[{"id":"0xCCC","kind":"ElaboratedType",
+                      "type":{"qualType":"union cond_t"},
+                      "ownedTagDecl":{"id":"0xAAA","kind":"RecordDecl","name":""},
+                      "inner":[{"id":"0xDDD","kind":"RecordType",
+                        "type":{"qualType":"cond_t"},
+                        "decl":{"id":"0xAAA","kind":"RecordDecl","name":""}}]}]}"#,
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_unnamed_tag_is_published_under_the_typedef_that_names_it() {
+        // The declaration that made the mechanism refuse libuv outright. The
+        // tag has no name of its own, so the only thing a unit can write is
+        // `cond_t`, and that is what it must be published as.
+        let decls = libuvs_idiom();
+        let owners = typedef_owners(&decls);
+        assert_eq!(publish_names(&decls[0], &owners), vec!["cond_t"]);
+        assert_eq!(publish_names(&decls[1], &owners), vec!["cond_t"]);
+    }
+
+    #[test]
+    fn the_typedef_link_comes_from_the_compiler_not_from_position() {
+        // ownedTagDecl is clang's own statement of which tag the typedef names.
+        // Pairing them by position would be a parser of our own.
+        let owners = typedef_owners(&libuvs_idiom());
+        assert_eq!(owners.get("0xAAA").map(String::as_str), Some("cond_t"));
+        // A typedef of a *named* tag claims nothing: the tag speaks for itself.
+        let named = vec![node(
+            r#"{"id":"0xE","kind":"TypedefDecl","name":"pair_t",
+                "type":{"qualType":"struct named_pair"},
+                "inner":[{"kind":"ElaboratedType",
+                  "ownedTagDecl":{"id":"0xF","kind":"RecordDecl","name":"named_pair"}}]}"#,
+        )];
+        assert!(typedef_owners(&named).is_empty());
+    }
+
+    #[test]
+    fn a_tag_that_names_itself_is_unaffected() {
+        // The shape every Collection program uses, and the reason none of this
+        // was ever reached. It must still publish exactly one name.
+        let decls = vec![node(
+            r#"{"id":"0x1","kind":"RecordDecl","name":"rect","tagUsed":"struct",
+                "inner":[{"kind":"FieldDecl","name":"w"}]}"#,
+        )];
+        let owners = typedef_owners(&decls);
+        assert_eq!(publish_names(&decls[0], &owners), vec!["rect"]);
+    }
+
+    #[test]
+    fn an_enums_constants_are_published_names() {
+        // The half that was a wrong answer rather than a refusal. A unit writes
+        // `A`, never `E`, so publishing only `E` meant nobody cited the enum
+        // and a changed constant moved no key. Measured on a real fixture: the
+        // key held at eb8d42ac67a5 across `A = 1` and `A = 7` while the object
+        // bytes changed.
+        let decls = vec![node(
+            r#"{"id":"0x1","kind":"EnumDecl","name":"E","inner":[
+                 {"id":"0x2","kind":"EnumConstantDecl","name":"A",
+                  "type":{"qualType":"int"}},
+                 {"id":"0x3","kind":"EnumConstantDecl","name":"B",
+                  "type":{"qualType":"int"}}]}"#,
+        )];
+        let owners = typedef_owners(&decls);
+        assert_eq!(publish_names(&decls[0], &owners), vec!["A", "B", "E"]);
+    }
+
+    #[test]
+    fn a_constant_pool_enum_is_citable_without_any_tag_at_all() {
+        // libuv's handle flags: `enum { UV_HANDLE_CLOSING = 1, ... }` with no
+        // tag and no typedef. Nothing names the enum and every unit uses it.
+        let decls = vec![node(
+            r#"{"id":"0x1","kind":"EnumDecl","inner":[
+                 {"id":"0x2","kind":"EnumConstantDecl","name":"UV_HANDLE_CLOSING"},
+                 {"id":"0x3","kind":"EnumConstantDecl","name":"UV_HANDLE_CLOSED"}]}"#,
+        )];
+        let owners = typedef_owners(&decls);
+        assert_eq!(
+            publish_names(&decls[0], &owners),
+            vec!["UV_HANDLE_CLOSED", "UV_HANDLE_CLOSING"]
+        );
+    }
+
+    #[test]
+    fn a_typedefd_enum_publishes_both_the_typedef_and_the_constants() {
+        // `typedef enum { MODE_ONCE } uv_run_mode;` — 14 of libuv's
+        // declarations. The typedef name is what appears in a function
+        // signature; the constants are what appears in a call. Both are needed,
+        // and publishing only the typedef would be the enum defect again.
+        let decls = vec![
+            node(
+                r#"{"id":"0xAAA","kind":"EnumDecl","inner":[
+                     {"id":"0x2","kind":"EnumConstantDecl","name":"MODE_ONCE"},
+                     {"id":"0x3","kind":"EnumConstantDecl","name":"MODE_FOREVER"}]}"#,
+            ),
+            node(
+                r#"{"id":"0xBBB","kind":"TypedefDecl","name":"uv_run_mode",
+                    "inner":[{"kind":"ElaboratedType",
+                      "ownedTagDecl":{"id":"0xAAA","kind":"EnumDecl","name":""}}]}"#,
+            ),
+        ];
+        let owners = typedef_owners(&decls);
+        assert_eq!(
+            publish_names(&decls[0], &owners),
+            vec!["MODE_FOREVER", "MODE_ONCE", "uv_run_mode"]
+        );
+    }
+
+    #[test]
+    fn a_declaration_with_nothing_to_cite_is_still_refused() {
+        // The refusal is narrower, not gone. An unnamed record nobody names
+        // publishes nothing a unit could write, and a key that silently leaves
+        // it out is principle 7's failure.
+        let decls = vec![node(
+            r#"{"id":"0x1","kind":"RecordDecl","tagUsed":"struct",
+                "inner":[{"kind":"FieldDecl","name":"x"}]}"#,
+        )];
+        assert!(publish_names(&decls[0], &typedef_owners(&decls)).is_empty());
+        // And an enum with no constants names nothing either.
+        let empty = vec![node(r#"{"id":"0x1","kind":"EnumDecl","inner":[]}"#)];
+        assert!(publish_names(&empty[0], &typedef_owners(&empty)).is_empty());
+    }
+
+    #[test]
+    fn every_name_an_enum_publishes_moves_together() {
+        // The imprecision this buys, stated as a test so it is a decision
+        // rather than a surprise: change one constant and every constant's
+        // identity moves, because the published body is the whole enum.
+        let before = node(
+            r#"{"id":"0x1","kind":"EnumDecl","name":"E","inner":[
+                 {"kind":"EnumConstantDecl","name":"A",
+                  "inner":[{"kind":"ConstantExpr","value":"1"}]},
+                 {"kind":"EnumConstantDecl","name":"B"}]}"#,
+        );
+        let after = node(
+            r#"{"id":"0x1","kind":"EnumDecl","name":"E","inner":[
+                 {"kind":"EnumConstantDecl","name":"A",
+                  "inner":[{"kind":"ConstantExpr","value":"7"}]},
+                 {"kind":"EnumConstantDecl","name":"B"}]}"#,
+        );
+        assert_ne!(canonical(&before).unwrap(), canonical(&after).unwrap());
+        // B's published identity is that same body, so B moves too.
+        assert_eq!(publish_names(&before, &BTreeMap::new()), vec!["A", "B", "E"]);
+    }
+
+    #[test]
+    fn a_macro_cannot_hide_which_file_a_declaration_is_in() {
+        // signal.c's shape, verbatim from the dump. A plain loc is taken as
+        // before; a macro's loc is read through to whichever sub-location names
+        // a file, or the rest of the unit is attributed to the last header.
+        let plain = node(r#"{"offset":1,"file":"a.c","line":1,"col":1}"#);
+        assert_eq!(file_of(&plain), Some("a.c"));
+
+        let macro_arg = node(
+            r#"{"spellingLoc":{"offset":1316,"file":"src/win/signal.c","line":30},
+                "expansionLoc":{"offset":1308,"col":1,"isMacroArgExpansion":true}}"#,
+        );
+        assert_eq!(file_of(&macro_arg), Some("src/win/signal.c"));
+
+        // A macro body in one file, invoked in another: the declaration lands
+        // where it was invoked, so the expansion wins over the spelling.
+        let from_body = node(
+            r#"{"spellingLoc":{"file":"src/win/tree.h","line":9},
+                "expansionLoc":{"file":"src/win/signal.c","line":30}}"#,
+        );
+        assert_eq!(file_of(&from_body), Some("src/win/signal.c"));
+
+        // Nothing to go on: the caller keeps the file it was carrying, which is
+        // clang's own rule for a loc that names none.
+        assert_eq!(file_of(&node(r#"{"offset":9,"line":2}"#)), None);
+    }
+
     #[test]
     fn what_an_address_looks_like() {
         assert!(is_address("0x1f3a2b0"));
@@ -1140,13 +1634,84 @@ mod tests {
     }
 
     #[test]
-    fn a_type_spelled_with_its_position_is_refused() {
+    fn an_anonymous_types_position_is_stripped_rather_than_refused() {
+        // This used to be a refusal, and the refusal refused all of libuv. The
+        // position goes; the enclosing type and the tag word stay, so two
+        // anonymous members of different types are still told apart.
         let anon = node(
-            r#"{"kind":"VarDecl","name":"v",
-                "type":{"qualType":"struct (unnamed at shape.h:12:1)"}}"#,
+            r#"{"kind":"FieldDecl","name":"unused_",
+                "type":{"qualType":"struct uv_cond_t::(unnamed at C:\\x\\uv\\win.h:251:3)"}}"#,
         );
-        let err = canonical(&anon).unwrap_err().to_string();
+        let out = canonical(&anon).unwrap();
+        assert!(out.contains("uv_cond_t::(unnamed)"), "{out}");
+        assert!(!out.contains("251"), "{out}");
+        assert!(!out.contains("win.h"), "{out}");
+    }
+
+    #[test]
+    fn moving_an_anonymous_member_down_the_file_is_free() {
+        // The thing the position cost: the same declaration at two offsets.
+        let early = node(
+            r#"{"kind":"FieldDecl","name":"u",
+                "type":{"qualType":"union s::(unnamed at a.h:10:3)"}}"#,
+        );
+        let late = node(
+            r#"{"kind":"FieldDecl","name":"u",
+                "type":{"qualType":"union s::(unnamed at a.h:900:3)"}}"#,
+        );
+        assert_eq!(canonical(&early).unwrap(), canonical(&late).unwrap());
+    }
+
+    #[test]
+    fn two_anonymous_members_of_different_types_are_still_distinct() {
+        let a = node(r#"{"kind":"FieldDecl","type":{"qualType":"union a::(unnamed at x.h:1:1)"}}"#);
+        let b = node(r#"{"kind":"FieldDecl","type":{"qualType":"union b::(unnamed at x.h:1:1)"}}"#);
+        assert_ne!(canonical(&a).unwrap(), canonical(&b).unwrap());
+    }
+
+    #[test]
+    fn a_path_with_brackets_in_it_does_not_truncate_the_rewrite() {
+        // The defect this found when it was first written: scanning to the
+        // first ')' stops inside "C:\Program Files (x86)\" and leaves half a
+        // Windows path in the identity.
+        let sdk = r"union _INPUT_RECORD::(unnamed at C:\Program Files (x86)\Windows Kits\10\wincontypes.h:60:5)";
+        let out = normalise_spelling(sdk);
+        assert_eq!(out, "union _INPUT_RECORD::(unnamed)", "{out}");
+        assert!(check_spelling(&out).is_ok());
+    }
+
+    #[test]
+    fn the_tag_word_survives_and_so_does_everything_else() {
+        assert_eq!(
+            normalise_spelling("union (unnamed union at C:\\k\\inaddr.h:32:5)"),
+            "union (unnamed union)"
+        );
+        assert_eq!(
+            normalise_spelling("struct _LARGE_INTEGER::(anonymous at C:\\k\\winnt.h:901:5)"),
+            "struct _LARGE_INTEGER::(anonymous)"
+        );
+        // Anything without the shape is returned untouched, including the
+        // ordinary spellings that are most of the dump.
+        for plain in ["const struct rect *", "int (int)", "void *", "cond_t *"] {
+            assert_eq!(normalise_spelling(plain), plain);
+        }
+        // " at " in a string that is not a position is left alone.
+        assert_eq!(normalise_spelling("char[20] at rest"), "char[20] at rest");
+    }
+
+    #[test]
+    fn a_position_the_normaliser_does_not_understand_is_still_refused() {
+        // The net stays. A marker with no :line:col after it is a shape nobody
+        // has measured, and the answer to a question we cannot answer is never
+        // "unchanged".
+        let odd = node(
+            r#"{"kind":"VarDecl","name":"v",
+                "type":{"qualType":"struct (unnamed at somewhere-unexpected)"}}"#,
+        );
+        let err = canonical(&odd).unwrap_err().to_string();
         assert!(err.contains("source position"), "{err}");
+        // And a lambda, which was never on the list at all.
+        assert!(check_spelling("(lambda at f.cpp:3:5)").is_err());
     }
 
     #[test]

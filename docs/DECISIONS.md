@@ -859,3 +859,63 @@ mechanism its author was thinking about. 007's `isUsed`, 010's
 `referencedMemberDecl`, 015's four reader-dependence defects and this are the
 same finding five times — **the list of things we thought of is not a rule**,
 and only code nobody wrote for us can say so.
+
+## 2026-10-29 — The real tree held three more defects, and two were wrong answers
+
+The entry above recorded the typedef refusal before it was fixed. Fixing it
+walked into two further defects and one more refusal, and the shape of the set
+matters more than any single one of them.
+
+**What a declaration is called is not its `name`.** `typedef union { ... }
+uv_cond_t;` produces an unnamed tag followed by the typedef that names it, and
+clang states the link itself as `ownedTagDecl`, so it is taken from the compiler
+rather than paired by position. 26 of libuv's published declarations are this
+shape. A **loud refusal**, which is what made us look.
+
+**An enum was published under a name nobody writes.** A unit writes
+`UV_HANDLE_CLOSING`; clang reports that as an `EnumConstantDecl` of that name
+whose type is plain `int`. The enum's own name appears nowhere in the reading
+unit, so the enum was published, nobody cited it, and **a changed constant moved
+no key while the object bytes moved.** Measured on a two-file fixture: the key
+held at `eb8d42ac67a5` across `A = 1` and `A = 7`, and the objects differed. A
+**wrong answer**, shipped, and nothing in the project would have told us. An
+enum is now published under its constants as well as its tag.
+
+**A macro hid which file a declaration was in.** Clang writes `loc.file` only
+when the file changes, and a declaration that came out of a macro has no `file`
+at all — only `spellingLoc` and `expansionLoc`. Clang then never writes `file`
+again, because from its point of view nothing changed, so **every declaration
+after it inherits the wrong file for the rest of the unit.** `src/win/signal.c`
+opens with `RB_HEAD(...)`, so all 1,187 of its own definitions were published as
+`src/win/req-inl.h`'s surface and ten names hashed differently depending on who
+read them. A **wrong answer**, caught by `published_consistently` — the gate
+earning its existence on the first real tree it was pointed at.
+
+**An anonymous member's type is spelled with its position.** `struct { ... }
+unused_;` inside `uv_cond_t` is spelled `struct uv_cond_t::(unnamed at
+…\win.h:251:3)`, and `check_spelling` refused any such spelling. That refused
+all 37 units over 11,939 spellings in four forms, most of them Windows SDK types
+reaching in through a field. The position is now stripped and the tag word and
+enclosing type kept, which is the treatment `loc` and `range` already get; the
+refusal remains as the net for a shape the normaliser does not recognise. Asked
+before changing, because a refusal is a safeguard and narrowing one on our own
+judgment is not ours to do.
+
+**Two of the four were wrong answers rather than refusals, and that is the
+finding.** 010 concluded "interface extraction works for C" with 2 wasted
+rebuilds of 290 and *zero missed changes*. That was true of the Collection, which
+has no enum, no anonymous member, no typedef'd tag and no declaration-producing
+macro — four constructions that are ordinary in every C header anybody ships. The
+honest restatement is that **the mechanism was exact on the constructions we
+thought of**, and the two it did not think of failed silently.
+
+What makes it bearable is that both silent failures became visible the moment
+real code arrived, and one of them was caught by a gate written for exactly this
+and never before fired. What does not make it bearable: nothing in 010 could have
+caught them, because 010 wrote its own fixture. The lesson is the one five
+entries now repeat and this one prices — **a Collection exercises its author's
+imagination** — and the answer is not a longer list of patterns. It is a real
+tree, earlier.
+
+After the fix all 37 units key, the consistency gate passes across all 37, and
+010 and 015 are unchanged at 2 of 290 and 9 of 55 with zero wrong.

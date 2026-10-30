@@ -70,6 +70,14 @@ Lua (no CMake, no CI, slow history) and fmt (C++, and a different question).
 declared toolchain — 37 attempts, 0 failures, measured in 016. That answers the
 preprocessor and says nothing about codegen or linking.
 
+**And all 37 now key, which they did not when this plan was written.** The
+mechanism refused the fixture outright over `typedef union { ... } uv_cond_t;`,
+and fixing that found three more defects — two of them silent wrong answers, one
+caught by the consistency gate on its first real tree. The four are recorded in
+[DECISIONS](DECISIONS.md); what matters to this plan is that items C and D are
+no longer blocked, and that the published surface is now a property of the
+header across all 37 units rather than of whoever read it.
+
 **What this fixture cannot measure, stated now.** libuv is one library with no
 internal project graph, so there are no `ProjectReference` edges and no
 dependents. [Experiment 012](../experiments/012-real-history-with-dependents/RESULT.md)'s
