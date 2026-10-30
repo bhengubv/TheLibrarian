@@ -31,6 +31,8 @@ const MANIFEST_SCHEME: &str = "librarian-manifest-v2";
 /// the interface. Still read, so a catalogue filled before Citations existed
 /// stays useful for work nothing cites.
 const MANIFEST_SCHEME_V1: &str = "librarian-manifest-v1";
+/// A recorded list of names. See [`Catalogue::note_list`].
+const LIST_SCHEME: &str = "librarian-list-v1";
 
 /// What one piece of remembered work produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +224,73 @@ impl Catalogue {
     pub fn noted(&self, kind: &str, from: &Identity) -> Option<Identity> {
         let text = std::fs::read_to_string(self.sharded(kind, from)).ok()?;
         Identity::from_hex(&text)
+    }
+
+    /// Remember a list of names against an identity.
+    ///
+    /// Added for one job: a unit's fingerprint should cover the headers that
+    /// unit actually reads, not every header in the tree. Experiment 019
+    /// measured the difference — 47% of a replay's wall time went on commits
+    /// where a header nothing read had moved — and to compute a narrow
+    /// fingerprint you have to know the closure *before* you ask the compiler,
+    /// which means it has to have been written down.
+    ///
+    /// Text and labelled, like [`Manifest`], and for the same reason: this is
+    /// read exactly when something has already been recognised that should not
+    /// have been.
+    pub fn note_list(&self, kind: &str, from: &Identity, items: &[String]) -> io::Result<()> {
+        let mut s = String::from(LIST_SCHEME);
+        s.push('\n');
+        for item in items {
+            // A name with a tab or a newline in it would make the record
+            // ambiguous on the way back, and an ambiguous record is a wrong
+            // answer rather than a miss.
+            if item.contains('\t') || item.contains('\n') {
+                return Err(io::Error::other(format!(
+                    "{item:?} cannot be recorded: a name holding a tab or a \
+                     newline could not be read back unambiguously"
+                )));
+            }
+            s.push_str("item\t");
+            s.push_str(item);
+            s.push('\n');
+        }
+        // Not write_once: this address is a unit's name, which does not change
+        // when its contents do, so the list under it legitimately changes when
+        // a unit starts or stops including something.
+        let path = self.sharded(kind, from);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let staging = path.with_extension("partial");
+        std::fs::write(&staging, s.as_bytes())?;
+        std::fs::rename(&staging, &path)
+    }
+
+    /// The list recorded against this identity, if any.
+    ///
+    /// Never an error, and an unreadable or unknown record is `None` rather
+    /// than an empty list. The difference matters: an empty list would be read
+    /// as "this unit reads no headers", which is a fingerprint covering
+    /// nothing, which would recognise everything.
+    pub fn noted_list(&self, kind: &str, from: &Identity) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(self.sharded(kind, from)).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != LIST_SCHEME {
+            return None;
+        }
+        let mut items = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let (label, rest) = line.split_once('\t')?;
+            if label != "item" {
+                return None;
+            }
+            items.push(rest.to_string());
+        }
+        Some(items)
     }
 
     /// Put a recalled manifest's outputs back on disk. Returns how many files
@@ -551,6 +620,71 @@ mod tests {
         std::fs::write(s.0.join("unit-fingerprints").join(head).join(rest), "not a digest")
             .unwrap();
         assert_eq!(c.noted("unit-fingerprints", &from), None);
+    }
+
+    #[test]
+    fn a_list_round_trips() {
+        let s = Scratch::new("list");
+        let c = Catalogue::open(&s.0);
+        let from = work("unit-name");
+        let items = vec!["src/a.c".to_string(), "include/b.h".to_string()];
+        c.note_list("closures", &from, &items).unwrap();
+        assert_eq!(c.noted_list("closures", &from), Some(items));
+    }
+
+    #[test]
+    fn an_unrecorded_list_is_none_and_not_an_empty_list() {
+        // The difference is the whole safety of a narrow fingerprint. An empty
+        // list reads as "this unit depends on no headers", and a fingerprint
+        // over nothing recognises everything.
+        let s = Scratch::new("list-miss");
+        let c = Catalogue::open(&s.0);
+        assert_eq!(c.noted_list("closures", &work("never-seen")), None);
+    }
+
+    #[test]
+    fn an_empty_list_is_still_distinguishable_from_no_list() {
+        let s = Scratch::new("list-empty");
+        let c = Catalogue::open(&s.0);
+        let from = work("reads-nothing");
+        c.note_list("closures", &from, &[]).unwrap();
+        assert_eq!(c.noted_list("closures", &from), Some(vec![]));
+    }
+
+    #[test]
+    fn a_list_can_be_replaced_because_a_units_includes_change() {
+        // Unlike a manifest, this address is a unit's name rather than its
+        // content, so the list under it must be allowed to move.
+        let s = Scratch::new("list-replace");
+        let c = Catalogue::open(&s.0);
+        let from = work("unit-name");
+        c.note_list("closures", &from, &["a.h".to_string()]).unwrap();
+        c.note_list("closures", &from, &["a.h".to_string(), "b.h".to_string()])
+            .unwrap();
+        assert_eq!(
+            c.noted_list("closures", &from),
+            Some(vec!["a.h".to_string(), "b.h".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_corrupt_list_is_a_miss_never_a_wrong_answer() {
+        let s = Scratch::new("list-corrupt");
+        let c = Catalogue::open(&s.0);
+        let from = work("unit-name");
+        c.note_list("closures", &from, &["a.h".to_string()]).unwrap();
+        let (head, rest) = from.shard();
+        std::fs::write(s.0.join("closures").join(head).join(rest), "not a list").unwrap();
+        assert_eq!(c.noted_list("closures", &from), None);
+    }
+
+    #[test]
+    fn a_name_that_could_not_be_read_back_is_refused() {
+        let s = Scratch::new("list-ambiguous");
+        let c = Catalogue::open(&s.0);
+        assert!(c
+            .note_list("closures", &work("u"), &["has\ttab".to_string()])
+            .is_err());
     }
 
     #[test]

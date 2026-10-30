@@ -143,6 +143,17 @@ const FINGERPRINTS: &str = "unit-fingerprints";
 /// One note per unit, so a cold build can tell "never recorded" from "recorded
 /// and something moved" without asking a compiler which it is.
 const SEEN: &str = "unit-seen";
+/// The project files each unit read, last time a compiler told us.
+///
+/// Keyed on the unit's *name* rather than on its contents, because the point is
+/// to know what a unit reads **before** hashing anything — a fingerprint over
+/// the right headers cannot be computed from the headers it is trying to pick.
+///
+/// Experiment 019 is why this exists. Without it the fingerprint covers every
+/// header in the tree, and 47% of a replay's wall time went on four commits
+/// where a header nothing read had moved. One of them, five files of unix-only
+/// code, spent 50.9 seconds to avoid nothing.
+const CLOSURES: &str = "unit-closures";
 
 /// What identifies this unit across builds, independent of its contents.
 ///
@@ -211,7 +222,20 @@ fn decide(
         });
     }
 
-    let print = interface::fingerprint(source, toolchain, headers, machine)?;
+    // The unit's name is needed before the fingerprint now, because the
+    // fingerprint is computed over the headers this unit reads and that list is
+    // filed under the name. With no list recorded, `fingerprint` falls back to
+    // the whole tree: too broad costs a derivation, too narrow serves a stale
+    // key, and only one of those is a wrong answer.
+    let name = unit_name(source, toolchain, machine);
+    let closure = catalogue.noted_list(CLOSURES, &name);
+    let print = interface::fingerprint(
+        source,
+        toolchain,
+        headers,
+        machine,
+        closure.as_deref(),
+    )?;
 
     // The cheap path: a fingerprint we have seen names the key, and the key
     // names the manifest.
@@ -229,7 +253,6 @@ fn decide(
         }
     }
 
-    let name = unit_name(source, toolchain, machine);
     let recorded_before = catalogue.noted(SEEN, &name).is_some();
 
     // Deriving can only pay if something is there for it to hit. On a cold
@@ -242,11 +265,35 @@ fn decide(
 
     if worth_deriving {
         let keyed = interface::key(source, toolchain, root, headers, machine.clone(), None)?;
+        // The compiler has just said what this unit reads, which is both more
+        // and newer than whatever we looked it up with. Two things follow, and
+        // the second is easy to get wrong:
+        //
+        //   The closure is recorded, because the next build's fingerprint is
+        //   computed from it.
+        //
+        //   The key is filed under the fingerprint that closure produces, NOT
+        //   under the `print` that just missed. `print` was computed from the
+        //   previous closure, or from the whole tree if there was none. Filing
+        //   under it is not incorrect, but the next build computes the narrow
+        //   fingerprint and would never ask for it, so the note would be dead
+        //   and every build after this one would derive again.
+        let filed = match keyed.view.as_ref() {
+            Some(view) => {
+                catalogue.note_list(CLOSURES, &name, &view.reads)?;
+                interface::fingerprint(
+                    source,
+                    toolchain,
+                    headers,
+                    machine,
+                    Some(&view.reads),
+                )?
+            }
+            None => print.clone(),
+        };
         if let Recall::Recalled(manifest) = catalogue.recall(&keyed.identity) {
             catalogue.restore(&manifest, root)?;
-            // The fingerprint that missed now names this key, so the next build
-            // takes the cheap path.
-            catalogue.note(FINGERPRINTS, &print, &keyed.identity)?;
+            catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
             return Ok(Decided {
                 outcome: UnitOutcome {
                     source: source.to_path_buf(),
@@ -258,7 +305,7 @@ fn decide(
         }
         units::compile_cost(source, toolchain, &root.join(&object))?;
         catalogue.remember(&keyed.identity, root, &[object], None)?;
-        catalogue.note(FINGERPRINTS, &print, &keyed.identity)?;
+        catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
         catalogue.note(SEEN, &name, &keyed.identity)?;
         return Ok(Decided {
             outcome: UnitOutcome {
@@ -318,11 +365,23 @@ pub fn build(
     let deferred_us = if pending.is_empty() {
         0
     } else {
-        units::batch(&pending, jobs, |(source, print)| {
+        units::batch(&pending, jobs, |(source, _print)| {
             let keyed = interface::key(source, toolchain, root, &headers, machine.clone(), None)?;
+            let name = unit_name(source, toolchain, &machine);
             catalogue.remember(&keyed.identity, root, &[object_of(source)], None)?;
-            catalogue.note(FINGERPRINTS, print, &keyed.identity)?;
-            catalogue.note(SEEN, &unit_name(source, toolchain, &machine), &keyed.identity)?;
+            // The fingerprint this unit was looked up under was computed before
+            // its closure was known, so it was the whole-tree one. Recording
+            // the key against it would be correct but useless: the next build
+            // computes a NARROW fingerprint and would never ask for it. So the
+            // closure is recorded first and the note is filed under the
+            // fingerprint the next build will actually compute.
+            if let Some(view) = keyed.view.as_ref() {
+                catalogue.note_list(CLOSURES, &name, &view.reads)?;
+                let narrow =
+                    interface::fingerprint(source, toolchain, &headers, &machine, Some(&view.reads))?;
+                catalogue.note(FINGERPRINTS, &narrow, &keyed.identity)?;
+            }
+            catalogue.note(SEEN, &name, &keyed.identity)?;
             Ok(())
         })?
     };

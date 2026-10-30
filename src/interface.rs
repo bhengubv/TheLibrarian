@@ -194,6 +194,16 @@ pub struct UnitView {
     pub uses: Vec<(String, Identity)>,
     /// Everything the project headers published, used or not.
     pub published: BTreeMap<String, Published>,
+    /// Every project file this unit actually read, from the compiler's own
+    /// dependency output, relative to the project root and sorted.
+    ///
+    /// Not derivable from `published`, and the difference is a missed change.
+    /// A header that contains only macros publishes no declaration, so it never
+    /// appears there — and `src/uv-common.h` changing a buffer size is a real
+    /// libuv commit. The expansion lands in this unit's `own` stream, so the
+    /// key moves; but a fingerprint that did not cover that header would hit,
+    /// and the moved key would never be computed.
+    pub reads: Vec<String>,
     pub identity: Identity,
     pub canonical: String,
     /// Bytes of JSON the compiler produced to answer this. Part of the cost
@@ -217,8 +227,18 @@ pub fn view(
 ) -> io::Result<UnitView> {
     let start = Instant::now();
     let mut phases = Phases::default();
+    // The dependency list rides along with the AST: one process, both answers.
+    // Asked for in a scratch file named after this unit's own path, so two
+    // units derived at once on different threads cannot overwrite each other's
+    // closure — a race that would show up as a wrong fingerprint rather than
+    // as an error.
+    let depfile = std::env::temp_dir().join(format!(
+        "librarian-dep-{}.d",
+        hash_bytes(rel(source).as_bytes()).short()
+    ));
     let dump = Command::new(&toolchain.cc)
         .args(&toolchain.flags)
+        .args(toolchain.depfile_flags(&depfile))
         .arg("-Xclang")
         .arg("-ast-dump=json")
         .arg("-fsyntax-only")
@@ -235,6 +255,9 @@ pub fn view(
     }
     phases.dump = start.elapsed().as_micros();
     let dump_bytes = dump.stdout.len();
+    let project = resolve(project_root)?;
+    let reads = read_closure(&depfile, &project)?;
+    let _ = std::fs::remove_file(&depfile);
     let parse_start = Instant::now();
     let text = String::from_utf8(dump.stdout)
         .map_err(|_| io::Error::other("the AST dump was not UTF-8"))?;
@@ -253,7 +276,7 @@ pub fn view(
         .ok_or_else(|| io::Error::other("the AST dump has no declarations"))?;
 
     let mut scope = Scope {
-        root: resolve(project_root)?,
+        root: project.clone(),
         source: resolve(source)?,
         source_name: source.to_path_buf(),
         published: BTreeMap::new(),
@@ -318,6 +341,7 @@ pub fn view(
     Ok(UnitView {
         source: source.to_path_buf(),
         own,
+        reads,
         uses,
         published,
         identity: work.identity(),
@@ -611,8 +635,27 @@ pub struct Keyed {
 /// headers, even though it is invisible on a tree with two.
 #[derive(Clone, Debug)]
 pub struct Headers {
+    /// Every project header's path and contents, hashed together. The
+    /// conservative form: any header change anywhere moves it.
+    ///
+    /// Still here, and still used, as the fallback for a unit whose closure has
+    /// never been recorded. Being too broad costs a derivation; being too
+    /// narrow serves a stale key.
     pub digest: Identity,
     pub count: usize,
+    /// Every project header's path, and nothing about its contents. Part of
+    /// every narrow fingerprint, so that a header appearing on disk is seen
+    /// even by a unit none of whose own headers changed.
+    pub names: Identity,
+    by_path: BTreeMap<String, Identity>,
+}
+
+impl Headers {
+    /// What one project header's bytes hash to now, by its path relative to the
+    /// project root.
+    pub fn content_of(&self, path: &str) -> Option<&Identity> {
+        self.by_path.get(path)
+    }
 }
 
 pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
@@ -621,17 +664,78 @@ pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
     // Sorted, so the order the filesystem hands them over cannot change the
     // answer. The same rule the identity stream follows.
     found.sort();
+    let project = resolve(project_root)?;
     let mut stream = String::from("librarian-project-headers-v1\n");
+    // Names and contents are kept apart. The narrow fingerprint hashes the
+    // contents of the headers one unit reads, plus the digest of ALL the names
+    // — because a header appearing on disk can shadow one a unit already reads
+    // through `-I` order without any file that unit read changing its bytes.
+    let mut names = String::from("librarian-project-header-names-v1\n");
+    let mut by_path = BTreeMap::new();
     for header in &found {
+        let content = hash_bytes(&std::fs::read(header)?);
+        let path = within(&project, header);
         stream.push_str(&rel(header));
         stream.push('\t');
-        stream.push_str(hash_bytes(&std::fs::read(header)?).full());
+        stream.push_str(content.full());
         stream.push('\n');
+        names.push_str(&path);
+        names.push('\n');
+        by_path.insert(path, content);
     }
     Ok(Headers {
         digest: hash_bytes(stream.as_bytes()),
         count: found.len(),
+        names: hash_bytes(names.as_bytes()),
+        by_path,
     })
+}
+
+/// A path relative to the project root, forward-slashed, so a key does not
+/// depend on where the tree sits on disk.
+fn within(project: &Path, file: &Path) -> String {
+    let resolved = resolve(file).unwrap_or_else(|_| file.to_path_buf());
+    match resolved.strip_prefix(project) {
+        Ok(rest) => rel(rest),
+        Err(_) => rel(&resolved),
+    }
+}
+
+/// The project files one unit read, from a make-style depfile.
+///
+/// Only files inside the project. The toolchain's own headers are excluded for
+/// the reason stated at the top of `units.rs`: the compiler and SDK versions in
+/// declared environment stand for that tree, which is a bet, recorded as one.
+///
+/// A depfile that is missing or lists nothing is a refusal rather than an empty
+/// closure. An empty closure is a fingerprint covering no headers, and a
+/// fingerprint covering no headers recognises a unit whatever its headers say.
+fn read_closure(depfile: &Path, project: &Path) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(depfile).map_err(|e| {
+        io::Error::other(format!(
+            "the compiler wrote no dependency list to {}: {e}. Without it this \
+             unit's closure is unknown, and unknown is never 'unchanged'",
+            depfile.display()
+        ))
+    })?;
+    let mut reads: Vec<String> = crate::units::dependencies(&text)
+        .into_iter()
+        .map(PathBuf::from)
+        .filter_map(|p| resolve(&p).ok())
+        .filter(|p| p.starts_with(project))
+        .map(|p| within(project, &p))
+        .collect();
+    reads.sort();
+    reads.dedup();
+    if reads.is_empty() {
+        return Err(io::Error::other(format!(
+            "the dependency list at {} named no file inside {}, so this unit's \
+             closure is unknown",
+            depfile.display(),
+            project.display()
+        )));
+    }
+    Ok(reads)
 }
 
 /// The version of the rules in this module, as it appears in a fingerprint.
@@ -661,13 +765,52 @@ pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
 const EXTRACTION_RULES: &str =
     "declarations-v5-typedef-tags-enum-constants-anonymous-positions-macro-locations";
 
+/// A cheap stand-in for "have the bytes this unit's key was computed from
+/// moved?".
+///
+/// `closure` is the list of project files this unit read, as recorded by a
+/// previous derivation. With it, the fingerprint covers **those** headers.
+/// Without it — a unit never derived before — it falls back to the digest of
+/// every header in the tree, because being too broad costs a derivation while
+/// being too narrow serves a stale key.
+///
+/// ## Why the narrow form is safe, case by case
+///
+/// A change can only move this unit's key by changing bytes the compiler read,
+/// and the compiler told us which files those were. So:
+///
+/// - **A header in the closure changes.** Its content hash moves. Covered.
+/// - **A header in the closure is deleted.** It is written into the stream as
+///   `absent`, which is a different stream from when it was present. Covered.
+/// - **The unit's own source changes**, including a changed `#include`. Its own
+///   bytes are in the stream. Covered.
+/// - **A macro-only header changes** — `src/uv-common.h` adjusting a buffer
+///   size, which is a real libuv commit. It is in the closure even though it
+///   publishes no declaration, because the closure comes from the compiler's
+///   dependency output and not from the declarations it found. Covered, and
+///   this is the case that rules out deriving the closure from `published`.
+/// - **A new header appears that shadows one this unit reads**, through `-I`
+///   search order, with no file in the closure changing. Covered by
+///   [`Headers::names`], which is a digest of every project header's *path*.
+/// - **A header outside the project changes.** Not covered, unchanged from
+///   before: the compiler and SDK versions in declared environment stand for
+///   that tree. A bet, and recorded as one at the top of `units.rs`.
+///
+/// Experiment 019 measured what the broad form costs: 47% of a replay's wall
+/// time went on four commits where a header nothing read had moved, one of them
+/// spending 50.9 seconds to avoid nothing.
 pub fn fingerprint(
     source: &Path,
     toolchain: &Toolchain,
     headers: &Headers,
     machine: &Option<Identity>,
+    closure: Option<&[String]>,
 ) -> io::Result<Identity> {
-    let mut stream = String::from("librarian-unit-fingerprint-v1\n");
+    // v2 because the narrow form is a different question about the same bytes.
+    // A v1 note says "these headers have not moved" about the whole tree; a v2
+    // note says it about this unit's closure. Reading one as the other would
+    // serve a key that was never computed from what it claims.
+    let mut stream = String::from("librarian-unit-fingerprint-v2\n");
     stream.push_str("rules\t");
     stream.push_str(EXTRACTION_RULES);
     stream.push('\n');
@@ -691,9 +834,37 @@ pub fn fingerprint(
     stream.push('\t');
     stream.push_str(hash_bytes(&std::fs::read(source)?).full());
     stream.push('\n');
-    stream.push_str("headers\t");
-    stream.push_str(headers.digest.full());
-    stream.push('\n');
+    match closure {
+        None => {
+            // Nothing recorded for this unit, so we do not know what it reads
+            // and cannot narrow anything. The whole tree it is.
+            stream.push_str("headers\tall\t");
+            stream.push_str(headers.digest.full());
+            stream.push('\n');
+        }
+        Some(paths) => {
+            // The names digest first, so a new header on disk moves the
+            // fingerprint of every unit even when no file any of them read
+            // changed. Then this unit's own closure, in order.
+            stream.push_str("header.names\t");
+            stream.push_str(headers.names.full());
+            stream.push('\n');
+            for path in paths {
+                stream.push_str("header\t");
+                stream.push_str(path);
+                stream.push('\t');
+                match headers.content_of(path) {
+                    Some(id) => stream.push_str(id.full()),
+                    // A file that was read and is now gone. Writing `absent`
+                    // keeps this distinct from the stream where it was present,
+                    // so the fingerprint misses and the key is recomputed.
+                    // Skipping the line would make a deletion invisible.
+                    None => stream.push_str("absent"),
+                }
+                stream.push('\n');
+            }
+        }
+    }
     Ok(hash_bytes(stream.as_bytes()))
 }
 
@@ -727,7 +898,7 @@ pub fn key(
 ) -> io::Result<Keyed> {
     let start = Instant::now();
     if let Some(cat) = catalogue {
-        let print = fingerprint(source, toolchain, headers, &machine)?;
+        let print = fingerprint(source, toolchain, headers, &machine, None)?;
         if let Some(identity) = cat.noted(FINGERPRINTS, &print) {
             return Ok(Keyed {
                 identity,
@@ -1763,7 +1934,20 @@ mod tests {
         }
         fn print(&self, tc: &Toolchain) -> Identity {
             let headers = headers_of(&self.0).unwrap();
-            fingerprint(&self.0.join("src/a.c"), tc, &headers, &None).unwrap()
+            fingerprint(&self.0.join("src/a.c"), tc, &headers, &None, None).unwrap()
+        }
+
+        /// The narrow form: `src/a.c` reads only `include/shape.h`.
+        fn narrow(&self, tc: &Toolchain) -> Identity {
+            let headers = headers_of(&self.0).unwrap();
+            let closure = vec!["include/shape.h".to_string()];
+            fingerprint(&self.0.join("src/a.c"), tc, &headers, &None, Some(&closure)).unwrap()
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
         }
     }
 
@@ -1803,12 +1987,135 @@ mod tests {
         );
     }
 
+    // ---------------------------------------------- the narrow fingerprint
+    //
+    // Experiment 019 measured the broad form costing 47% of a replay's wall
+    // time on commits that touched a header nothing read. These lock the
+    // narrow form's safety cases, one test per case in `fingerprint`'s doc.
+
+    #[test]
+    fn a_header_this_unit_does_not_read_is_ignored() {
+        // The whole point. `src/a.c` includes shape.h and nothing else, so a
+        // change to an unrelated header must not cost it a derivation.
+        let s = Scratch::new("narrow-unrelated");
+        let tc = fake_cc();
+        s.write("src/unix/internal.h", "int unrelated(void);\n");
+        let before = s.narrow(&tc);
+        s.write("src/unix/internal.h", "int unrelated(int);\n");
+        assert_eq!(
+            before,
+            s.narrow(&tc),
+            "a header outside this unit's closure moved its fingerprint"
+        );
+        // And the broad form is the behaviour being replaced: it does move.
+        let broad_before = s.print(&tc);
+        s.write("src/unix/internal.h", "int unrelated(long);\n");
+        assert_ne!(broad_before, s.print(&tc));
+    }
+
+    #[test]
+    fn a_header_this_unit_does_read_still_moves_it() {
+        let s = Scratch::new("narrow-read");
+        let tc = fake_cc();
+        let before = s.narrow(&tc);
+        s.write("include/shape.h", "int f(int);\n");
+        assert_ne!(before, s.narrow(&tc));
+    }
+
+    #[test]
+    fn deleting_a_header_this_unit_read_moves_it() {
+        // `absent` is written into the stream rather than the line being
+        // skipped. Skipping would make a deletion invisible, and a deletion is
+        // exactly the change most likely to break a build.
+        let s = Scratch::new("narrow-deleted");
+        let tc = fake_cc();
+        let before = s.narrow(&tc);
+        std::fs::remove_file(s.0.join("include/shape.h")).unwrap();
+        assert_ne!(before, s.narrow(&tc), "a deleted header went unnoticed");
+    }
+
+    #[test]
+    fn a_new_header_appearing_moves_every_narrow_fingerprint() {
+        // Through -I search order a new file can shadow one this unit already
+        // reads, with no file in the closure changing its bytes. The digest of
+        // all project header NAMES is what catches it.
+        let s = Scratch::new("narrow-shadow");
+        let tc = fake_cc();
+        let before = s.narrow(&tc);
+        s.write("src/shape.h", "int f(void);\n");
+        assert_ne!(
+            before,
+            s.narrow(&tc),
+            "a header that could shadow one this unit reads went unnoticed"
+        );
+    }
+
+    #[test]
+    fn the_narrow_and_broad_forms_never_collide() {
+        // They are different questions about the same bytes. A note filed
+        // under one must never be found by the other, or a key computed over
+        // the whole tree would answer a question about one unit's closure.
+        let s = Scratch::new("narrow-distinct");
+        let tc = fake_cc();
+        assert_ne!(s.print(&tc), s.narrow(&tc));
+    }
+
+    #[test]
+    fn a_closure_naming_a_header_that_is_gone_is_not_the_same_as_no_closure() {
+        let s = Scratch::new("narrow-vs-none");
+        let tc = fake_cc();
+        let headers = headers_of(&s.0).unwrap();
+        let empty: Vec<String> = Vec::new();
+        let covering_nothing =
+            fingerprint(&s.0.join("src/a.c"), &tc, &headers, &None, Some(&empty)).unwrap();
+        let covering_everything =
+            fingerprint(&s.0.join("src/a.c"), &tc, &headers, &None, None).unwrap();
+        assert_ne!(covering_nothing, covering_everything);
+    }
+
+    #[test]
+    fn a_dependency_list_naming_nothing_in_the_project_is_refused() {
+        // An empty closure is a fingerprint over no headers, which recognises
+        // a unit whatever its headers say. Refusing is the only safe answer,
+        // and it has to be checked because the compiler exits 0.
+        let s = Scratch::new("closure-empty");
+        let dep = s.0.join("u.d");
+        std::fs::write(&dep, "u.o: C:/sdk/stdio.h\n").unwrap();
+        let project = resolve(&s.0).unwrap();
+        let err = read_closure(&dep, &project).unwrap_err();
+        assert!(err.to_string().contains("no file inside"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_dependency_list_is_refused_rather_than_read_as_empty() {
+        let s = Scratch::new("closure-missing");
+        let project = resolve(&s.0).unwrap();
+        let err = read_closure(&s.0.join("nothing.d"), &project).unwrap_err();
+        assert!(err.to_string().contains("never 'unchanged'"), "{err}");
+    }
+
+    #[test]
+    fn a_closure_holds_project_files_and_drops_the_toolchains() {
+        let s = Scratch::new("closure-filter");
+        let dep_path = s.0.join("u.d");
+        let a = s.0.join("src/a.c").to_string_lossy().replace('\\', "/");
+        let h = s.0.join("include/shape.h").to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &dep_path,
+            format!("u.o: {a} {h} C:/Program\\ Files/sdk/stdio.h\n"),
+        )
+        .unwrap();
+        let project = resolve(&s.0).unwrap();
+        let reads = read_closure(&dep_path, &project).unwrap();
+        assert_eq!(reads, vec!["include/shape.h", "src/a.c"]);
+    }
+
     #[test]
     fn the_rules_version_is_part_of_the_fingerprint() {
         let s = Scratch::new("rules");
         let tc = fake_cc();
         let headers = headers_of(&s.0).unwrap();
-        let real = fingerprint(&s.0.join("src/a.c"), &tc, &headers, &None).unwrap();
+        let real = fingerprint(&s.0.join("src/a.c"), &tc, &headers, &None, None).unwrap();
         // The same inputs under a different rule version must fingerprint
         // differently, or an old catalogue answers for a new mechanism.
         let other = hash_bytes(
@@ -1864,7 +2171,7 @@ mod tests {
         let unmeasured = s.print(&tc);
         let headers = headers_of(&s.0).unwrap();
         let measured =
-            fingerprint(&s.0.join("src/a.c"), &tc, &headers, &Some(hash_bytes(b"uncapped")))
+            fingerprint(&s.0.join("src/a.c"), &tc, &headers, &Some(hash_bytes(b"uncapped")), None)
                 .unwrap();
         assert_ne!(unmeasured, measured);
     }
@@ -1874,7 +2181,7 @@ mod tests {
         let s = Scratch::new("missing");
         let tc = fake_cc();
         let headers = headers_of(&s.0).unwrap();
-        assert!(fingerprint(&s.0.join("src/gone.c"), &tc, &headers, &None).is_err());
+        assert!(fingerprint(&s.0.join("src/gone.c"), &tc, &headers, &None, None).is_err());
     }
 
     #[test]
@@ -1945,6 +2252,7 @@ mod tests {
             source: PathBuf::from("src/x.c"),
             own: hash_bytes(b"own"),
             uses: Vec::new(),
+            reads: Vec::new(),
             published,
             identity: hash_bytes(b"key"),
             canonical: String::new(),

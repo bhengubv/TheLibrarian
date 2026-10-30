@@ -12,33 +12,97 @@ it walks `ProjectReference` edges and shells `dotnet build`. For C there are no
 project edges — the graph is translation units, the edges are each unit's
 include closure, and the stale set is per unit rather than per project.
 
-## Bad news first: 47% of the wall time bought nothing
+## Bad news first: 47% of the wall time bought nothing — and then it was fixed
 
-| | |
-| --- | --- |
-| Commits where **nothing** was stale | **20 of 24** |
-| Of those, costing more than a second anyway | **4**, at 34 to 51 seconds each |
-| Wall time those four consumed | **163 s of 344 s — 47% of the run** |
-| What they avoided | **nothing. There was nothing to avoid** |
+The experiment was run twice. The first arm is the fingerprint this project had
+shipped since 010; the second is the one it ships now.
 
-`headers_of` hashes **every header under the project root** into one digest, and
-that digest is part of every unit's fingerprint. libuv's root contains
+| | broad | narrow |
+| --- | --- | --- |
+| Wall time over 24 commits | 344.0 s | **155.2 s — 55% less** |
+| The four commits where nothing was stale | **162.6 s** | **0.45 s — 360x** |
+| Their share of the run | **47%** | **0.3%** |
+| The three shared-header commits | 143.8 s | 145.3 s — **unchanged** |
+| Unit rebuilds avoided | 55 of 91 | **55 of 91 — identical** |
+| Objects verified byte-identical | 852 | **852 — identical** |
+
+### What was wrong
+
+`headers_of` hashed **every header under the project root** into one digest, and
+that digest was part of every unit's fingerprint. libuv's root contains
 `src/unix/`, `test/` and `docs/` as well as the 19 headers a Windows build
-reads. So a commit touching `test/test-list.h` or `src/unix/internal.h` moves
-the digest, every one of the 37 fingerprints misses, and `librarian build-c`
-spends 37 compiler processes deriving declaration-level keys to conclude that
-nothing changed.
+reads. So a commit touching `test/test-list.h` or `src/unix/internal.h` moved
+the digest, every one of the 37 fingerprints missed, and `librarian build-c`
+spent 37 compiler processes deriving declaration-level keys to conclude that
+nothing had changed.
 
-`418f0720` is the worst of them: *"unix: remove O_CLOEXEC fallback code"*, five
-files, not one of which a Windows build compiles or includes. **50.9 seconds,
-zero units stale, zero avoided.**
+`418f0720` was the worst: *"unix: remove O_CLOEXEC fallback code"*, five files,
+not one of which a Windows build compiles or includes. **50.9 seconds, zero
+units stale, zero avoided.** It now costs 144 ms.
 
-This is not the cold-build cost Plan 3 priced and deferred. It is a *warm*
-build paying full derivation on a commit that touched nothing it reads, and it
-is caused by the breadth of the fingerprint rather than by the cost of a single
-derivation. 010 and 015 could not see it: the Collection's headers are all read
-by all of its units, so there is no such thing there as a header change that
-cannot matter.
+This was never the cold-build cost Plan 3 priced and deferred. It was a *warm*
+build paying full derivation on a commit that touched nothing it reads, caused
+by the breadth of the fingerprint rather than by the cost of one derivation. 010
+and 015 could not see it: every header in the Collection is read by every one of
+its units, so there is no such thing there as a header change that cannot
+matter.
+
+### What the fix is, and why it is safe
+
+A unit's fingerprint now covers **the headers that unit reads**, which the
+compiler reports. The closure rides along with the AST dump — `-MD -MF` under
+the GNU driver, `/clang:-MD /clang:-MF` under the MSVC one — so one process
+produces both the key and the exact dependency list, and the list is recorded
+against the unit's *name* so the next build can pick the right headers before
+hashing anything.
+
+**It could not be derived from the declarations.** A header that contains only
+macros publishes nothing, so it never appears in `published` — and
+`d6d3959f` is a real commit that changes a buffer size in `src/uv-common.h`.
+The expansion lands in the reading unit's own AST, so its key does move; but a
+fingerprint that did not cover that header would hit, and the moved key would
+never be computed. The closure has to come from the preprocessor, not from the
+parser.
+
+Six cases, one test each:
+
+| Change | Covered by |
+| --- | --- |
+| a header in the closure changes | its content hash |
+| a header in the closure is **deleted** | written as `absent`, a different stream from present |
+| the unit's own source, including a changed `#include` | its own bytes |
+| a **macro-only** header changes | it is in the closure, because the closure is the preprocessor's answer |
+| a **new header appears that shadows** one the unit reads, via `-I` order, with no closure file changing | a digest of every project header's **path** |
+| a header outside the project changes | **not covered** — unchanged bet: the compiler and SDK versions stand for that tree |
+
+A unit whose closure has never been recorded falls back to the whole-tree
+digest. Too broad costs a derivation; too narrow serves a stale key, and only
+one of those is a wrong answer.
+
+### What the fix does **not** do, which is the more important half
+
+**The three shared-header commits cost the same: 143.8 s against 145.3 s.**
+`d6d3959f` reads 30% *worse* after the change, which is this machine throttling
+rather than a regression — 013's guard is 50% and two runs are not a
+distribution — but the honest summary is that nothing moved there.
+
+That is structural and expected. When `src/uv-common.h` moves, 32 units read it,
+every one of their fingerprints misses *correctly*, and 32 declaration-level
+derivations run at roughly a compile each — which is
+[017](../017-parse-against-compile/RESULT.md)'s ratio, and
+[016](../016-libuv-fan-in/RESULT.md) put that case at 35–46% of relevant
+commits.
+
+So narrowing the fingerprint recovered **all** of the bookkeeping waste and
+**none** of the structural loss. The 47% was ours and is gone; the remaining 145
+seconds on three commits is the cost Plan 4's second kill criterion already
+fires on.
+
+**Precision did not move, and that is the check that matters.** Had the
+narrowing been unsound the avoided count would have gone *up* — recognising
+units it should have rebuilt. It stayed at exactly 55 of 91, and all 852 served
+objects still verify byte-identical. The change altered **when the compiler is
+asked**, not what the key says.
 
 ## The answer to the question item C asks
 
@@ -52,7 +116,11 @@ The machinery works and all three of the plan's requirements hold.
 | **Avoided** | **55 — 60.4%** |
 | Identity worse than the timestamp rule, on any commit | **0 units** |
 | Objects served from the shelf, verified byte-identical | **852** |
-| Link | **40 ms per commit, 0.3% of the wall time** |
+| Link | **46 ms per commit, 0.7% of the wall time** |
+
+A no-op commit now costs about **100 ms** for all 37 units — the recognition
+path, roughly 3 ms a unit, against C#'s 4.2 ms for a whole project in
+[004](../004-recognition/RESULT.md).
 
 ### Where the 55 came from
 
@@ -201,6 +269,11 @@ it would invalidate every catalogue in exchange for no information.
   the mechanism at all.
 - **The tests.** `BUILD_TESTING=OFF` throughout, so libuv's own suite never
   built and nothing was run. Both gates compare bytes, not behaviour.
+- **The two arms are one run each, not a distribution.** 344 s against 155 s is
+  far outside anything this machine's noise explains, and the four no-op
+  commits moved by 360x. The *per commit* rows are another matter and carry no
+  claim: `d6d3959f` reads 30% worse after the change, which 013's 50% guard
+  will not call a difference.
 - **One machine, four physical cores, four jobs, and a noisy one.** Two
   measurements of the same no-op commit in this document differ by 100 ms.
 

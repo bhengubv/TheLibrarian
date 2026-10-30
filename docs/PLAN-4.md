@@ -230,16 +230,32 @@ Depends on: nothing.
 > worse; only this catches identity being *wrong*, which is the failure that
 > ships.
 >
-> **Bad news, and it is not the cold-build cost Plan 3 deferred.** 47% of the
-> run's wall time went on **four commits where nothing was stale and nothing
-> was avoided** — 34 to 51 seconds each. `headers_of` hashes every header under
-> the project root into one digest, and libuv's root holds `src/unix/`, `test/`
-> and `docs/` as well as the 19 headers a Windows build reads. A commit
-> touching `test/test-list.h` moves the digest, all 37 fingerprints miss, and 37
-> compiler derivations run to conclude nothing changed. `418f0720` — five unix
-> files, none of them compiled or included on Windows — cost **50.9 seconds for
-> zero avoided rebuilds.** 010 and 015 could not see this: every header in the
-> Collection is read by every one of its units.
+> **Bad news, and it is not the cold-build cost Plan 3 deferred — now fixed.**
+> 47% of the run's wall time went on **four commits where nothing was stale and
+> nothing was avoided** — 34 to 51 seconds each. `headers_of` hashed every
+> header under the project root into one digest, and libuv's root holds
+> `src/unix/`, `test/` and `docs/` as well as the 19 headers a Windows build
+> reads. A commit touching `test/test-list.h` moved the digest, all 37
+> fingerprints missed, and 37 compiler derivations ran to conclude nothing
+> changed. `418f0720` — five unix files, none of them compiled or included on
+> Windows — cost **50.9 seconds for zero avoided rebuilds.** 010 and 015 could
+> not see this: every header in the Collection is read by every one of its
+> units.
+>
+> **The fingerprint now covers only the headers a unit reads**, taken from the
+> compiler's own dependency output riding along with the AST dump. Re-measured:
+> **344.0 s → 155.2 s, 55% less**, and those four commits went from **162.6 s to
+> 0.45 s — 360x**, from 47% of the run to 0.3%. `418f0720` costs 144 ms.
+> Precision did not move — still 55 of 91 avoided, still 852 objects verified
+> byte-identical — which is the check that matters, because an unsound
+> narrowing would have *raised* the avoided count.
+>
+> **And it recovered none of the structural loss, which is the more important
+> half.** The three shared-header commits cost 143.8 s before and 145.3 s after.
+> When `src/uv-common.h` moves, 32 units read it, all 32 fingerprints miss
+> *correctly*, and 32 derivations run at roughly a compile each — 017's ratio on
+> the case 016 puts at 35–46% of relevant commits. The waste was ours and is
+> gone; what is left is the cost the second kill criterion already fires on.
 >
 > **Only 4 of 24 commits made anything stale**, which is 016's 67.4% appearing
 > in a live replay. Three of those four were shared-header edits, the case

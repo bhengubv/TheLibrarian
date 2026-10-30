@@ -159,6 +159,26 @@ impl Toolchain {
         }
     }
 
+    /// Flags that write this unit's include closure to `path` as a side effect
+    /// of whatever the compiler was already going to do.
+    ///
+    /// This is how a declaration-level derivation gets the closure for free:
+    /// one process produces both the AST and the dependency list, so knowing
+    /// exactly which headers a unit reads costs nothing beyond a small file.
+    ///
+    /// `/clang:` is required under the MSVC dialect and is not decoration.
+    /// `-MD` there is MSVC's `/MD`, which selects the DLL runtime — libuv's own
+    /// flags contain it for that reason. Passing a bare `-MD` meaning to ask
+    /// for a depfile would silently change which C runtime the object links
+    /// against and produce no depfile at all.
+    pub fn depfile_flags(&self, path: &Path) -> Vec<String> {
+        let p = path.to_string_lossy().to_string();
+        match self.driver {
+            Driver::Gnu => vec!["-MD".into(), "-MF".into(), p],
+            Driver::Msvc => vec!["/clang:-MD".into(), format!("/clang:-MF{p}")],
+        }
+    }
+
     /// The compiler's own version, as it reports it.
     ///
     /// Asked once per process. Experiment 007 found this exact call pattern
@@ -840,6 +860,22 @@ mod tests {
         // `-E -P` exits 0 with nothing on stdout.
         assert_eq!(msvc.depends_flags(), vec!["/clang:-MM"]);
         assert_eq!(msvc.expand_flags(), vec!["/EP"]);
+    }
+
+    #[test]
+    fn a_depfile_is_asked_for_in_the_dialect_the_driver_speaks() {
+        let gnu = Toolchain::new("clang", vec![]);
+        assert_eq!(
+            gnu.depfile_flags(Path::new("/tmp/u.d")),
+            vec!["-MD", "-MF", "/tmp/u.d"]
+        );
+        // Not a bare -MD. Under clang-cl that is MSVC's /MD, which selects the
+        // DLL runtime and writes no depfile, so the closure would come back
+        // empty while the object quietly changed which runtime it links to.
+        let msvc = Toolchain::new("clang-cl", vec![]);
+        let flags = msvc.depfile_flags(Path::new("/tmp/u.d"));
+        assert_eq!(flags, vec!["/clang:-MD", "/clang:-MF/tmp/u.d"]);
+        assert!(!flags.contains(&"-MD".to_string()));
     }
 
     #[test]

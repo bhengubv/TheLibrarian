@@ -1038,3 +1038,66 @@ unit in the tree, so every unit would recognise every other.
 `Scheme::Preprocessed` now refuses an empty expansion instead of hashing it, and
 `Toolchain` carries the dialect. Two drivers, three probes, and two of the
 differences fail silently.
+
+## 2026-10-30 — The fingerprint now covers what a unit reads, and that was half the cost
+
+The entry above found it: 47% of a replay's wall time went on four commits where
+nothing was stale and nothing was avoided, because `headers_of` hashed every
+header under the project root into one digest and put that digest in every
+unit's fingerprint.
+
+Narrowed, and re-measured on the same 24 commits.
+
+```
+  wall over 24 commits          344.0 s  ->  155.2 s   (55% less)
+  the four no-op commits        162.6 s  ->    0.45 s  (360x)
+  their share of the run            47%  ->    0.3%
+  the three shared-header       143.8 s  ->  145.3 s   (unchanged)
+  unit rebuilds avoided        55 of 91  ->  55 of 91  (identical)
+  objects verified identical         852 ->  852       (identical)
+```
+
+**The closure comes from the preprocessor, not the parser, and that is not a
+detail.** A header containing only macros publishes no declaration, so it never
+appears in `published` — and `d6d3959f` is a real libuv commit that changes a
+buffer size in `src/uv-common.h`. The expansion lands in the reading unit's own
+AST so its key does move, but a fingerprint built from the declarations would
+not have covered that header, would have hit, and the moved key would never have
+been computed. Deriving the closure from what the walk found would have been the
+obvious implementation and a silent missed change.
+
+It costs nothing, because `-MD -MF` rides along with the AST dump: one compiler
+process produces both the key and the exact dependency list. The list is
+recorded against the unit's *name* rather than its contents, because the point
+is to know what a unit reads **before** hashing anything.
+
+**Precision did not move, and that is the check.** An unsound narrowing shows up
+as *more* avoided — units recognised that should have been rebuilt. The avoided
+count stayed at exactly 55 of 91 and all 852 served objects still verify
+byte-identical. The change altered when the compiler is asked, not what the key
+says. Six safety cases are written down in `fingerprint`'s doc with one test
+each, including the one that is easy to miss: a new header appearing on disk can
+shadow one a unit already reads through `-I` order without any file in that
+unit's closure changing, which is why a digest of every project header's *path*
+is in the narrow fingerprint.
+
+**What it does not fix is the more important half.** The three shared-header
+commits cost the same before and after. When `src/uv-common.h` moves, 32 units
+read it, all 32 fingerprints miss *correctly*, and 32 derivations run at roughly
+a compile each. That is [017](../experiments/017-parse-against-compile/RESULT.md)'s
+ratio applied to the case
+[016](../experiments/016-libuv-fan-in/RESULT.md) prices at 35–46% of relevant
+commits, and Plan 4's second kill criterion already fires on it.
+
+So the 47% was **our** waste and it is gone. What remains is the real cost, and
+no amount of narrowing reaches it: the only routes left are the ones 017 named —
+the clang plugin, or a precompiled header that stops `windows.h` being 88–94% of
+every parse.
+
+One decision recorded rather than left implicit: the fingerprint's scheme line
+moved to `v2`. A v1 note says "the whole tree has not moved" and a v2 note says
+"this unit's closure has not moved"; reading one as the other would serve a key
+that was never computed from what it claims. The broad form is still there as
+the fallback for a unit whose closure has never been recorded, because being too
+broad costs a derivation while being too narrow serves a stale key, and only one
+of those is a wrong answer.
