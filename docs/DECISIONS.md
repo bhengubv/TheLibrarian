@@ -1257,3 +1257,77 @@ The precompiled header stays the cheap control to run first, because it tests
 the half that needs no LLVM install — and because this reasoning predicts it
 will not be enough, which is exactly the kind of prediction this project has a
 poor record on and should therefore measure.
+
+## 2026-10-31 — Item A removes 4% of a derivation, and the premise was never the problem
+
+[Experiment 021](../experiments/021-derivation-phases/RESULT.md), Plan 5 item A.
+The item proposed extracting a header's published surface once rather than once
+per reading unit, on the arithmetic that when `src/uv-common.h` moves, 32 units
+read it and this project runs 32 AST dumps to extract one header's surface 32
+times.
+
+**That arithmetic is correct and it is not the cost.** Each of those 32 dumps is
+needed for its own unit's declarations regardless of the header: a unit's
+identity is its **own** declarations plus the set of published names it **uses**,
+and `interface::view` produces both from that unit's own AST. Neither is
+shareable. What per-header extraction shares is the `published` map, which is
+the **walk** — and the walk is **2–4% of a derivation** across four runs.
+
+| | of a derivation |
+| --- | --- |
+| parse | 25.8% |
+| serialise the AST as JSON | 25.7% |
+| read that JSON back | 44.5% |
+| **walk — what item A shares** | **4.1%** |
+
+**The kill criterion written for this item caught the wrong failure.** Plan 5's
+first criterion was that a header's surface might not be a property of the
+header. It is one — 019 measured it across all 37 units with a gate written for
+exactly that. The premise held; the conclusion did not follow from it. Criteria
+written before the work are a floor, not a substitute for measuring the share
+the saving has to come out of.
+
+**And the number was available before the item was written.** `Phases` has
+separated dump, read and walk since experiment 010, and
+`librarian unit --cost --scheme declarations` prints the whole split. Nothing
+had to be built to find this out. The plan was written from arithmetic about
+units and headers rather than from the measurement already in the tool.
+
+## 2026-10-31 — The cost is a JSON round trip, and no single route clears the bar
+
+021 priced every route Plan 5 names from one decomposition, because the same
+four numbers answer all of them.
+
+**Writing an AST out as JSON and reading it back is 70–80% of a derivation.**
+The parse — what 017 measured and what a precompiled header addresses — is
+18–26%. The split *between* writing and reading is not claimed: serialising is a
+residual, because no flag separates producing an AST from writing it out, and
+the two halves trade places between runs while their sum stays inside ten
+points.
+
+| route | removes | of a compile | |
+| --- | --- | --- | --- |
+| A share the published surface | the walk | 257.9% | loss |
+| B discard 90% of the JSON unread | 90% of the read-back | 161.1% | loss |
+| C a precompiled header | 90% of the parse | 206.4% | loss |
+| E the plugin — no JSON at all | serialise and read back | **80.2%** | on the bar |
+| **C and E together** | 90% of the parse, serialise, read back | **17.8%** | **clears** |
+
+The plugin alone measured 76.1%, 77.4% and 80.2% across runs against a bar of
+77.1%. It **straddles** the bar, and on a machine whose runs of this experiment
+disagree by a third that is not a claim either way. Only the plugin **and** a
+precompiled header have room in them.
+
+Both figures are arithmetic on measured shares and not measurements of the
+routes: no plugin exists and nothing here built a precompiled header. What is
+measured is the decomposition they would act on.
+
+**This inverts Plan 5's ordering, and that is the finding about planning.** A, B
+and C were put first because they need nothing this machine lacks. They cannot
+reach the bar even combined, and the item blocked on an environment decision is
+the necessary one. The plan ordered its work by what was convenient to start
+rather than by where the cost was — so the environment decision it deferred to
+item E is not a postscript, it is the plan.
+
+What follows for items B and C is **not** recorded as settled here. Repricing an
+item is a measurement; dropping one is a change to an agreed plan.

@@ -74,6 +74,7 @@ What is established, with the measurement attached:
 | Real C history | **73.1% of unit rebuilds avoided over 99 real commits**, and the stronger gate holds: all **3588** units served from the shelf compiled to byte-identical objects, so no change was missed. Identity was never worse than the timestamp rule on any commit. |
 | What it costs on real C history | **4.53x the wall time, 4.89x the processor time.** Both rules were run and alternated. Identity is three times as precise — 34.7% of its rebuilds are waste against the timestamp rule's 82.4%, measured by comparing object bytes — and it still loses, because the cost is paid per question asked. A derivation must get **5.6x cheaper** to break even on a shared-header commit. |
 | What a derivation really costs | **A parse plus 83 MB of JSON.** `-ast-dump=json` is 906 ms against a 593 ms compile on libuv's median unit, because the AST holds `windows.h`'s declarations. 017 measured `-fsyntax-only` and 010 measured a fixture whose AST is a few KB; **both understate a real tree**, where one unit cold is **5.1–5.5x** a compile. |
+| Where that cost sits | **70–80% of a derivation is a JSON round trip** — writing the AST out and reading it back. The parse is 18–26% and the walk 2–4%. So of the four routes available, a precompiled header is 206% of a compile, discarding the unread JSON is 161%, and the clang plugin alone straddles the 77% bar at 76–80%. **Only the plugin and a precompiled header together have room: 18%.** |
 | What the fingerprint covers | **The headers a unit reads, not every header in the tree.** The broad form spent **47% of a replay's wall time** on four commits where nothing was stale and nothing was avoided; one cost 50.9 s to avoid nothing. Narrowed to the compiler's own dependency output, the replay is **55% faster** and those commits are **360x** cheaper, with precision unchanged. It recovers none of the shared-header cost, which is structural. |
 | Native interface extraction | **It works, and it needed a real tree to be right.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160. But "never missed a change" was a fact about the Collection: pointed at libuv it hit **four defects, two of them silent wrong answers** — an enum published under a name no unit writes, and a macro hiding which file a declaration is in. Fixed, with the 37 units keyed and the consistency gate passing across them. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
@@ -113,11 +114,18 @@ than every libuv header put together. Ninety percent of what each derivation
 serialises, pipes and reads back is the Windows SDK, which the key already
 declines to cover.
 
-[Plan 5](docs/PLAN-5.md) is the one inequality that is left. Its main route is
-not a faster derivation — the compiler's AST dump alone is 906 ms against a bar
-of 457 ms, so no amount of fixing our own side reaches it — but **one extraction
-per header instead of one per reading unit.** When `uv-common.h` moves, 32 units
-read it and this project currently extracts that one header's surface 32 times.
+[Plan 5](docs/PLAN-5.md) is the one inequality that is left, and its first item
+is already answered — **no**. Sharing a header's surface across the units that
+read it removes 4% of a derivation, because a unit's own declarations and its
+use-set come from its own AST and neither is shareable. The 32-dumps-for-one-
+header arithmetic was right and was never the cost.
+
+**The cost is a JSON round trip: 70–80% of a derivation is writing an AST out
+and reading it back.** Which inverts the plan's ordering. Its three unblocked
+items cannot reach the bar even combined; the clang plugin, deferred through
+three plans on an environment decision, is the necessary one, and only the
+plugin together with a precompiled header has room — 18% of a compile against a
+bar of 77%.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
@@ -151,8 +159,9 @@ relicensing when it is ready.
   improves; a derivation has to get 5.6x cheaper, and 90% of what one moves is
   an AST the key never reads.
 - [Plan 5](docs/PLAN-5.md) — one subject: can a derivation cost less than a
-  compile? Not by making one faster — the compiler's AST dump alone exceeds the
-  bar — but by asking for one per *header* instead of one per reading unit.
+  compile? Its first item is answered and the answer is no: sharing a header's
+  surface removes 4%. The cost is a JSON round trip, and the only route with
+  room in it is the one the plan deferred.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -184,6 +193,7 @@ it does not show.
 | [018](experiments/018-commit-range/RESULT.md) | 1,753 commits of real C history build under one 2026 toolchain — and a harness defect that confirmed what was expected |
 | [019](experiments/019-libuv-replay/RESULT.md) | Real C history replayed: 60.4% of unit rebuilds avoided, no change missed, and 47% of the wall time spent on commits that avoided nothing |
 | [020](experiments/020-replay-measured/RESULT.md) | Both rules run over 99 commits: identity is 3x as precise, costs 4.5x, and a 43% bias in our own favour found in the harness |
+| [021](experiments/021-derivation-phases/RESULT.md) | Where a derivation's time goes: a JSON round trip is 70–80% of it, so the plan's own first item removes 4% |
 
 ## Licence
 

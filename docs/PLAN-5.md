@@ -85,17 +85,19 @@ measured, not in order to be believed.
 ## The graph
 
 ```
-  A. One extraction per header ──┐
+  A. One extraction per header ──┐  DONE - removes 4%, does not work
      not per reading unit        │
                                  │
   B. Stop reading the 90% ───────┼──▶ F. Re-measure ──▶ G. Verdict
      that is not ours            │      over 020's
-                                 │      own 99 commits
+     priced at 161%              │      own 99 commits
+                                 │
   C. The precompiled header ─────┘
-     (the cheap control)
+     priced at 206%
 
   D. Linux        ──┐ both blocked on an environment decision,
   E. A', the plugin ┘ both named rather than quietly excluded
+     priced at 80%, on the bar; with C, 18%
 ```
 
 A, B and C need nothing this machine does not have. D and E need a decision that
@@ -104,7 +106,34 @@ letting such items go unrecorded, so they are items here and not omissions.
 
 ## The work
 
-### A. One extraction per header, not per reading unit
+### A. One extraction per header — **done, and it does not work**
+
+> **It removes 2–4% of a derivation.** Measured in
+> [experiment 021](../experiments/021-derivation-phases/RESULT.md). A unit's
+> identity is composed of its **own** declarations and the set of published
+> names it **uses**, and `interface::view` produces both from that unit's own
+> AST. Neither is shareable. What per-header extraction shares is the
+> `published` map, which is the **walk** — and the walk is 192 ms of a 4741 ms
+> derivation.
+>
+> | | of a derivation |
+> | --- | --- |
+> | parse | 25.8% |
+> | serialise the AST as JSON | 25.7% |
+> | read that JSON back | 44.5% |
+> | **walk — what this item shares** | **4.1%** |
+>
+> **The premise held and the conclusion did not follow from it.** The criterion
+> written below for this item was that a header's surface might not be a
+> property of the header; 019 had already measured that it is. The 32 dumps for
+> one header are real and each is needed for its own unit's declarations
+> regardless of the header, so sharing the surface removes none of them.
+>
+> **And the number was available before the item was written.** `Phases` has
+> measured this split since 010 and `librarian unit --cost` prints it. The plan
+> asserted a saving without looking at the share it had to come out of.
+
+### A. One extraction per header — the original statement
 
 Key a unit on its own bytes plus the **published surfaces of the headers it
 reads**, where each header's surface is extracted once and remembered against
@@ -205,6 +234,34 @@ and which needs saying out loud rather than quietly reverting a status table.
 
 Depends on: F.
 
+## What 021 says about the rest of this plan, before any of it is run
+
+[Experiment 021](../experiments/021-derivation-phases/RESULT.md) priced every
+route named above from one decomposition, because the same four numbers answer
+all of them.
+
+| route | removes | of a compile | |
+| --- | --- | --- | --- |
+| **A** share the published surface | the walk | 257.9% | loss |
+| **B** discard 90% of the JSON unread | 90% of the read-back | 161.1% | loss |
+| **C** a precompiled header | 90% of the parse | 206.4% | loss |
+| **E** the plugin — no JSON at all | serialise and read back | **80.2%** | on the bar |
+| **C and E together** | 90% of the parse, serialise, read back | **17.8%** | **clears** |
+
+**No single route clears `D < 0.77 C`.** The plugin alone measured 76.1%, 77.4%
+and 80.2% across runs against a bar of 77.1% — it straddles it, which is not a
+claim either way. Only the plugin **and** a precompiled header have room.
+
+**Which inverts this plan's ordering.** A, B and C went first because they need
+nothing this machine lacks; the measurement says they cannot reach the bar even
+combined, and the item blocked on an environment decision is the necessary one.
+The plan ordered its work by what was convenient to start rather than by where
+the cost was.
+
+What that implies for items B and C is **not** recorded here as settled, because
+it is a change to an agreed plan rather than a measurement: B and C are still
+written as stated above, now with a price attached.
+
 ## What would make this plan stop
 
 Written before the work, in the manner of
@@ -215,6 +272,14 @@ Written before the work, in the manner of
   headers that matter, item A's saving is gone and so is the only unblocked route
   with enough in it. The honest form is a FAIL naming how often they disagree,
   against 019's 37-of-37.
+
+  **Does not fire, and item A failed anyway.** The surface *is* a property of
+  the header — 019 measured it across all 37 units. Item A fails because what
+  sharing it removes is the walk, and the walk is 2–4% of a derivation
+  ([021](../experiments/021-derivation-phases/RESULT.md)). A criterion written
+  before the work caught the wrong failure, which is worth recording: the
+  criteria are a floor, not a substitute for measuring the thing you are about
+  to build on.
 - **Break-even is not reached.** If after A, B and C a derivation still costs
   more than a compile on real units, then content identity on native code is
   **not worth running**, and the claim narrows to managed code with the number
