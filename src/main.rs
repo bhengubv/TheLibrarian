@@ -93,12 +93,16 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
           at --jobs 1, never a sum of per-unit figures.
 
 librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
-                  [--policy eager|deferred] -- <cc> [flags...]
+                  [--policy eager|deferred] [--per-unit] -- <cc> [flags...]
 
   Build C translation units, recognising whatever is already held. Reports the
   wall time to the last object separately from the bookkeeping that follows it,
   because principle 8 is about the build somebody waits for and gate 3 will not
   let only one of the two numbers be quoted.
+
+  --per-unit  also print one tab-separated line per unit with its verdict, for
+          a caller that has to compare which units were rebuilt against which
+          ones another rule would have rebuilt. A count cannot answer that.
 
     deferred  (default) derive a unit's key only when it could hit. A unit
               never recorded before is compiled at once and its key is
@@ -1637,6 +1641,7 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     let mut catalogue: Option<PathBuf> = None;
     let mut jobs = 1usize;
     let mut policy = native::Policy::Deferred;
+    let mut per_unit = false;
     let mut i = 0;
     while i < mine.len() {
         let need = |i: usize| -> Result<&String, String> {
@@ -1660,6 +1665,15 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
                 policy = native::Policy::parse(v)
                     .ok_or_else(|| format!("unknown policy: {v}"))?;
                 i += 2;
+            }
+            // Which units, not how many. A replay has to compare this set
+            // against the set the timestamp rule would have rebuilt, and a
+            // count cannot say whether identity rebuilt something the
+            // timestamp rule did not — which is a correctness claim, not a
+            // performance one.
+            "--per-unit" => {
+                per_unit = true;
+                i += 1;
             }
             other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
             other => {
@@ -1701,6 +1715,27 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         benchmarking::ms(outcome.deferred_us),
         benchmarking::ms(outcome.total_us())
     );
+    if per_unit {
+        // Machine-readable and stable: one line per unit, tab separated, after
+        // a marker. A replay parses this, so the columns are fixed and the
+        // prose above them is not.
+        println!();
+        println!("--- per unit ---");
+        for u in &outcome.units {
+            println!(
+                "unit\t{}\t{}\t{}",
+                u.source.to_string_lossy().replace('\\', "/"),
+                match u.verdict {
+                    native::Verdict::Recognised => "recognised",
+                    native::Verdict::Compiled => "compiled",
+                },
+                if u.derived_on_path { "derived" } else { "-" }
+            );
+        }
+        // Microseconds, so a caller is not re-parsing a column laid out for a
+        // reader. The two numbers stay separate here as everywhere else.
+        println!("time\t{}\t{}", outcome.wall_us, outcome.deferred_us);
+    }
     println!();
     println!("WALL is the build somebody waits for: the time to the last object on disk.");
     println!("DEFERRED is bookkeeping that followed it and that the build did not need.");

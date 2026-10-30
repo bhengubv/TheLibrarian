@@ -970,3 +970,71 @@ What is still open, and stated rather than rounded up: **contiguity across all
 rest is about 11 hours serial, a bisect cannot substitute for it because one bad
 commit inside the passing region ends a contiguous range while everything older
 still builds, and item D's replay has to build every commit in the range anyway.
+
+## 2026-10-30 — The fingerprint is too broad, and a real replay is what showed it
+
+[Plan 4](PLAN-4.md) item C built the unit-graph replay and ran it over 24 real
+libuv commits. [019](../experiments/019-libuv-replay/RESULT.md) has the numbers:
+**55 of 91 unit rebuilds avoided, 60.4%**, identity never worse than the
+timestamp rule on any commit, and — for the first time on a real tree — the
+stronger gate run and passed: **852 objects served from the shelf were compiled
+anyway and came out byte-identical**, so no change was missed.
+
+That gate is the one worth having. The subset check, `REBUILT ⊆ STALE`, catches
+identity being *worse* than Make. It cannot catch identity being *wrong*, and a
+unit left on the shelf whose object would have differed is a silent failure that
+ships. Running it is only possible because
+[008](../experiments/008-c-determinism/RESULT.md) established byte-identical
+output for C; without that there is nothing to compare.
+
+**The finding that matters is a cost, and it is not the one Plan 3 deferred.**
+47% of the run's wall time went on four commits where nothing was stale and
+nothing was avoided — 34 to 51 seconds each. `headers_of` hashes *every* header
+under the project root into one digest, and that digest is in every unit's
+fingerprint. libuv's root holds `src/unix/`, `test/` and `docs/` alongside the 19
+headers a Windows build actually reads. So a commit touching `test/test-list.h`
+moves the digest, all 37 fingerprints miss, and 37 compiler derivations run to
+establish that nothing changed. `418f0720` — *"unix: remove O_CLOEXEC fallback
+code"*, five files, none of them compiled or included on Windows — cost **50.9
+seconds to avoid nothing.**
+
+Plan 3 priced the cold build and moved the derivation off the critical path.
+This is a *warm* build paying full derivation on a commit it should not have
+looked at twice, and deferral does not help: the units are all recorded, so the
+policy derives. The fix is to narrow what the fingerprint covers to the headers
+a unit's own closure contains, which is a design change and not this item's.
+
+**Why 010 and 015 could not have found it.** Every header in the Collection is
+read by every one of its units, so there is no such thing there as a header
+change that cannot matter. The breadth of the fingerprint was invisible because
+the fixture had no breadth. That is the same sentence as the entry of 2026-10-29
+and it is now the sixth time: **a Collection exercises its author's
+imagination.** What is new is that this time the imagination failed about a
+*cost* rather than about a correctness case.
+
+**And the harness invented 852 failures before it found anything real.** The
+first full run reported a missed change on nearly every unit, including on
+commits where nothing had changed at all. libuv's cmake flags omit
+`-mno-incremental-linker-compatible`, so two compiles of the same unit differ by
+one byte at offset 4 — the COFF header's `TimeDateStamp`. This project's own
+`docs/TOOLCHAINS.md` records that flag and names that defect, and the harness did
+not use it.
+
+The lesson is not "add the flag". It is that the harness had no control. 017
+refuses to publish a ratio when its control does not reproduce 011's; this
+harness now compiles one unit twice, a second apart, and **aborts** if the bytes
+differ, naming offset 4 when that is where they differ. A verification of
+something unverifiable is worse than no verification, because it produces a
+number.
+
+**A live defect in shipped code, found the same way.** `compile_commands.json`
+from a cmake build is MSVC-dialect and `units.rs` was written for the GNU
+driver. `-MM` is ignored by clang-cl with a warning, so an include closure comes
+back empty and every unit looks untouched by every header change. Worse,
+`-E -P` **exits 0 with zero bytes**: in the MSVC dialect `/P` means *write the
+expansion to a file*, so the driver accepts it and prints nothing, and a key
+hashed from that output is the hash of the empty string — identical for every
+unit in the tree, so every unit would recognise every other.
+`Scheme::Preprocessed` now refuses an empty expansion instead of hashing it, and
+`Toolchain` carries the dialect. Two drivers, three probes, and two of the
+differences fail silently.

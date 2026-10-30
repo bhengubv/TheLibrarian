@@ -10,6 +10,12 @@
 obj/
 bin/
 
+# Preprocessed output. Under the MSVC driver `/P` means "write the expansion to
+# a file", so a probe meant to read the expansion from stdout silently drops a
+# <stem>.i in whatever directory it ran from. Experiment 019 found this by
+# committing one by accident.
+*.i
+
 # Editor and OS
 .vscode/
 .idea/

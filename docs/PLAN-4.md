@@ -95,6 +95,7 @@ The cross-project interface boundary stays proven only on the managed path.
                                      ▼
   B. A range that builds ──▶ C. The unit-graph ──▶ D. Replay ──▶ E. Verdict
      DONE - 1,753 commits       replay                measured
+                                DONE - 60.4% avoided
 ```
 
 **Two roots, and A goes first** for the same reason concurrency went first in
@@ -215,7 +216,46 @@ Two rules for it:
 
 Depends on: nothing.
 
-### C. The unit-graph replay
+### C. The unit-graph replay — **done, and it found a warm cost nobody priced**
+
+> **The machinery works and all three requirements hold.** Measured in
+> [experiment 019](../experiments/019-libuv-replay/RESULT.md) over 24 commits:
+> the timestamp rule would perform **91** unit rebuilds, identity performed
+> **36**, so **55 were avoided — 60.4%**. Identity was never worse than the
+> timestamp rule on any commit, checked per unit rather than per count.
+>
+> **And the gate this project had never run on a real tree passes.** Every unit
+> identity declined to rebuild was compiled anyway and the bytes compared:
+> **852 objects, all byte-identical.** The subset check catches identity being
+> worse; only this catches identity being *wrong*, which is the failure that
+> ships.
+>
+> **Bad news, and it is not the cold-build cost Plan 3 deferred.** 47% of the
+> run's wall time went on **four commits where nothing was stale and nothing
+> was avoided** — 34 to 51 seconds each. `headers_of` hashes every header under
+> the project root into one digest, and libuv's root holds `src/unix/`, `test/`
+> and `docs/` as well as the 19 headers a Windows build reads. A commit
+> touching `test/test-list.h` moves the digest, all 37 fingerprints miss, and 37
+> compiler derivations run to conclude nothing changed. `418f0720` — five unix
+> files, none of them compiled or included on Windows — cost **50.9 seconds for
+> zero avoided rebuilds.** 010 and 015 could not see this: every header in the
+> Collection is read by every one of its units.
+>
+> **Only 4 of 24 commits made anything stale**, which is 016's 67.4% appearing
+> in a live replay. Three of those four were shared-header edits, the case
+> Plan 3 measured identity losing on cost — and on precision it wins clearly:
+> `winapi.h` went stale in 26 units and mattered to 2.
+>
+> **The link is 40 ms, 0.3% of the wall time**, and both rules pay it.
+>
+> **Two harness defects**, one of which invented 852 failures: libuv's cmake
+> flags omit `-mno-incremental-linker-compatible`, so two compiles of a unit
+> differ by one byte at offset 4 — the COFF `TimeDateStamp`. It was in this
+> project's own TOOLCHAINS.md and the harness did not use it. The run now
+> aborts on a determinism control rather than reporting a verification of
+> something unverifiable.
+
+### C. The unit-graph replay — the original statement
 
 `replay --graph` is .NET-shaped: it walks `ProjectReference` edges and shells
 `dotnet build`. For C the graph is translation units, the edges come from
@@ -300,6 +340,12 @@ afterwards.
   identity rebuilds more than Make is both a cost story and a correctness story,
   and principle 7 means it gets reported as the headline rather than as an
   average.
+
+  **Does not fire over the range replayed so far.**
+  [019](../experiments/019-libuv-replay/RESULT.md): 0 units on 24 commits,
+  checked per unit rather than per count. The stronger check also passes — 852
+  objects served from the shelf were compiled anyway and came out
+  byte-identical, so no change was missed either.
 
 ## Exit condition
 

@@ -76,6 +76,51 @@ impl Scheme {
     }
 }
 
+/// Which command-line dialect the compiler speaks.
+///
+/// Not cosmetic, and not a detail of spelling. The same intent needs different
+/// flags under the two drivers, and **two of the three differences fail
+/// silently**, which is why this exists as a type rather than as a comment:
+///
+/// | What we want | GNU driver | MSVC driver | What goes wrong |
+/// | --- | --- | --- | --- |
+/// | project headers this unit reads | `-MM` | `/clang:-MM` | `-MM` warns `unknown argument ignored` and emits no rule, so the closure is empty |
+/// | the expansion, without line markers | `-E -P` | `/EP` | `-E -P` **exits 0 with empty output**: every unit would hash to the hash of nothing, and every unit would match every other |
+/// | parse and stop | `-fsyntax-only` | `-fsyntax-only` | nothing; the same flag works |
+///
+/// The second row is the dangerous one. `-P` is not an unknown flag to
+/// `clang-cl` — in the MSVC dialect `/P` means *write the expansion to a file*,
+/// so the driver accepts it, succeeds, and prints nothing. Measured on
+/// clang-cl 21.1.6: `-E -P` gave 0 bytes where `/EP` gave 1,272,373.
+///
+/// The AST dump that interface extraction uses needs no translation, because
+/// `-Xclang` hands its argument straight to the frontend under either driver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Driver {
+    /// `clang`, `gcc`: `-MM`, `-E -P`.
+    Gnu,
+    /// `clang-cl`, `cl`: `/clang:-MM`, `/EP`.
+    Msvc,
+}
+
+/// Which dialect an executable name speaks.
+///
+/// By name rather than by asking it, because the answer decides which flags a
+/// *probe* is built from and a probe built from the wrong dialect is the silent
+/// failure above. `clang-cl` is checked before `clang`, since the first
+/// contains the second.
+pub fn driver_of(cc: &str) -> Driver {
+    let stem = Path::new(cc)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if stem == "cl" || stem.contains("clang-cl") {
+        Driver::Msvc
+    } else {
+        Driver::Gnu
+    }
+}
+
 /// The compiler and every flag it is handed.
 ///
 /// Flags are held in order and declared in the identity in order, because `-I`
@@ -84,13 +129,33 @@ impl Scheme {
 pub struct Toolchain {
     pub cc: String,
     pub flags: Vec<String>,
+    /// Which dialect to build probe flags in. Derived from `cc`, and
+    /// deliberately **not** added to any identity: `cc` is already in every key
+    /// this project computes, so hashing something derived from it would
+    /// invalidate every catalogue in exchange for no new information.
+    pub driver: Driver,
 }
 
 impl Toolchain {
     pub fn new(cc: impl Into<String>, flags: Vec<String>) -> Toolchain {
-        Toolchain {
-            cc: cc.into(),
-            flags,
+        let cc = cc.into();
+        let driver = driver_of(&cc);
+        Toolchain { cc, flags, driver }
+    }
+
+    /// The flags that ask for the project headers this unit reads.
+    fn depends_flags(&self) -> Vec<&'static str> {
+        match self.driver {
+            Driver::Gnu => vec!["-MM"],
+            Driver::Msvc => vec!["/clang:-MM"],
+        }
+    }
+
+    /// The flags that ask for the expansion on stdout with no line markers.
+    fn expand_flags(&self) -> Vec<&'static str> {
+        match self.driver {
+            Driver::Gnu => vec!["-E", "-P"],
+            Driver::Msvc => vec!["/EP"],
         }
     }
 
@@ -384,10 +449,11 @@ pub fn without_includes(flags: &[String]) -> Vec<String> {
 
 fn closure_inputs(source: &Path, toolchain: &Toolchain) -> io::Result<Vec<(String, Identity)>> {
     // -MM, not -M: project headers only. The reasoning is at the top of this
-    // file, and it is a bet rather than a proof.
+    // file, and it is a bet rather than a proof. Spelled by the driver, because
+    // clang-cl ignores `-MM` with a warning rather than refusing it.
     let output = Command::new(&toolchain.cc)
         .args(&toolchain.flags)
-        .arg("-MM")
+        .args(toolchain.depends_flags())
         .arg(source)
         .output()?;
     if !output.status.success() {
@@ -475,17 +541,32 @@ pub fn dependencies(text: &str) -> Vec<String> {
 // ------------------------------------------------------------- preprocessed
 
 fn preprocessed_input(source: &Path, toolchain: &Toolchain) -> io::Result<Vec<(String, Identity)>> {
-    // -P suppresses line markers. Without it the output carries the absolute
+    // Line markers are suppressed. Without that the output carries the absolute
     // path of every file opened and the identity becomes a fact about this
-    // disk rather than about this code.
+    // disk rather than about this code. `-E -P` under the GNU driver, `/EP`
+    // under the MSVC one — see [`Driver`] for why that is not interchangeable.
     let output = Command::new(&toolchain.cc)
         .args(&toolchain.flags)
-        .arg("-E")
-        .arg("-P")
+        .args(toolchain.expand_flags())
         .arg(source)
         .output()?;
     if !output.status.success() {
         return Err(failed("preprocess", source, &output.stderr));
+    }
+    // An expansion of nothing is not an expansion. Under the wrong driver this
+    // call succeeds and returns no bytes, and the key would then be the hash of
+    // the empty string — identical for every unit in the tree, so every unit
+    // would recognise every other. Refusing is the only safe answer, and it is
+    // checked here rather than trusted to the exit status because the exit
+    // status was 0.
+    if output.stdout.is_empty() {
+        return Err(io::Error::other(format!(
+            "the preprocessor produced no output for {}, so there is nothing to key; \
+             under the {:?} driver the expansion is asked for with {}",
+            rel(source),
+            toolchain.driver,
+            toolchain.expand_flags().join(" ")
+        )));
     }
     // One input, named for the unit it is the expansion of. The name matters:
     // the same expanded text from a different source file is different work.
@@ -717,6 +798,65 @@ mod tests {
         // Zero would spawn no threads and silently do nothing, timing an empty
         // batch as if it had run. It is clamped to one.
         assert!(batch(&items, 0, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn a_gnu_driver_is_recognised_by_name() {
+        for cc in ["clang", "gcc", "cc", "clang-17", "/usr/bin/clang", r"C:\llvm\bin\clang.exe"] {
+            assert_eq!(driver_of(cc), Driver::Gnu, "{cc}");
+        }
+    }
+
+    #[test]
+    fn an_msvc_driver_is_recognised_by_name() {
+        // clang-cl contains clang, so the order of the checks matters. A wrong
+        // answer here does not fail loudly: it builds the probe in the other
+        // dialect, and the preprocess probe then succeeds with no output.
+        for cc in [
+            "clang-cl",
+            "clang-cl.exe",
+            "cl",
+            "cl.exe",
+            r"C:\Program Files\LLVM\bin\clang-cl.exe",
+            r"C:\Users\x\Swift\Toolchains\6.4.1+Asserts\usr\bin\clang-cl.exe",
+        ] {
+            assert_eq!(driver_of(cc), Driver::Msvc, "{cc}");
+        }
+    }
+
+    #[test]
+    fn a_toolchain_carries_the_dialect_its_name_implies() {
+        assert_eq!(Toolchain::new("clang", vec![]).driver, Driver::Gnu);
+        assert_eq!(Toolchain::new("clang-cl.exe", vec![]).driver, Driver::Msvc);
+    }
+
+    #[test]
+    fn each_dialect_asks_for_dependencies_and_expansion_its_own_way() {
+        let gnu = Toolchain::new("clang", vec![]);
+        assert_eq!(gnu.depends_flags(), vec!["-MM"]);
+        assert_eq!(gnu.expand_flags(), vec!["-E", "-P"]);
+        let msvc = Toolchain::new("clang-cl", vec![]);
+        // Measured on clang-cl 21.1.6: `-MM` is ignored with a warning and
+        // `-E -P` exits 0 with nothing on stdout.
+        assert_eq!(msvc.depends_flags(), vec!["/clang:-MM"]);
+        assert_eq!(msvc.expand_flags(), vec!["/EP"]);
+    }
+
+    #[test]
+    fn the_dialect_is_not_in_any_key_because_the_compiler_already_is() {
+        // Hashing something derived from `cc` would invalidate every catalogue
+        // in exchange for no information. This locks the decision rather than
+        // leaving it to a comment, so that adding it later is a deliberate act.
+        let t = Toolchain::new("clang-cl", vec!["-std=c11".into()]);
+        let mut w = Work::new(format!("{} -c src/a.c", t.cc));
+        w.environment("cc", t.cc.clone());
+        w.environment("cc.version", "test");
+        w.environment("cc.flags", t.flags.join(" "));
+        assert!(
+            !w.canonical().contains("driver"),
+            "the dialect must not appear in the key: {}",
+            w.canonical()
+        );
     }
 
     #[test]
