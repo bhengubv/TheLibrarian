@@ -15,6 +15,14 @@ serially is not a finding.
 **Answer: parallelism changes nothing about the ratio, and Plan 3's premise
 holds.**
 
+> **The bands widen under load, 2026-10-31.** Re-run after hours of continuous
+> work on this machine, the cold tax bands came back **92-119%, 81-112%,
+> 81-219%, 78-117%, 44-215%** against the 83-106% below. The conclusion holds -
+> every band still overlaps, so extraction still parallelises as well as
+> compiling - but the tight figure does not. Gate 2 asks for a distribution
+> instead of a single number; this is a reminder that the distribution itself
+> belongs to the machine state it was taken in.
+
 ## The sweep
 
 ```

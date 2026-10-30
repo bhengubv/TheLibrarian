@@ -1629,9 +1629,62 @@ variables and a plausible-looking table, or - as it did here - as
 hundred lines from anything that changed. The first conclusion was that a
 parameterisation had broken the harness. It had not.
 
-What was **not** done, stated rather than implied: of the ten, 008, 009, 010 and
-015 were run end to end afterwards and reproduce their published figures. 006,
-007, 011, 013 and 014 were syntax-checked and lock-verified but not re-run,
-because each is a multi-run cost measurement of many minutes and the change is
-character-identical to the four that were. That is a judgement about cost, not a
-claim that they are verified.
+Of the ten, 008, 009, 010 and 015 were run end to end immediately. The other
+five - 006, 007, 011, 013, 014 - were initially left syntax-checked and
+lock-verified only, on the grounds that each is a multi-run cost measurement of
+many minutes and the change was character-identical. **They were then run too**,
+sequentially so their timings would mean something, and what came back is the
+entry below. All ten harnesses have now been run end to end with their locks in
+place.
+
+## 2026-10-31 - Re-running the five: every count reproduced, two bands did not
+
+The lock audit left 006, 007, 011, 013 and 014 syntax-checked but not re-run.
+They were then run, sequentially, so their timings would not corrupt each
+other. All five exit 0 with no lock complaint, and the result splits cleanly.
+
+**The counts and verdicts reproduce, everywhere.**
+
+| | |
+| --- | --- |
+| 006 | 9 patterns, **6 stopped**, **0 disagreements with 001**, PASS |
+| 007 | PASS both workloads, N=5; 13602 bytes per work against a published 13.6 KB |
+| 011 | PASS - deciding cost less than it avoided in every scenario |
+| 014 | every RECOG count identical: 48/1 on one implementation file, 49/0 on both header edits, **41/8** on the struct reordering, 0/49 cold |
+
+That last row matters most: 014's own stated requirement is that recognition
+must match between the eager and deferred policies on every warm row, and it
+does. **Nothing about what the mechanism recognises moved.**
+
+**Two published timing bands did not reproduce, and both moved against us.**
+
+013's cold tax band, published as 83-97%, 89-106%, 90-104% across job counts,
+came back **92-119%, 81-112%, 81-219%, 78-117%, 44-215%**. The claim those bands
+support - that extraction parallelises as well as compiling, every band
+overlapping - still holds. The tight "90-97%" does not.
+
+014's cold block is the sharper one. Published: compile **1307 ms (1249-1464)**
+against deferred **1482 ms (1370-1789)** - overlapping, which is the whole basis
+for "the cold deferred build is not measurably different from the status quo".
+Today: compile **1550 ms (1541-1591)** against deferred **1694 ms (1679-2790)**.
+**+9% on medians and the bands do not overlap.**
+
+This is not a comparison across runs. 014 measures its compile row *inside* each
+scenario block precisely so the policies see one machine state - that was 014's
+own correction, worth 11 points when it was made. So the disjoint bands are a
+real within-block result, on this machine state, and every warm row moved the
+same way: one implementation file 4.4x cheaper becomes **2.9x**, a comment in the
+header +7% becomes **+23%**, a declaration added +10% becomes **+23%**, the
+struct reordering +25% becomes **+35%**.
+
+**Every one of those moved against identity**, which is consistent with the
+derivation path - compiler processes and large ASTs - being more sensitive to a
+loaded machine than plain compiling is.
+
+**What is not claimed.** This does not show 014's published figures are wrong,
+and they are not restated here: one run on a machine that has been working for
+hours is no better evidence than the run it would be overturning. What it shows
+is that **a conclusion resting on two bands overlapping is a property of the
+machine state it was measured in**, and "not measurably different" is the most
+fragile sentence in this repository. Settling it needs an alternation on a quiet
+machine, which is what 014 already does by design and is not what today was.

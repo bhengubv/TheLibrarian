@@ -16,9 +16,19 @@ hundred lines from anything that had changed.
 
 018 recorded this as "my probe raced itself". It recurred in 010 two plans
 later, because the lesson had been written down in one experiment and applied to
-two. Ten harnesses hold locks now; `WORK` is overridable in each, so running two
-at once is a matter of giving them separate directories rather than of removing
-a safeguard.
+two. Ten harnesses hold locks now, all ten run end to end with the lock in
+place; `WORK` is overridable in each, so running two at once is a matter of
+giving them separate directories rather than of removing a safeguard.
+
+**And the run that verified them found something about these gates.** Re-running
+the five timing experiments after hours of continuous load reproduced every
+*count* exactly and did not reproduce two published *bands*: 013's cold tax
+widened from 83-106% to 44-219%, and 014's cold deferred build, whose published
+claim is that it is "not measurably different" from the status quo, came out
++9% with **disjoint** bands. Gate 2 asks for a distribution rather than a single
+number; this says a distribution is a property of the machine state it was taken
+in, and that a conclusion resting on two bands overlapping is the first thing to
+re-check on a tired machine.
 
 ## Gate 1: Determinism
 

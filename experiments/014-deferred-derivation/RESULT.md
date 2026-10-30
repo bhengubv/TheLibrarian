@@ -41,6 +41,22 @@ Plan 3 item A.
 > What is unchanged: deferring gives up no recognition, total processor time
 > still roughly doubles, and 011's correction below still stands.
 
+> **The cold band did not reproduce under load, 2026-10-31.** Re-run after
+> hours of continuous work on this machine: compile **1550 ms (1541-1591)**
+> against deferred **1694 ms (1679-2790)** - +9% on medians with the bands
+> **disjoint**, where the figures below are +13% with the bands overlapping.
+> Every warm row moved the same way: one implementation file 4.4x cheaper
+> becomes 2.9x, a comment in the header +7% becomes +23%, the struct reordering
+> +25% becomes +35%. **Every count was identical** - 48/1, 49/0, 41/8, 0/49 -
+> so nothing about what is recognised moved.
+>
+> The figures below are not restated: one run on a tired machine is no better
+> evidence than the run it would overturn, and the comparison here is already
+> within-block by design. What it does establish is that **"not measurably
+> different" is a property of the machine state it was measured in**, and it is
+> the first claim in this result to re-check. See
+> [DECISIONS](../../docs/DECISIONS.md).
+
 **Three findings, and the second one corrects a committed result.**
 
 1. **Item A succeeds.** Deferring the derivation puts the cold build's wall time
