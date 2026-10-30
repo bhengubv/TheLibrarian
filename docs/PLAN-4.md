@@ -90,11 +90,11 @@ The cross-project interface boundary stays proven only on the managed path.
 
 ```
   A. Parse against compile ────────▶ (can invalidate the plan's premise)
-     on real unit sizes              │
+     on real unit sizes              │   DONE - and it fails
      (37 units, no replay)           │
                                      ▼
   B. A range that builds ──▶ C. The unit-graph ──▶ D. Replay ──▶ E. Verdict
-     (a gate; may fail)         replay                measured
+     DONE - 1,753 commits       replay                measured
 ```
 
 **Two roots, and A goes first** for the same reason concurrency went first in
@@ -162,7 +162,40 @@ route left, and the honest claim becomes narrower than "native".
 
 Depends on: nothing.
 
-### B. A commit range that builds — a gate, and it may fail
+### B. A commit range that builds — **done, and the gate does not fail**
+
+> **The toolchain is not what stops it.** Measured in
+> [experiment 018](../experiments/018-commit-range/RESULT.md): today's clang
+> 21.1.6, cmake 4.3.1 and a 2024 Windows SDK configure and build libuv back to
+> **`7e6681f7`, 2018-06-14 — the commit that introduced CMake to libuv.** Its
+> parent has no `CMakeLists.txt` at all. So the range available is **1,753
+> commits over 8.4 years**, a third of libuv's history, and the boundary is
+> structural rather than a property of the compiler.
+>
+> **Rule 1 cost nothing.** Refusing to pin a historical toolchain per commit was
+> supposed to be the expensive honest choice; a 2026 clang against 2018 source
+> turns out to need no concession beyond declaring a C++ compiler the project
+> briefly needed.
+>
+> **Contiguity is sampled, not proven.** 20 commits were built across the range
+> and all 20 passed. Proving every one of the 1,753 is roughly 11 hours serial
+> and is not run. A bisect cannot substitute: one bad commit inside the passing
+> region ends a contiguous range while everything older still builds.
+>
+> **The unit count moves** — 37 at HEAD, 35 by 2021, 34 by 2019, 33 at the
+> boundary. Item C must take each commit's unit list from its own
+> `compile_commands.json`, not from HEAD's.
+>
+> **And a harness defect that nearly got published as a finding.** The first
+> clean-looking answer put the boundary at `edbf2934`, 2019-10-04 — which is the
+> commit `project(libuv LANGUAGES C)`. Before it a bare `project(libuv)` enables
+> C++, cmake auto-detected `clang++` beside `clang-cl` and refused the mixed
+> frontend variants. **"A 2026 clang stops working on 2019 source" is exactly
+> what this item predicted**, so nothing about the number prompted a second
+> look. Declaring `CMAKE_CXX_COMPILER` moved the boundary 356 commits further
+> back.
+
+### B. A commit range that builds — the original statement
 
 Nothing in 016 was built. Establish the longest contiguous range of commits,
 walking back from `33395d14`, that configures and builds under **one** declared
@@ -256,6 +289,13 @@ afterwards.
   measure real native history without pinning historical toolchains per commit.
   That is a different project, and this plan would say so rather than quietly
   pinning them and reporting a number.
+
+  **Does not fire.**
+  [018](../experiments/018-commit-range/RESULT.md): 1,753 commits over 8.4
+  years build under one declared toolchain, and the boundary is the arrival of
+  libuv's CMake build rather than anything about the compiler. Nothing was
+  pinned per commit. Contiguity across all 1,753 is sampled at 20 points and
+  not proven, which is stated there rather than rounded up.
 - **Identity is worse than the timestamp rule on some commit.** One commit where
   identity rebuilds more than Make is both a cost story and a correctness story,
   and principle 7 means it gets reported as the headline rather than as an

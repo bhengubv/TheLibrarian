@@ -119,7 +119,8 @@ relicensing when it is ready.
   exit condition is half met, because no real C tree has been replayed. The
   common cases are 4–6x cheaper and a shared-header edit is 25% worse.
 - [Plan 4](docs/PLAN-4.md) — a real tree, because Plan 3's exit condition was
-  half met. libuv is the fixture, and the loss case turns out to be common.
+  half met. libuv is the fixture, the loss case turns out to be common, and
+  1,753 commits of it build under one 2026 toolchain.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -148,6 +149,7 @@ it does not show.
 | [015](experiments/015-cpp/RESULT.md) | C++: the mechanism transfers, after refusing to key it at all until four defects were fixed |
 | [016](experiments/016-libuv-fan-in/RESULT.md) | A real tree's shared headers: edited on 35–46% of relevant commits, so the loss case is common |
 | [017](experiments/017-parse-against-compile/RESULT.md) | Real unit sizes do not amortise the parse, because 88–94% of it is `windows.h` |
+| [018](experiments/018-commit-range/RESULT.md) | 1,753 commits of real C history build under one 2026 toolchain — and a harness defect that confirmed what was expected |
 
 ## Licence
 

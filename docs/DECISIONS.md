@@ -919,3 +919,54 @@ tree, earlier.
 
 After the fix all 37 units key, the consistency gate passes across all 37, and
 010 and 015 are unchanged at 2 of 290 and 9 of 55 with zero wrong.
+
+## 2026-10-30 — The expected answer gets the same audit as the surprising one
+
+[Plan 4](PLAN-4.md) item B was written as a gate that might fail. libuv's history
+reaches back to 2011; `_WIN32_WINNT=0x0A00`, C11 and a 2024 Windows SDK were
+expected to stop working some distance back, and the plan said so in as many
+words: *"This is a real risk rather than a formality."*
+
+[018](../experiments/018-commit-range/RESULT.md) measured it and the gate does
+not fail. Today's clang 21.1.6, cmake 4.3.1, ninja and a 2024 SDK build libuv
+back to `7e6681f7`, 2018-06-14 — **the commit that introduced CMake to libuv.**
+1,753 commits, 8.4 years, a third of the history, and the boundary is the absence
+of a build system rather than anything about the compiler. Rule 1's refusal to
+pin a historical toolchain per commit, which looked like the expensive honest
+choice, cost nothing at all.
+
+**But the first clean-looking answer was wrong, and it was wrong in the direction
+the plan predicted.** The harness put the boundary at `edbf2934`, 2019-10-04. That
+commit is `project(libuv LANGUAGES C)`. Before it, a bare `project(libuv)` enables
+C++ as well; the harness declared a C compiler and nothing for C++, cmake
+auto-detected `clang++` beside `clang-cl`, and cmake 4 refuses to mix a GNU and
+an MSVC frontend variant. Declaring `CMAKE_CXX_COMPILER` moved the boundary 356
+commits further back.
+
+Four harness defects in four experiments now, and this one is a different kind.
+[017](../experiments/017-parse-against-compile/RESULT.md)'s floor probe reported
+174% of a quantity it cannot exceed; that is impossible on its face and was
+caught in minutes. [014](../experiments/014-deferred-derivation/RESULT.md)'s
+baseline inherited a different machine, which showed up as a ratio that moved by
+a factor of two between opt levels. Both were caught because the number was
+*absurd*.
+
+**This one was not absurd. It was the hypothesis.** "A 2026 clang stops working
+on 2019 source" is precisely what item B was written to discover, so the number
+arrived already explained, and an explained number does not prompt a second look.
+It was caught only because the boundary fell on a suspiciously tidy landmark and
+the landmark was checked against the project's own history.
+
+So the rule this project already had — *measure, do not reason* — is not enough
+on its own, because the measurement here was real. The addition is: **a result
+that confirms what you expected is audited exactly as hard as one that does not,
+and preferably harder, because nothing about it makes you look.** Three of the
+four harness defects were caught by their own implausibility. That is not a
+method; it is luck with a good temperament, and it does not scale to the cases
+where the wrong answer is the one you were hoping for.
+
+What is still open, and stated rather than rounded up: **contiguity across all
+1,753 commits is sampled at 20 points, not proven.** All 20 passed. Proving the
+rest is about 11 hours serial, a bisect cannot substitute for it because one bad
+commit inside the passing region ends a contiguous range while everything older
+still builds, and item D's replay has to build every commit in the range anyway.
