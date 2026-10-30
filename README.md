@@ -71,12 +71,15 @@ What is established, with the measurement attached:
 | Propagation | **Six of nine** change patterns rebuilt a library and left its dependent on the shelf, with no disagreement against the control. |
 | Real history | **28% of dependent rebuilds avoided** over 30 real commits of an 8-project graph, and identity was never worse than the timestamp rule on any commit. Three commits left the whole graph recognised — one of them in 0.4 s against 25. |
 | C's headers | **Eight of forty-five** unit rebuilds across nine change patterns are genuinely needed — measured by comparing object bytes, not by reasoning about the source. A comment in a shared header rebuilds 49 units and changes none of them. |
-| Real C history | **60.4% of unit rebuilds avoided over 24 real commits**, and for the first time the stronger gate was run: all **852** units served from the shelf compiled to byte-identical objects, so no change was missed. Identity was never worse than the timestamp rule on any commit. The link is under 1% of the wall time. |
+| Real C history | **73.1% of unit rebuilds avoided over 99 real commits**, and the stronger gate holds: all **3588** units served from the shelf compiled to byte-identical objects, so no change was missed. Identity was never worse than the timestamp rule on any commit. |
+| What it costs on real C history | **4.53x the wall time, 4.89x the processor time.** Both rules were run and alternated. Identity is three times as precise — 34.7% of its rebuilds are waste against the timestamp rule's 82.4%, measured by comparing object bytes — and it still loses, because the cost is paid per question asked. A derivation must get **5.6x cheaper** to break even on a shared-header commit. |
+| What a derivation really costs | **A parse plus 83 MB of JSON.** `-ast-dump=json` is 906 ms against a 593 ms compile on libuv's median unit, because the AST holds `windows.h`'s declarations. 017 measured `-fsyntax-only` and 010 measured a fixture whose AST is a few KB; **both understate a real tree**, where one unit cold is **5.50x** a compile. |
 | What the fingerprint covers | **The headers a unit reads, not every header in the tree.** The broad form spent **47% of a replay's wall time** on four commits where nothing was stale and nothing was avoided; one cost 50.9 s to avoid nothing. Narrowed to the compiler's own dependency output, the replay is **55% faster** and those commits are **360x** cheaper, with precision unchanged. It recovers none of the shared-header cost, which is structural. |
 | Native interface extraction | **It works, and it needed a real tree to be right.** Declaration-level identity over the compiler's AST wastes **2** rebuilds across 290 decisions where hashing the whole input wastes 160. But "never missed a change" was a fact about the Collection: pointed at libuv it hit **four defects, two of them silent wrong answers** — an enum published under a name no unit writes, and a macro hiding which file a declaration is in. Fixed, with the 37 units keyed and the consistency gate passing across them. |
 | What it costs, warm | **0.2% of a compile.** A key is remembered against a fingerprint of the bytes it came from, so the compiler is asked only when those move. All six change scenarios cost less to decide than they avoid; touching a header is **39x** cheaper than the timestamp rule. |
 | What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
 | How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. |
+| And the commits that touch nothing | **A wash, not the win it was counted as.** 67.4% of libuv's history touches nothing a Windows build reads, and that was called a win on the assumption that a checkout moves every modification time. Measured: **git rewrote 254 files across 99 checkouts of a 483-file tree**. Ninja decides there is nothing to do in 85 ms; identity asks for 147 ms. |
 | Why bigger units do not help | **They do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. The loss is structural on this platform; whether it is structural on Linux is untested. |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
@@ -87,15 +90,21 @@ one of those answers is a failure:
   rebuilds avoided across real history, never worse than the timestamp rule.
 - **Interface extraction for native code does not fire.** What dependents can
   see is separable from what they cannot, for C, with confidence.
-- **The bookkeeping costs more than it saves — half answered, for C.** Asking
-  the shelf is now 0.2% of a compile in the steady state, and every change
-  no-change build is 7x cheaper than compiling, and a cold build is now at
-  parity in the time anybody waits. But total processor time still doubles, and
-  a *header change* costs more to decide than to rebuild on this fixture.
+- **The bookkeeping costs more than it saves — it fires, on real C history.**
+  Asking the shelf is cheap and recognition is excellent: 73.1% of unit rebuilds
+  avoided over 99 commits of libuv, with identity wasting 34.7% of its rebuilds
+  against the timestamp rule's 82.4%. It still costs **4.53x the wall time and
+  4.89x the processor time**, because a derivation is a parse plus 83 MB of AST
+  JSON and costs about four compiles. **Precision is not the problem and cannot
+  be the fix** — the cost is paid per question asked. A derivation has to get
+  **5.6x cheaper**, which is what a precompiled header or the clang plugin would
+  have to deliver.
 
 So the piece everyone said was impossible is the piece that works, and the
-boring part — paying for it — is the open problem. It has a sharper edge now:
-consulting is cheap, and the first build is not.
+boring part — paying for it — is the open problem. On real native history it is
+now a measured failure rather than an open question: recognition is right about
+three units in four that the timestamp rule rebuilds for nothing, and asking
+costs four and a half times what it saves.
 
 Private while the concept settles. MIT licensed, so it can be opened without
 relicensing when it is ready.
@@ -121,8 +130,9 @@ relicensing when it is ready.
   exit condition is half met, because no real C tree has been replayed. The
   common cases are 4–6x cheaper and a shared-header edit is 25% worse.
 - [Plan 4](docs/PLAN-4.md) — a real tree, because Plan 3's exit condition was
-  half met. libuv is the fixture, the loss case turns out to be common, and
-  1,753 commits of it build under one 2026 toolchain.
+  half met. libuv is the fixture, the loss case turns out to be common, 1,753
+  commits of it build under one 2026 toolchain, and the replay measured says
+  identity is precise and four and a half times too dear.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -153,6 +163,7 @@ it does not show.
 | [017](experiments/017-parse-against-compile/RESULT.md) | Real unit sizes do not amortise the parse, because 88–94% of it is `windows.h` |
 | [018](experiments/018-commit-range/RESULT.md) | 1,753 commits of real C history build under one 2026 toolchain — and a harness defect that confirmed what was expected |
 | [019](experiments/019-libuv-replay/RESULT.md) | Real C history replayed: 60.4% of unit rebuilds avoided, no change missed, and 47% of the wall time spent on commits that avoided nothing |
+| [020](experiments/020-replay-measured/RESULT.md) | Both rules run over 99 commits: identity is 3x as precise, costs 4.5x, and a 43% bias in our own favour found in the harness |
 
 ## Licence
 

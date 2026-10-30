@@ -13,6 +13,18 @@ compiling costs and 49 derivations can never beat 49 compiles. That 0.83 is 0.83
 *by construction* — the Collection's units are five lines, so there is nothing
 to generate code for. The hope was that real units would amortise the parse.
 
+> **This measures the cheaper half of a derivation. Restated 2026-10-31.**
+> `-fsyntax-only` against `-c` is the ratio this experiment set out to find and
+> the figures below stand. But a derivation is a parse **plus writing the AST out
+> as JSON**, and this experiment never measured that step.
+> [020](../020-replay-measured/RESULT.md) did: `-ast-dump=json` is **906 ms
+> against a 593 ms compile** on libuv's median unit, and emits **83 MB** — 126 MB
+> on the largest — because the AST holds `windows.h`'s declarations. So the cost
+> a derivation actually pays is **1.92x a compile** in compiler time alone and
+> **5.50x** through the binary, not the 0.77–0.84 below. **The conclusion is
+> unchanged and stronger**: unit size does not amortise the parse, and it does
+> not amortise the serialisation either, because neither scales with the unit.
+
 ## The answer: it does not fall
 
 | Fixture | Run 1 | Run 2 | Run 3 |

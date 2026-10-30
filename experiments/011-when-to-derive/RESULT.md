@@ -4,6 +4,19 @@ Toolchain: `clang 21.1.6`  |  Target: `x86_64-pc-windows-msvc`
 Fixture: the `large` Collection — 49 units over one shared header
 Every figure is the median of 3 runs.
 
+> ## Restated, 2026-10-31: the 11% is a property of this fixture's AST.
+>
+> This experiment reports serialising the AST as **11% of extraction**, and that
+> is correct for the `large` Collection, whose units are five lines and whose
+> ASTs are a few KB. It does not hold on a real tree.
+> [020](../020-replay-measured/RESULT.md) measured libuv: the AST of a unit that
+> includes `windows.h` is **83 MB** on the median unit and 126 MB on the largest,
+> `-ast-dump=json` costs **906 ms against a 453 ms parse**, and handling that
+> JSON — writing it and reading it back — is roughly **59% of a derivation**. The
+> decision below not to build a plugin to buy 11% was right at the time and on
+> this fixture; on native code with system headers the plugin is buying most of
+> the cost, not a tenth of it.
+>
 > ## Corrected, 2026-10-29. Read this first.
 >
 > **The compile arm below was measured through a shell loop and the loop was

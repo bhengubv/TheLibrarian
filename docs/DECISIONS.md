@@ -1101,3 +1101,110 @@ that was never computed from what it claims. The broad form is still there as
 the fallback for a unit whose closure has never been recorded, because being too
 broad costs a derivation while being too narrow serves a stale key, and only one
 of those is a wrong answer.
+
+## 2026-10-31 — Identity is three times as precise and four and a half times as dear
+
+[Experiment 020](../experiments/020-replay-measured/RESULT.md), Plan 4 item D.
+019 counted what each rule would rebuild; this runs both over 99 commits of
+libuv, reports processor time beside wall time, and compares object bytes
+across commits to see what the commits actually needed.
+
+| over 99 commits | timestamp rule | identity | needed |
+| --- | --- | --- | --- |
+| Unit rebuilds | 279 | **75** | **49** |
+| Wasted | 230 — 82.4% | 26 — 34.7% | — |
+| Wall | **106.7 s** | **483.2 s — 4.53x** | — |
+| Processor | **314.5 s** | **1537.0 s — 4.89x** | — |
+
+**Precision is not the problem and cannot be the fix.** Identity avoids 73.1% of
+the rebuilds — better than 019's 60.4% on a longer range — and still loses,
+because the cost is paid per question asked rather than per answer that turns
+out to be wrong. Writing `S` for the rule's rebuilds, `R` for identity's, `C`
+for a compile and `D` for a derivation, identity wins only when `D < C(1 − R/S)`.
+Over the eight shared-header commits that is `D < 0.77C`, and `D` measures
+**4.3C**. **The derivation has to get 5.6x cheaper before precision of any
+degree pays on that case.**
+
+`efec5297` states it without any arithmetic: 32 units stale, identity
+recognised **all 32**, **no object moved** — it was exactly right about every
+unit — and it paid 49.3 s against the rule's 17.1 s.
+
+## 2026-10-31 — A derivation is a parse plus 83 MB of JSON, and two published ratios understate it
+
+017 measured `-fsyntax-only` against `-c` and published 0.77–0.84. That
+reproduces on libuv's median unit (0.76) and **it is not what a derivation
+costs**. A derivation is a parse *plus writing the AST out as JSON*, and on a
+unit that includes `windows.h` that JSON is **83 MB** on the median unit and
+**126 MB** on the largest. Serialising it costs more than parsing it: 906 ms
+against 453 ms, where the whole compile is 593 ms.
+
+Through the binary, one unit cold is **5.50x** the processor time of compiling
+it; the whole 37-unit cold build is **6.26x**, at 1.06x the wall time. About
+two thirds of the excess is the compiler, the rest is librarian reading that
+JSON back.
+
+010's 87%–116% is sound for what it measured: a Collection of five-line units
+whose AST is a few KB and contains none of `windows.h`. **Both figures are
+understatements on a real tree**, and the restatement belongs where a reader
+meets them, so 017's and 010's results now say so.
+
+The practical consequence is that the routes 017 named are not optimisations,
+they are the condition for this working at all on native code. A precompiled
+header or the clang plugin has to deliver that 5.6x.
+
+## 2026-10-31 — 016's 67.4% is a wash, because a checkout does not touch the tree
+
+016 reported that 67.4% of libuv's history touches nothing a Windows build
+reads, and attached a condition: it is a win **only if** the replay checks out
+each commit, because "a checkout moves every file's modification time, so Make
+rebuilds all 37 units and identity rebuilds none". The condition was stated and
+never measured.
+
+**Measured from the filesystem after each of 99 checkouts: git rewrote 254
+files in a ~483-file tree**, about 2.6 a commit, against 256 named by the diff —
+the two missing are deletions, which remove a file rather than touch it. `git
+checkout` writes only what differs.
+
+So on the 75 commits where nothing is stale, ninja decides there is nothing to
+do for a **measured** 85 ms, and identity asks for 147 ms. Identity loses 4.6 s
+of wall time and 25.8 s of processor time over those commits. A small constant
+loss, not the largest win in the file.
+
+016's framing holds for a *fresh* CI checkout, which writes the whole tree. It
+does not hold for a checkout between adjacent commits — which is what a replay,
+a branch switch and an incremental CI job all do. **The number stays; the
+conclusion drawn from it does not.**
+
+## 2026-10-31 — Ask which commits carried a favourable total
+
+020's first run put the loss at 2.35x. It is 4.53x, and the difference was our
+own harness being generous to us.
+
+019 made every unit stale on any commit touching `CMakeLists.txt` or `cmake/`,
+because the flags *may* have moved. Measured: **8 of 99 commits were classified
+that way and they carried 43% of the timestamp rule's entire wall time**, and on
+**6 of the 8 the flags had not moved at all** — identity rebuilt nothing, no
+object changed, and ninja would have rebuilt nothing either, since it rebuilds a
+target when its command line changes. The harness was charging the rule it is
+measured against **58.9 s of wall and 204.3 s of processor time no build system
+would spend.**
+
+The flags are now compared between commits, and everything goes stale only when
+they really moved; a unit the previous commit did not have is stale regardless,
+because it has no object.
+
+**This is 018's lesson recurring one experiment later.** Identity ahead of the
+timestamp rule on build-file commits is what the thesis predicts, so nothing
+about the first number invited a second look. What found it was asking **which
+commits carried the baseline's cost** — a question worth asking of any
+favourable total, and the only reason this one was asked is that 018 wrote the
+same lesson down.
+
+A second defect, caught by a control rather than by a result: the processor-time
+measurement passes a 64-bit `HANDLE` to a Windows job object, and left to
+ctypes' defaults it was truncated to 32 bits. Here it failed loudly. In a less
+careful harness the same defect reports a **processor time of zero**, because a
+per-process reading of work done in children *is* zero — which is exactly the
+figure this experiment exists to produce. The control refuses to proceed unless
+N children each burning T seconds account for about N·T and processor time comes
+apart from wall time.

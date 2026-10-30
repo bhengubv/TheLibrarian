@@ -291,7 +291,68 @@ What has to hold:
 
 Depends on: B.
 
-### D. The replay, measured
+### D. The replay, measured — **done, and identity loses on cost**
+
+> **Identity is three times as precise and four and a half times as dear.**
+> Measured in [experiment 020](../experiments/020-replay-measured/RESULT.md)
+> over 99 commits, both rules run and alternated:
+>
+> | | timestamp rule | identity | needed |
+> | --- | --- | --- | --- |
+> | Unit rebuilds | 279 | **75** | **49** |
+> | Wasted | 230 — 82.4% | 26 — 34.7% | — |
+> | Wall | **106.7 s** | **483.2 s — 4.53x** | — |
+> | Processor | **314.5 s** | **1537.0 s — 4.89x** | — |
+>
+> **73.1% of rebuilds avoided** — better than 019's 60.4% on four times the
+> range — and it still loses, because the cost is paid per question asked rather
+> than per answer that turns out wrong. Identity wins only when a derivation
+> costs less than `C(1 − R/S)`; over the eight shared-header commits that is
+> **0.77 of a compile**, and a derivation measures **4.3**. **It has to get 5.6x
+> cheaper before precision of any degree pays.** `efec5297` says it without
+> arithmetic: 32 units stale, identity recognised all 32, no object moved, and
+> it paid 49.3 s against 17.1 s.
+>
+> **A derivation is a parse plus 83 MB of JSON, and 017 measured the cheaper
+> half.** `-ast-dump=json` is 906 ms against a 593 ms compile on the median unit
+> and emits **83 MB** — 126 MB on the largest — because the AST holds
+> `windows.h`'s declarations. 017's 0.77–0.84 reproduces here (0.76) and is not
+> what a derivation costs. One unit cold through the binary is **5.50x** a
+> compile in processor time; the 37-unit cold build is **6.26x**, at 1.06x the
+> wall. 010's 87%–116% was measured where the AST was a few KB. **Both are
+> understatements on a real tree.**
+>
+> **Which commits move object bytes: almost none.** 24 of 99 commits made
+> anything stale and **49 objects moved in total**. Two of the eight
+> shared-header commits moved **no object at all** — the rule rebuilt 67 units
+> for nothing and identity derived 67 keys to find out. On `version.h`, read by
+> 35 units, exactly **one** object moved and identity found it. 008's result
+> generalises to a real tree.
+>
+> **And one row is the whole case for content identity.** `7a02ab5f` is a
+> *revert*: the object moved relative to its predecessor, identity recognised
+> the reverted content from the catalogue and served the right bytes without
+> compiling — 0.2 s against 0.9 s, verified. A timestamp cannot see a revert.
+>
+> **016's 67.4% is a wash, not a win.** Measured from the filesystem: **git
+> rewrote 254 files across 99 checkouts of a ~483-file tree**, about 2.6 a
+> commit. A checkout writes only what differs, so on the 75 commits where
+> nothing is stale ninja decides that for a measured 85 ms and identity asks for
+> 147 ms. 016's framing holds for a *fresh* CI checkout and not for a checkout
+> between adjacent commits, which is what a replay and a branch switch do.
+>
+> **Both correctness gates hold on four times the range**: 0 units where
+> identity was worse than the timestamp rule, and **3588** objects served from
+> the shelf verified byte-identical.
+>
+> **And a 43% bias in this project's own favour, found and fixed.** The first
+> run said 2.35x. 019's rule of making every unit stale whenever a build file
+> moved put **43% of the timestamp rule's whole wall time** on 8 commits, and on
+> 6 of them the flags had not moved at all. 018 wrote that lesson down one
+> experiment earlier, and asking which commits carried the baseline's cost is
+> the only reason it was caught.
+
+### D. The replay, measured — the original statement
 
 Over the range B establishes: unit rebuilds the timestamp rule performs, unit
 rebuilds identity performs, and the difference, per commit. Wall time and total
@@ -326,16 +387,27 @@ afterwards.
   share of unit rebuilds, then the precision measured on the Collection was an
   artefact of hand-chosen patterns, and the honest form is a FAIL with the
   number against 010's 2-of-290.
+
+  **Does not fire.** [020](../experiments/020-replay-measured/RESULT.md):
+  **73.1%** of unit rebuilds avoided over 99 commits, and identity's own waste
+  is 34.7% against the timestamp rule's 82.4%, measured by comparing object
+  bytes rather than by reasoning about sources. Precision is the part that
+  works.
 - **Parse still dominates at real unit sizes.** If deriving a key still costs
   about a compile on a 111 KB unit, the header-change loss is structural rather
   than a property of a toy fixture. 016's 46% then makes it the typical case,
   and the claim narrows to trees that rarely touch shared headers — which is not
   the claim this project has been making.
 
-  **Fires, on Windows.**
+  **Fires, on Windows, and 020 prices it.**
   [017](../experiments/017-parse-against-compile/RESULT.md): 0.77–0.84 on units
   up to 111 KB against 0.80–0.83 on 200-byte units, because 88–94% of a unit's
-  parse is `windows.h` rather than the unit. The criterion is **not** renegotiated
+  parse is `windows.h` rather than the unit.
+  [020](../experiments/020-replay-measured/RESULT.md) then measured the step 017
+  left out — a derivation is a parse *plus* 83–126 MB of AST JSON — and ran both
+  rules over 99 real commits: **4.53x the wall time, 4.89x the processor time**,
+  and a derivation must get **5.6x cheaper** to break even on the shared-header
+  case. The criterion fires with a number attached. The criterion is **not** renegotiated
   to exclude this — it fires, and the narrowed claim is the honest one until
   either A′ or a precompiled header changes the number. What stops it being
   final is stated rather than assumed: this is one platform, and the floor is a

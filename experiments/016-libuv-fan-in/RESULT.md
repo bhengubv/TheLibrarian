@@ -29,6 +29,18 @@ it — and 60 commits is too few to call that a trend rather than noise.
 
 ## What cuts the other way, and the condition attached to it
 
+> **The condition does not hold. Restated 2026-10-31.** The 67.4% below is
+> correct and the win drawn from it is not.
+> [020](../020-replay-measured/RESULT.md) measured the filesystem after each of
+> 99 checkouts: **git rewrote 254 files in a ~483-file tree**, about 2.6 a
+> commit, because `git checkout` writes only what differs. So on a commit that
+> touches nothing a Windows build reads, ninja decides there is nothing to do in
+> a measured **85 ms** and identity asks for **147 ms** — a small constant loss
+> over those commits rather than the largest win in this file. The framing holds
+> for a *fresh* CI checkout, which writes the whole tree; it does not hold for a
+> checkout between adjacent commits, which is what a replay, a branch switch and
+> an incremental CI job all do.
+
 **67.4% of libuv's history — 3854 of 5719 commits — touches nothing a Windows
 build reads**, because libuv carries every platform's implementation in one tree
 and most commits are somebody else's platform.
