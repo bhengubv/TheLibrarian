@@ -81,7 +81,7 @@ What is established, with the measurement attached:
 | What it costs, cold | **At parity, by deferring.** A cold build derives no keys on the critical path, so its wall time is not measurably different from just compiling. Total processor time still roughly doubles, and a header change costs more to decide than to rebuild on this fixture. |
 | How often the loss case happens | **35–46% of relevant commits**, measured over libuv's 5719. The header change that costs more to decide than to rebuild is roughly every other commit that touches the build at all — so it is not a corner. |
 | And the commits that touch nothing | **A wash, not the win it was counted as.** 67.4% of libuv's history touches nothing a Windows build reads, and that was called a win on the assumption that a checkout moves every modification time. Measured: **git rewrote 254 files across 99 checkouts of a 483-file tree**. Ninja decides there is nothing to do in 85 ms; identity asks for 147 ms. |
-| What identity is really competing with | **The denominator.** Every figure here is deciding-cost over compile-cost, and two plans went into shrinking the numerator. A precompiled header makes libuv's median unit compile 44% faster and its extraction only 34% faster, so the ratio goes **80% → 94%** and a straddling unit fails. Anything that makes compiling cheaper makes this case worse. The honest claim is **"worth running where compiling is expensive"**. |
+| What identity is really competing with | **The denominator.** Every figure here is deciding-cost over compile-cost, and two plans went into shrinking the numerator. A precompiled header makes libuv's median unit compile 44% faster and its extraction only 34% faster, so the ratio goes **80% → 94%** and a straddling unit fails. Anything that makes compiling cheaper makes this case worse. The honest claim is **"worth running where compiling is expensive"** — measured rather than inferred, across seven optimisation levels, and it sharpens: extraction is flat to 1.2x while the compile moves 4.1x, but **`-O0` and `-O0 -g` cost 100% of a compile** on a median unit and `-flto` costs 86%. What makes a compile dear is optimisation and unit size, **not** debug information, and the debug build is the one developers spend the day in. |
 | Why bigger units do not help | **On Windows they do not.** Parsing is 0.77–0.84 of a compile on units up to 111 KB, against 0.80–0.83 on 200-byte units, because **88–94% of a unit's parse is `windows.h`** and that does not scale with the unit. **On Linux they do** — parse/compile falls 0.72x → 0.21x from an 8 KB unit to a 75 KB one, because glibc's headers are a third of the size. The reason generalises; the conclusion was platform-bound. |
 | Is the cost a Windows problem | **No.** Measured against glibc with a clang already on the machine: the AST is 3x smaller and the ratio does not improve, because the compile shrank too — 61 ms against 580 ms on the same unit. A full derivation is **253–384%** of a compile on Linux against 268.8% on Windows, and the JSON round trip is **79–86%** of it against 70–80%. **But the plugin route clears the bar at 49–62% of a compile on Linux** — gated over five repeats, clearing on all five — where it straddles at 76–80% on Windows. Marginal there, comfortable here. |
 
@@ -185,7 +185,9 @@ relicensing when it is ready.
   wrong shape.** No assumable route brings a derivation under a compile; two of
   four criteria fire. The denominator is the finding: anything that makes
   compiling cheaper makes this case worse, so the claim narrows to **"worth
-  running where compiling is expensive"**.
+  running where compiling is expensive"** — now measured across seven
+  optimisation levels, which holds it and adds that a debug build is identity's
+  worst case.
 - [Plan 5](docs/PLAN-5.md) — one subject: can a derivation cost less than a
   compile? Two items are answered. Sharing a header's surface removes 4%, and
   the cost problem is not a Windows artefact — but the clang plugin, which
@@ -229,6 +231,7 @@ it does not show.
 | [026](experiments/026-native-extractor/RESULT.md) | The plugin is closed on this toolchain; the route is open without one, and straddles the bar on a typical unit |
 | [027](experiments/027-precompiled-header/RESULT.md) | A precompiled header makes the ratio **worse** on a typical unit — and identity competes with the denominator |
 | [028](experiments/028-discard-unread/RESULT.md) | Discarding the unread JSON is capped at 34% of the read-back, and four route predictions are now 0 for 4 |
+| [029](experiments/029-the-denominator/RESULT.md) | The narrowed claim measured against the denominator: it holds, and `-O0`, the debug build and `-flto` all fail on a median unit |
 
 ## Licence
 

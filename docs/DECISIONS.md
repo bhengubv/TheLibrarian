@@ -2393,3 +2393,55 @@ a standalone extractor on libclang's C API - 17 KB, no install, no symbol
 export - at parity on precision with the shipped scheme, with `publish_names`
 ported and uncitable declarations at 0. None of it is in src/, and no key is
 computed.
+
+## 2026-11-01 - The narrowed claim measured: it holds, and the debug build is the worst case
+
+[Experiment 029](../experiments/029-the-denominator/RESULT.md). The verdict
+written an hour earlier narrowed this project's claim to *"content identity is
+worth running where compiling is expensive"* - from **one data point read
+backwards**: 027 made the compile cheaper and the ratio got worse, so a dearer
+compile should make it better.
+
+That is the same move as 021's route arithmetic, and that is 0 for 4 with three
+errors in our favour. So the denominator was varied directly, with the prediction
+written into the harness before the run.
+
+**It held.** Extraction is flat to within 1.2x across `-O0` to `-O2 -flto` on
+both units while the compile moves up to 4.1x. The ratio moves because the
+compile moved, which is what the verdict claimed.
+
+| level | `fs-poll.c` 8 KB | `unix/linux.c` 75 KB |
+| --- | --- | --- |
+| `-O0` | **100%** fails | **85%** fails |
+| `-O0 -g` - *the debug build* | **100%** fails | 71% clears |
+| `-O1` | 74% | 31% |
+| `-O2` | 74% | 25% |
+| `-O2 -g` | 77% - *at the bar* | 22% |
+| `-O2 -flto` | **86%** fails | 35% |
+
+**But it sharpens twice more against us, and the first is the one that matters.**
+At `-O0` identity costs what compiling costs - and `-O0 -g`, which is the build a
+developer spends the whole day in, is also 100%. A debug build is not an
+expensive compile; it is the cheapest one and the commonest. The verdict's claim
+was true and incomplete.
+
+Second, **unit size matters as much as optimisation**: the 8 KB unit sits at
+74-77% wherever it clears, inside the bar's own noise, while the 75 KB unit is at
+21-35% once any optimisation is on. libuv's median unit is 8.7 KB. So the
+condition is not "optimisation is on" but **"units are large AND optimisation is
+on"**. And `-flto` fails the median unit at 86%, because codegen moves to link
+time and the per-unit compile gets cheaper - 027's denominator effect in a second
+form.
+
+So the claim, restated:
+
+> **Content identity is worth running where compiling is expensive - and what
+> makes a compile expensive is optimisation and unit size, not debug
+> information. On a typical unit at `-O0` it costs about what compiling costs.**
+
+Two process notes worth keeping. The first version of this harness measured `-O0`
+and `-O2 -g` and **neither of those is a build anybody does**; `-O0 -g` was added
+afterwards and it is the row that changed the conclusion. And this is the first
+prediction in the sequence that was written down before the run and then held -
+which is only worth something because the four before it were written down and
+did not.

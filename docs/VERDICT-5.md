@@ -82,6 +82,47 @@ not". It is:
 That is narrower than anything Plans 1 to 4 stated, and it is the first version
 of the claim that the measurements actually support.
 
+### Measured rather than inferred — and it sharpens twice more against us
+
+The paragraphs above were written from **one data point read backwards**: 027
+made the compile cheaper and the ratio got worse, so a dearer compile should
+make it better. That is the same move as 021's route arithmetic, which is 0 for
+4. So [029](../experiments/029-the-denominator/RESULT.md) varied the denominator
+directly, with the prediction written into the harness before the run.
+
+**The prediction held.** Extraction is flat to within **1.2x** across `-O0`
+through `-O2 -flto` on both units while the compile moves up to **4.1x**, so the
+ratio moves because the compile moved.
+
+| level | `fs-poll.c` 8 KB | `unix/linux.c` 75 KB |
+| --- | --- | --- |
+| `-O0` | **100%** fails | **85%** fails |
+| `-O0 -g` — *the debug build* | **100%** fails | 71% clears |
+| `-O1` | 74% | 31% |
+| `-O2` | 74% | 25% |
+| `-O2 -g` | 77% — *at the bar* | 22% |
+| `-O2 -flto` | **86%** fails | 35% |
+
+Two things that change the claim as stated above:
+
+- **At `-O0` identity costs what compiling costs.** On the median unit the ratio
+  is **100%**, and `-O0 -g` — the build a developer spends the day in — is also
+  100%. A debug build is not an expensive compile; it is the cheapest and the
+  commonest.
+- **Unit size matters as much as optimisation.** The 8 KB unit sits at
+  **74–77%** wherever it clears, inside the bar's own noise; the 75 KB unit is
+  at **21–35%** once any optimisation is on. libuv's median unit is 8.7 KB.
+
+And `-flto` fails the median unit at **86%**, because codegen moves to link time
+and the per-unit compile gets cheaper — 027's effect in a second form.
+
+So the claim this verdict can carry is:
+
+> **Content identity is worth running where compiling is expensive — and what
+> makes a compile expensive is optimisation and unit size, not debug
+> information. On a typical unit at `-O0`, it costs about what compiling
+> costs.**
+
 ## What has to be restated
 
 | published | where | restated |
@@ -91,6 +132,7 @@ of the claim that the measurements actually support.
 | a precompiled header **reduces** the loss | 021 | it **raises** the ratio on a typical unit |
 | parallelism explains 014's noise floor | [025](../experiments/025-machine-resolution/RESULT.md) | withdrawn — the ordering inverted under alternation |
 | "identity is worth running" | Plans 1–4, passim | **"where compiling is expensive"** |
+| "where compiling is expensive", inferred from 027 | this verdict, above | measured in [029](../experiments/029-the-denominator/RESULT.md): it **holds**, and adds that `-O0`, `-O0 -g` and `-flto` fail on a median unit |
 
 **021's route arithmetic is 0 for 4, and three of the four errors favoured us.**
 The decomposition under it is sound — four shares, measured, reconciling. The
