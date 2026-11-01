@@ -114,8 +114,8 @@ librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
               through this same code so that a baseline is not a different
               program with a different process model.
 
-librarian cc [-E] [-I dir] [-isystem dir] [-D name[=value]] [-U name] [-H]
-             [-o out] <source.c>
+librarian cc [-E|-S|-c|-fsyntax-only] [-I dir] [-isystem dir]
+             [-D name[=value]] [-U name] [-H] [-o out] <source.c>
 
   The compiler. Not a wrapper around one: experiment 030 measured that a
   separate tool pays a SECOND parse of the same source, 78-94% of a whole
@@ -128,6 +128,11 @@ librarian cc [-E] [-I dir] [-isystem dir] [-D name[=value]] [-U name] [-H]
 
   -H  list every file opened, as `cc -H` does. That list is what a unit's
       identity is built from.
+
+  -S  emit x86-64 System V assembly. -c assembles it to an object and the
+      default links an executable. The assembler and linker stay separate
+      programs, as they are for gcc: emitting assembly is where a compiler's
+      own work ends, and `as` is not a second parse of the same source.
 
 librarian assess [--catalogue <dir>]
 

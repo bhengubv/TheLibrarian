@@ -14,8 +14,11 @@
 //!   pp     pp-tokens     -> pp-tokens, with directives executed
 //!   parse  pp-tokens     -> an abstract syntax tree
 //!   sema   tree          -> a typed tree, with layouts and conversions
-//!   ir     typed tree    -> a small three-address intermediate form
-//!   x86    ir            -> x86-64 System V assembly
+//!   x86    typed tree    -> x86-64 System V assembly
+//!
+//! There is no intermediate form, and that is a decision rather than an
+//! omission: an IR earns its keep when there are optimisation passes to run
+//! over it or several targets to lower to, and this compiler has neither yet.
 //!
 //! The assembler and the linker stay separate programs, as they are for gcc and
 //! for clang's own driver. Emitting assembly is where a compiler's own work
@@ -28,6 +31,9 @@
 //! a clang plugin at 8-13% of a compile. Here there is no plugin and no host to
 //! export symbols, because the walk and the codegen read the same tree.
 
+pub mod ast;
 pub mod driver;
 pub mod lex;
+pub mod parse;
 pub mod pp;
+pub mod x86;

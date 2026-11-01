@@ -21,6 +21,16 @@ pub struct Options {
     pub output: Option<PathBuf>,
     /// Preprocess only.
     pub preprocess_only: bool,
+    /// Parse and type-check only, emitting nothing.
+    pub syntax_only: bool,
+    /// Emit assembly and stop.
+    pub asm_only: bool,
+    /// Assemble to an object and stop.
+    pub compile_only: bool,
+    /// The assembler and the linker, declared rather than assumed, so that
+    /// which ones were used is a fact that can go into an identity.
+    pub assembler: String,
+    pub linker: String,
     pub includes: Vec<PathBuf>,
     pub system_includes: Vec<PathBuf>,
     pub defines: Vec<String>,
@@ -35,6 +45,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         input: PathBuf::new(),
         output: None,
         preprocess_only: false,
+        syntax_only: false,
+        asm_only: false,
+        compile_only: false,
+        assembler: "as".into(),
+        linker: "cc".into(),
         includes: Vec::new(),
         system_includes: Vec::new(),
         defines: Vec::new(),
@@ -73,7 +88,22 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         match a {
             "-E" => o.preprocess_only = true,
+            "-fsyntax-only" => o.syntax_only = true,
+            "-S" => o.asm_only = true,
+            "-c" => o.compile_only = true,
             "-H" => o.list_headers = true,
+            "--assembler" | "--linker" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err(format!("{a} needs a value"));
+                };
+                if a == "--assembler" {
+                    o.assembler = v.clone();
+                } else {
+                    o.linker = v.clone();
+                }
+                i += 2;
+                continue;
+            }
             "-I" | "-D" | "-U" | "-o" | "-isystem" => {
                 let Some(v) = args.get(i + 1) else {
                     return Err(format!("{a} needs a value"));
@@ -155,12 +185,90 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    Err(format!(
-        "only -E is implemented so far: {} preprocessed to {} tokens from {} file(s)",
-        o.input.display(),
-        toks.len(),
-        pp.opened.len()
-    ))
+    let ntoks = toks.len();
+    let (unit, types) = super::parse::parse(toks, &src).map_err(|e| diag(&src, &e))?;
+
+    if o.syntax_only {
+        println!(
+            "{}: {} tokens from {} file(s) -> {} function(s), {} global(s), \
+{} string(s), {} type(s)",
+            o.input.display(),
+            ntoks,
+            pp.opened.len(),
+            unit.functions.len(),
+            unit.globals.len(),
+            unit.strings.len(),
+            types.records.len() + types.enums.len()
+        );
+        return Ok(());
+    }
+
+    let asm = super::x86::generate(&unit, &types, &src)
+        .map_err(|e| super::x86::diag(&src, &e))?;
+
+    let stem = o
+        .input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "a".into());
+
+    if o.asm_only {
+        let path = o.output.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
+        std::fs::write(&path, &asm).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(());
+    }
+
+    // The assembler and the linker stay separate programs, as they are for gcc
+    // and for clang's own driver. Emitting assembly is where a compiler's own
+    // work ends - and 030's finding was about a second PARSE of the same
+    // source, which `as` does not do.
+    let tmp_s = std::env::temp_dir().join(format!("librarian-{stem}-{}.s", std::process::id()));
+    std::fs::write(&tmp_s, &asm).map_err(|e| format!("{}: {e}", tmp_s.display()))?;
+
+    let obj = if o.compile_only {
+        o.output.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.o")))
+    } else {
+        std::env::temp_dir().join(format!("librarian-{stem}-{}.o", std::process::id()))
+    };
+    run_tool(&o.assembler, &["-c".into(), path_arg(&tmp_s), "-o".into(), path_arg(&obj)])?;
+    let _ = std::fs::remove_file(&tmp_s);
+
+    if o.compile_only {
+        return Ok(());
+    }
+
+    let exe = o.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
+    run_tool(&o.linker, &[path_arg(&obj), "-o".into(), path_arg(&exe)])?;
+    let _ = std::fs::remove_file(&obj);
+    Ok(())
+}
+
+fn path_arg(p: &std::path::Path) -> String {
+    p.display().to_string()
+}
+
+/// Run `as` or `cc`, and report what it said rather than only that it failed.
+/// A linker error nobody can see is a compiler that does not work for a reason
+/// nobody can find.
+fn run_tool(tool: &str, args: &[String]) -> Result<(), String> {
+    let out = std::process::Command::new(tool)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run `{tool}`: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut msg = format!("`{tool}` failed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        msg.push_str(":\n");
+        for line in stderr.lines().take(20) {
+            msg.push_str("  ");
+            msg.push_str(line);
+            msg.push('\n');
+        }
+    }
+    Err(msg)
 }
 
 /// Re-emit tokens as text. Line breaks follow the ORIGINAL line of each token

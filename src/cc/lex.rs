@@ -471,8 +471,21 @@ pub fn unterminated(t: &Token) -> bool {
     t.text.len() <= open + 1 || !t.text.ends_with(quote)
 }
 
+/// `$` is an identifier character, which is a GNU extension and not optional.
+///
+/// libuv's `src/unix/core.c` contains
+///
+///     extern int close$NOCANCEL(int);
+///
+/// - a Darwin symbol name. Refusing it stopped that unit at the lexer. It sits
+/// inside a `#if defined(__APPLE__)` branch that this compiler never takes,
+/// which does not help: the whole file is tokenised before any directive runs,
+/// so a token that cannot be lexed cannot be hidden by a conditional. That is
+/// the third thing this decision has cost, after unterminated literals and
+/// prose inside `#if 0`, and it is still the right decision - a lexer that
+/// re-ran per conditional branch would re-lex most headers many times.
 pub fn is_ident_start(c: u8) -> bool {
-    c == b'_' || c.is_ascii_alphabetic() || c >= 0x80
+    c == b'_' || c == b'$' || c.is_ascii_alphabetic() || c >= 0x80
 }
 
 pub fn is_ident_cont(c: u8) -> bool {

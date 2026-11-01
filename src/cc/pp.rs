@@ -144,14 +144,124 @@ impl Pp {
             ("__SIZEOF_INT__", "4"),
             ("__SIZEOF_LONG__", "8"),
             ("__SIZEOF_POINTER__", "8"),
+            // gcc's own `stdatomic.h` builds `memory_order` out of these, so a
+            // unit that includes it - libuv's do - needs them from the
+            // compiler. The numbering is gcc's, because the header is gcc's.
+            ("__ATOMIC_RELAXED", "0"),
+            ("__ATOMIC_CONSUME", "1"),
+            ("__ATOMIC_ACQUIRE", "2"),
+            ("__ATOMIC_RELEASE", "3"),
+            ("__ATOMIC_ACQ_REL", "4"),
+            ("__ATOMIC_SEQ_CST", "5"),
+            // THE TARGET ABI, which is the compiler's to state and not the
+            // library's. glibc and gcc's own headers build `size_t`,
+            // `ptrdiff_t`, `intmax_t`, `char16_t` and the whole of
+            // <stdint.h> out of these. Without them the identifiers survive
+            // into the parser as unknown names and the typedef fails - which
+            // is how 42 of libuv's 62 units stopped at line 55 of
+            // stdatomic.h on `__CHAR16_TYPE__`.
+            //
+            // The values are x86-64 System V's, written down rather than
+            // taken from the host, for the reason ast.rs gives about sizes: a
+            // fact that depends on the machine running the compiler is the
+            // kind of ambient state identity.rs exists to refuse.
+            ("__SIZE_TYPE__", "long unsigned int"),
+            ("__PTRDIFF_TYPE__", "long int"),
+            ("__WCHAR_TYPE__", "int"),
+            ("__WINT_TYPE__", "unsigned int"),
+            ("__INTMAX_TYPE__", "long int"),
+            ("__UINTMAX_TYPE__", "long unsigned int"),
+            ("__CHAR16_TYPE__", "short unsigned int"),
+            ("__CHAR32_TYPE__", "unsigned int"),
+            ("__INT8_TYPE__", "signed char"),
+            ("__INT16_TYPE__", "short int"),
+            ("__INT32_TYPE__", "int"),
+            ("__INT64_TYPE__", "long int"),
+            ("__UINT8_TYPE__", "unsigned char"),
+            ("__UINT16_TYPE__", "short unsigned int"),
+            ("__UINT32_TYPE__", "unsigned int"),
+            ("__UINT64_TYPE__", "long unsigned int"),
+            ("__INT_LEAST8_TYPE__", "signed char"),
+            ("__INT_LEAST16_TYPE__", "short int"),
+            ("__INT_LEAST32_TYPE__", "int"),
+            ("__INT_LEAST64_TYPE__", "long int"),
+            ("__UINT_LEAST8_TYPE__", "unsigned char"),
+            ("__UINT_LEAST16_TYPE__", "short unsigned int"),
+            ("__UINT_LEAST32_TYPE__", "unsigned int"),
+            ("__UINT_LEAST64_TYPE__", "long unsigned int"),
+            ("__INT_FAST8_TYPE__", "signed char"),
+            ("__INT_FAST16_TYPE__", "long int"),
+            ("__INT_FAST32_TYPE__", "long int"),
+            ("__INT_FAST64_TYPE__", "long int"),
+            ("__UINT_FAST8_TYPE__", "unsigned char"),
+            ("__UINT_FAST16_TYPE__", "long unsigned int"),
+            ("__UINT_FAST32_TYPE__", "long unsigned int"),
+            ("__UINT_FAST64_TYPE__", "long unsigned int"),
+            ("__INTPTR_TYPE__", "long int"),
+            ("__UINTPTR_TYPE__", "long unsigned int"),
+            ("__SIG_ATOMIC_TYPE__", "int"),
+            ("__SCHAR_MAX__", "127"),
+            ("__SHRT_MAX__", "32767"),
+            ("__INT_MAX__", "2147483647"),
+            ("__LONG_MAX__", "9223372036854775807L"),
+            ("__LONG_LONG_MAX__", "9223372036854775807LL"),
+            ("__WCHAR_MAX__", "2147483647"),
+            ("__WCHAR_MIN__", "(-2147483647 - 1)"),
+            ("__WINT_MAX__", "4294967295U"),
+            ("__WINT_MIN__", "0U"),
+            ("__SIZE_MAX__", "18446744073709551615UL"),
+            ("__PTRDIFF_MAX__", "9223372036854775807L"),
+            ("__INTMAX_MAX__", "9223372036854775807L"),
+            ("__UINTMAX_MAX__", "18446744073709551615UL"),
+            ("__INTPTR_MAX__", "9223372036854775807L"),
+            ("__UINTPTR_MAX__", "18446744073709551615UL"),
+            ("__SIG_ATOMIC_MAX__", "2147483647"),
+            ("__SIG_ATOMIC_MIN__", "(-2147483647 - 1)"),
+            ("__INT8_MAX__", "127"),
+            ("__INT16_MAX__", "32767"),
+            ("__INT32_MAX__", "2147483647"),
+            ("__INT64_MAX__", "9223372036854775807L"),
+            ("__UINT8_MAX__", "255"),
+            ("__UINT16_MAX__", "65535"),
+            ("__UINT32_MAX__", "4294967295U"),
+            ("__UINT64_MAX__", "18446744073709551615UL"),
+            ("__SIZEOF_SHORT__", "2"),
+            ("__SIZEOF_LONG_LONG__", "8"),
+            ("__SIZEOF_FLOAT__", "4"),
+            ("__SIZEOF_DOUBLE__", "8"),
+            ("__SIZEOF_LONG_DOUBLE__", "8"),
+            ("__SIZEOF_SIZE_T__", "8"),
+            ("__SIZEOF_PTRDIFF_T__", "8"),
+            ("__SIZEOF_WCHAR_T__", "4"),
+            ("__SIZEOF_WINT_T__", "4"),
+            ("__BYTE_ORDER__", "1234"),
+            ("__ORDER_LITTLE_ENDIAN__", "1234"),
+            ("__ORDER_BIG_ENDIAN__", "4321"),
+            ("__ORDER_PDP_ENDIAN__", "3412"),
+            ("__linux__", "1"),
+            ("__unix__", "1"),
+            ("__ELF__", "1"),
         ] {
+            // LEXED, not wrapped in a single token.
+            //
+            // A first version used `number_token(value)` for every builtin,
+            // which is right for `1` and silently wrong for `long int`: the
+            // body became ONE token of kind Number whose text was "long int",
+            // so `typedef __PTRDIFF_TYPE__ ptrdiff_t;` reached the parser as a
+            // number followed by a name and failed with "a declaration at file
+            // scope needs a name" - pointing at stddef.h, four stages away
+            // from the cause.
+            let body = match lex::tokenise(FileId(0), value) {
+                Ok(t) => strip_ends(t),
+                Err(_) => vec![number_token(value)],
+            };
             self.macros.insert(
                 name.to_string(),
                 Macro {
                     name: name.to_string(),
                     params: None,
                     variadic: false,
-                    body: vec![number_token(value)],
+                    body,
                     builtin: true,
                 },
             );
