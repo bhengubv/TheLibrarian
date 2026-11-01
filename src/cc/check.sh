@@ -83,6 +83,34 @@ check() {
   fi
 }
 
+# reject <name> <source>
+#
+# A program that must NOT compile. Every other case here asks "does it behave
+# like cc"; this asks "does it REFUSE like cc", which nothing else was testing -
+# and a compiler that accepts a program every other compiler rejects is not
+# checking its input at all.
+#
+# The control works the same way round: if `cc` accepts the program, the case is
+# wrong and says nothing about this compiler, so it is reported rather than
+# scored.
+reject() {
+  local name=$1 src=$2
+  printf '%s' "$src" > "$W/$name.c"
+  if "$CC" -w -o "$W/$name.cc" "$W/$name.c" 2>"$W/$name.ccerr"; then
+    printf '  SKIP %-28s cc accepts it, so there is nothing to refuse\n' "$name"
+    return
+  fi
+  if "$L" cc "${SYS[@]}" -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"; then
+    fail=$((fail + 1))
+    printf '  TOOK %-28s but cc refuses it\n' "$name"
+    printf '%s\taccepted a program cc refuses\n' "$name" >> "$W/failures.txt"
+    return
+  fi
+  pass=$((pass + 1))
+  printf '  ok   %-28s refused: %s\n' "$name" \
+    "$(head -1 "$W/$name.lberr" | sed 's/^error: //' | cut -c1-58)"
+}
+
 echo "######## librarian cc, against $($CC --version 2>/dev/null | head -1) ########"
 echo
 
@@ -336,6 +364,58 @@ check float_while 'int main(void) { double d = 0.0; int n = 0; while (d < 10.0) 
 check float_cast_chain 'int main(void) { double d = 1e10; float f = (float)d; return (int)((double)f / 1e9); }'
 check char_to_double 'int main(void) { char c = 100; double d = c; return (int)(d / 4); }'
 check unsigned_char_to_double 'int main(void) { unsigned char c = 200; double d = c; return (int)(d / 8); }'
+
+# ------------------------------------ declarations that must agree, and must not
+#
+# Closing 032's M5: a definition was never compared against an earlier
+# declaration, so `long uv_run(...)` followed by a definition returning `int`
+# compiled silently. These are the conflicts that must now be caught, and - the
+# harder half - the refinements that must still be allowed, because rejecting
+# correct C is worse than the gap.
+reject conflict_return_type 'long f(void); int f(void) { return 1; } int main(void) { return f(); }'
+reject conflict_param_type 'void g(int); void g(double); int main(void) { return 0; }'
+reject conflict_param_count 'void g(int); void g(int, int); int main(void) { return 0; }'
+reject conflict_object_type 'extern int x; extern long x; int main(void) { return 0; }'
+reject conflict_object_vs_function 'int x; int x(void); int main(void) { return 0; }'
+reject conflict_typedef 'typedef int T; typedef long T; int main(void) { return 0; }'
+reject typedef_then_object 'typedef int T; int T; int main(void) { return 0; }'
+reject redefine_function 'int f(void) { return 1; } int f(void) { return 2; } int main(void) { return f(); }'
+reject redefine_object 'int x = 1; int x = 2; int main(void) { return x; }'
+reject conflict_pointer_depth 'extern int *p; extern int **p; int main(void) { return 0; }'
+
+check agree_no_prototype 'int f(); int f(int a) { return a; } int main(void) { return f(42) - 42; }'
+check agree_tentative_array 'extern int a[]; int a[4]; int main(void) { a[0] = 7; return a[0]; }'
+check agree_array_param_is_pointer 'void g(int a[10]); void g(int *a); void g(int *a) { a[0] = 3; } int main(void) { int t[2]; g(t); return t[0]; }'
+check agree_tentative_object 'int x; int x; int main(void) { x = 5; return x; }'
+check agree_repeated_typedef 'typedef int T; typedef int T; int main(void) { T v = 3; return v; }'
+check agree_static_then_definition 'static int s(void); static int s(void) { return 7; } int main(void) { return s(); }'
+check agree_prototype_then_definition 'int add(int, int); int add(int a, int b) { return a + b; } int main(void) { return add(20, 22); }'
+check agree_extern_then_definition 'extern int v; int v = 9; int main(void) { return v; }'
+check agree_const_qualifier 'void g(const char *s); void g(const char *s) { (void)s; } int main(void) { g("x"); return 0; }'
+
+# ------------------------------------------------------- inline assembly
+#
+# The other gap: it was parsed and then refused, because emitting nothing for a
+# barrier or a hand-written instruction is a silent wrong answer. Now it is
+# emitted. A constraint this does not implement is still refused by name rather
+# than guessed at - an operand understood wrongly puts an instruction on the
+# wrong register and nothing downstream can notice.
+check asm_bare 'int main(void) { __asm__ __volatile__ ("nop"); return 7; }'
+check asm_file_scope '__asm__ (".globl librarian_marker\nlibrarian_marker:\n  ret"); int main(void) { return 4; }'
+check asm_libuv_pause 'int main(void) { __asm__ __volatile__ ("rep; nop" ::: "memory"); return 0; }'
+check asm_output 'int main(void) { int x; __asm__ ("movl $7, %0" : "=r"(x)); return x; }'
+check asm_input_output 'int main(void) { int x = 5; int y; __asm__ ("movl %1, %0" : "=r"(y) : "r"(x)); return y; }'
+check asm_read_write 'int main(void) { int x = 3; __asm__ ("addl $4, %0" : "+r"(x)); return x; }'
+check asm_named_operands 'int main(void) { int a = 2; int b; __asm__ ("movl %[in], %[out]" : [out] "=r"(b) : [in] "r"(a)); return b; }'
+check asm_immediate 'int main(void) { int x; __asm__ ("movl %1, %0" : "=r"(x) : "i"(9)); return x; }'
+check asm_specific_register 'int main(void) { int x = 6; int y; __asm__ ("movl %%eax, %0" : "=r"(y) : "a"(x)); return y; }'
+check asm_clobber 'int main(void) { int x = 1; __asm__ ("movl $2, %%ecx; addl %%ecx, %0" : "+r"(x) : : "ecx"); return x; }'
+check asm_memory_operand 'int main(void) { int x = 4; __asm__ ("addl $3, %0" : "+m"(x)); return x; }'
+check asm_two_inputs 'int main(void) { int a = 20; int b = 22; int r; __asm__ ("movl %1, %0; addl %2, %0" : "=&r"(r) : "r"(a), "r"(b)); return r; }'
+check asm_long_operand 'int main(void) { long x = 100; long y; __asm__ ("movq %1, %0" : "=r"(y) : "r"(x)); return (int)y; }'
+check asm_byte_modifier 'int main(void) { int x = 0; __asm__ ("movb $5, %b0" : "=r"(x)); return x & 0xff; }'
+check asm_in_loop 'int main(void) { int s = 0; for (int i = 0; i < 4; i++) { int t = i; __asm__ ("addl $1, %0" : "+r"(t)); s += t; } return s; }'
+check asm_percent_literal 'int printf(const char *f, ...); int main(void) { int x = 9; __asm__ ("addl $1, %0" : "+r"(x)); printf("%d\n", x); return 0; }'
 
 echo
 echo "######## $pass passed, $fail failed ########"

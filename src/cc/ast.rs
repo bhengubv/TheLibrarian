@@ -289,6 +289,88 @@ impl Types {
     /// parameter would not change the text. A record is named rather than
     /// expanded here: its own row carries its layout, and the use-set closure
     /// is what brings that row in.
+    /// Whether two types are COMPATIBLE in C's sense (C11 6.2.7), which is
+    /// what decides whether a second declaration of a name agrees with the
+    /// first.
+    ///
+    /// THIS IS NOT EQUALITY, and the difference is the whole difficulty.
+    /// `int f()` and `int f(int)` are compatible, because a declaration
+    /// without a prototype says nothing about the parameters. `int a[]` and
+    /// `int a[10]` are compatible, because the first is an incomplete type the
+    /// second completes. `void f(int a[10])` and `void f(int *a)` are the same
+    /// declaration, because a parameter of array type IS a pointer.
+    ///
+    /// Where the answer is unclear this errs towards COMPATIBLE. A false
+    /// conflict rejects a correct program, which is worse than the gap this
+    /// closes: the gap only means a wrong program is accepted, and that was
+    /// already the state of things.
+    pub fn compatible(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.kind(a), self.kind(b)) {
+            (TyKind::Void, TyKind::Void) => true,
+            (TyKind::Int(k1, s1), TyKind::Int(k2, s2)) => k1 == k2 && s1 == s2,
+            (TyKind::Float(n), TyKind::Float(m)) => n == m,
+            (TyKind::Ptr(x), TyKind::Ptr(y)) => self.compatible(*x, *y),
+            (TyKind::Array(x, n), TyKind::Array(y, m)) => {
+                self.compatible(*x, *y)
+                    && match (n, m) {
+                        (Some(i), Some(j)) => i == j,
+                        // One of them is incomplete, which the other completes.
+                        _ => true,
+                    }
+            }
+            (TyKind::Func(f), TyKind::Func(g)) => {
+                if !self.compatible(f.ret, g.ret) {
+                    return false;
+                }
+                // A declaration with no prototype agrees with any parameter
+                // list. C11 6.7.6.3p15.
+                if !f.has_proto || !g.has_proto {
+                    return true;
+                }
+                f.variadic == g.variadic
+                    && f.params.len() == g.params.len()
+                    && f.params
+                        .iter()
+                        .zip(g.params.iter())
+                        .all(|(p, q)| self.compatible_param(p.ty, q.ty))
+            }
+            (TyKind::Record(x), TyKind::Record(y)) => x == y,
+            (TyKind::Enum(x), TyKind::Enum(y)) => x == y,
+            // An enum's compatible integer type is implementation-defined, so
+            // `enum e` against `int` is a disagreement no program should be
+            // rejected over.
+            (TyKind::Enum(_), TyKind::Int(IntKind::Int, _)) => true,
+            (TyKind::Int(IntKind::Int, _), TyKind::Enum(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Compatibility for a PARAMETER, where an array is a pointer to its
+    /// element and a function is a pointer to itself - C11 6.7.6.3p7 and p8.
+    /// Comparing those literally would make `void f(int a[10])` conflict with
+    /// `void f(int *a)`, which is the same declaration written twice.
+    fn compatible_param(&self, a: TypeId, b: TypeId) -> bool {
+        let under = |id: TypeId| -> Option<TypeId> {
+            match self.kind(id) {
+                TyKind::Array(t, _) => Some(*t),
+                TyKind::Ptr(t) => Some(*t),
+                _ => None,
+            }
+        };
+        match (self.kind(a), self.kind(b)) {
+            (TyKind::Array(..) | TyKind::Ptr(_), TyKind::Array(..) | TyKind::Ptr(_)) => {
+                match (under(a), under(b)) {
+                    (Some(x), Some(y)) => self.compatible(x, y),
+                    _ => false,
+                }
+            }
+            _ => self.compatible(a, b),
+        }
+    }
+
     pub fn render_for_key(&self, id: TypeId) -> String {
         self.render_for_key_at(id, 0)
     }
@@ -561,6 +643,31 @@ pub struct Expr {
     pub loc: Loc,
 }
 
+/// One operand of an inline assembly statement.
+#[derive(Clone, Debug)]
+pub struct AsmOperand {
+    /// `[name]`, for `%[name]` in the template.
+    pub name: Option<String>,
+    /// The constraint string, as written: `"=r"`, `"r"`, `"m"`, `"a"`, `"0"`.
+    pub constraint: String,
+    pub expr: Expr,
+}
+
+/// `__asm__ volatile ("rep; nop" ::: "memory")`, and the operand forms.
+#[derive(Clone, Debug)]
+pub struct Asm {
+    /// The template, with the string literals concatenated and their escapes
+    /// interpreted. `%0`, `%[name]` and `%%` are substituted at emission.
+    pub template: String,
+    pub outputs: Vec<AsmOperand>,
+    pub inputs: Vec<AsmOperand>,
+    /// Registers and `"memory"`/`"cc"` the statement says it destroys. A
+    /// clobbered register is kept out of the pool the operands are allocated
+    /// from, which is the whole reason to parse them.
+    pub clobbers: Vec<String>,
+    pub loc: Loc,
+}
+
 #[derive(Clone, Debug)]
 pub enum Stmt {
     Expr(Expr),
@@ -577,11 +684,9 @@ pub enum Stmt {
     Continue,
     Goto(String),
     Label(String, Box<Stmt>),
-    /// Inline assembly, kept as its source text. It is PARSED so that a unit
-    /// containing one can be read, and REFUSED by the code generator, because
-    /// emitting nothing for it would silently drop a memory barrier or a
-    /// hand-written instruction the program depends on.
-    Asm(String),
+    /// Inline assembly. The template is emitted into the output with its
+    /// operands substituted; see `x86::asm`.
+    Asm(Box<Asm>),
     /// Fill a local with zero bytes, by index. A partial initialiser -
     /// `struct p a = { 7 };` - zero-fills every member it did not mention,
     /// and so does `int a[100] = { 1 };`. Writing those zeros as individual
@@ -691,6 +796,11 @@ pub struct Unit {
     pub decls: Vec<DeclRow>,
     /// Declarations with no citable name.
     pub anon: usize,
+    /// File-scope `__asm__ ("...")`, in the order written. It takes no
+    /// operands - there is nothing at file scope for them to refer to - so
+    /// there is nothing to substitute and the template is emitted as it
+    /// stands.
+    pub file_asm: Vec<String>,
     /// EVERY IDENTIFIER THE UNIT ITSELF WRITES, from its own tokens.
     ///
     /// The use set cannot be seeded from the unit's declarations alone. A unit

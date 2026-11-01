@@ -8,11 +8,17 @@ gate found sixteen missed changes that five plausible mutations did not.**
 
 ## What was measured
 
-The gate ran on the 39 of libuv's 62 units that compiled when it ran. Since
-then designated initialisers took that to 44 — every unit of libuv that can
-compile on Linux at all — so the gate's denominator is smaller than the
-compiler's current reach, and it is printed by the harness rather than implied,
-because a rate quoted without one is not a measurement.
+The gate ran on the 39 of libuv's 62 units that compiled when it ran, and it
+established that for itself: `run.sh` compiles each unit to an object before
+including it, so this denominator is sound.
+
+**A number quoted beside it was not.** The sweep that reported "44 of 62 units
+COMPILE" was running `-fsyntax-only` - the parse rate, measured twice - because
+the edit that was supposed to give it `-c` silently did not apply and nothing
+checked. The real figures, once the harness compiled: **44 parse, 40 compile.**
+The four units that parse and do not compile are all the same gap, a struct
+passed or returned by value. The harness now refuses to report a rate when no
+object file was written.
 
 ## Correctness, which comes first
 
@@ -53,10 +59,12 @@ Read on its own, that table says the key is correct. It does not say that.
   enum's own name appears nowhere in it — 017's shipped silent failure.
 - **M5 proved nothing, and says so.** No object moved, so a key that did not
   move is not evidence. `uv_run` is *called* by no unit that compiles here,
-  only defined by one — and this compiler does not yet compare a definition
-  against an earlier declaration, so the definition's own signature governed
-  the code and nothing changed. The mutation that was meant to test a called
-  function's prototype tested nothing, which is why M6 exists.
+  only defined by one — and at the time this compiler did not compare a
+  definition against an earlier declaration, so the definition's own signature
+  governed the code and nothing changed. The mutation that was meant to test a
+  called function's prototype tested nothing, which is why M6 exists. **That
+  gap is now closed**: a conflicting redeclaration is a diagnostic, so the same
+  mutation would be refused rather than silently accepted.
 
 ### The two mutations that did prove something
 

@@ -27,21 +27,42 @@ mapfile -t SYS < <(bash "$HERE/sysinclude.sh")
 FLAGS=("${SYS[@]}" -I "$TREE/include" -I "$TREE/src"
        -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
 
+# A TIMEOUT IS NOT A REFUSAL, and reporting one as a bare failure with an empty
+# message is a false FAIL - as misleading as a false PASS and harder to notice,
+# because it reads as a finding. `thread.c` is 48524 tokens from 443 files, and
+# on a loaded machine it took longer than the limit; the rate dropped by one and
+# the cause was an empty line in the failure list. The limit is now stated, the
+# exit status is read, and a timeout says so.
+LIMIT=${LIMIT:-120}
 ok=0
 fail=0
+timedout=0
 : > "$W/fails.txt"
 for f in "$TREE"/src/*.c "$TREE"/src/unix/*.c; do
   [ -f "$f" ] || continue
-  if timeout 30 "$L" cc -fsyntax-only "${FLAGS[@]}" "$f" >/dev/null 2>"$W/e.txt"; then
+  if timeout "$LIMIT" "$L" cc -fsyntax-only "${FLAGS[@]}" "$f" \
+     >/dev/null 2>"$W/e.txt"; then
     ok=$((ok + 1))
+    continue
+  fi
+  rc=$?
+  fail=$((fail + 1))
+  if [ "$rc" = "124" ]; then
+    timedout=$((timedout + 1))
+    printf '%s\tTIMED OUT after %ss - not a refusal\n' "$(basename "$f")" "$LIMIT" \
+      >> "$W/fails.txt"
   else
-    fail=$((fail + 1))
     printf '%s\t%s\n' "$(basename "$f")" \
       "$(head -1 "$W/e.txt" | sed 's/^error: //')" >> "$W/fails.txt"
   fi
 done
 
 total=$((ok + fail))
+if [ "$timedout" -gt 0 ]; then
+  echo "NOTE: $timedout unit(s) TIMED OUT rather than being refused, so this"
+  echo "      rate is a floor and not a measurement. Re-run on a quiet machine."
+  echo
+fi
 echo "######## $(basename "$TREE"): $ok of $total units parse ########"
 echo
 if [ "$fail" -gt 0 ]; then

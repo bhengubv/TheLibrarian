@@ -33,21 +33,59 @@ mapfile -t SYS < <(bash "$HERE/sysinclude.sh")
 FLAGS=("${SYS[@]}" -I "$TREE/include" -I "$TREE/src"
        -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
 
+# THIS SCRIPT SPENT ITS WHOLE LIFE RUNNING `-fsyntax-only`.
+#
+# It was generated from sweep.sh by replacing the command, and that replacement
+# silently did not apply: the pattern had a line continuation in it that the
+# generating script had already eaten, and nothing asserted that it took. So
+# "44 of 62 units COMPILE" was the parse rate measured a second time, and "the
+# back end adds no failures of its own" was never measured at all. It went into
+# a commit and into the README before anybody looked at this line.
+#
+# The lesson is the one this repository keeps relearning: a harness nobody
+# checks against what it claims to measure will agree with you.
+#
+# A TIMEOUT IS NOT A REFUSAL either. `thread.c` is 48524 tokens from 443 files
+# and exceeded the old 30s limit on a loaded machine, which dropped the rate by
+# one and explained itself with an empty line in the failure list.
+LIMIT=${LIMIT:-120}
 ok=0
 fail=0
+timedout=0
 : > "$W/fails.txt"
 for f in "$TREE"/src/*.c "$TREE"/src/unix/*.c; do
   [ -f "$f" ] || continue
-  if timeout 30 "$L" cc -fsyntax-only "${FLAGS[@]}" "$f" >/dev/null 2>"$W/e.txt"; then
+  if timeout "$LIMIT" "$L" cc -c -o "$W/$(basename "$f" .c).o"      "${FLAGS[@]}" "$f" >/dev/null 2>"$W/e.txt"; then
     ok=$((ok + 1))
+    continue
+  fi
+  rc=$?
+  fail=$((fail + 1))
+  if [ "$rc" = "124" ]; then
+    timedout=$((timedout + 1))
+    printf '%s	TIMED OUT after %ss - not a refusal
+' "$(basename "$f")" "$LIMIT"       >> "$W/fails.txt"
   else
-    fail=$((fail + 1))
-    printf '%s\t%s\n' "$(basename "$f")" \
-      "$(head -1 "$W/e.txt" | sed 's/^error: //')" >> "$W/fails.txt"
+    printf '%s	%s
+' "$(basename "$f")"       "$(head -1 "$W/e.txt" | sed 's/^error: //')" >> "$W/fails.txt"
   fi
 done
 
+# A SELF-CHECK ON THIS HARNESS, because the absence of one is what let it
+# measure the wrong thing for a day: if units were reported as compiled and no
+# object file exists, the command being run is not the command this script says
+# it runs.
+if [ "$ok" -gt 0 ]; then
+  objs=$(ls "$W"/*.o 2>/dev/null | wc -l)
+  [ "$objs" -gt 0 ] || die "$ok unit(s) reported as compiled and not one object file was written. This harness is not measuring what it claims to."
+fi
+
 total=$((ok + fail))
+if [ "$timedout" -gt 0 ]; then
+  echo "NOTE: $timedout unit(s) TIMED OUT rather than being refused, so this"
+  echo "      rate is a floor and not a measurement. Re-run on a quiet machine."
+  echo
+fi
 echo "######## $(basename "$TREE"): $ok of $total units COMPILE ########"
 echo
 if [ "$fail" -gt 0 ]; then

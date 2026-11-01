@@ -19,6 +19,12 @@
 //! arithmetic says `float + float` is a `float` and a program can see the
 //! difference.
 //!
+//! INLINE ASSEMBLY is emitted rather than refused - see `asm`, which covers
+//! the register, memory, immediate and specific-register constraints and
+//! refuses any other BY NAME. An operand understood wrongly puts an
+//! instruction on the wrong register and nothing downstream can notice, so
+//! there is no fallback in that function on purpose.
+//!
 //! WHAT IS REFUSED RATHER THAN GUESSED. Passing or returning a struct by value
 //! needs System V's eightbyte classification, and this emits a diagnostic for
 //! it instead of plausible-looking wrong code. A compiler that silently
@@ -223,6 +229,15 @@ impl<'a> Gen<'a> {
         }
 
         self.raw("  .text");
+        // File-scope assembly, before the functions and in the order written.
+        for text in &unit.file_asm {
+            let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
+            for line in lines {
+                if !line.is_empty() {
+                    self.emit(&line);
+                }
+            }
+        }
         for f in &unit.functions {
             self.function(f)?;
         }
@@ -492,13 +507,7 @@ impl<'a> Gen<'a> {
     fn stmt(&mut self, s: &Stmt, f: &Fn) -> Result<(), Error> {
         match s {
             Stmt::Nothing => Ok(()),
-            Stmt::Asm(text) => Err(err(
-                Loc::new(super::lex::FileId(0), 0, 0),
-                format!(
-                    "inline assembly is not implemented: `{}`. It was parsed rather than ignored - emitting nothing for it would drop whatever the program needed it for.",
-                    text.chars().take(60).collect::<String>()
-                ),
-            )),
+            Stmt::Asm(a) => self.asm(a, f),
             Stmt::Zero(i) => {
                 // A block fill. `rep stosb` clobbers %rdi, %rcx and %rax, none
                 // of which is live between statements in this machine model.
@@ -857,6 +866,19 @@ impl<'a> Gen<'a> {
                 if matches!(self.types.kind(lhs.ty), TyKind::Record(_)) {
                     match &rhs.kind {
                         ExprKind::Load(inner) => self.addr(inner, f)?,
+                        // `buf = uv_buf_init(NULL, 0);` - the right side is a
+                        // struct arriving in registers, with no address to
+                        // copy from. It used to reach `addr` and come out as
+                        // "this expression has no address", which is true and
+                        // tells nobody what is wrong. It is the same
+                        // eightbyte-classification gap as returning one, and
+                        // says so now: two of libuv's units stop here.
+                        ExprKind::Call(..) => {
+                            return Err(err(
+                                e.loc,
+                                "assigning a struct returned by value needs System V's eightbyte classification, which is not implemented",
+                            ))
+                        }
                         _ => self.addr(rhs, f)?,
                     }
                 } else {
@@ -1640,6 +1662,361 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Inline assembly.
+    ///
+    /// WHAT IS SUPPORTED AND WHAT IS REFUSED, because the difference matters
+    /// more here than anywhere else in this file: a constraint understood
+    /// wrongly produces an instruction operating on the wrong register, and
+    /// nothing downstream can notice. So every constraint is either handled or
+    /// named in a diagnostic, and there is no fallback.
+    ///
+    /// Handled: `r` (any register), `a`/`b`/`c`/`d`/`S`/`D` (a specific one),
+    /// `m` (memory, as `(%reg)` holding the address), `i`/`n` (an immediate
+    /// from a constant expression), a digit (the same place as that operand),
+    /// and the `=`, `+`, `&` and `%` prefixes. Alternatives separated by `,`
+    /// are read left to right and the first handled one is taken.
+    ///
+    /// Refused: everything else, including `asm goto`, floating-point
+    /// constraints, and any operand whose type does not fit in a register.
+    ///
+    /// Clobbered registers are kept out of the pool. `"memory"` and `"cc"`
+    /// need nothing: this compiler keeps no value in a register across a
+    /// statement and reads no condition flag across one either, so there is
+    /// nothing for a barrier to invalidate. That will stop being true the day
+    /// there is a register allocator, and this comment is where that
+    /// assumption is written down.
+    fn asm(&mut self, a: &Asm, f: &Fn) -> Result<(), Error> {
+        // The order is GCC's: outputs are numbered first, then inputs.
+        let n_out = a.outputs.len();
+        let total = n_out + a.inputs.len();
+        if total > 8 {
+            return Err(err(
+                a.loc,
+                format!("inline assembly with {total} operands; this allocates at most 8"),
+            ));
+        }
+
+        // A pool of caller-saved registers, minus anything clobbered. %rax is
+        // last so that a statement which also wants it by name ("a") is more
+        // likely to get it.
+        const POOL: [&str; 8] =
+            ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9", "%r10", "%r11"];
+        let mut free: Vec<&str> = POOL
+            .iter()
+            .copied()
+            .filter(|r| !a.clobbers.iter().any(|c| reg_matches(c, r)))
+            .collect();
+        if !a.clobbers.iter().any(|c| reg_matches(c, "%rax")) {
+            free.push("%rax");
+        }
+
+        #[derive(Clone)]
+        enum Where {
+            /// A 64-bit register name; the operand's width picks the spelling.
+            Reg(&'static str),
+            /// An immediate, already rendered.
+            Imm(String),
+            /// Memory at an address held in this register.
+            Mem(&'static str),
+        }
+
+        let mut place: Vec<Where> = Vec::with_capacity(total);
+        let mut is_output = vec![false; total];
+        let mut read_write = vec![false; total];
+
+        for i in 0..total {
+            let op = if i < n_out { &a.outputs[i] } else { &a.inputs[i - n_out] };
+            let (kind, body) = split_constraint(&op.constraint);
+            is_output[i] = i < n_out || kind.contains('=') || kind.contains('+');
+            read_write[i] = kind.contains('+');
+
+            // A digit means "the same place as that operand", which is how
+            // `"+r"` is usually written as an output and an input pair.
+            if let Some(d) = body.chars().next().filter(|c| c.is_ascii_digit()) {
+                let k = d as usize - '0' as usize;
+                let Some(p) = place.get(k).cloned() else {
+                    return Err(err(
+                        a.loc,
+                        format!("constraint `{}` refers to operand {k}, which does not exist yet", op.constraint),
+                    ));
+                };
+                place.push(p);
+                continue;
+            }
+
+            let mut chosen: Option<Where> = None;
+            for alt in body.split(',') {
+                let alt = alt.trim();
+                let Some(c) = alt.chars().next() else { continue };
+                chosen = match c {
+                    'r' | 'q' | 'Q' | 'R' => {
+                        let Some(r) = free.pop() else {
+                            return Err(err(a.loc, "inline assembly ran out of registers"));
+                        };
+                        Some(Where::Reg(r))
+                    }
+                    'a' | 'b' | 'c' | 'd' | 'S' | 'D' => {
+                        let r = match c {
+                            'a' => "%rax",
+                            'b' => "%rbx",
+                            'c' => "%rcx",
+                            'd' => "%rdx",
+                            'S' => "%rsi",
+                            _ => "%rdi",
+                        };
+                        if r == "%rbx" {
+                            // Callee-saved: using it would need a save and a
+                            // restore around the statement, and getting that
+                            // wrong corrupts the caller.
+                            return Err(err(
+                                a.loc,
+                                "the `b` constraint wants %rbx, which is callee-saved and not saved here",
+                            ));
+                        }
+                        free.retain(|x| *x != r);
+                        Some(Where::Reg(r))
+                    }
+                    'm' | 'o' | 'V' => {
+                        let Some(r) = free.pop() else {
+                            return Err(err(a.loc, "inline assembly ran out of registers"));
+                        };
+                        Some(Where::Mem(r))
+                    }
+                    'i' | 'n' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' => {
+                        let Some(v) = const_of(&op.expr) else {
+                            return Err(err(
+                                a.loc,
+                                format!("constraint `{}` needs a constant, and this operand is not one", op.constraint),
+                            ));
+                        };
+                        Some(Where::Imm(format!("${v}")))
+                    }
+                    _ => None,
+                };
+                if chosen.is_some() {
+                    break;
+                }
+            }
+            let Some(w) = chosen else {
+                return Err(err(
+                    a.loc,
+                    format!(
+                        "constraint `{}` is not implemented; it is refused rather than guessed at",
+                        op.constraint
+                    ),
+                ));
+            };
+            if matches!(w, Where::Imm(_)) && is_output[i] {
+                return Err(err(a.loc, "an immediate cannot be an output operand"));
+            }
+            place.push(w);
+        }
+
+        // EVERY OPERAND IS EVALUATED ONTO THE STACK BEFORE ANY REGISTER IS
+        // LOADED, which is the same reason `call` does it: evaluating the
+        // second operand can use %rdi, %rcx, %rdx, %r10 or %r11, and if the
+        // first operand is already sitting in one of those it is destroyed. A
+        // subtraction is enough to do it, because the stack machine pops its
+        // right-hand side into %rdi.
+        let mut spilled: Vec<usize> = Vec::new();
+        for i in 0..total {
+            let op = if i < n_out { &a.outputs[i] } else { &a.inputs[i - n_out] };
+            let needs_value = i >= n_out || read_write[i];
+            match &place[i] {
+                Where::Imm(_) => {}
+                Where::Mem(_) => {
+                    // The operand's ADDRESS, whether it is read or written.
+                    self.addr(strip_load(&op.expr), f)?;
+                    self.push();
+                    spilled.push(i);
+                }
+                Where::Reg(_) => {
+                    if !needs_value {
+                        continue;
+                    }
+                    if self.types.is_float(op.expr.ty) {
+                        return Err(err(
+                            a.loc,
+                            "a floating-point operand needs an SSE constraint, which is not implemented",
+                        ));
+                    }
+                    if matches!(self.types.kind(op.expr.ty), TyKind::Record(_)) {
+                        return Err(err(a.loc, "a struct cannot be an assembly operand"));
+                    }
+                    if i < n_out {
+                        // A `+` operand is held as a PLACE, because it also has
+                        // to be stored back into. Reading it is therefore a
+                        // load from its address rather than an evaluation.
+                        self.addr(strip_load(&op.expr), f)?;
+                        self.load(op.expr.ty, a.loc)?;
+                    } else {
+                        self.expr(&op.expr, f)?;
+                    }
+                    self.push();
+                    spilled.push(i);
+                }
+            }
+        }
+        for &i in spilled.iter().rev() {
+            let r = match &place[i] {
+                Where::Reg(r) | Where::Mem(r) => *r,
+                Where::Imm(_) => continue,
+            };
+            self.pop(r);
+        }
+
+        // The template, with the operands substituted. A register operand is
+        // named at the width the template asks for; a memory one is the
+        // address register in parentheses; an immediate is already rendered.
+        let names: Vec<String> = place
+            .iter()
+            .map(|w| match w {
+                Where::Reg(r) => (*r).to_string(),
+                Where::Mem(r) => format!("({r})"),
+                Where::Imm(v) => v.clone(),
+            })
+            .collect();
+        // THE DEFAULT WIDTH IS THE OPERAND'S OWN, not 64 bits. `movl %0` with
+        // an `int` operand must come out as `movl %eax`; substituting `%rax`
+        // there is an instruction the assembler will reject - loudly, which is
+        // the right way for this to be wrong, but wrong all the same.
+        let widths: Vec<u64> = (0..total)
+            .map(|i| {
+                let op = if i < n_out { &a.outputs[i] } else { &a.inputs[i - n_out] };
+                self.types.size_of(op.expr.ty).clamp(1, 8)
+            })
+            .collect();
+        let body = self.asm_template(a, &names, &widths)?;
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            self.emit(line);
+        }
+
+        // STORE THE OUTPUTS BACK, VALUES FIRST. Computing a destination
+        // address runs `addr`, which leaves it in %rax and may clobber %rdi,
+        // %rcx, %rdx, %r10 and %r11 on the way - so every output value is
+        // pushed before any address is computed. %rax is the first register
+        // the pool hands out, so an output in %rax storing through an address
+        // also in %rax wrote the ADDRESS into the variable, and that is the
+        // common case rather than a corner.
+        let outs: Vec<usize> = (0..n_out)
+            .filter(|i| matches!(place[*i], Where::Reg(_)))
+            .collect();
+        for &i in &outs {
+            let Where::Reg(r) = &place[i] else { continue };
+            let s = format!("mov {r}, %rax");
+            self.emit(&s);
+            self.push();
+        }
+        for &i in outs.iter().rev() {
+            let op = &a.outputs[i];
+            // The address first, into %rdi - `addr` is balanced, so the value
+            // pushed above is still exactly one pop away afterwards.
+            self.addr(strip_load(&op.expr), f)?;
+            self.emit("mov %rax, %rdi");
+            self.pop("%rax");
+            let st = match self.types.size_of(op.expr.ty) {
+                1 => "mov %al, (%rdi)",
+                2 => "mov %ax, (%rdi)",
+                4 => "mov %eax, (%rdi)",
+                _ => "mov %rax, (%rdi)",
+            };
+            self.emit(st);
+        }
+        Ok(())
+    }
+
+    /// Substitute `%0`, `%[name]`, `%%` and the width modifiers in a template.
+    fn asm_template(
+        &self,
+        a: &Asm,
+        names: &[String],
+        widths: &[u64],
+    ) -> Result<String, Error> {
+        let mut out = String::with_capacity(a.template.len() + 32);
+        let b: Vec<char> = a.template.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != '%' {
+                out.push(b[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= b.len() {
+                return Err(err(a.loc, "an assembly template ending in `%`"));
+            }
+            // `%%` is a literal percent, and `%=` a unique number.
+            if b[i] == '%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            // A width modifier: %b0, %w0, %k0, %q0 for 8, 16, 32 and 64 bits.
+            let mut width: Option<char> = None;
+            if matches!(b[i], 'b' | 'w' | 'k' | 'q' | 'h' | 'l') && i + 1 < b.len() {
+                if b[i + 1].is_ascii_digit() || b[i + 1] == '[' {
+                    width = Some(b[i]);
+                    i += 1;
+                }
+            }
+            let which = if b[i] == '[' {
+                let mut name = String::new();
+                i += 1;
+                while i < b.len() && b[i] != ']' {
+                    name.push(b[i]);
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return Err(err(a.loc, "an unterminated `%[name]` in an assembly template"));
+                }
+                i += 1;
+                let mut found = None;
+                for (k, op) in a.outputs.iter().chain(a.inputs.iter()).enumerate() {
+                    if op.name.as_deref() == Some(name.as_str()) {
+                        found = Some(k);
+                    }
+                }
+                match found {
+                    Some(k) => k,
+                    None => {
+                        return Err(err(
+                            a.loc,
+                            format!("`%[{name}]` names no operand of this statement"),
+                        ))
+                    }
+                }
+            } else if b[i].is_ascii_digit() {
+                let k = b[i] as usize - '0' as usize;
+                i += 1;
+                k
+            } else {
+                return Err(err(
+                    a.loc,
+                    format!("`%{}` in an assembly template is not understood", b[i]),
+                ));
+            };
+            let Some(base) = names.get(which) else {
+                return Err(err(
+                    a.loc,
+                    format!("`%{which}` names no operand of this statement"),
+                ));
+            };
+            let size = match width {
+                Some('b') | Some('h') => 1,
+                Some('w') => 2,
+                Some('k') => 4,
+                Some('q') => 8,
+                _ => widths.get(which).copied().unwrap_or(8),
+            };
+            out.push_str(&reg_at(base, size));
+        }
+        Ok(out)
+    }
+
     fn call(
         &mut self,
         callee: &Expr,
@@ -1813,6 +2190,102 @@ impl<'a> Gen<'a> {
             self.emit(s);
         }
         Ok(())
+    }
+}
+
+/// Does a clobber string name this register, in any of its spellings?
+fn reg_matches(clobber: &str, reg64: &str) -> bool {
+    let c = clobber.trim().trim_start_matches('%').to_ascii_lowercase();
+    let want = reg64.trim_start_matches('%');
+    if c == want {
+        return true;
+    }
+    // The 8, 16 and 32-bit spellings of the same register.
+    let group: &[&str] = match want {
+        "rax" => &["eax", "ax", "al", "ah"],
+        "rbx" => &["ebx", "bx", "bl", "bh"],
+        "rcx" => &["ecx", "cx", "cl", "ch"],
+        "rdx" => &["edx", "dx", "dl", "dh"],
+        "rsi" => &["esi", "si", "sil"],
+        "rdi" => &["edi", "di", "dil"],
+        "r8" => &["r8d", "r8w", "r8b"],
+        "r9" => &["r9d", "r9w", "r9b"],
+        "r10" => &["r10d", "r10w", "r10b"],
+        "r11" => &["r11d", "r11w", "r11b"],
+        _ => &[],
+    };
+    group.contains(&c.as_str())
+}
+
+/// The leading `=`, `+`, `&`, `%` and `*` of a constraint, split from the rest.
+fn split_constraint(c: &str) -> (String, String) {
+    let mut kind = String::new();
+    let mut rest = String::new();
+    for ch in c.chars() {
+        if rest.is_empty() && matches!(ch, '=' | '+' | '&' | '%' | '*' | '#') {
+            kind.push(ch);
+        } else {
+            rest.push(ch);
+        }
+    }
+    (kind, rest)
+}
+
+/// A constant operand's value, for an `i` constraint.
+fn const_of(e: &Expr) -> Option<i64> {
+    match &e.kind {
+        ExprKind::Int(v) => Some(*v),
+        ExprKind::Cast(inner) | ExprKind::Load(inner) => const_of(inner),
+        _ => None,
+    }
+}
+
+/// An operand expression's PLACE rather than its value, for an output or a
+/// memory constraint. The parser wraps every rvalue in a `Load`, and what is
+/// wanted here is what it wrapped.
+fn strip_load(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Load(inner) => inner,
+        _ => e,
+    }
+}
+
+/// A register spelled at a given width in bytes.
+///
+/// Anything that is not a bare register - a memory operand's `(%rdi)`, an
+/// immediate's `$7` - is returned untouched. A width modifier on one of those
+/// means something this does not implement, and quietly rewriting it would be
+/// the kind of silent wrong answer the whole statement is written to avoid.
+fn reg_at(reg64: &str, size: u64) -> String {
+    if !reg64.starts_with('%') {
+        return reg64.to_string();
+    }
+    let name = reg64.trim_start_matches('%');
+    if size == 8 {
+        return reg64.to_string();
+    }
+    // %r8 to %r11 are spelled with a suffix; the older registers change their
+    // name entirely.
+    let numbered =
+        name.starts_with('r') && name.len() > 1 && name[1..].chars().all(|c| c.is_ascii_digit());
+    if numbered {
+        return match size {
+            1 => format!("%{name}b"),
+            2 => format!("%{name}w"),
+            _ => format!("%{name}d"),
+        };
+    }
+    let core = &name[1..];
+    match (size, name) {
+        (1, "rax") => "%al".into(),
+        (1, "rbx") => "%bl".into(),
+        (1, "rcx") => "%cl".into(),
+        (1, "rdx") => "%dl".into(),
+        (1, "rsi") => "%sil".into(),
+        (1, "rdi") => "%dil".into(),
+        (1, _) => format!("%{core}l"),
+        (2, _) => format!("%{core}"),
+        _ => format!("%e{core}"),
     }
 }
 

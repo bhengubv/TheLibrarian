@@ -38,31 +38,37 @@
 //! a clang plugin at 8-13% of a compile. Here there is no plugin and no host to
 //! export symbols, because the walk and the codegen read the same tree.
 
-//! WHAT IT READS TODAY: 44 of libuv's 62 units, which is every one of them that
-//! can compile on Linux at all. Of the other 18, sixteen open another
+//! WHAT IT READS AND WHAT IT EMITS, which are not the same number: **44 of
+//! libuv's 62 units parse and 40 compile.** Sixteen of the rest open another
 //! platform's headers - `mach/mach.h`, `FindDirectory.h`, `kvm.h` - one reads a
 //! `uv_loop_s` member that exists only where the poll backend is used, and one
 //! calls `setproctitle`, which nothing on this machine declares. `cc` compiles
 //! that last one with a warning, under the implicit-declaration rule C89 had
-//! and C99 removed; this compiler refuses it. That is a deliberate difference
-//! and it is the only unit where the two disagree about whether the program is
-//! valid.
+//! and C99 removed; this compiler refuses it, which is a deliberate difference.
 //!
-//! WHAT IT DOES NOT CHECK, found by 032's M5 and written down rather than
-//! left to be rediscovered: a definition is not checked against an earlier
-//! declaration of the same name. `long uv_run(uv_loop_t*, uv_run_mode);`
-//! followed by a definition returning `int` is a diagnostic in every real
-//! compiler and is silently accepted here, with the definition's own signature
-//! governing the code. It is a wrong program accepted rather than a right one
-//! miscompiled, which is the less bad of the two - but it is why M5 moved no
-//! object and therefore proved nothing, and a compiler that does not compare a
-//! prototype against its definition is not type-checking C.
+//! The four units that parse and do not compile are all ONE gap: a struct
+//! passed or returned by value, which needs System V's eightbyte
+//! classification. `uv_buf_init` returns one and `buf = uv_buf_init(...)`
+//! assigns the result, so it is the next thing worth doing rather than an
+//! exotic corner.
 //!
-//! The fix is not free: `extern int a[];` completed later by `int a[10];` is
-//! legal and renders differently, as does a function declared without a
-//! prototype and later defined with one. Getting those wrong would reject
-//! correct code, so this waits for the rules to be written out properly rather
-//! than being bolted on from the render comparison that is already here.
+//! Those two numbers were the same for a while, and the reason was a harness
+//! defect rather than a property of the compiler: `sweep-obj.sh` was running
+//! `-fsyntax-only`, so it reported the parse rate twice and "the back end adds
+//! no failures of its own" was never measured. It has a self-check now.
+//!
+//! A SECOND DECLARATION IS NOW CHECKED AGAINST THE FIRST, which 032's M5
+//! found missing: `long uv_run(uv_loop_t*, uv_run_mode);` followed by a
+//! definition returning `int` was silently accepted, with the definition's own
+//! signature governing the code. `Types::compatible` implements C11 6.2.7, and
+//! the hard half is what it must still ALLOW - `int f()` then `int f(int)`,
+//! `extern int a[]` completed by `int a[4]`, `void g(int a[10])` against
+//! `void g(int *a)` - because rejecting correct C is worse than the gap was.
+//!
+//! One difference remains and is deliberate: this compiler drops type
+//! qualifiers, so `const char *` against `char *` is accepted where a real
+//! compiler rejects it. Qualifiers would have to be carried in the type system
+//! before that could be caught, and nothing else needs them yet.
 
 pub mod ast;
 pub mod driver;

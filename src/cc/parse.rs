@@ -66,6 +66,10 @@ pub struct Parser<'a> {
     /// declaration's origin is what splits the published surface into what this
     /// unit DECLARES and what it DEPENDS ON.
     primary: FileId,
+    /// Names already DEFINED at file scope - a function with a body, or an
+    /// object with an initialiser. A second definition of either is an error,
+    /// and nothing else in the parser would notice.
+    defined: std::collections::HashSet<String>,
     /// Whether a function body is being parsed. A compound literal needs
     /// somewhere to put its object, and inside a function that is a frame
     /// slot; at file scope it would need a static, which is a different
@@ -126,6 +130,7 @@ impl<'a> Parser<'a> {
             switch_default: Vec::new(),
             labels: 0,
             in_func: false,
+            defined: std::collections::HashSet::new(),
             primary,
         };
         p.unit.mentions = mentions;
@@ -360,8 +365,18 @@ impl<'a> Parser<'a> {
                 || self.peek().is_ident("asm")
             {
                 let loc = self.here();
-                self.asm_statement()?;
-                return Err(err(loc, "file-scope inline assembly is not implemented"));
+                let st = self.asm_statement()?;
+                let Stmt::Asm(a) = st else {
+                    return Err(err(loc, "expected inline assembly"));
+                };
+                if !a.outputs.is_empty() || !a.inputs.is_empty() {
+                    return Err(err(
+                        loc,
+                        "file-scope inline assembly cannot have operands: nothing at file scope exists for one to refer to",
+                    ));
+                }
+                self.unit.file_asm.push(a.template.clone());
+                continue;
             }
             self.external_declaration()?;
         }
@@ -434,9 +449,63 @@ impl<'a> Parser<'a> {
                 return Err(err(loc, "a declaration at file scope needs a name"));
             };
 
+            // A SECOND DECLARATION MUST AGREE WITH THE FIRST. Without this,
+            // `long uv_run(uv_loop_t*, uv_run_mode);` followed by a definition
+            // returning `int` compiled silently, with the definition's own
+            // signature governing the code - a wrong program accepted, and the
+            // reason 032's M5 moved no object and therefore proved nothing.
+            //
+            // Only file scope is checked. An inner declaration that shadows an
+            // outer one is legal, and `lookup` walks outwards, so doing this
+            // inside a function would reject correct code.
+            match self.lookup(&name) {
+                Some(Sym::Global(_, prev)) => {
+                    let prev = *prev;
+                    if specs.is_typedef {
+                        return Err(err(
+                            dloc,
+                            format!("`{name}` was declared as a value and is now a typedef"),
+                        ));
+                    }
+                    if !self.types.compatible(prev, ty) {
+                        return Err(err(
+                            dloc,
+                            format!(
+                                "conflicting types for `{name}`: it was declared as {} and is now {}",
+                                self.types.render_for_key(prev),
+                                self.types.render_for_key(ty)
+                            ),
+                        ));
+                    }
+                }
+                Some(Sym::Typedef(prev)) => {
+                    let prev = *prev;
+                    if !specs.is_typedef {
+                        return Err(err(
+                            dloc,
+                            format!("`{name}` is a typedef and is now declared as a value"),
+                        ));
+                    }
+                    if !self.types.compatible(prev, ty) {
+                        return Err(err(
+                            dloc,
+                            format!(
+                                "conflicting typedefs for `{name}`: {} and now {}",
+                                self.types.render_for_key(prev),
+                                self.types.render_for_key(ty)
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
             if specs.is_typedef {
                 self.declare(&name, Sym::Typedef(ty));
             } else if first && self.types.as_func(ty).is_some() && self.peek().is_punct("{") {
+                if !self.defined.insert(name.clone()) {
+                    return Err(err(dloc, format!("redefinition of `{name}`")));
+                }
                 self.declare(&name, Sym::Global(name.clone(), ty));
                 self.function_body(name, ty, specs.is_static, loc)?;
                 return Ok(());
@@ -445,18 +514,49 @@ impl<'a> Parser<'a> {
             } else {
                 self.declare(&name, Sym::Global(name.clone(), ty));
                 let init = if self.eat("=") {
+                    // A tentative definition may be repeated; one WITH an
+                    // initialiser may not. C11 6.9.2.
+                    if !self.defined.insert(name.clone()) {
+                        return Err(err(dloc, format!("redefinition of `{name}`")));
+                    }
                     self.global_initialiser(ty)?
                 } else {
                     Init::None
                 };
-                self.unit.globals.push(Global {
-                    name,
-                    ty,
-                    init,
-                    is_static: specs.is_static,
-                    is_extern: specs.is_extern,
-                    loc,
-                });
+                // TENTATIVE DEFINITIONS COALESCE INTO ONE OBJECT. `int x;`
+                // twice at file scope declares the same object twice, which
+                // C11 6.9.2 allows and this emitted as two definitions of the
+                // same symbol - so `as` refused the output with "symbol `x' is
+                // already defined". The declaration check added above was
+                // right to allow the program; the bug was further down.
+                //
+                // A later declaration WITH an initialiser, or with a complete
+                // type where the first was incomplete, replaces what is held:
+                // `extern int a[];` followed by `int a[4];` is one object of
+                // four ints, and `extern int v; int v = 9;` is one object
+                // holding 9.
+                match self.unit.globals.iter().position(|g| g.name == name) {
+                    Some(slot) => {
+                        let has_init = !matches!(init, Init::None);
+                        let bigger = self.types.size_of(ty)
+                            > self.types.size_of(self.unit.globals[slot].ty);
+                        if has_init {
+                            self.unit.globals[slot].init = init;
+                        }
+                        if has_init || bigger {
+                            self.unit.globals[slot].ty = ty;
+                            self.unit.globals[slot].is_extern = false;
+                        }
+                    }
+                    None => self.unit.globals.push(Global {
+                        name,
+                        ty,
+                        init,
+                        is_static: specs.is_static,
+                        is_extern: specs.is_extern,
+                        loc,
+                    }),
+                }
             }
             first = false;
             if self.eat(",") {
@@ -1215,6 +1315,7 @@ impl<'a> Parser<'a> {
     fn asm_statement(&mut self) -> Result<Stmt, Error> {
         let loc = self.here();
         self.bump();
+        let mut is_goto = false;
         while self.peek().kind == Kind::Ident
             && matches!(
                 self.peek().text.as_str(),
@@ -1222,31 +1323,105 @@ impl<'a> Parser<'a> {
                     | "__inline__" | "goto"
             )
         {
+            if self.peek().text == "goto" {
+                is_goto = true;
+            }
             self.bump();
         }
         self.expect("(")?;
-        let mut text = String::new();
-        let mut depth = 1usize;
-        loop {
-            if self.done() {
-                return Err(err(loc, "unterminated inline assembly"));
-            }
+
+        // The template: adjacent string literals concatenate, as everywhere
+        // else in C.
+        if self.peek().kind != Kind::Str {
+            return Err(err(self.here(), "inline assembly needs a template string"));
+        }
+        let mut bytes = Vec::new();
+        while self.peek().kind == Kind::Str {
             let t = self.bump();
-            if t.is_punct("(") {
-                depth += 1;
-            } else if t.is_punct(")") {
-                depth -= 1;
-                if depth == 0 {
-                    break;
+            bytes.extend(string_bytes(&t.text));
+        }
+        let template = String::from_utf8_lossy(&bytes).to_string();
+
+        let mut outputs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut clobbers = Vec::new();
+        if self.eat(":") {
+            self.asm_operands(&mut outputs, false)?;
+            if self.eat(":") {
+                self.asm_operands(&mut inputs, true)?;
+                if self.eat(":") {
+                    while self.peek().kind == Kind::Str {
+                        let t = self.bump();
+                        clobbers.push(
+                            String::from_utf8_lossy(&string_bytes(&t.text)).to_string(),
+                        );
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    if self.eat(":") {
+                        // `asm goto`'s label list. The jump leaves this
+                        // statement for a label the code generator knows
+                        // nothing about, so it is refused rather than guessed.
+                        return Err(err(loc, "`asm goto` is not implemented"));
+                    }
                 }
             }
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&t.text);
         }
+        self.expect(")")?;
         let _ = self.eat(";");
-        Ok(Stmt::Asm(text))
+        if is_goto {
+            return Err(err(loc, "`asm goto` is not implemented"));
+        }
+        Ok(Stmt::Asm(Box::new(Asm {
+            template,
+            outputs,
+            inputs,
+            clobbers,
+            loc,
+        })))
+    }
+
+    /// `[name] "constraint" (expression)`, comma-separated, possibly none.
+    ///
+    /// AN INPUT IS AN RVALUE AND AN OUTPUT IS A PLACE, which is the difference
+    /// that matters: without the conversion, `"r"(x)` loaded x's ADDRESS into
+    /// the operand register and the assembly operated on a pointer. Ten of the
+    /// fifteen assembly cases failed on it, and the five that passed were the
+    /// ones that never needed a value - an output-only operand, an immediate,
+    /// a memory operand.
+    fn asm_operands(
+        &mut self,
+        out: &mut Vec<AsmOperand>,
+        is_input: bool,
+    ) -> Result<(), Error> {
+        loop {
+            if self.peek().kind != Kind::Str && !self.peek().is_punct("[") {
+                return Ok(());
+            }
+            let loc = self.here();
+            let name = if self.eat("[") {
+                let n = self.ident()?;
+                self.expect("]")?;
+                Some(n)
+            } else {
+                None
+            };
+            if self.peek().kind != Kind::Str {
+                return Err(err(loc, "an assembly operand needs a constraint string"));
+            }
+            let c = self.bump();
+            let constraint =
+                String::from_utf8_lossy(&string_bytes(&c.text)).to_string();
+            self.expect("(")?;
+            let expr = self.expression()?;
+            let expr = if is_input { self.rvalue(expr) } else { expr };
+            self.expect(")")?;
+            out.push(AsmOperand { name, constraint, expr });
+            if !self.eat(",") {
+                return Ok(());
+            }
+        }
     }
 
     fn auto_type_declaration(&mut self) -> Result<Stmt, Error> {
