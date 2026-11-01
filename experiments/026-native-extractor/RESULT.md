@@ -352,6 +352,41 @@ Worth recording about the original scheme too: because it never asks,
 libuv's are in `.c` files. One in a *header* would be, and that path remains
 unexercised on the construction `publish_names`' own documentation names first.
 
+### Precision against object bytes: parity within one rebuild of 290
+
+Every comparison above was against 010's **published table** - a comparison with
+a conclusion rather than with the ground truth under it. 010's figure is
+measured by compiling every unit and comparing **object bytes**, because a
+rebuild is needed exactly when the object comes out different, and that is a
+fact about the compiler rather than about anyone's reasoning.
+
+`precision.sh` measures the same way, over the same two fixtures and the same
+patterns - 9 x 5 + 5 x 49 = **290 decisions**, 010's 290 exactly:
+
+| | moved | wasted | WRONG |
+| --- | --- | --- | --- |
+| **026d, libclang** | **31** | **3** | **0** |
+| 010, the JSON scheme | 30 | 2 | 0 |
+
+**Parity within one wasted rebuild of 290, and zero missed changes.**
+
+And the split matters more than the total. The **large fixture - 245 of the 290
+decisions - is exact on all five patterns**: truth and moved identical, 0
+wasted. The whole difference is **one unit, `name.c`, on the medium struct
+reordering**, where a word in a canonical type spelling pulls it into the
+use-set. That is the over-approximation this scheme documents, and the direction
+it is allowed to be wrong in.
+
+It runs its own determinism control first, because object bytes are ground truth
+only if the same input gives the same object -
+[023](../023-linux-determinism/RESULT.md) established that on this platform and
+this re-checks it in the same run rather than citing it.
+
+**Nothing in `src/` is touched.** The key here is a hash of the rendering,
+computed in the harness, so the number can exist without deciding whether this
+scheme ships beside the JSON one or replaces it - which is an architecture
+decision with a catalogue-invalidation cost attached.
+
 ### What this leaves open
 
 `interface.rs` **refuses** a declaration it cannot name, because one nobody can

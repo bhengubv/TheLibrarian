@@ -341,8 +341,21 @@ Depends on: an environment decision.
 > published to nobody. Five units refused over a bare `_Static_assert` in a
 > `.c` file until that was fixed.
 >
-> Still open: no key is computed. Renderings and a use-set exist; an identity, a
-> fingerprint and a catalogue do not.
+> **And the precision measures at parity.** Against object bytes over 010's own
+> two fixtures and 290 decisions:
+>
+> | | moved | wasted | WRONG |
+> | --- | --- | --- | --- |
+> | the libclang scheme | **31** | **3** | **0** |
+> | 010, the JSON scheme | 30 | 2 | 0 |
+>
+> One extra wasted rebuild of 290, zero missed. The **large fixture — 245 of the
+> 290 — is exact on all five patterns**; the whole difference is `name.c` on the
+> medium struct reordering, from a word in a canonical type spelling.
+>
+> Still open: no fingerprint and no catalogue. The key is hashed in the harness,
+> so nothing in `src/` is touched and no decision is taken about whether this
+> scheme ships beside the JSON one.
 >
 > Its first version rendered signatures only and missed four patterns, all from
 > one cause: `interface.rs` renders a whole subtree and a signature is not one.

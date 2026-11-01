@@ -2174,3 +2174,38 @@ One thing this says about the original scheme, worth recording: because it never
 asks, **a `_Static_assert` in a `.c` file is never refused by it**, and all of
 libuv's are in `.c` files. One in a header would be - so that path is still
 unexercised on the construction `publish_names`' own documentation names first.
+
+## 2026-11-01 - The libclang scheme measures at parity: 31/3/0 against 010's 30/2/0
+
+[026](../experiments/026-native-extractor/RESULT.md), concluded. Every earlier
+comparison was against 010's **published table**, which is a comparison with a
+conclusion rather than with the ground truth under it. 010's figure comes from
+compiling every unit and comparing **object bytes** - a rebuild is needed
+exactly when the object comes out different, and that is a fact about the
+compiler.
+
+Measured the same way, over the same two fixtures and patterns, 290 decisions:
+
+| | moved | wasted | WRONG |
+| --- | --- | --- | --- |
+| **the libclang scheme** | **31** | **3** | **0** |
+| 010, the JSON scheme | 30 | 2 | 0 |
+
+**Parity within one wasted rebuild of 290, and zero missed changes.**
+
+The split matters more than the total: the **large fixture - 245 of the 290
+decisions - is exact on all five patterns**, truth and moved identical, 0
+wasted. The entire difference is **one unit, `name.c`, on the medium struct
+reordering**, where a word in a canonical type spelling pulls it into the
+use-set. That is the documented over-approximation and the direction a
+conservative scheme is allowed to be wrong in.
+
+The harness runs its own determinism control first, because object bytes are
+ground truth only if the same input gives the same object. 023 established that
+on this platform; this re-checks it in the same run rather than citing it -
+which is the in-run gate 025 argued for, applied where it is load-bearing.
+
+**Nothing in src/ is touched.** The key is a hash of the rendering computed in
+the harness, so the number exists without deciding whether this scheme ships
+beside the JSON one or replaces it. That is an architecture decision with a
+catalogue-invalidation cost attached, and it is not a measurement.
