@@ -130,8 +130,15 @@ answered — **no** — and item E is **started**: the clang plugin cannot work 
 the toolchain available (0 exported symbols, and a plugin built against it
 corrupts the heap), but the route is open without one. A standalone extractor on
 libclang's C API — 17 KB, no install — agrees with the JSON pipeline on **748
-project declarations exactly**, clears the bar on large units at 12–51% of a
-compile, and **straddles it at 46–91% on a unit of libuv's median size**. Sharing a header's surface across the units that
+project declarations exactly**. Its cost was first published as 46–91% of a
+compile on a median unit and **that was the wrong binary**: it measured a tool
+that parses and counts, not one that produces a key.
+[030](experiments/030-publish-cost/RESULT.md) measures the real derivation at
+**95–123%**, with the **parse alone at 78–94%** — so the standalone route is
+closed by a second parse it cannot avoid, whatever this project does to its own
+code. What a plugin would pay instead is **9–34%**, once `publish.c`'s linear
+string sets were replaced with a hash index at byte-identical output; before
+that it was 95% and would have failed too. Sharing a header's surface across the units that
 read it removes 4% of a derivation, because a unit's own declarations and its
 use-set come from its own AST and neither is shareable. The 32-dumps-for-one-
 header arithmetic was right and was never the cost.
@@ -237,6 +244,7 @@ it does not show.
 | [027](experiments/027-precompiled-header/RESULT.md) | A precompiled header makes the ratio **worse** on a typical unit — and identity competes with the denominator |
 | [028](experiments/028-discard-unread/RESULT.md) | Discarding the unread JSON is capped at 34% of the read-back, and four route predictions are now 0 for 4 |
 | [029](experiments/029-the-denominator/RESULT.md) | The narrowed claim measured against the denominator: it holds, and `-O0`, the debug build and `-flto` all fail on a median unit |
+| [030](experiments/030-publish-cost/RESULT.md) | The derivation, not the parse: 026's 39–88% was the wrong binary, a standalone tool cannot clear the bar — and the container fix is what makes a plugin worth building |
 
 ## Licence
 

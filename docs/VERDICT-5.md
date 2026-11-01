@@ -14,7 +14,7 @@
 | **B** | discard the unread JSON | capped at **228–266%** of a compile | [028](../experiments/028-discard-unread/RESULT.md) |
 | **C** | a precompiled header | **raises** the ratio, 80% → 94% | [027](../experiments/027-precompiled-header/RESULT.md) |
 | **D** | Linux | the FAIL is **not** platform-specific | [022](../experiments/022-linux-derivation/RESULT.md) |
-| **E** | the plugin | **closed** on the available toolchain; the route around it straddles at 39–88% | [026](../experiments/026-native-extractor/RESULT.md) |
+| **E** | the plugin | **closed** on the available toolchain; the route around it is **95–123%**, not the 39–88% first published | [026](../experiments/026-native-extractor/RESULT.md) · [030](../experiments/030-publish-cost/RESULT.md) |
 
 The bar is `D < C(1 − R/S)` — **0.77 of a compile** over libuv's shared-header
 commits. Nothing available without an environment decision comes near it.
@@ -35,9 +35,16 @@ the surface removes is the walk, and the walk is 4%.
 ### Break-even is not reached — **fires**
 
 This is the FAIL, and it is the plan's subject. A derivation is **269% to 445%**
-of a compile through the JSON scheme and **39% to 88%** through the standalone
-extractor on a unit of libuv's median size. The bar is 77%. The extractor
-straddles it on a typical unit and clears it only on large ones.
+of a compile through the JSON scheme and — restated by
+[030](../experiments/030-publish-cost/RESULT.md) — **95% to 123%** through the
+standalone extractor on a unit of libuv's median size. The bar is 77%.
+
+**The 39–88% first published here was the wrong binary.** It is `extract.c`,
+which parses and counts; a derivation has to produce a key, which is
+`publish.c`. The extractor does not straddle the bar on a typical unit. It
+fails it, at every optimisation level, and the **parse alone is 78–94% of a
+compile** there — so no improvement to this project's code can bring a
+standalone tool under the bar. It clears only on large units at `-O2`.
 
 ### The fix costs precision — does not fire
 
@@ -133,6 +140,7 @@ So the claim this verdict can carry is:
 | parallelism explains 014's noise floor | [025](../experiments/025-machine-resolution/RESULT.md) | withdrawn — the ordering inverted under alternation |
 | "identity is worth running" | Plans 1–4, passim | **"where compiling is expensive"** |
 | "where compiling is expensive", inferred from 027 | this verdict, above | measured in [029](../experiments/029-the-denominator/RESULT.md): it **holds**, and adds that `-O0`, `-O0 -g` and `-flto` fail on a median unit |
+| the standalone extractor at **39–88%** of a compile | this verdict and [026](../experiments/026-native-extractor/RESULT.md) | **95–123%** in [030](../experiments/030-publish-cost/RESULT.md). The figure was `extract.c`, which counts declarations; a derivation is `publish.c`, which produces a key |
 
 **021's route arithmetic is 0 for 4, and three of the four errors favoured us.**
 The decomposition under it is sound — four shares, measured, reconciling. The
@@ -180,6 +188,17 @@ Not another route. Two things, and the first is a fixture:
 - **The plugin, if the environment decision is made.** It is the only route that
   reaches the bar, it is now much better evidenced on Linux than the Windows
   attempt that was declined, and 026 has the walk ready to move into it.
+
+**And 030 changes what the plugin is worth, in the one direction this project
+has not seen before.** The standalone route is closed by a parse it cannot
+avoid. What a plugin pays instead is this project's own work, and after the
+linear string sets in `publish.c` were replaced with a hash index — **byte-
+identical output over 44 libuv units and 6704 rows** — that work measures
+**9–34% of a compile on six of six rows**. Before the index it was **95% on a
+median unit at `-O0`**, a FAIL. So the container work was the precondition for
+the plugin being worth building at all, and it was ordinary engineering rather
+than an environment decision. The 9–34% is still arithmetic on measured shares,
+which is 0 for 4 here.
 
 And one thing deliberately still not decided here: whether the libclang scheme
 ships beside the JSON one or replaces it. That bumps `EXTRACTION_RULES` and
