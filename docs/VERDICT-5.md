@@ -32,6 +32,21 @@ independent scheme: **963 published names, 0 rendering more than one way, across
 44 libuv units.** Item A failed for an entirely different reason — what sharing
 the surface removes is the walk, and the walk is 4%.
 
+**And a third scheme found what both gates missed.**
+[031](../experiments/031-clang-plugin/RESULT.md) extracts the same surface from
+inside the compile and disagrees with 026 on **43 of 44 units** — one-sided, 5
+names 026 publishes and the plugin does not, 0 the other way. They are names
+like `enum (unnamed at /path/uv.h:874:1)`: **a published key carrying an
+absolute path and a line number**, which moves when a header is reordered. 017's
+fourth defect, fourth recurrence, and 026's `scrub_positions` never runs on the
+published *name*.
+
+The methodological point is the durable one. 026's gate is a **consistency**
+gate across units, and every unit sees the same path and line, so every unit
+agrees and the gate passes. **A consistency gate cannot detect a defect that is
+consistent.** Only an independent rendering could, which is the argument for
+three schemes stated as a measurement rather than a principle.
+
 ### Break-even is not reached — **fires**
 
 This is the FAIL, and it is the plan's subject. A derivation is **269% to 445%**
@@ -53,13 +68,27 @@ wrong** over the same 290 decisions 010 measures, against 010's 30/2/0, with the
 245-decision large fixture **exact**. Whatever is wrong with the economics,
 nothing was traded away to get them.
 
-### The only route left is a toolchain this project cannot assume — **fires**
+### The only route left is a toolchain this project cannot assume — **fires, and has since been overtaken**
 
 The plugin is the only route that reaches the bar, and it needs an LLVM built
 with `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS`. On Windows that is an ABI dead end
 against the `+Asserts` toolchain in use; on Linux it is an ordinary cmake build
 of hours and tens of GB. So the claim narrows the way this criterion
 anticipated: **it holds for trees whose toolchain is ours to pin.**
+
+> **The toolchain was then built, and the criterion reads differently.**
+> [031](../experiments/031-clang-plugin/RESULT.md): `llvmorg-21.1.6`, Release,
+> X86 only, **941 MB of build output and about two hours on 8 cores**, exporting
+> **26529** clang symbols against the prebuilt's 0. That is not a toolchain this
+> project cannot assume; it is an afternoon. What the criterion correctly named
+> is that the claim holds only where somebody is **willing** to pin a toolchain
+> — which is a smaller promise than "native", and still true.
+>
+> And the plugin measures **8–13% of a compile** against the 77.1% bar, with the
+> object **byte-identical** on 3 of 3 units with it loaded. 030's 9–34%
+> prediction was right, which is the first time the route arithmetic has been.
+> There is still **no replay**, so `D < C(1 − R/S)` on real history remains
+> unmeasured for this route and this verdict's FAIL is not yet overturned.
 
 ## The finding that outlives the plan: identity competes with the denominator
 
@@ -141,6 +170,8 @@ So the claim this verdict can carry is:
 | "identity is worth running" | Plans 1–4, passim | **"where compiling is expensive"** |
 | "where compiling is expensive", inferred from 027 | this verdict, above | measured in [029](../experiments/029-the-denominator/RESULT.md): it **holds**, and adds that `-O0`, `-O0 -g` and `-flto` fail on a median unit |
 | the standalone extractor at **39–88%** of a compile | this verdict and [026](../experiments/026-native-extractor/RESULT.md) | **95–123%** in [030](../experiments/030-publish-cost/RESULT.md). The figure was `extract.c`, which counts declarations; a derivation is `publish.c`, which produces a key |
+| "position does not leak", and **963 names, 0 disagreements** | [026](../experiments/026-native-extractor/RESULT.md) | 026 publishes **5 names containing absolute paths and line numbers** ([031](../experiments/031-clang-plugin/RESULT.md)). Its gate is a consistency gate and the defect is consistent across units |
+| the plugin needs **a toolchain this project cannot assume** | this verdict | built in [031](../experiments/031-clang-plugin/RESULT.md): about two hours and 941 MB, exporting 26529 clang symbols against the prebuilt's 0 |
 
 **021's route arithmetic is 0 for 4, and three of the four errors favoured us.**
 The decomposition under it is sound — four shares, measured, reconciling. The

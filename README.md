@@ -203,7 +203,10 @@ relicensing when it is ready.
   move `D`, so this one goes looking for a tree where `C` is large — starting
   from the measurement that a tree fourteen times larger than libuv has
   **smaller** units, so every figure so far may have been quoted on the wrong
-  summary statistic.
+  summary statistic. **Partly overtaken before it started:**
+  [031](experiments/031-clang-plugin/RESULT.md) moved `D` after all, by building
+  the toolchain Plan 5 recorded as unassumable, so the next measurement is a
+  replay rather than a fixture hunt.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -245,6 +248,7 @@ it does not show.
 | [028](experiments/028-discard-unread/RESULT.md) | Discarding the unread JSON is capped at 34% of the read-back, and four route predictions are now 0 for 4 |
 | [029](experiments/029-the-denominator/RESULT.md) | The narrowed claim measured against the denominator: it holds, and `-O0`, the debug build and `-flto` all fail on a median unit |
 | [030](experiments/030-publish-cost/RESULT.md) | The derivation, not the parse: 026's 39–88% was the wrong binary, a standalone tool cannot clear the bar — and the container fix is what makes a plugin worth building |
+| [031](experiments/031-clang-plugin/RESULT.md) | The plugin, built and measured: **8–13% of a compile**, the object byte-identical, 0 missed changes — and a third rendering catches 026 publishing keys that carry source positions |
 
 ## Licence
 
