@@ -117,12 +117,90 @@ number that nobody could have known was wrong.
 that never compiled, by looking for an output file instead of checking a status.
 This is that lesson as machinery.
 
+## Porting the walk: the scheme sees every distinction 010 measured
+
+The extractor above only counts. Porting `interface.rs`'s walk onto it is not a
+port at all: that walk renders a canonical string from **arbitrary fields of
+clang's AST JSON**, with an `OMIT` list of ten keys each added because a
+measurement failed. libclang exposes **cursors** - kind, spelling, type,
+children - not arbitrary node fields. A byte-identical rendering is impossible,
+so this is a **second extraction scheme** whose keys differ, and a second scheme
+is worth nothing until it is shown to move on exactly the changes that matter.
+
+`publish.c` renders a published surface from cursors; `patterns.sh` runs it over
+010's nine change patterns and compares against what 010 measured **in object
+bytes**:
+
+| pattern | moved, libclang | 010 says | |
+| --- | --- | --- | --- |
+| 01 header comment | none | none | **exact** |
+| 02 header reorder | none | none | **exact** |
+| 03 header new decl | all 5 | none | wasted |
+| 04 inline same result | all 5 | scale | wasted |
+| 05 inline new result | all 5 | scale | wasted |
+| 06 decl changed | all 5 | perim main | wasted |
+| 07 struct layout | all 5 | area perim main | wasted |
+| 08 macro value | area scale | area scale | **exact** |
+| 09 c body | area | area | **exact** |
+
+**0 missed changes, 5 patterns over-reporting.** The asymmetry is the whole
+point: a declaration that moves when nothing changed costs a rebuild, and one
+that stays still when the object bytes moved **ships a stale artifact**. Only
+the second makes a scheme unusable, and there are none.
+
+**The over-reporting is the spike's omission, not the scheme's.** `patterns.sh`
+compares each unit's **whole published surface** rather than the transitive
+use-set it actually cites, so any change to any published declaration moves
+every unit. The evidence is which rows came out exact: 08 and 09 are precisely
+the patterns whose change lands in a unit's **own** declarations rather than in
+the shared header. Every over-reporting row is a header change. Implementing the
+use-set is the next piece, and whether it then reaches 010's 2-of-290 is
+**unmeasured**.
+
+### The first version missed four patterns, and one cause explains all four
+
+It rendered signatures only - kind, canonical type, fields, parameters,
+underlying type - and missed **04, 05, 08 and 09**: an inline body changing, an
+inline body changing its result, a macro's value changing, and a `.c` file's own
+body changing.
+
+One cause. `interface.rs` renders a declaration's **entire subtree**, and a
+signature is not a subtree. An inline function in a header publishes its body,
+because the body is inlined into every caller; a macro is not a declaration at
+all, but its value lands in the expanded body of whoever uses it.
+
+The fix that makes 08 work is `clang_Cursor_Evaluate`: the literal in the
+expanded body evaluates to the new value, where the source token would still
+spell the macro's name. Tokenising the extent would have missed it.
+
+### Two things the cursor API gives for free
+
+**Half of `OMIT` cannot leak in.** Five of its ten keys - `isUsed`,
+`isReferenced`, `needsImplicit`, `needsOverloadResolution` and the ids - exist
+to strip per-unit contamination that made a header's published surface depend on
+which `.c` file read it. **The cursor API does not expose those flags at all**,
+and a cursor carries no addresses. The class of defect that
+`published_consistently` was written to catch is absent by construction rather
+than by a list of things we thought of.
+
+**And position does not leak**, which was the real risk in rendering whole
+subtrees: patterns 01 and 02 - a comment added, a header reordered - come out
+**exact**, so nothing in the rendering depends on where a declaration sits.
+
 ## What this does not show
 
-- **Any extraction.** The tool counts declarations and attributes them to
-  files. It does not hash a published surface, close a use-set, or produce a
-  key. It is the control that says the route exists, not an implementation of
-  `interface.rs` on it.
+- **The transitive use-set**, which is why five patterns over-report. The
+  spike compares whole published surfaces, which is conservative by
+  construction: it can waste a rebuild and cannot miss one.
+- **A key.** `publish.c` emits a rendering, not an identity: nothing is hashed,
+  no fingerprint is computed, no catalogue is touched. Whether this scheme
+  reaches 010's 2-wasted-of-290 after the use-set is implemented is unmeasured.
+- **The anonymous-declaration rules.** 010 and 017 found four defects in
+  `publish_names` - a typedef'd tag, an enum reached by its constants - and this
+  fixture has **0** anonymous declarations, so none of those rules is exercised
+  here. libuv had 26 declarations of that shape and refused the whole library
+  over the first one.
+- **The 49-unit fixture, C++, or real history.**
 - **A plugin.** Strictly cheaper than this, because it shares the compile's
   parse. Still blocked, now on a narrower thing than before: an LLVM built with
   `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS`, which on Linux is an ordinary cmake build

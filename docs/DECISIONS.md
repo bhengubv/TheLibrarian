@@ -1980,3 +1980,51 @@ mark it wrong.
 file instead of checking a status. This is that lesson built in rather than
 written down - which, after a day in which three recorded lessons had to be
 relearned, is the only form that has worked.
+
+## 2026-11-01 - The walk ports onto cursors: 0 missed changes, and position does not leak
+
+[026](../experiments/026-native-extractor/RESULT.md), continued. Porting
+`interface.rs`'s walk onto libclang is **not a port**: that walk renders a
+canonical string from arbitrary fields of clang's AST JSON, with an `OMIT` list
+of ten keys each added because a measurement failed. The cursor API exposes
+kind, spelling, type and children - not arbitrary node fields. A byte-identical
+rendering is impossible, so this is a **second scheme** whose keys differ, and
+one that has to earn its own validation.
+
+Run over 010's nine change patterns, against what 010 measured in **object
+bytes**: **0 missed changes.** Patterns 01 (a header comment), 02 (a header
+reordered), 08 (a macro's value) and 09 (a `.c` body) come out **exact**.
+
+Five patterns over-report, and that is the spike's omission rather than the
+scheme's: it compares each unit's **whole published surface** instead of the
+transitive use-set it cites, so any change to any published declaration moves
+every unit. The evidence is which rows are exact - 08 and 09 are precisely the
+patterns whose change lands in a unit's **own** declarations rather than in the
+shared header, and every over-reporting row is a header change. The use-set is
+the next piece; whether it then reaches 010's 2-of-290 is unmeasured.
+
+**The first version missed four patterns and one cause explained all four.** It
+rendered signatures only, and missed an inline body changing, an inline body
+changing its result, a macro's value, and a `.c` file's own body.
+`interface.rs` renders a declaration's **entire subtree**, and a signature is
+not a subtree: an inline function in a header publishes its body because the
+body is inlined into callers, and a macro is not a declaration at all but its
+value lands in the expanded body of whoever uses it. `clang_Cursor_Evaluate` is
+what makes the macro case work - the literal in the expanded body evaluates to
+the new value, where the source token would still spell the macro's name.
+
+**Two things the cursor API gives for free, and they are the two that cost this
+project the most.** Five of `OMIT`'s ten keys - `isUsed`, `isReferenced`,
+`needsImplicit`, `needsOverloadResolution`, the ids - exist to strip per-unit
+contamination that made a header's surface depend on which `.c` file read it.
+**The cursor API does not expose those flags at all**, and a cursor carries no
+addresses: the class of defect `published_consistently` was written to catch is
+absent by construction rather than by a list of things we thought of. And
+**position does not leak**, which was the real risk in rendering whole subtrees -
+patterns 01 and 02 are exact, so nothing in the rendering depends on where a
+declaration sits.
+
+What this fixture cannot exercise: it has **0 anonymous declarations**, so none
+of the four `publish_names` rules that 010 and 017 found defects in is tested
+here. libuv had 26 declarations of that shape and refused the whole library over
+the first one.

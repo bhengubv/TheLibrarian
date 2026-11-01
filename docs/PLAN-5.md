@@ -302,6 +302,20 @@ Depends on: an environment decision.
 > Not measured, and it cuts the other way: each invocation loads a 125 MB
 > `libclang.so` — 138 ms cold against 50 ms warm — and a build linking it into
 > one process would pay that once for 37 units rather than 37 times.
+>
+> **And the walk ports.** Rendering a published surface from cursors rather than
+> from AST JSON is a *second scheme*, not a port, because the cursor API exposes
+> no arbitrary node fields. Run over 010's nine change patterns and compared
+> against what 010 measured in object bytes: **0 missed changes**, with 01, 02,
+> 08 and 09 **exact**. Five patterns over-report because the spike compares
+> whole surfaces rather than the transitive use-set — the evidence being that
+> the two exact rows are the ones whose change lands in a unit's own
+> declarations. The use-set is the next piece and whether it reaches 010's
+> 2-of-290 is unmeasured.
+>
+> Its first version rendered signatures only and missed four patterns, all from
+> one cause: `interface.rs` renders a whole subtree and a signature is not one.
+> `clang_Cursor_Evaluate` is what makes the macro case work.
 
 ### E. A′ — the original statement
 
