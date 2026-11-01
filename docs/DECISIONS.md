@@ -1405,7 +1405,12 @@ three times smaller. The parse is 9.2%, so a precompiled header is even less use
 here than there.
 
 **And the plugin alone clears the bar: 43% of a compile against 77%**, where 021
-measured it straddling at 76-80% on Windows. 43% to 51% across runs. So the
+measured it straddling at 76-80% on Windows. 43% to 51% across runs.
+
+> **The 43% is superseded, 2026-11-01.** Gated over five whole repeats the
+> figure is **49-62%, median 55%** - that sample was the low end of a range. The
+> conclusion is unchanged and now holds on 5 of 5 repeats with 15 points to
+> spare. See *The plugin's 43% was one sample*. So the
 route that is a coin flip on Windows is comfortable on Linux, it no longer needs
 a precompiled header beside it to pay, and the difference is entirely how big
 the system headers are.
@@ -1850,3 +1855,58 @@ on an 18-second workload where 025 measured 21-129% on a 1.5-4 second one. A
 longer build averages the noise down. That is the mechanism that keeps 020's
 4.53x over 99 commits well conditioned, and it was predicted by 025 before 011
 measured it - the first thing in this sequence to go the way it was expected to.
+
+## 2026-11-01 - The plugin's 43% was one sample. It is 49-62%, and it still clears
+
+The figure this project kept citing as the reason to build a clang plugin -
+**43% of a compile on Linux** - had never been gated. It was a ratio of 3-run
+medians from a single run, on a WSL machine whose resolution floor was never
+measured, and 025 had just found the Windows floor ranging 21% to 129% in a day.
+A number that decides an investment should not be an ungated sample.
+
+Repeating the whole decomposition five times:
+
+| | |
+| --- | --- |
+| plugin share, min / median / max | **49.1% / 55.2% / 62.0%** |
+| its own spread | 23.4% of the median |
+| the compile floor it divides by | **110.8%** - min 221, max 550 ms, worst pair 2.49x |
+| derivation / compile | 253-384%, where 300.6% was quoted |
+| JSON round trip | 79-86%, where 86% was quoted |
+| against Plan 4's 77.1% bar | **clears on 5 of 5**, worst case 62.0% |
+
+**So 43.1% was the low end of a range and the conclusion survives anyway.** The
+figure to carry is 49-62%; the claim that the plugin route clears the bar on
+Linux holds on every repeat, with 15 points to spare at its worst. Every quoted
+figure in 022 was at the favourable end of its range, which is the fourth time
+today a number of ours leaned our way.
+
+## 2026-11-01 - A ratio is better conditioned than either of its parts
+
+The useful discovery is not the restatement, it is why the restatement is small.
+
+The Linux compile alone varies by **110.8%** here. The ratio `(parse + walk) /
+compile` varies by **23.4%**. Numerator and denominator are measured in the same
+run under the same machine state, so the drift that dominates either one
+**partly cancels in the quotient**.
+
+That is why a ratio taken within a run survives a machine this noisy when an
+absolute time does not, and it is the same property that makes
+[020](../experiments/020-replay-measured/RESULT.md)'s 4.53x - a ratio of two
+totals, each summed over 99 commits - the best-conditioned figure in this
+repository.
+
+**Two design choices made for other reasons turn out to be the ones that
+survived.** 022 reports ratios within a run because comparing absolute times
+across platforms is meaningless; 020 alternates its two arms per commit because
+014's baseline had sat outside its own alternation. Neither was chosen for noise
+immunity. Both have it.
+
+So the rule worth keeping is narrower than "report distributions": **prefer a
+ratio of quantities measured together over a difference of quantities measured
+apart.** The floor gate catches a claim that cannot be resolved; this avoids
+needing it.
+
+What is still not bounded: only the compile's floor was measured, not the AST
+dump's. The cancellation is inferred from the quotient being steadier than its
+denominator, not measured on both halves.

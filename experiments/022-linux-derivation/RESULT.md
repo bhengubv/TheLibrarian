@@ -81,12 +81,46 @@ The routes, computed by the harness rather than by hand:
 | **E** the plugin — no JSON at all | `S` and `R` | **260.7 ms** | **43.1%** | **clears** |
 | **C and E together** | 90% of the parse, `S`, `R` | **110.3 ms** | **18.3%** | **clears** |
 
-**The plugin alone clears the bar on Linux at 43% of a compile**, where
+**The plugin alone clears the bar on Linux**, where
 [021](../021-derivation-phases/RESULT.md) measured it straddling at 76-80% on
-Windows. Across runs here it reads 43% to 51%. So the plugin is a marginal call
-on Windows and a comfortable win on Linux, and **the difference is entirely how
-big the system headers are.** It no longer needs a precompiled header beside it
-to pay; C and E together are better still, at 18%.
+Windows. The figure is a **range, not a sample** - see the gating below - and it
+is **49% to 62% of a compile, median 55%**, clearing the 77.1% bar on all five
+repeats. So the plugin is a marginal call on Windows and a comfortable win on
+Linux, and **the difference is entirely how big the system headers are.** It no
+longer needs a precompiled header beside it to pay; C and E together are better
+still, at 18%.
+
+### The figure gated, and why 43.1% was the wrong number to quote
+
+That 43.1% was one sample of an ungated quantity, and this project kept citing
+it as the reason to build a clang plugin. `stability.sh` repeats the whole
+decomposition five times:
+
+| | |
+| --- | --- |
+| plugin share, min / median / max | **49.1% / 55.2% / 62.0%** |
+| its own spread | 23.4% of the median |
+| the compile floor it is divided by | **110.8%** - min 221, max 550 ms, worst pair 2.49x |
+| derivation / compile | 253% to 384%, where 300.6% was quoted |
+| the JSON round trip | 79% to 86%, where 86% was quoted |
+| against Plan 4's 77.1% bar | **clears on 5 of 5 repeats**, worst case 62.0% |
+
+**So the published 43.1% was the low end and the conclusion survives anyway.**
+The number to carry is 49-62%; the claim that the plugin route clears the bar on
+Linux holds on every repeat with 15 points to spare at its worst.
+
+**And the interesting part is why the ratio is so much steadier than its
+denominator.** The compile alone varies by 110.8% here; the ratio `(P+W)/C`
+varies by 23.4%. Numerator and denominator are measured in the same run under
+the same machine state, so the drift that dominates either one **partly
+cancels** in the quotient.
+
+That is not a lucky accident, it is the reason this experiment was built to
+report ratios within a run rather than absolute times across runs - and it is
+the same property that makes [020](../020-replay-measured/RESULT.md)'s 4.53x, a
+ratio of two totals summed over 99 commits each, the best-conditioned figure in
+this repository. A design choice made for tidiness turns out to be the one that
+survives a noisy machine.
 
 **And the GNU driver path works on real code for the first time.** 019 split the
 dialect because clang-cl needed `/clang:-MM`, `/EP` and `/clang:-MD`, and found
@@ -158,6 +192,11 @@ publish.
 - **The route costs for C and E are still arithmetic on measured shares.** No
   plugin exists and nothing built a precompiled header; what is measured is the
   decomposition they would act on.
+- **Only one half of the ratio is bounded.** `stability.sh` measures the floor
+  of the *compile* and the spread of the *quotient*. It does not measure the AST
+  dump's own floor, so the cancellation argued above is inferred from the
+  quotient being steadier than the denominator rather than measured on both
+  halves.
 - **A different clang build.** Android's `+pgo +bolt +lto +mlgo` 21.0.0 against
   the Windows side's Swift-toolchain 21.1.6 `+Asserts`. An assertions build is
   slower and a BOLT-optimised build is faster, so the absolute times are not

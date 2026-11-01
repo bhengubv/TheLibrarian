@@ -100,7 +100,7 @@ measured, not in order to be believed.
                        │        route clears the bar on Linux
   E. A', the plugin  ──┘ blocked on an environment decision
      priced at 80% on Windows (straddles the bar),
-     43% on Linux (clears it)
+     49-62% on Linux (clears it on 5 of 5 repeats)
 ```
 
 A, B and C need nothing this machine does not have. D and E need a decision that
@@ -226,8 +226,10 @@ Depends on: nothing.
 > *more* dominant, because the compile is nine times faster while the AST is
 > only three times smaller.
 >
-> **And the plugin alone clears the bar: 43% of a compile**, against the
-> straddling 76–80% on Windows. 43–51% across runs. It no longer needs a
+> **And the plugin alone clears the bar**, against the straddling 76–80% on
+> Windows. Gated over five whole repeats the figure is **49–62% of a compile,
+> median 55%** — the 43% first quoted was the low end of a range — and it
+> clears the 77.1% bar on **5 of 5**, worst case 62%. It no longer needs a
 > precompiled header beside it to pay, though C and E together are better at
 > 18%. Item A still removes 5%.
 >
