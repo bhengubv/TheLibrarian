@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use super::ast::*;
-use super::lex::{self, Kind, Loc, Sources, Token};
+use super::lex::{self, FileId, Kind, Loc, Sources, Token};
 use super::pp;
 
 pub type Error = lex::Error;
@@ -62,6 +62,15 @@ pub struct Parser<'a> {
     switch_cases: Vec<Vec<(i64, usize)>>,
     switch_default: Vec<Option<usize>>,
     labels: usize,
+    /// The unit being compiled, as opposed to the headers it opened. A
+    /// declaration's origin is what splits the published surface into what this
+    /// unit DECLARES and what it DEPENDS ON.
+    primary: FileId,
+    /// Whether a function body is being parsed. A compound literal needs
+    /// somewhere to put its object, and inside a function that is a frame
+    /// slot; at file scope it would need a static, which is a different
+    /// mechanism and is refused rather than handed a local that cannot exist.
+    in_func: bool,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -73,7 +82,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 impl<'a> Parser<'a> {
-    pub fn new(toks: Vec<Token>, src: &'a Sources) -> Parser<'a> {
+    pub fn new(toks: Vec<Token>, src: &'a Sources, primary: FileId) -> Parser<'a> {
         // THE STREAM MUST END IN `Eof`, and this guarantees it rather than
         // trusting the caller.
         //
@@ -87,6 +96,18 @@ impl<'a> Parser<'a> {
         // the next input. An invariant one stage requires is one it should
         // establish.
         let mut toks = toks;
+        // Every identifier the unit itself writes, for the use set's seed. One
+        // pass over tokens that have already been produced - the cheap half of
+        // identity, again.
+        let mut mentions: Vec<String> = Vec::new();
+        {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for t in &toks {
+                if t.kind == Kind::Ident && t.loc.file == primary && seen.insert(&t.text) {
+                    mentions.push(t.text.clone());
+                }
+            }
+        }
         let end = toks.last().map(|t| t.loc).unwrap_or(Loc::new(lex::FileId(0), 1, 1));
         if toks.last().map(|t| t.kind) != Some(Kind::Eof) {
             toks.push(Token::eof(end));
@@ -104,7 +125,10 @@ impl<'a> Parser<'a> {
             switch_cases: Vec::new(),
             switch_default: Vec::new(),
             labels: 0,
+            in_func: false,
+            primary,
         };
+        p.unit.mentions = mentions;
         p.builtin_types();
         p
     }
@@ -237,6 +261,37 @@ impl<'a> Parser<'a> {
         self.tags.last().and_then(|s| s.get(name)).copied()
     }
 
+    /// Record a declaration in the published surface.
+    ///
+    /// This is the cheap half of identity: the parse has already happened, and
+    /// all this does is write down what it found. Nothing here parses, reads a
+    /// file, or runs a second pass - which is the entire difference between
+    /// this and the 78-94% that 030 measured.
+    fn publish_row(
+        &mut self,
+        names: Vec<String>,
+        ty: TypeId,
+        kind: RowKind,
+        storage: &'static str,
+        is_typedef: bool,
+        loc: Loc,
+    ) {
+        let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+        if names.is_empty() {
+            self.unit.anon += 1;
+            return;
+        }
+        let is_unit = loc.file == self.primary;
+        self.unit.decls.push(DeclRow {
+            names,
+            ty,
+            kind,
+            storage,
+            is_typedef,
+            is_unit,
+        });
+    }
+
     fn is_typename(&self, t: &Token) -> bool {
         if t.kind != Kind::Ident {
             return false;
@@ -268,6 +323,19 @@ impl<'a> Parser<'a> {
                 | "_Noreturn"
                 | "_Thread_local"
                 | "_Atomic"
+                | "__signed"
+                | "__signed__"
+                | "__const"
+                | "__const__"
+                | "__volatile"
+                | "__volatile__"
+                | "__restrict"
+                | "__restrict__"
+                | "__inline"
+                | "__inline__"
+                | "typeof"
+                | "__typeof"
+                | "__typeof__"
         ) || matches!(self.lookup(&t.text), Some(Sym::Typedef(_)))
     }
 
@@ -282,6 +350,18 @@ impl<'a> Parser<'a> {
             if self.peek().is_ident("_Static_assert") {
                 self.static_assert()?;
                 continue;
+            }
+            // Top-level `__asm__ (...)`, which is a declaration rather than a
+            // statement. Read and refused, like the statement form - except
+            // that there is no statement list to put it in, so the refusal has
+            // to happen here.
+            if self.peek().is_ident("__asm__")
+                || self.peek().is_ident("__asm")
+                || self.peek().is_ident("asm")
+            {
+                let loc = self.here();
+                self.asm_statement()?;
+                return Err(err(loc, "file-scope inline assembly is not implemented"));
             }
             self.external_declaration()?;
         }
@@ -318,7 +398,38 @@ impl<'a> Parser<'a> {
 
         let mut first = true;
         loop {
+            let dloc = self.here();
             let (name, ty) = self.declarator(base)?;
+            // EVERY FILE-SCOPE DECLARATION IS PUBLISHED, including a prototype
+            // and including a `static` one. A prototype is what a dependent
+            // unit is compiled against, and a declaration that changes from
+            // `static` to `extern` changes which object the linker resolves -
+            // so the storage class is part of the rendering rather than a
+            // reason to leave the row out.
+            //
+            // A typedef publishes the LAYOUT of what it names, not just the
+            // name: `typedef struct { ... } uv_buf_t;` is the only citable name
+            // for that struct, and a key that rendered it as "uv_buf_t" would
+            // not move when a field did.
+            if let Some(n) = &name {
+                let (kind, storage) = if specs.is_typedef {
+                    (RowKind::Layout, "")
+                } else if specs.is_static {
+                    (RowKind::Object, "static ")
+                } else if specs.is_extern {
+                    (RowKind::Object, "extern ")
+                } else {
+                    (RowKind::Object, "")
+                };
+                self.publish_row(
+                    vec![n.clone()],
+                    ty,
+                    kind,
+                    storage,
+                    specs.is_typedef,
+                    dloc,
+                );
+            }
             let Some(name) = name else {
                 return Err(err(loc, "a declaration at file scope needs a name"));
             };
@@ -377,7 +488,26 @@ impl<'a> Parser<'a> {
             self.declare(&pname, Sym::Local(idx));
         }
         let nparams = self.locals.len();
+        // `__func__` IS NOT A MACRO. C99 6.4.2.2 has the compiler declare it at
+        // the top of every function body, as if by
+        // `static const char __func__[] = "name";` - so the preprocessor never
+        // sees it and cannot supply it. libuv's assert macro uses it, and its
+        // absence stopped eleven of the 62 units. The two GNU spellings name
+        // the same object.
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        let label = format!(".Lfunc{}", self.strings);
+        self.strings += 1;
+        self.unit.strings.push((label.clone(), bytes.clone()));
+        let ch = self.types.char_t();
+        let nty = self.types.array(ch, Some(bytes.len() as u64));
+        for spelling in ["__func__", "__FUNCTION__", "__PRETTY_FUNCTION__"] {
+            self.declare(spelling, Sym::Global(label.clone(), nty));
+        }
+        let was_in_func = self.in_func;
+        self.in_func = true;
         let body = self.compound_statement()?;
+        self.in_func = was_in_func;
         self.pop_scope();
         self.unit.functions.push(Function {
             name,
@@ -430,7 +560,29 @@ impl<'a> Parser<'a> {
                 // ignoring one that DID change the result would be a defect,
                 // so the list is explicit rather than a catch-all.
                 "auto" | "register" | "const" | "volatile" | "restrict" | "inline"
-                | "_Noreturn" | "_Thread_local" => {
+                | "_Noreturn" | "_Thread_local"
+                // The double-underscore spellings are the SAME KEYWORDS, and a
+                // compiler sees them because a header that must work under
+                // `-std=c99` cannot write the plain ones. glibc's `cdefs.h`
+                // defines most of them away when `__GNUC__` is undefined - as
+                // it is here, because claiming to be gcc would be a lie - but
+                // the kernel's headers use them as keywords regardless.
+                | "__const" | "__const__" | "__volatile" | "__volatile__"
+                | "__restrict" | "__restrict__" | "__inline" | "__inline__"
+                | "__extension__" => {
+                    self.bump();
+                }
+                // And these two ARE type specifiers, which is why they are not
+                // in the list above. `typedef __signed__ char __s8;` is line 20
+                // of `asm-generic/int-ll64.h`, and it stopped five of libuv's
+                // units - every one that reaches a kernel header.
+                // `__signed__` and `__signed` are real alternate keywords.
+                // There is NO `__unsigned__`: an earlier version of this list
+                // had one, and `cc` rejected the test case that used it. An
+                // invented keyword is worse than a missing one - it accepts a
+                // program no other compiler will.
+                "__signed" | "__signed__" => {
+                    signed = Some(true);
                     self.bump();
                 }
                 // `_Atomic` has two spellings. As a QUALIFIER it precedes a
@@ -485,6 +637,33 @@ impl<'a> Parser<'a> {
                 "unsigned" => {
                     signed = Some(false);
                     self.bump();
+                }
+                // `__typeof__(x)` IS A TYPE SPECIFIER. C11's own
+                // `<stdatomic.h>` is written with it - `atomic_load_explicit`
+                // expands to a statement expression declaring
+                // `__typeof__ ((void)0, *__atomic_load_ptr) tmp;` - so a
+                // compiler without it cannot compile a program that uses C11
+                // atomics, which was three of libuv's units.
+                //
+                // The `(void)0,` in front is deliberate on glibc's part: the
+                // type of a comma expression drops the qualifiers, which is how
+                // the macro gets a plain `int` out of an `_Atomic int`.
+                "typeof" | "__typeof" | "__typeof__" => {
+                    if named.is_some() || base.is_some() {
+                        return Err(err(t.loc, "two type names in one declaration"));
+                    }
+                    self.bump();
+                    self.expect("(")?;
+                    named = Some(if self.is_typename(self.peek()) {
+                        self.type_name()?
+                    } else {
+                        // The operand is NOT evaluated - only its type is
+                        // taken - and an array keeps its array type here,
+                        // unlike in an ordinary expression.
+                        let e = self.expression()?;
+                        e.ty
+                    });
+                    self.expect(")")?;
                 }
                 "struct" | "union" => {
                     if named.is_some() || base.is_some() {
@@ -626,13 +805,30 @@ impl<'a> Parser<'a> {
                 .ty
                 .ok_or_else(|| err(self.here(), "a member needs a type"))?;
             if self.eat(";") {
-                // An anonymous struct or union member - a GNU/C11 feature real
-                // headers use. Its fields are spliced in at this offset.
-                if let TyKind::Record(inner) = *self.types.kind(fbase) {
-                    let inner_fields = self.types.records[inner].fields.clone();
-                    for f in inner_fields {
-                        fields.push(f);
-                    }
+                // AN ANONYMOUS STRUCT OR UNION MEMBER - C11 6.7.2.1p13.
+                //
+                // This used to splice the inner fields in as if they were
+                // members of the outer record, which lays each of them out
+                // separately: the three members of
+                // `union { uint32_t rw_flags; uint32_t fsync_flags; ... };`
+                // took twelve bytes instead of four, and
+                // `struct uv__io_uring_sqe` came out 88 bytes rather than 64.
+                // Nothing in this compiler noticed. libuv's own
+                // `STATIC_ASSERT(64 == sizeof(struct uv__io_uring_sqe))` did,
+                // which is the whole argument for pointing a compiler at real
+                // code: a wrong struct layout is a silent miscompile, and no
+                // test I would have thought to write was going to find it.
+                //
+                // So the member is ONE field of the inner type, laid out as a
+                // unit, and its members become aliases afterwards - see below.
+                if matches!(self.types.kind(fbase), TyKind::Record(_)) {
+                    fields.push(Field {
+                        name: String::new(),
+                        ty: fbase,
+                        offset: 0,
+                        bit_width: None,
+                        bit_offset: 0,
+                    });
                 }
                 continue;
             }
@@ -659,6 +855,53 @@ impl<'a> Parser<'a> {
         }
 
         self.layout(r, fields, is_union);
+
+        // The members of an anonymous struct or union are NAMED IN THE
+        // ENCLOSING RECORD, at their own offset inside it plus the offset the
+        // layout gave the anonymous member. They are appended after the layout
+        // so that it never sees them and never gives them space of their own.
+        //
+        // An anonymous member is recognised by having no name and a record
+        // type: the only other nameless member C allows is a bit-field, and
+        // that has a width. Scanning for it rather than remembering indices is
+        // deliberate - the layout drops zero-width bit-fields, so an index
+        // taken before it ran would point at the wrong field.
+        let anon: Vec<(u64, TypeId)> = self.types.records[r]
+            .fields
+            .iter()
+            .filter(|f| f.name.is_empty() && f.bit_width.is_none())
+            .filter(|f| matches!(self.types.kind(f.ty), TyKind::Record(_)))
+            .map(|f| (f.offset, f.ty))
+            .collect();
+        let mut aliases: Vec<Field> = Vec::new();
+        for (at, inner) in anon {
+            let TyKind::Record(ir) = *self.types.kind(inner) else { continue };
+            for f in self.types.records[ir].fields.clone() {
+                // The inner record's own anonymous members are skipped: their
+                // members are already present in it as aliases, with offsets
+                // relative to it, so one pass per level is enough.
+                if f.name.is_empty() {
+                    continue;
+                }
+                aliases.push(Field {
+                    name: f.name,
+                    ty: f.ty,
+                    offset: at + f.offset,
+                    bit_width: f.bit_width,
+                    bit_offset: f.bit_offset,
+                });
+            }
+        }
+        self.types.records[r].fields.extend(aliases);
+
+        // A tagged definition is citable by its tag. An untagged one is not
+        // citable at all on its own - it is reached through the typedef that
+        // owns it, which publishes the same layout under its own name - so it
+        // is not published here rather than being published nameless and
+        // counted as a refusal.
+        if let Some(n) = &name {
+            self.publish_row(vec![n.clone()], id, RowKind::Layout, "", false, kw.loc);
+        }
         Ok(id)
     }
 
@@ -769,6 +1012,20 @@ impl<'a> Parser<'a> {
             }
         }
         self.types.enums[e].complete = true;
+
+        // AN ENUM IS CITED THROUGH ITS CONSTANTS and essentially never through
+        // its tag: a unit writes `UV_HANDLE_CLOSING` and the enum's own name
+        // appears nowhere in it. 017 found that as a shipped silent failure - a
+        // unit that used an enum constant was not rebuilt when the constant's
+        // value changed - so every enumerator is a name this row answers to.
+        let mut names: Vec<String> = Vec::new();
+        if let Some(n) = &name {
+            names.push(n.clone());
+        }
+        for (cn, _) in &self.types.enums[e].values {
+            names.push(cn.clone());
+        }
+        self.publish_row(names, id, RowKind::Layout, "", false, kw.loc);
         Ok(id)
     }
 
@@ -923,6 +1180,20 @@ impl<'a> Parser<'a> {
             self.static_assert()?;
             return Ok(Stmt::Nothing);
         }
+        if self.peek().is_ident("__asm__")
+            || self.peek().is_ident("__asm")
+            || self.peek().is_ident("asm")
+        {
+            return self.asm_statement();
+        }
+        // `__auto_type x = e;` takes its type FROM the initialiser, so it
+        // cannot go through the ordinary path, which needs the type before it
+        // reads the declarator. GNU allows exactly one declarator with it, and
+        // the initialiser is not optional - there would be nothing to infer
+        // from. libuv uses it in three units.
+        if self.peek().is_ident("__auto_type") {
+            return self.auto_type_declaration();
+        }
         // A declaration, if the first token can start one and it is not a
         // label. `x : ;` where x is a typedef is not valid C, so a following
         // `:` settles it.
@@ -930,6 +1201,75 @@ impl<'a> Parser<'a> {
             return self.local_declaration();
         }
         self.statement()
+    }
+
+    /// `__asm__ __volatile__ ("rep; nop" ::: "memory")`.
+    ///
+    /// The body is skipped as balanced parentheses rather than parsed: the
+    /// operand syntax is a language of its own, and nothing here can act on it
+    /// yet. What matters is that the statement is READ - so a unit containing
+    /// one is a unit this compiler can parse - and that the code generator
+    /// then REFUSES it. Quietly emitting nothing would drop a barrier or a
+    /// hand-written instruction, and the program would be wrong in a way no
+    /// diagnostic mentioned.
+    fn asm_statement(&mut self) -> Result<Stmt, Error> {
+        let loc = self.here();
+        self.bump();
+        while self.peek().kind == Kind::Ident
+            && matches!(
+                self.peek().text.as_str(),
+                "volatile" | "__volatile" | "__volatile__" | "inline" | "__inline"
+                    | "__inline__" | "goto"
+            )
+        {
+            self.bump();
+        }
+        self.expect("(")?;
+        let mut text = String::new();
+        let mut depth = 1usize;
+        loop {
+            if self.done() {
+                return Err(err(loc, "unterminated inline assembly"));
+            }
+            let t = self.bump();
+            if t.is_punct("(") {
+                depth += 1;
+            } else if t.is_punct(")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&t.text);
+        }
+        let _ = self.eat(";");
+        Ok(Stmt::Asm(text))
+    }
+
+    fn auto_type_declaration(&mut self) -> Result<Stmt, Error> {
+        let loc = self.here();
+        self.bump();
+        let name = self.ident()?;
+        if !self.eat("=") {
+            return Err(err(loc, "`__auto_type` needs an initialiser to take its type from"));
+        }
+        let rhs = self.assignment()?;
+        let rhs = self.rvalue(rhs);
+        // The DECLARED type is the initialiser's after the array-to-pointer
+        // and function-to-pointer conversions, which is what `rvalue` has
+        // already applied - a `__auto_type` of array type would otherwise be a
+        // local that cannot be assigned.
+        let ty = rhs.ty;
+        let idx = self.locals.len();
+        self.locals.push(Local { name: name.clone(), ty, offset: 0, is_param: false });
+        self.declare(&name, Sym::Local(idx));
+        let place = Expr { kind: ExprKind::Local(idx), ty, loc };
+        let assign = self.make_assign(place, rhs, loc)?;
+        self.expect(";")?;
+        Ok(Stmt::Block(vec![Stmt::Expr(assign)]))
     }
 
     fn local_declaration(&mut self) -> Result<Stmt, Error> {
@@ -1265,6 +1605,15 @@ impl<'a> Parser<'a> {
 
     fn unary(&mut self) -> Result<Expr, Error> {
         let loc = self.here();
+        // `__extension__` ALSO PREFIXES AN EXPRESSION. It is accepted as a
+        // declaration specifier already, but glibc's `<stdatomic.h>` writes
+        // every one of its macros as `(__extension__ ({ ... }))` - the keyword
+        // is there to stop `-pedantic` warning about the statement expression
+        // that follows it - so without this, C11 atomics do not compile.
+        // It means nothing to this compiler, which warns about nothing yet.
+        while self.peek().is_ident("__extension__") {
+            self.bump();
+        }
         if self.eat("+") {
             let e = self.unary()?;
             let e = self.rvalue(e);
@@ -1331,6 +1680,96 @@ impl<'a> Parser<'a> {
             let ut = self.types.int(IntKind::Long, false);
             return Ok(Expr { kind: ExprKind::Int(n), ty: ut, loc });
         }
+        // `offsetof` is not a library function: glibc's `stddef.h` defines it
+        // as `__builtin_offsetof`, so a compiler that does not provide it
+        // cannot read a header that uses `offsetof` - nine of libuv's units.
+        // It is a constant, computed from the layout.
+        if self.peek().is_ident("__builtin_offsetof") {
+            self.bump();
+            self.expect("(")?;
+            let ty = self.type_name()?;
+            self.expect(",")?;
+            let off = self.member_designator(ty)?;
+            self.expect(")")?;
+            let ut = self.types.int(IntKind::Long, false);
+            return Ok(Expr { kind: ExprKind::Int(off as i64), ty: ut, loc });
+        }
+        // THE VARARGS BUILTINS. gcc's `stdarg.h` defines `va_start`,
+        // `va_arg`, `va_end` and `va_copy` as calls to these, so a compiler
+        // that does not provide them cannot compile any variadic function -
+        // and `uv__log` and libuv's `loop.c` are two of them.
+        //
+        // `ap` is a `va_list`, which is `__va_list_tag[1]`, so using it as a
+        // value decays it to a pointer to the one element. That is the address
+        // every one of these wants, and it is why the array-of-one spelling is
+        // the right one rather than a plain struct.
+        if self.peek().is_ident("__builtin_va_start") {
+            self.bump();
+            self.expect("(")?;
+            let ap = self.va_list_arg()?;
+            // The second argument names the last named parameter. Nothing is
+            // computed from it here: the counts come from the function's own
+            // parameter list, which is where they are actually known.
+            if self.eat(",") {
+                let _ = self.assignment()?;
+            }
+            self.expect(")")?;
+            return Ok(Expr { kind: ExprKind::VaStart(Box::new(ap)), ty: VOID, loc });
+        }
+        if self.peek().is_ident("__builtin_va_arg") {
+            self.bump();
+            self.expect("(")?;
+            let ap = self.va_list_arg()?;
+            self.expect(",")?;
+            let ty = self.type_name()?;
+            self.expect(")")?;
+            let ty = self.types.decay(ty);
+            return Ok(Expr { kind: ExprKind::VaArg(Box::new(ap)), ty, loc });
+        }
+        if self.peek().is_ident("__builtin_va_end") {
+            self.bump();
+            self.expect("(")?;
+            let ap = self.va_list_arg()?;
+            self.expect(")")?;
+            // Nothing to release on this ABI, but the operand is still
+            // evaluated: it may have side effects.
+            return Ok(Expr { kind: ExprKind::Comma(
+                Box::new(ap),
+                Box::new(Expr { kind: ExprKind::Int(0), ty: VOID, loc }),
+            ), ty: VOID, loc });
+        }
+        if self.peek().is_ident("__builtin_va_copy") {
+            self.bump();
+            self.expect("(")?;
+            let dst = self.va_list_arg()?;
+            self.expect(",")?;
+            let src = self.va_list_arg()?;
+            self.expect(")")?;
+            // A `va_list` is one struct, so a copy is a struct assignment -
+            // which codegen already does, byte by byte.
+            let Some(inner) = self.types.target(dst.ty) else {
+                return Err(err(loc, "`va_copy` needs two va_lists"));
+            };
+            let d = Expr { kind: ExprKind::Deref(Box::new(dst)), ty: inner, loc };
+            let s = Expr { kind: ExprKind::Deref(Box::new(src)), ty: inner, loc };
+            let s = self.rvalue(s);
+            return self.make_assign(d, s, loc);
+        }
+        // THE ATOMIC BUILTINS, which C11's `<stdatomic.h>` is written in
+        // terms of. `_Atomic` as a qualifier is dropped by this compiler, so
+        // the atomicity has to come from here - and it does: every one of
+        // these lowers to a `lock`-prefixed instruction or to `xchg`, which is
+        // atomic on x86 without one.
+        //
+        // The generic forms (`__atomic_load`, `__atomic_store`,
+        // `__atomic_exchange`, `__atomic_compare_exchange`) take POINTERS to
+        // the values rather than the values, because gcc's macros have to work
+        // for any type. The `_n` forms take the value directly.
+        if self.peek().kind == Kind::Ident && self.peek().text.starts_with("__atomic_") {
+            if let Some(e) = self.atomic_builtin()? {
+                return Ok(e);
+            }
+        }
         if self.peek().is_ident("_Alignof") {
             self.bump();
             self.expect("(")?;
@@ -1340,11 +1779,16 @@ impl<'a> Parser<'a> {
             let ut = self.types.int(IntKind::Long, false);
             return Ok(Expr { kind: ExprKind::Int(n), ty: ut, loc });
         }
-        // A cast.
+        // A cast - or a COMPOUND LITERAL, which starts the same way and is
+        // told apart by the `{` after the closing parenthesis. C99 6.5.2.5.
         if self.peek().is_punct("(") && self.is_typename(self.at(1)) {
             self.bump();
             let ty = self.type_name()?;
             self.expect(")")?;
+            if self.peek().is_punct("{") {
+                let lit = self.compound_literal(ty, loc)?;
+                return self.postfix_suffixes(lit);
+            }
             let e = self.unary()?;
             let e = self.rvalue(e);
             return Ok(self.cast(e, ty));
@@ -1353,7 +1797,18 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self) -> Result<Expr, Error> {
-        let mut e = self.primary()?;
+        let e = self.primary()?;
+        self.postfix_suffixes(e)
+    }
+
+    /// The `[i]`, `.m`, `->m`, `(args)` and `++`/`--` suffixes, applied to an
+    /// expression that has already been parsed. Separate from `postfix` because
+    /// a COMPOUND LITERAL is a postfix-expression too - C99's grammar puts it
+    /// right beside an identifier - so `(int[3]){1,2,3}[1]` is valid, and
+    /// returning the literal straight out of `unary` left the `[1]` for the
+    /// statement parser to trip over.
+    fn postfix_suffixes(&mut self, e: Expr) -> Result<Expr, Error> {
+        let mut e = e;
         loop {
             let loc = self.here();
             if self.eat("(") {
@@ -1456,6 +1911,352 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The byte offset of a member designator inside `ty`, for
+    /// `__builtin_offsetof`. The designator is a member name followed by any
+    /// number of `.member` and `[index]` steps, so `offsetof(struct s, a.b[2])`
+    /// is one designator and not three.
+    fn member_designator(&mut self, ty: TypeId) -> Result<u64, Error> {
+        let loc = self.here();
+        let name = self.bump();
+        if name.kind != Kind::Ident {
+            return Err(err(loc, "a member name was expected"));
+        }
+        let mut off = self.field_offset(ty, &name.text, loc)?;
+        let mut cur = self.field_type(ty, &name.text, loc)?;
+        loop {
+            if self.eat(".") {
+                let f = self.bump();
+                if f.kind != Kind::Ident {
+                    return Err(err(loc, "a member name was expected after `.`"));
+                }
+                off += self.field_offset(cur, &f.text, loc)?;
+                cur = self.field_type(cur, &f.text, loc)?;
+                continue;
+            }
+            if self.eat("[") {
+                let n = self.const_expr()?;
+                self.expect("]")?;
+                let Some(elem) = self.types.target(cur) else {
+                    return Err(err(
+                        loc,
+                        format!("{} cannot be indexed", self.types.name_of(cur)),
+                    ));
+                };
+                off += self.types.size_of(elem) * n.max(0) as u64;
+                cur = elem;
+                continue;
+            }
+            return Ok(off);
+        }
+    }
+
+    /// One of gcc's `__atomic_*` builtins, or `None` if the name is not one
+    /// this compiler knows - in which case it is left to fail as an undeclared
+    /// identifier, which is more honest than pretending to support it.
+    fn atomic_builtin(&mut self) -> Result<Option<Expr>, Error> {
+        let loc = self.here();
+        let name = self.peek().text.clone();
+        // A plain load needs no instruction of its own on x86: an aligned load
+        // of at most eight bytes is atomic, and even a sequentially consistent
+        // one is a plain `mov`. A STORE is not - a `mov` would allow a later
+        // load to be reordered before it - so that one goes through `xchg`.
+        let simple_load = name == "__atomic_load" || name == "__atomic_load_n";
+        let op = match name.as_str() {
+            "__atomic_store" | "__atomic_store_n" | "__atomic_exchange"
+            | "__atomic_exchange_n" => AtomicOp::Xchg,
+            "__atomic_fetch_add" => AtomicOp::Add,
+            "__atomic_fetch_sub" => AtomicOp::Sub,
+            "__atomic_fetch_and" => AtomicOp::And,
+            "__atomic_fetch_or" => AtomicOp::Or,
+            "__atomic_fetch_xor" => AtomicOp::Xor,
+            "__atomic_compare_exchange" | "__atomic_compare_exchange_n" => {
+                AtomicOp::CompareExchange
+            }
+            _ if simple_load => AtomicOp::Xchg, // unused
+            _ => return Ok(None),
+        };
+        // ONLY FOUR OF THEM HAVE A GENERIC FORM. `__atomic_load`,
+        // `__atomic_store`, `__atomic_exchange` and
+        // `__atomic_compare_exchange` take pointers to the values, and their
+        // `_n` spellings take the values. The `__atomic_fetch_*` family has no
+        // `_n` spelling at all and always takes the value, so deciding this
+        // from the absence of the suffix made `__atomic_fetch_add(&v, 5, 5)`
+        // demand a pointer to 5.
+        let generic = !name.ends_with("_n")
+            && matches!(
+                name.as_str(),
+                "__atomic_load" | "__atomic_store" | "__atomic_exchange"
+                    | "__atomic_compare_exchange"
+            );
+        self.bump();
+        self.expect("(")?;
+        let ptr = self.assignment()?;
+        let ptr = self.rvalue(ptr);
+        let Some(inner) = self.types.target(ptr.ty) else {
+            return Err(err(loc, format!("`{name}` needs a pointer")));
+        };
+        let width = self.types.size_of(inner);
+        if width == 0 || width > 8 || !width.is_power_of_two() {
+            return Err(err(
+                loc,
+                format!(
+                    "`{name}` on a {}-byte object has no single instruction on this target, and a lock-free one cannot be synthesised",
+                    width
+                ),
+            ));
+        }
+
+        if simple_load {
+            // `__atomic_load(p, ret, mo)` writes through `ret`;
+            // `__atomic_load_n(p, mo)` returns the value.
+            if generic {
+                self.expect(",")?;
+                let ret = self.assignment()?;
+                let ret = self.rvalue(ret);
+                self.expect(",")?;
+                let _ = self.assignment()?;
+                self.expect(")")?;
+                let Some(rinner) = self.types.target(ret.ty) else {
+                    return Err(err(loc, format!("`{name}` needs a pointer to write to")));
+                };
+                let src = Expr { kind: ExprKind::Deref(Box::new(ptr)), ty: inner, loc };
+                let src = self.rvalue(src);
+                let dst = Expr { kind: ExprKind::Deref(Box::new(ret)), ty: rinner, loc };
+                return Ok(Some(self.make_assign(dst, src, loc)?));
+            }
+            self.expect(",")?;
+            let _ = self.assignment()?;
+            self.expect(")")?;
+            let src = Expr { kind: ExprKind::Deref(Box::new(ptr)), ty: inner, loc };
+            return Ok(Some(self.rvalue(src)));
+        }
+
+        if op == AtomicOp::CompareExchange {
+            // (ptr, expected, desired, weak, success_order, failure_order).
+            // `_n` passes the desired value directly; the generic form passes
+            // its address. `expected` is a pointer in both, because a failed
+            // exchange writes the current value back through it.
+            self.expect(",")?;
+            let exp = self.assignment()?;
+            let exp = self.rvalue(exp);
+            self.expect(",")?;
+            let des = self.assignment()?;
+            let mut des = self.rvalue(des);
+            if generic {
+                let Some(dinner) = self.types.target(des.ty) else {
+                    return Err(err(loc, format!("`{name}` needs a pointer to the desired value")));
+                };
+                let d = Expr { kind: ExprKind::Deref(Box::new(des)), ty: dinner, loc };
+                des = self.rvalue(d);
+            }
+            while self.eat(",") {
+                let _ = self.assignment()?;
+            }
+            self.expect(")")?;
+            let bool_t = self.types.int(IntKind::Bool, false);
+            return Ok(Some(Expr {
+                kind: ExprKind::Atomic(op, Box::new(ptr), Box::new(des), Some(Box::new(exp))),
+                ty: bool_t,
+                loc,
+            }));
+        }
+
+        // The remaining forms take one value and a memory order.
+        self.expect(",")?;
+        let val = self.assignment()?;
+        let mut val = self.rvalue(val);
+        let is_exchange = name.starts_with("__atomic_exchange");
+        let mut ret: Option<Expr> = None;
+        if generic {
+            let Some(vinner) = self.types.target(val.ty) else {
+                return Err(err(loc, format!("`{name}` needs a pointer to the value")));
+            };
+            let v = Expr { kind: ExprKind::Deref(Box::new(val)), ty: vinner, loc };
+            val = self.rvalue(v);
+            if is_exchange {
+                // `__atomic_exchange(ptr, val, ret, mo)` writes the old value
+                // through its third argument.
+                self.expect(",")?;
+                let r = self.assignment()?;
+                ret = Some(self.rvalue(r));
+            }
+        }
+        while self.eat(",") {
+            let _ = self.assignment()?;
+        }
+        self.expect(")")?;
+        let val = self.convert(val, inner);
+        let rmw = Expr {
+            kind: ExprKind::Atomic(op, Box::new(ptr), Box::new(val), None),
+            ty: inner,
+            loc,
+        };
+        if let Some(r) = ret {
+            let Some(rinner) = self.types.target(r.ty) else {
+                return Err(err(loc, format!("`{name}` needs a pointer to write to")));
+            };
+            let dst = Expr { kind: ExprKind::Deref(Box::new(r)), ty: rinner, loc };
+            return Ok(Some(self.make_assign(dst, rmw, loc)?));
+        }
+        Ok(Some(rmw))
+    }
+
+    /// One `va_list` argument of a varargs builtin, as a pointer to its
+    /// `__va_list_tag`.
+    fn va_list_arg(&mut self) -> Result<Expr, Error> {
+        let loc = self.here();
+        let e = self.assignment()?;
+        let e = self.rvalue(e);
+        if !self.types.is_ptr(e.ty) {
+            return Err(err(
+                loc,
+                format!("a va_list was expected here, not {}", self.types.name_of(e.ty)),
+            ));
+        }
+        Ok(e)
+    }
+
+    fn field_index(&self, ty: TypeId, name: &str, loc: Loc) -> Result<(usize, usize), Error> {
+        let TyKind::Record(r) = *self.types.kind(ty) else {
+            return Err(err(loc, format!("{} has no members", self.types.name_of(ty))));
+        };
+        let Some(i) = self.types.records[r].fields.iter().position(|f| f.name == name) else {
+            return Err(err(
+                loc,
+                format!("{} has no member named `{}`", self.types.name_of(ty), name),
+            ));
+        };
+        Ok((r, i))
+    }
+
+    fn field_offset(&self, ty: TypeId, name: &str, loc: Loc) -> Result<u64, Error> {
+        let (r, i) = self.field_index(ty, name, loc)?;
+        Ok(self.types.records[r].fields[i].offset)
+    }
+
+    fn field_type(&self, ty: TypeId, name: &str, loc: Loc) -> Result<TypeId, Error> {
+        let (r, i) = self.field_index(ty, name, loc)?;
+        Ok(self.types.records[r].fields[i].ty)
+    }
+
+    /// A compound literal, `(struct timespec){a, b}`.
+    ///
+    /// It is an UNNAMED OBJECT with the enclosing block's lifetime, so it gets
+    /// a frame slot like any local. Its initialisation has to happen as part
+    /// of evaluating an expression, which is what the comma operator is for:
+    /// the result is `(tmp.a = x, tmp.b = y, tmp)`. Emitting the assignments
+    /// as statements, the way a declaration's initialiser does, would put them
+    /// outside the expression that contains them - and a compound literal in a
+    /// `?:` arm would then be built whichever way the condition went.
+    fn compound_literal(&mut self, ty: TypeId, loc: Loc) -> Result<Expr, Error> {
+        if !self.in_func {
+            return Err(err(
+                loc,
+                "a compound literal at file scope needs a static object, which is not \
+implemented",
+            ));
+        }
+        let idx = self.locals.len();
+        self.locals.push(Local {
+            name: format!(".Lcl{idx}"),
+            ty,
+            offset: 0,
+            is_param: false,
+        });
+        let place = Expr { kind: ExprKind::Local(idx), ty, loc };
+        let mut steps: Vec<Expr> = Vec::new();
+        self.compound_literal_parts(&place, ty, 0, &mut steps, loc)?;
+
+        // THE RESULT MUST STILL BE A PLACE. C99 6.5.2.5p4 makes a compound
+        // literal an lvalue, so `&(struct p){3, 4}` and `(int[3]){1,2,3}[1]`
+        // are both legal - and libuv's `(struct timespec){UTIME_NOW, ...}` is
+        // only useful because of it.
+        //
+        // A comma expression is not a place, so returning `(a = x, tmp)` gave
+        // "this expression has no address". Producing the ADDRESS through the
+        // comma chain and dereferencing it keeps both halves: the assignments
+        // run when the address is computed, and `*p` is a place, so taking its
+        // address again just cancels the dereference.
+        let pty = self.types.ptr(ty);
+        let mut out = Expr { kind: ExprKind::Addr(Box::new(place)), ty: pty, loc };
+        for st in steps.into_iter().rev() {
+            out = Expr { kind: ExprKind::Comma(Box::new(st), Box::new(out)), ty: pty, loc };
+        }
+        Ok(Expr { kind: ExprKind::Deref(Box::new(out)), ty, loc })
+    }
+
+    /// One brace level of a compound literal, as assignments into `base` at
+    /// `at` bytes.
+    fn compound_literal_parts(
+        &mut self,
+        base: &Expr,
+        ty: TypeId,
+        at: u64,
+        out: &mut Vec<Expr>,
+        loc: Loc,
+    ) -> Result<(), Error> {
+        self.expect("{")?;
+        let kinds: Vec<(u64, TypeId)> = match *self.types.kind(ty) {
+            TyKind::Array(elem, n) => {
+                let esz = self.types.size_of(elem);
+                (0..n.unwrap_or(4096)).map(|k| (k * esz, elem)).collect()
+            }
+            TyKind::Record(r) => self.types.records[r]
+                .fields
+                .iter()
+                .map(|f| (f.offset, f.ty))
+                .collect(),
+            _ => return Err(err(loc, "a braced initialiser needs an array or a struct")),
+        };
+        let mut k = 0usize;
+        while !self.eat("}") {
+            if self.done() {
+                return Err(err(loc, "unterminated compound literal"));
+            }
+            if let Some(sel) = self.designator(ty, loc)? {
+                k = sel;
+            }
+            let Some((off, ety)) = kinds.get(k).copied() else {
+                return Err(err(self.here(), "too many initialisers"));
+            };
+            if self.peek().is_punct("{") {
+                self.compound_literal_parts(base, ety, at + off, out, loc)?;
+            } else {
+                let rhs = self.assignment()?;
+                let rhs = self.rvalue(rhs);
+                let place = self.byte_offset_place(base, at + off, ety, loc)?;
+                out.push(self.make_assign(place, rhs, loc)?);
+            }
+            k += 1;
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `*(T *)((char *)&base + off)` - the place `off` bytes into an object,
+    /// which is how an initialiser reaches a member without naming it.
+    fn byte_offset_place(
+        &mut self,
+        base: &Expr,
+        off: u64,
+        ety: TypeId,
+        loc: Loc,
+    ) -> Result<Expr, Error> {
+        let addr = self.address_of(base.clone(), loc)?;
+        let long = self.types.long_t();
+        let k = Expr { kind: ExprKind::Int(off as i64), ty: long, loc };
+        let ch = self.types.char_t();
+        let cptr = self.types.ptr(ch);
+        let addr = self.cast(addr, cptr);
+        let sum = self.make_binary(BinOp::Add, addr, k, loc)?;
+        let eptr = self.types.ptr(ety);
+        let sum = self.cast(sum, eptr);
+        Ok(Expr { kind: ExprKind::Deref(Box::new(sum)), ty: ety, loc })
+    }
+
     fn member(&mut self, base: Expr, name: &str, loc: Loc) -> Result<Expr, Error> {
         let TyKind::Record(r) = *self.types.kind(base.ty) else {
             return Err(err(
@@ -1479,6 +2280,40 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expr, Error> {
         let t = self.peek().clone();
         if t.is_punct("(") {
+            // `({ ... })`, a GNU statement expression. glibc writes `CPU_SET`
+            // and several `<sys/...>` macros with one, so this is the
+            // difference between reading a real header and not.
+            if self.at(1).is_punct("{") {
+                self.bump();
+                let mut body = self.compound_statement()?;
+                self.expect(")")?;
+                // Its value is the last statement's, if that statement is an
+                // expression. If it is not, the value is void - which is what
+                // GNU says too, and using it is then an error where it is used
+                // rather than here.
+                // THE VALUE NEEDS AN RVALUE CONVERSION, which an expression
+                // STATEMENT does not: `tmp;` on its own is allowed to be the
+                // place itself, because nothing reads it. Lifting it to be the
+                // value of the enclosing expression makes something read it -
+                // and without this, `({ ...; tmp; })` produced the ADDRESS of
+                // tmp. Every C11 atomic went through that path, so
+                // `atomic_load_explicit(&v, memory_order_relaxed)` on a 17
+                // returned a stack address instead.
+                let value = match body.pop() {
+                    Some(Stmt::Expr(e)) => self.rvalue(e),
+                    Some(other) => {
+                        body.push(other);
+                        Expr { kind: ExprKind::Int(0), ty: VOID, loc: t.loc }
+                    }
+                    None => Expr { kind: ExprKind::Int(0), ty: VOID, loc: t.loc },
+                };
+                let ty = value.ty;
+                return Ok(Expr {
+                    kind: ExprKind::StmtExpr(body, Box::new(value)),
+                    ty,
+                    loc: t.loc,
+                });
+            }
             self.bump();
             let e = self.expression()?;
             self.expect(")")?;
@@ -1815,6 +2650,15 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<Stmt>, Error> {
         let mut out = Vec::new();
         if self.peek().is_punct("{") {
+            // ZERO FIRST. C99 6.7.8p19: every member or element a brace
+            // initialiser does not mention is initialised as if it had static
+            // storage duration - that is, to zero. Only assigning the ones
+            // that are named leaves the rest holding whatever the frame held,
+            // which is how `struct p a = { 7 };` returned 190 where the real
+            // compiler returned 7. Zeroing the whole object first is also what
+            // gcc emits, and it costs nothing in the common case where the
+            // initialiser is complete.
+            out.push(Stmt::Zero(idx));
             self.init_aggregate_local(idx, ty, 0, &mut out, loc)?;
             return Ok(out);
         }
@@ -1830,6 +2674,11 @@ impl<'a> Parser<'a> {
                         self.locals[idx].ty = self.types.array(elem, Some(len));
                     }
                     let limit = self.types.size_of(self.locals[idx].ty);
+                    // `char s[8] = "ab";` zero-fills the other five bytes, for
+                    // the same reason as a brace initialiser.
+                    if limit > bytes.len() as u64 {
+                        out.push(Stmt::Zero(idx));
+                    }
                     for (k, b) in bytes.iter().enumerate() {
                         if (k as u64) >= limit {
                             break;
@@ -1867,6 +2716,49 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Expr(self.make_assign(place, v, loc)?))
     }
 
+    /// A DESIGNATOR before an `=` in an initialiser: `.member` or `[index]`.
+    ///
+    /// Returns which element of the aggregate it selects, or `None` when the
+    /// next element is positional. C99 6.7.8: after a designated element, the
+    /// positional ones carry on from the one after it, which is why this
+    /// returns an index into the same list rather than a type.
+    ///
+    /// libuv's `linux.c` builds a `uv_cpu_info_t` this way, and it is the last
+    /// thing standing between this compiler and every unit of libuv that can
+    /// compile on Linux at all.
+    fn designator(&mut self, ty: TypeId, loc: Loc) -> Result<Option<usize>, Error> {
+        if self.peek().is_punct(".") && self.at(1).kind == Kind::Ident {
+            self.bump();
+            let name = self.ident()?;
+            let (_, i) = self.field_index(ty, &name, loc)?;
+            if self.peek().is_punct(".") || self.peek().is_punct("[") {
+                return Err(err(
+                    loc,
+                    "a chained designator like `.a.b =` is not implemented; nest the braces instead",
+                ));
+            }
+            self.expect("=")?;
+            return Ok(Some(i));
+        }
+        if self.peek().is_punct("[") {
+            self.bump();
+            let n = self.const_expr()?;
+            self.expect("]")?;
+            if self.peek().is_punct(".") || self.peek().is_punct("[") {
+                return Err(err(
+                    loc,
+                    "a chained designator is not implemented; nest the braces instead",
+                ));
+            }
+            self.expect("=")?;
+            if n < 0 {
+                return Err(err(loc, "a negative array designator"));
+            }
+            return Ok(Some(n as usize));
+        }
+        Ok(None)
+    }
+
     fn init_aggregate_local(
         &mut self,
         idx: usize,
@@ -1894,6 +2786,9 @@ impl<'a> Parser<'a> {
             if self.done() {
                 return Err(err(loc, "unterminated initialiser"));
             }
+            if let Some(sel) = self.designator(ty, loc)? {
+                k = sel;
+            }
             let Some((off, ety)) = kinds.get(k).copied() else {
                 return Err(err(self.here(), "too many initialisers"));
             };
@@ -1902,19 +2797,19 @@ impl<'a> Parser<'a> {
             } else {
                 let rhs = self.assignment()?;
                 let rhs = self.rvalue(rhs);
+                // A STRUCT LOCAL'S INITIALISER NEEDS ITS ADDRESS, and this
+                // reached for `rvalue(local)` instead. That decays an array to
+                // a pointer, so `int a[3] = {1,2,3};` worked, but for a struct
+                // it yields the struct itself - and adding a byte offset to it
+                // failed with "invalid operands: struct uv_buf_t and long".
+                // So `uv_buf_t buf = { NULL, 0 };` never worked: libuv's
+                // stream.c and tcp.c each stopped on one. `byte_offset_place`
+                // takes the address properly, and is the same helper the
+                // compound literal uses, so there is now one way to say this
+                // instead of two.
                 let lty = self.locals[idx].ty;
-                let b = Expr { kind: ExprKind::Local(idx), ty: lty, loc };
-                let addr = self.rvalue(b);
-                let long = self.types.long_t();
-                let kk = Expr {
-                    kind: ExprKind::Int((base_off + off) as i64),
-                    ty: long,
-                    loc,
-                };
-                let sum = self.make_binary(BinOp::Add, addr, kk, loc)?;
-                let eptr = self.types.ptr(ety);
-                let sum = self.cast(sum, eptr);
-                let place = Expr { kind: ExprKind::Deref(Box::new(sum)), ty: ety, loc };
+                let base = Expr { kind: ExprKind::Local(idx), ty: lty, loc };
+                let place = self.byte_offset_place(&base, base_off + off, ety, loc)?;
                 out.push(Stmt::Expr(self.make_assign(place, rhs, loc)?));
             }
             k += 1;
@@ -1948,6 +2843,9 @@ impl<'a> Parser<'a> {
                 if self.done() {
                     return Err(err(loc, "unterminated initialiser"));
                 }
+                if let Some(sel) = self.designator(ty, loc)? {
+                    k = sel;
+                }
                 let Some((off, ety)) = kinds.get(k).copied() else {
                     return Err(err(self.here(), "too many initialisers"));
                 };
@@ -1975,13 +2873,30 @@ impl<'a> Parser<'a> {
         // A static initialiser must be a constant expression. `&x` and
         // `"s"` are constants here; anything that needs the program to be
         // running is refused rather than silently emitted as zero.
-        let save = self.i;
-        if let Ok(v) = self.const_expr() {
+        let e = self.conditional()?;
+        // A FLOAT TARGET NEEDS THE IEEE BYTES AND NOT THE INTEGER'S. This
+        // folded every initialiser as an integer, so `double d = 1;` emitted
+        // eight bytes of 0x01 - a double holding 5e-324, not 1.0 - and
+        // `double d = 1.5;` failed as "not a constant expression" because the
+        // integer fold has no Float arm. The first of those is the worse half:
+        // nothing diagnosed it.
+        if self.types.is_float(ty) {
+            if let Some(v) = fold_float(&e) {
+                let b = if self.types.size_of(ty) == 4 {
+                    (v as f32).to_le_bytes().to_vec()
+                } else {
+                    v.to_le_bytes().to_vec()
+                };
+                return Ok(Init::Bytes(b));
+            }
+        } else if let Some(v) = fold(&e) {
             let size = self.types.size_of(ty).clamp(1, 8) as usize;
             return Ok(Init::Bytes(v.to_le_bytes()[..size].to_vec()));
+        } else if let Some(v) = fold_float(&e) {
+            // And the other direction: `int n = 2.9;` is 2, by truncation.
+            let size = self.types.size_of(ty).clamp(1, 8) as usize;
+            return Ok(Init::Bytes((v as i64).to_le_bytes()[..size].to_vec()));
         }
-        self.i = save;
-        let e = self.conditional()?;
         if let ExprKind::Addr(inner) = &e.kind {
             if let ExprKind::Global(name) = &inner.kind {
                 return Ok(Init::Addr(name.clone(), 0));
@@ -2077,6 +2992,88 @@ fn fold(e: &Expr) -> Option<i64> {
     }
 }
 
+/// The same, in floating point, for a static initialiser whose target is a
+/// `float` or a `double`. It is a second function rather than a mode of the
+/// first because the two differ in their answers, not only their types:
+/// `7 / 2` is 3 as an integer constant and 3.5 as a floating one, and which it
+/// is depends on the TYPES OF THE OPERANDS and not on the target. So an
+/// integer division stays integer here, exactly as C says, and only an operand
+/// that is itself floating makes the result floating.
+fn fold_float(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Float(v) => Some(*v),
+        ExprKind::Int(v) => Some(*v as f64),
+        ExprKind::Cast(inner) | ExprKind::Load(inner) => fold_float(inner),
+        ExprKind::Unary(op, a) => {
+            let a = fold_float(a)?;
+            match op {
+                UnOp::Neg => Some(-a),
+                UnOp::Not => Some(((a == 0.0) as i64) as f64),
+                // `~` has no floating form; C rejects it on a double.
+                UnOp::BitNot => None,
+            }
+        }
+        ExprKind::Bin(op, a, b) => {
+            // If NEITHER side is floating, this is an integer expression and
+            // the integer fold owns it - including its truncating division.
+            let fa = is_floating_expr(a);
+            let fb = is_floating_expr(b);
+            if !fa && !fb {
+                return fold(e).map(|v| v as f64);
+            }
+            let x = fold_float(a)?;
+            let y = fold_float(b)?;
+            match op {
+                BinOp::Add => Some(x + y),
+                BinOp::Sub => Some(x - y),
+                BinOp::Mul => Some(x * y),
+                BinOp::Div => Some(x / y),
+                BinOp::Lt => Some(((x < y) as i64) as f64),
+                BinOp::Le => Some(((x <= y) as i64) as f64),
+                BinOp::Gt => Some(((x > y) as i64) as f64),
+                BinOp::Ge => Some(((x >= y) as i64) as f64),
+                BinOp::Eq => Some(((x == y) as i64) as f64),
+                BinOp::Ne => Some(((x != y) as i64) as f64),
+                BinOp::LogAnd => Some((((x != 0.0) && (y != 0.0)) as i64) as f64),
+                BinOp::LogOr => Some((((x != 0.0) || (y != 0.0)) as i64) as f64),
+                // `%`, the shifts and the bitwise operators have no floating
+                // form, and C rejects them on a double rather than converting.
+                BinOp::Rem
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor => None,
+            }
+        }
+        ExprKind::Cond(c, a, b) => {
+            let cv = fold(c).map(|v| v != 0).or_else(|| fold_float(c).map(|v| v != 0.0))?;
+            if cv {
+                fold_float(a)
+            } else {
+                fold_float(b)
+            }
+        }
+        ExprKind::Comma(_, b) => fold_float(b),
+        _ => None,
+    }
+}
+
+/// Whether an expression is floating, judged from the tree rather than from
+/// its TypeId, which `fold_float` does not have the `Types` table to read.
+fn is_floating_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Float(_) => true,
+        ExprKind::Cast(inner) | ExprKind::Load(inner) | ExprKind::Unary(_, inner) => {
+            is_floating_expr(inner)
+        }
+        ExprKind::Bin(_, a, b) => is_floating_expr(a) || is_floating_expr(b),
+        ExprKind::Cond(_, a, b) => is_floating_expr(a) || is_floating_expr(b),
+        ExprKind::Comma(_, b) => is_floating_expr(b),
+        _ => false,
+    }
+}
+
 /// The bytes a string literal denotes, escapes interpreted, quotes and any
 /// prefix removed.
 fn string_bytes(text: &str) -> Vec<u8> {
@@ -2135,8 +3132,12 @@ fn string_bytes(text: &str) -> Vec<u8> {
 }
 
 /// Parse a whole translation unit from preprocessed tokens.
-pub fn parse(toks: Vec<Token>, src: &Sources) -> Result<(Unit, Types), Error> {
-    let mut p = Parser::new(toks, src);
+pub fn parse(
+    toks: Vec<Token>,
+    src: &Sources,
+    primary: FileId,
+) -> Result<(Unit, Types), Error> {
+    let mut p = Parser::new(toks, src, primary);
     p.translation_unit()?;
     Ok((std::mem::take(&mut p.unit), std::mem::replace(&mut p.types, Types::new())))
 }

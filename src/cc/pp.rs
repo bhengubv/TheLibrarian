@@ -71,6 +71,33 @@ pub struct Pp {
     /// Every file actually opened, in order, so a unit's identity can name what
     /// it read. This is the list `units.rs` gets from `cc -H` today.
     pub opened: Vec<PathBuf>,
+    /// The unit being compiled, as opposed to the headers it opened.
+    pub primary: Option<FileId>,
+    /// EVERY MACRO THIS COMPILATION ACTUALLY EXPANDED, with its definition.
+    ///
+    /// A macro is not a declaration and appears nowhere in the published
+    /// surface, so a key built from declarations alone cannot see a change to
+    /// one - and `#define UV__POLLIN 1` becoming 2 changes what every unit
+    /// that expands it compiles to. These are recorded as they are expanded,
+    /// which is both exact and free: the expansion had to happen anyway.
+    pub used_macros: Vec<(String, String)>,
+    /// The same names, for the membership test.
+    ///
+    /// A LIST WOULD BE SCANNED ON EVERY EXPANSION. A unit that includes glibc's
+    /// headers expands tens of thousands of macros against a few hundred
+    /// distinct ones, so a linear scan here is millions of string comparisons -
+    /// paid by `--publish` and by nothing else, which is exactly the cost this
+    /// experiment is trying to measure. The list stays, because the ORDER
+    /// macros were first expanded in is worth keeping; the set is beside it.
+    seen_macros: HashSet<String>,
+    /// Every macro name a CONDITIONAL asked about, and whether it was defined
+    /// at the time.
+    ///
+    /// A unit that took the `#else` branch of `#ifdef HAVE_X` depends on
+    /// HAVE_X not being defined just as much as it would depend on its value.
+    /// Nothing is expanded in that case, so the use list above cannot see it.
+    pub tested_macros: Vec<(String, bool)>,
+    seen_tests: HashSet<String>,
     depth: usize,
 }
 
@@ -84,6 +111,11 @@ impl Pp {
             cur_dir: None,
             pragma_once: HashSet::new(),
             opened: Vec::new(),
+            primary: None,
+            used_macros: Vec::new(),
+            seen_macros: HashSet::new(),
+            tested_macros: Vec::new(),
+            seen_tests: HashSet::new(),
             depth: 0,
         };
         pp.define_builtins();
@@ -297,6 +329,12 @@ impl Pp {
         let text = std::fs::read_to_string(path)
             .map_err(|e| err(Loc::new(FileId(0), 0, 0), format!("{}: {e}", path.display())))?;
         let file = src.add(path.display().to_string(), text.clone());
+        if self.primary.is_none() {
+            // The first file opened is the unit itself; everything after it is
+            // a header. That distinction is what splits the published surface
+            // into what this unit DECLARES and what it DEPENDS ON.
+            self.primary = Some(file);
+        }
         self.opened.push(path.to_path_buf());
         let toks = lex::tokenise(file, &text)?;
         let saved = self.cur_dir;
@@ -654,8 +692,18 @@ impl Pp {
                     false
                 } else {
                     match name.text.as_str() {
-                        "ifdef" => self.defined(line.get(1), name)?,
-                        "ifndef" => !self.defined(line.get(1), name)?,
+                        "ifdef" | "ifndef" => {
+                            let yes = self.defined(line.get(1), name)?;
+                            if let Some(t) = line.get(1) {
+                                let n = t.text.clone();
+                                self.note_test(&n, yes);
+                            }
+                            if name.text == "ifdef" {
+                                yes
+                            } else {
+                                !yes
+                            }
+                        }
                         _ => self.eval_cond(&line[1..], dir, src)? != 0,
                     }
                 };
@@ -710,6 +758,14 @@ impl Pp {
         }
     }
 
+    /// Note that a conditional asked about a macro, and what the answer was.
+    fn note_test(&mut self, name: &str, yes: bool) {
+        if !self.seen_tests.insert(name.to_string()) {
+            return;
+        }
+        self.tested_macros.push((name.to_string(), yes));
+    }
+
     fn defined(&self, t: Option<&Token>, at: &Token) -> Result<bool, Error> {
         let Some(t) = t else {
             return Err(err(at.loc, format!("#{} needs a name", at.text)));
@@ -743,8 +799,15 @@ impl Pp {
                     let n = line.get(i + 1).ok_or_else(|| err(t.loc, "defined needs a name"))?;
                     (n, i + 2)
                 };
-                let v = if self.macros.contains_key(&name.text) { "1" } else { "0" };
-                pre.push(number_token(v));
+                let yes = self.macros.contains_key(&name.text);
+                // `#if defined(FOO)` is the form glibc actually uses - far
+                // more than `#ifdef` - so recording only `#ifdef` would leave
+                // most of this dimension out. A unit that took the other
+                // branch depends on FOO's absence exactly as much as on its
+                // value.
+                let n = name.text.clone();
+                self.note_test(&n, yes);
+                pre.push(number_token(if yes { "1" } else { "0" }));
                 i = next;
                 continue;
             }
@@ -843,6 +906,35 @@ impl Pp {
         if t.kind != Kind::Ident || t.no_expand.contains(&t.text) {
             out.push(t);
             return Ok(());
+        }
+        if let Some(m) = self.macros.get(&t.text) {
+            // Recorded on first expansion, with the definition rendered
+            // canonically: the parameter list, then the body's tokens. A
+            // builtin is left out - `__LINE__` is a property of the compiler,
+            // not of any header, and recording it would put a line number in
+            // the key, which is the defect this repository has found four
+            // times.
+            if !m.builtin && !self.seen_macros.contains(&t.text) {
+                let mut render = String::from("#define ");
+                render.push_str(&m.name);
+                if let Some(ps) = &m.params {
+                    render.push('(');
+                    render.push_str(&ps.join(","));
+                    if m.variadic {
+                        if !ps.is_empty() {
+                            render.push(',');
+                        }
+                        render.push_str("...");
+                    }
+                    render.push(')');
+                }
+                for b in &m.body {
+                    render.push(' ');
+                    render.push_str(&b.text);
+                }
+                self.seen_macros.insert(t.text.clone());
+                self.used_macros.push((t.text.clone(), render));
+            }
         }
         let Some(m) = self.macros.get(&t.text).cloned() else {
             out.push(t);

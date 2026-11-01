@@ -54,12 +54,14 @@ if [ "$fail" -gt 0 ]; then
     | sed 's/[0-9]\+/N/g' \
     | sort | uniq -c | sort -rn | head -15 | sed 's/^/  /'
   echo
-  echo "One example of each, in full:"
-  cut -f2 "$W/fails.txt" | sed 's/[0-9]\+/N/g' | sort -u | head -8 \
-    | while read -r pat; do
-        grep -m1 -F "$(echo "$pat" | sed 's/N/[0-9]/')" "$W/fails.txt" 2>/dev/null \
-          | sed 's/^/    /' || true
-      done
+  # Every failure in full, because the grouped form above hides exactly the
+  # part needed to fix one: it replaces the name in `X has not been declared`
+  # with an X. An earlier version of this script tried to print one example per
+  # group by rebuilding a grep pattern out of the collapsed one; it matched
+  # nothing and printed an empty section, which is worse than printing
+  # everything.
+  echo "Each one in full:"
+  sed 's/^/    /' "$W/fails.txt"
   echo
   echo "  the full list: $W/fails.txt"
 fi

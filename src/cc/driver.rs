@@ -38,6 +38,13 @@ pub struct Options {
     /// Print the files opened, like `cc -H`, because that list is what a unit's
     /// identity is built from.
     pub list_headers: bool,
+    /// Write the published surface and the key here, from the SAME parse that
+    /// produces the object. This is the flag the compiler exists for.
+    pub publish: Option<PathBuf>,
+    /// Emit every published row, not only the used ones. For diagnosis.
+    pub publish_whole: bool,
+    /// Print how long deriving the key took, to stderr. Reporting only.
+    pub publish_timing: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -55,6 +62,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         defines: Vec::new(),
         undefines: Vec::new(),
         list_headers: false,
+        publish: None,
+        publish_whole: false,
+        publish_timing: false,
     };
     let mut i = 0;
     let mut input: Option<PathBuf> = None;
@@ -87,6 +97,16 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             continue;
         }
         match a {
+            "--publish" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--publish needs a value".to_string());
+                };
+                o.publish = Some(PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+            "--publish-whole" => o.publish_whole = true,
+            "--publish-timing" => o.publish_timing = true,
             "-E" => o.preprocess_only = true,
             "-fsyntax-only" => o.syntax_only = true,
             "-S" => o.asm_only = true,
@@ -186,7 +206,45 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let ntoks = toks.len();
-    let (unit, types) = super::parse::parse(toks, &src).map_err(|e| diag(&src, &e))?;
+    let primary = pp.primary.unwrap_or(super::lex::FileId(0));
+    let (unit, types) =
+        super::parse::parse(toks, &src, primary).map_err(|e| diag(&src, &e))?;
+
+    // THE KEY, FROM THE PARSE THAT JUST HAPPENED. No second parse, no plugin,
+    // no separate process reading the same source again - the reason this
+    // compiler is in this repository at all.
+    if let Some(path) = &o.publish {
+        // THE CLOCK, FOR REPORTING ONLY, and only when asked.
+        //
+        // `D` is the cost this whole experiment is about, and measuring it as
+        // the difference between two whole-compile wall times stopped working
+        // the moment it got small: seven alternating rounds on a loaded machine
+        // produced `0.6%`, `0.9%` and `-0.9%` for three units, and a negative
+        // cost is a measurement reporting its own noise. Timing the step
+        // directly resolves microseconds instead of differencing seconds.
+        //
+        // Nothing decides anything from this. Principle 3 is about the clock
+        // never answering "is this work needed"; saying how long something took
+        // is what `build.rs` already does.
+        let started = std::time::Instant::now();
+        let p = if o.publish_whole {
+            super::publish::compute_whole(&unit, &types, &pp.used_macros, &pp.tested_macros)
+        } else {
+            super::publish::compute_with(&unit, &types, &pp.used_macros, &pp.tested_macros)
+        };
+        let text = super::publish::render(&p);
+        let derived = started.elapsed();
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if o.publish_timing {
+            eprintln!(
+                "publish: {} us, {} rows, {} used, {} macros",
+                derived.as_micros(),
+                p.rows.len(),
+                p.used.len(),
+                p.macros.len()
+            );
+        }
+    }
 
     if o.syntax_only {
         println!(

@@ -12,12 +12,19 @@
 //! right into `%rdi`, and operates. That wastes registers and it is correct by
 //! construction, which is the right order to do those two things in.
 //!
-//! WHAT IS REFUSED RATHER THAN GUESSED. Floating point and passing or returning
-//! a struct by value both need real work - the SSE registers and System V's
-//! eightbyte classification - and this emits a diagnostic for them instead of
-//! plausible-looking wrong code. A compiler that silently miscompiles is worse
-//! than one that says no: the first costs a day of debugging somebody else's
-//! program, and `false-pass-is-a-lie` is the rule this project holds itself to.
+//! FLOATING POINT lives in `%xmm0` under the same rule: an expression leaves
+//! its value there, a push spills it through `%rax`, and the integer and the
+//! floating stack are the same stack. `float` and `double` keep their own
+//! precision rather than everything being widened to double, because C's
+//! arithmetic says `float + float` is a `float` and a program can see the
+//! difference.
+//!
+//! WHAT IS REFUSED RATHER THAN GUESSED. Passing or returning a struct by value
+//! needs System V's eightbyte classification, and this emits a diagnostic for
+//! it instead of plausible-looking wrong code. A compiler that silently
+//! miscompiles is worse than one that says no: the first costs a day of
+//! debugging somebody else's program, and `false-pass-is-a-lie` is the rule
+//! this project holds itself to.
 
 use std::fmt::Write as _;
 
@@ -41,6 +48,12 @@ const ARGS32: [&str; 6] = ["%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"];
 const ARGS16: [&str; 6] = ["%di", "%si", "%dx", "%cx", "%r8w", "%r9w"];
 const ARGS8: [&str; 6] = ["%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b"];
 
+/// The floating-point argument registers. System V counts these separately
+/// from the integer ones, so `f(1, 1.0, 2, 2.0)` uses `%rdi`, `%xmm0`, `%rsi`,
+/// `%xmm1` - not the fourth register of one list.
+const ARGSF: [&str; 8] =
+    ["%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"];
+
 pub struct Gen<'a> {
     out: String,
     types: &'a Types,
@@ -55,6 +68,12 @@ pub struct Gen<'a> {
     /// 16-byte aligned at every call - the ABI requires it and glibc's SSE code
     /// crashes rather than misbehaves when it is wrong.
     depth: usize,
+    /// Floating-point constants, as (label, little-endian bytes). There is no
+    /// instruction that takes a double as an immediate, so every one of them
+    /// has to be a memory operand; they are collected here and emitted once at
+    /// the end, deduplicated by their bytes so that a loop comparing against
+    /// `0.0` does not grow the object by a word per iteration.
+    fconsts: Vec<(String, Vec<u8>)>,
 }
 
 pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Error> {
@@ -66,6 +85,7 @@ pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Err
         loops: Vec::new(),
         breaks: Vec::new(),
         depth: 0,
+        fconsts: Vec::new(),
     };
     g.unit(unit)?;
     Ok(g.out)
@@ -99,12 +119,92 @@ impl<'a> Gen<'a> {
         self.depth -= 1;
     }
 
+    // ------------------------------------------------------- floating point
+
+    /// `ss` for a `float`, `sd` for a `double`: the suffix that picks the
+    /// scalar single or scalar double form of every SSE instruction.
+    fn fs(&self, ty: TypeId) -> &'static str {
+        if self.types.size_of(ty) == 4 {
+            "ss"
+        } else {
+            "sd"
+        }
+    }
+
+    /// Spill `%xmm0` onto the same stack the integer values use. `movq` moves
+    /// all 64 bits, which carries a `float`'s 32 unchanged, so one pair of
+    /// instructions serves both precisions.
+    fn pushf(&mut self) {
+        self.emit("movq %xmm0, %rax");
+        self.emit("push %rax");
+        self.depth += 1;
+    }
+
+    fn popf(&mut self, reg: &str) {
+        self.emit("pop %rax");
+        let s = format!("movq %rax, {reg}");
+        self.emit(&s);
+        self.depth -= 1;
+    }
+
+    /// A floating-point constant, as a label in the pool. There is no
+    /// instruction that takes a double as an immediate, so a constant is
+    /// always a memory operand. Identical bytes share a label.
+    fn fconst(&mut self, bytes: Vec<u8>) -> String {
+        if let Some((l, _)) = self.fconsts.iter().find(|(_, b)| *b == bytes) {
+            return l.clone();
+        }
+        let label = format!(".Lfc{}", self.fconsts.len());
+        self.fconsts.push((label.clone(), bytes));
+        label
+    }
+
+    fn fbytes(&self, ty: TypeId, v: f64) -> Vec<u8> {
+        if self.types.size_of(ty) == 4 {
+            (v as f32).to_le_bytes().to_vec()
+        } else {
+            v.to_le_bytes().to_vec()
+        }
+    }
+
+    /// Load a floating constant of `ty` into `reg`.
+    fn fload_const(&mut self, ty: TypeId, v: f64, reg: &str) {
+        let bytes = self.fbytes(ty, v);
+        let label = self.fconst(bytes);
+        let s = format!("mov{} {}(%rip), {}", self.fs(ty), label, reg);
+        self.emit(&s);
+    }
+
+    /// Leave 0 or 1 in `%eax` for "is this value non-zero", for both kinds of
+    /// value.
+    ///
+    /// A NaN IS NON-ZERO. `ucomis*` reports unordered as ZF=1, the same bit it
+    /// uses for equal, so `setne` alone would make `if (nan)` false - and in C
+    /// it is true, because `nan != 0.0` is true. The parity flag is what
+    /// separates the two cases.
+    fn truthy(&mut self, ty: TypeId) {
+        if !self.types.is_float(ty) {
+            self.test_cond(ty);
+            self.emit("setne %al");
+            self.emit("movzbl %al, %eax");
+            return;
+        }
+        let suf = self.fs(ty);
+        self.emit("pxor %xmm1, %xmm1");
+        let s = format!("ucomi{suf} %xmm1, %xmm0");
+        self.emit(&s);
+        self.emit("setne %al");
+        self.emit("setp %dl");
+        self.emit("or %dl, %al");
+        self.emit("movzbl %al, %eax");
+    }
+
     fn unit(&mut self, unit: &Unit) -> Result<(), Error> {
-        self.raw("  .intel_syntax noprefix");
-        // Reverted immediately: AT&T is what `as` defaults to and what every
-        // other tool in this project prints, so staying in it keeps the output
-        // comparable with `cc -S`.
-        self.out.clear();
+        // AT&T syntax, which is what `as` defaults to and what every other
+        // tool in this project prints, so the output stays comparable with
+        // `cc -S`. (An earlier version emitted `.intel_syntax noprefix` and
+        // then cleared the buffer, which left a directive that was written and
+        // thrown away in the same breath.)
         self.raw("  .text");
 
         for (label, bytes) in &unit.strings {
@@ -125,6 +225,25 @@ impl<'a> Gen<'a> {
         self.raw("  .text");
         for f in &unit.functions {
             self.function(f)?;
+        }
+
+        // The floating-point constant pool, after the code, because it is only
+        // known once every function has been generated.
+        if !self.fconsts.is_empty() {
+            self.raw("  .section .rodata");
+            let pool = std::mem::take(&mut self.fconsts);
+            for (label, bytes) in &pool {
+                let a = format!("  .align {}", bytes.len().max(4));
+                self.raw(&a);
+                let l = format!("{label}:");
+                self.raw(&l);
+                let d = format!(
+                    "  .byte {}",
+                    bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+                );
+                self.raw(&d);
+            }
+            self.fconsts = pool;
         }
         Ok(())
     }
@@ -225,6 +344,19 @@ impl<'a> Gen<'a> {
             off = (off + align - 1) / align * align;
             offsets[i] = -off;
         }
+        // A VARIADIC FUNCTION NEEDS A REGISTER SAVE AREA: six integer
+        // registers (48 bytes) then eight vector ones (128), which is where
+        // `va_arg` reads the arguments that arrived in registers from. It is
+        // 16-byte aligned because the vector half is stored with `movaps`,
+        // which faults on a misaligned address rather than being slow.
+        let fty = self.types.as_func(f.ty);
+        let variadic = fty.map(|x| x.variadic).unwrap_or(false);
+        let mut va_base: i64 = 0;
+        if variadic {
+            off = (off + 15) / 16 * 16;
+            off += 176;
+            va_base = -off;
+        }
         let frame = ((off + 15) / 16 * 16) as u64;
 
         if !f.is_static {
@@ -246,41 +378,100 @@ impl<'a> Gen<'a> {
 
         // Parameters arrive in registers; a function's body only knows frame
         // slots, so they are stored on entry.
-        let fty = self.types.as_func(f.ty);
-        let variadic = fty.map(|x| x.variadic).unwrap_or(false);
-        if variadic && f.params > 0 {
-            return Err(err(
-                f.loc,
-                format!(
-                    "`{}` is variadic: va_start needs the register save area, \
-which is not implemented, and generating a prologue without it would produce a \
-function that reads whatever was in those registers",
-                    f.name
-                ),
-            ));
-        }
-        for i in 0..f.params {
-            if i >= 6 {
-                return Err(err(
-                    f.loc,
-                    format!("`{}` takes more than six parameters, which need stack arguments", f.name),
-                ));
+        //
+        // In a variadic function the registers are ALSO spilled wholesale to
+        // the save area, named parameters included: `va_start` then just sets
+        // its offsets past the named ones. The vector half is stored only when
+        // %al says the caller passed vector arguments, which is what %al is
+        // for - 128 bytes of stores on every call to a function nobody passed
+        // a double to is what the branch exists to avoid, and gcc branches
+        // here too.
+        if variadic {
+            for (k, r) in ARGS64.iter().enumerate() {
+                let s = format!("mov {}, {}(%rbp)", r, va_base + 8 * k as i64);
+                self.emit(&s);
             }
+            let n = self.next_label();
+            self.emit("test %al, %al");
+            let j = format!("je .Lnofp{n}");
+            self.emit(&j);
+            for k in 0..8 {
+                let s = format!("movaps %xmm{}, {}(%rbp)", k, va_base + 48 + 16 * k as i64);
+                self.emit(&s);
+            }
+            let l = format!(".Lnofp{n}:");
+            self.raw(&l);
+        }
+        // The two register files are counted separately, so a float parameter
+        // does not consume an integer register or the other way round.
+        let mut ni = 0usize;
+        let mut nf = 0usize;
+        let mut stack_params = 0usize;
+        for i in 0..f.params {
             let ty = f.locals[i].ty;
             if self.types.is_float(ty) {
-                return Err(err(f.loc, "a floating-point parameter needs the SSE registers"));
+                if nf >= 8 {
+                    offsets[i] = 16 + 8 * stack_params as i64;
+                    stack_params += 1;
+                    continue;
+                }
+                let s = format!("mov{} {}, {}(%rbp)", self.fs(ty), ARGSF[nf], offsets[i]);
+                self.emit(&s);
+                nf += 1;
+                continue;
+            }
+            if matches!(self.types.kind(ty), TyKind::Record(_)) {
+                return Err(err(
+                    f.loc,
+                    format!(
+                        "`{}` takes a struct by value, which needs System V's eightbyte classification",
+                        f.name
+                    ),
+                ));
+            }
+            if ni >= 6 {
+                // A PARAMETER PAST THE SIXTH ARRIVES ON THE STACK, just above
+                // the saved %rbp and the return address, one eightbyte each.
+                // Rather than copying it into a frame slot, the parameter IS
+                // that slot: its offset is positive instead of negative, and
+                // everything else in the compiler goes on treating it as an
+                // ordinary local. A narrow parameter sits in the low bytes of
+                // its eightbyte, which is what little-endian means, so reading
+                // one byte from the same address is right.
+                offsets[i] = 16 + 8 * stack_params as i64;
+                stack_params += 1;
+                continue;
             }
             let size = self.types.size_of(ty);
             let s = match size {
-                1 => format!("mov {}, {}(%rbp)", ARGS8[i], offsets[i]),
-                2 => format!("mov {}, {}(%rbp)", ARGS16[i], offsets[i]),
-                4 => format!("mov {}, {}(%rbp)", ARGS32[i], offsets[i]),
-                _ => format!("mov {}, {}(%rbp)", ARGS64[i], offsets[i]),
+                1 => format!("mov {}, {}(%rbp)", ARGS8[ni], offsets[i]),
+                2 => format!("mov {}, {}(%rbp)", ARGS16[ni], offsets[i]),
+                4 => format!("mov {}, {}(%rbp)", ARGS32[ni], offsets[i]),
+                _ => format!("mov {}, {}(%rbp)", ARGS64[ni], offsets[i]),
             };
             self.emit(&s);
+            ni += 1;
         }
 
-        let fctx = Fn { locals: &f.locals, offsets: &offsets, name: &f.name };
+        // Where `va_start` must start reading: past the named parameters of
+        // each kind, counted separately.
+        let mut named_gp = 0usize;
+        let mut named_fp = 0usize;
+        for i in 0..f.params {
+            if self.types.is_float(f.locals[i].ty) {
+                named_fp += 1;
+            } else {
+                named_gp += 1;
+            }
+        }
+        let fctx = Fn {
+            locals: &f.locals,
+            offsets: &offsets,
+            name: &f.name,
+            va_base,
+            named_gp,
+            named_fp,
+        };
         for s in &f.body {
             self.stmt(s, &fctx)?;
         }
@@ -301,6 +492,30 @@ function that reads whatever was in those registers",
     fn stmt(&mut self, s: &Stmt, f: &Fn) -> Result<(), Error> {
         match s {
             Stmt::Nothing => Ok(()),
+            Stmt::Asm(text) => Err(err(
+                Loc::new(super::lex::FileId(0), 0, 0),
+                format!(
+                    "inline assembly is not implemented: `{}`. It was parsed rather than ignored - emitting nothing for it would drop whatever the program needed it for.",
+                    text.chars().take(60).collect::<String>()
+                ),
+            )),
+            Stmt::Zero(i) => {
+                // A block fill. `rep stosb` clobbers %rdi, %rcx and %rax, none
+                // of which is live between statements in this machine model.
+                // The direction flag is guaranteed clear by the ABI on entry
+                // and nothing here ever sets it.
+                let size = self.types.size_of(f.locals[*i].ty);
+                if size == 0 {
+                    return Ok(());
+                }
+                let s = format!("lea {}(%rbp), %rdi", f.offsets[*i]);
+                self.emit(&s);
+                let s = format!("mov ${size}, %rcx");
+                self.emit(&s);
+                self.emit("xor %eax, %eax");
+                self.emit("rep stosb");
+                Ok(())
+            }
             Stmt::Expr(e) => {
                 self.expr(e, f)?;
                 Ok(())
@@ -325,7 +540,7 @@ function that reads whatever was in those registers",
             Stmt::If(c, then, els) => {
                 let n = self.next_label();
                 self.expr(c, f)?;
-                self.test_rax(c.ty);
+                self.test_cond(c.ty);
                 let j = format!("je .Lelse{n}");
                 self.emit(&j);
                 self.stmt(then, f)?;
@@ -345,7 +560,7 @@ function that reads whatever was in those registers",
                 let l = format!(".Lbegin{n}:");
                 self.raw(&l);
                 self.expr(c, f)?;
-                self.test_rax(c.ty);
+                self.test_cond(c.ty);
                 let j = format!("je .Lend{n}");
                 self.emit(&j);
                 self.loops.push((n, n));
@@ -373,7 +588,7 @@ function that reads whatever was in those registers",
                 let l = format!(".Lcont{n}:");
                 self.raw(&l);
                 self.expr(c, f)?;
-                self.test_rax(c.ty);
+                self.test_cond(c.ty);
                 let j = format!("jne .Lbegin{n}");
                 self.emit(&j);
                 let l = format!(".Lend{n}:");
@@ -389,7 +604,7 @@ function that reads whatever was in those registers",
                 self.raw(&l);
                 if let Some(c) = cond {
                     self.expr(c, f)?;
-                    self.test_rax(c.ty);
+                    self.test_cond(c.ty);
                     let j = format!("je .Lend{n}");
                     self.emit(&j);
                 }
@@ -478,10 +693,18 @@ function that reads whatever was in those registers",
         }
     }
 
-    /// Set the flags from %rax according to the type's width, so `je` tests the
-    /// whole value. Comparing only `%eax` when the value is a 64-bit pointer
-    /// makes `if (p)` wrong for any pointer whose low 32 bits are zero.
-    fn test_rax(&mut self, ty: TypeId) {
+    /// Set the flags from the value in hand, so a following `je` jumps when it
+    /// is zero. Comparing only `%eax` when the value is a 64-bit pointer makes
+    /// `if (p)` wrong for any pointer whose low 32 bits are zero, which is why
+    /// the width is read from the type rather than assumed.
+    fn test_cond(&mut self, ty: TypeId) {
+        if self.types.is_float(ty) {
+            // A float condition goes through `truthy`, which knows what to do
+            // about NaN, and then is tested as the integer 0 or 1 it produced.
+            self.truthy(ty);
+            self.emit("cmp $0, %eax");
+            return;
+        }
         if self.types.size_of(ty) == 8 || self.types.is_ptr(ty) {
             self.emit("cmp $0, %rax");
         } else {
@@ -543,7 +766,9 @@ function that reads whatever was in those registers",
             return Err(err(loc, "reading a whole struct by value is not implemented"));
         }
         if self.types.is_float(ty) {
-            return Err(err(loc, "floating-point values are not implemented"));
+            let s = format!("mov{} (%rax), %xmm0", self.fs(ty));
+            self.emit(&s);
+            return Ok(());
         }
         let signed = self.types.is_signed(ty);
         let s = match (self.types.size_of(ty), signed) {
@@ -574,7 +799,9 @@ function that reads whatever was in those registers",
             return Ok(());
         }
         if self.types.is_float(ty) {
-            return Err(err(loc, "floating-point values are not implemented"));
+            let s = format!("mov{} %xmm0, (%rdi)", self.fs(ty));
+            self.emit(&s);
+            return Ok(());
         }
         let s = match self.types.size_of(ty) {
             1 => "mov %al, (%rdi)",
@@ -593,7 +820,10 @@ function that reads whatever was in those registers",
                 self.emit(&s);
                 Ok(())
             }
-            ExprKind::Float(_) => Err(err(e.loc, "floating-point constants are not implemented")),
+            ExprKind::Float(v) => {
+                self.fload_const(e.ty, *v, "%xmm0");
+                Ok(())
+            }
             ExprKind::Str(_) => Err(err(e.loc, "a string literal should have become a global")),
             ExprKind::Local(_) | ExprKind::Global(_) | ExprKind::Member(..) => {
                 // A place used as a value only reaches here for an array or a
@@ -645,6 +875,40 @@ function that reads whatever was in those registers",
             }
             ExprKind::Unary(op, a) => {
                 self.expr(a, f)?;
+                // Keyed on the OPERAND's type and not the result's: `!d` is an
+                // int, so `e.ty` says nothing about which registers hold the
+                // value being operated on.
+                if self.types.is_float(a.ty) {
+                    match op {
+                        // THE SIGN BIT, FLIPPED - not `0 - x`. Subtracting from
+                        // zero gets `-0.0` wrong: `0.0 - 0.0` is `+0.0`, while
+                        // `-0.0` must keep its sign, and a program can see the
+                        // difference through `signbit` or a division.
+                        UnOp::Neg => {
+                            let bytes = if self.types.size_of(a.ty) == 4 {
+                                0x8000_0000u32.to_le_bytes().to_vec()
+                            } else {
+                                0x8000_0000_0000_0000u64.to_le_bytes().to_vec()
+                            };
+                            let label = self.fconst(bytes);
+                            let s =
+                                format!("mov{} {}(%rip), %xmm1", self.fs(a.ty), label);
+                            self.emit(&s);
+                            self.emit("xorps %xmm1, %xmm0");
+                        }
+                        UnOp::Not => {
+                            self.truthy(a.ty);
+                            self.emit("xor $1, %eax");
+                        }
+                        UnOp::BitNot => {
+                            return Err(err(
+                                e.loc,
+                                "`~` has no meaning on a floating-point value",
+                            ))
+                        }
+                    }
+                    return Ok(());
+                }
                 match op {
                     UnOp::Neg => {
                         if self.types.size_of(e.ty) == 8 {
@@ -661,11 +925,33 @@ function that reads whatever was in those registers",
                         }
                     }
                     UnOp::Not => {
-                        self.test_rax(a.ty);
+                        self.test_cond(a.ty);
                         self.emit("sete %al");
                         self.emit("movzbl %al, %eax");
                     }
                 }
+                Ok(())
+            }
+            ExprKind::PostIncDec(place, delta) if self.types.is_float(place.ty) => {
+                // `d++` on a double. Same shape as the integer case: address
+                // on the stack, old value kept, new value stored, old value
+                // produced.
+                let ty = place.ty;
+                let suf = self.fs(ty);
+                self.addr(place, f)?;
+                self.push();
+                self.addr(place, f)?;
+                self.load(ty, e.loc)?;
+                self.pushf();
+                self.fload_const(ty, 1.0, "%xmm1");
+                let m = if *delta < 0 { "sub" } else { "add" };
+                let s = format!("{m}{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                self.popf("%xmm2");
+                self.pop("%rdi");
+                let s = format!("mov{suf} %xmm0, (%rdi)");
+                self.emit(&s);
+                self.emit("movaps %xmm2, %xmm0");
                 Ok(())
             }
             ExprKind::PostIncDec(place, delta) => {
@@ -703,7 +989,7 @@ function that reads whatever was in those registers",
             ExprKind::Cond(c, a, b) => {
                 let n = self.next_label();
                 self.expr(c, f)?;
-                self.test_rax(c.ty);
+                self.test_cond(c.ty);
                 let j = format!("je .Lcelse{n}");
                 self.emit(&j);
                 self.expr(a, f)?;
@@ -716,21 +1002,92 @@ function that reads whatever was in those registers",
                 self.raw(&l);
                 Ok(())
             }
+            ExprKind::StmtExpr(body, value) => {
+                // The statements, then the value - which is just a statement
+                // list inside an expression, and needs nothing new from the
+                // machine model.
+                for s in body {
+                    self.stmt(s, f)?;
+                }
+                self.expr(value, f)
+            }
+            ExprKind::VaStart(ap) => {
+                // Fill in the four fields of the `__va_list_tag` whose address
+                // the operand produces. The offsets are the ABI's: gp_offset
+                // at 0, fp_offset at 4, overflow_arg_area at 8,
+                // reg_save_area at 16.
+                self.expr(ap, f)?;
+                let gp = 8 * f.named_gp;
+                let fp = 48 + 16 * f.named_fp;
+                let s = format!("movl ${gp}, (%rax)");
+                self.emit(&s);
+                let s = format!("movl ${fp}, 4(%rax)");
+                self.emit(&s);
+                // The arguments that did not fit in registers start just above
+                // the saved %rbp and the return address.
+                self.emit("lea 16(%rbp), %rdi");
+                self.emit("mov %rdi, 8(%rax)");
+                let s = format!("lea {}(%rbp), %rdi", f.va_base);
+                self.emit(&s);
+                self.emit("mov %rdi, 16(%rax)");
+                Ok(())
+            }
+            ExprKind::VaArg(ap) => {
+                if matches!(self.types.kind(e.ty), TyKind::Record(_)) {
+                    return Err(err(
+                        e.loc,
+                        "`va_arg` of a struct needs System V's eightbyte classification",
+                    ));
+                }
+                let is_f = self.types.is_float(e.ty);
+                // A float argument's slot in the save area is 16 bytes wide
+                // and the area's vector half ends at 176; an integer one is 8
+                // wide and its half ends at 48. Past that, the argument came
+                // on the stack and the overflow pointer walks forward 8 bytes
+                // at a time.
+                let (field, limit, step) = if is_f { (4, 176, 16) } else { (0, 48, 8) };
+                let n = self.next_label();
+                self.expr(ap, f)?;
+                let s = format!("mov {field}(%rax), %ecx");
+                self.emit(&s);
+                let s = format!("cmp ${limit}, %ecx");
+                self.emit(&s);
+                let j = format!("jae .Lvao{n}");
+                self.emit(&j);
+                self.emit("mov 16(%rax), %rdx");
+                self.emit("add %rcx, %rdx");
+                let s = format!("add ${step}, %ecx");
+                self.emit(&s);
+                let s = format!("mov %ecx, {field}(%rax)");
+                self.emit(&s);
+                let j = format!("jmp .Lvad{n}");
+                self.emit(&j);
+                let l = format!(".Lvao{n}:");
+                self.raw(&l);
+                self.emit("mov 8(%rax), %rdx");
+                self.emit("lea 8(%rdx), %rcx");
+                self.emit("mov %rcx, 8(%rax)");
+                let l = format!(".Lvad{n}:");
+                self.raw(&l);
+                self.emit("mov %rdx, %rax");
+                self.load(e.ty, e.loc)
+            }
+            ExprKind::Atomic(op, ptr, val, exp) => self.atomic(*op, ptr, val, exp.as_deref(), e, f),
             ExprKind::Bin(op, a, b) => self.binary(*op, a, b, e, f),
             ExprKind::Call(callee, args) => self.call(callee, args, e, f),
         }
     }
 
     fn cast(&mut self, from: TypeId, to: TypeId, loc: Loc) -> Result<(), Error> {
-        if self.types.is_float(from) || self.types.is_float(to) {
-            return Err(err(loc, "a conversion to or from floating point is not implemented"));
-        }
         if self.types.is_void(to) {
             return Ok(());
         }
+        if self.types.is_float(from) || self.types.is_float(to) {
+            return self.fcast(from, to, loc);
+        }
         // _Bool is 0 or 1, never the truncated value.
         if matches!(self.types.kind(to), TyKind::Int(IntKind::Bool, _)) {
-            self.test_rax(from);
+            self.test_cond(from);
             self.emit("setne %al");
             self.emit("movzbl %al, %eax");
             return Ok(());
@@ -753,6 +1110,138 @@ function that reads whatever was in those registers",
         Ok(())
     }
 
+    /// Every conversion with a floating-point type on one side of it.
+    ///
+    /// THE UNSIGNED 64-BIT CASES ARE THE ONLY HARD ONES. x86-64 has no
+    /// instruction that converts between a double and an unsigned 64-bit
+    /// integer: `cvtsi2sd` and `cvttsd2si` are both signed, so a `u64` above
+    /// 2^63 and a double above 2^63 each need a correction around them. Every
+    /// other width goes through a 64-bit signed conversion, where it fits
+    /// exactly.
+    fn fcast(&mut self, from: TypeId, to: TypeId, loc: Loc) -> Result<(), Error> {
+        let fi = self.types.is_float(from);
+        let fo = self.types.is_float(to);
+
+        if fi && fo {
+            // float <-> double, or nothing at all.
+            let (sf, st) = (self.types.size_of(from), self.types.size_of(to));
+            if sf == st {
+                return Ok(());
+            }
+            let s = if st == 8 {
+                "cvtss2sd %xmm0, %xmm0"
+            } else {
+                "cvtsd2ss %xmm0, %xmm0"
+            };
+            self.emit(s);
+            return Ok(());
+        }
+
+        if fi {
+            // float -> integer. `_Bool` is a comparison, not a conversion:
+            // `(_Bool)0.4` is 1, where a truncating conversion would give 0.
+            if matches!(self.types.kind(to), TyKind::Int(IntKind::Bool, _)) {
+                self.truthy(from);
+                return Ok(());
+            }
+            if !self.types.is_integer(to) && !self.types.is_ptr(to) {
+                return Err(err(loc, format!("cannot convert a floating-point value to {}", self.types.name_of(to))));
+            }
+            let suf = self.fs(from);
+            let size = self.types.size_of(to);
+            let signed = self.types.is_signed(to);
+            if size == 8 && !signed {
+                // An unsigned 64-bit target. Below 2^63 the signed instruction
+                // is exact; at or above it, subtract 2^63, convert, and put the
+                // bit back by hand.
+                let n = self.next_label();
+                self.fload_const(from, 9223372036854775808.0, "%xmm1");
+                let s = format!("comi{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                let j = format!("jae .Lfu{n}");
+                self.emit(&j);
+                let s = format!("cvtt{suf}2si %xmm0, %rax");
+                self.emit(&s);
+                let j = format!("jmp .Lfud{n}");
+                self.emit(&j);
+                let l = format!(".Lfu{n}:");
+                self.raw(&l);
+                let s = format!("sub{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                let s = format!("cvtt{suf}2si %xmm0, %rax");
+                self.emit(&s);
+                self.emit("btc $63, %rax");
+                let l = format!(".Lfud{n}:");
+                self.raw(&l);
+                return Ok(());
+            }
+            // Everything else: convert to a 64-bit signed integer, which holds
+            // any value the narrower target can, then narrow.
+            let s = format!("cvtt{suf}2si %xmm0, %rax");
+            self.emit(&s);
+            let narrow = match (size, signed) {
+                (1, true) => "movsbl %al, %eax",
+                (1, false) => "movzbl %al, %eax",
+                (2, true) => "movswl %ax, %eax",
+                (2, false) => "movzwl %ax, %eax",
+                (4, _) => "mov %eax, %eax",
+                _ => return Ok(()),
+            };
+            self.emit(narrow);
+            return Ok(());
+        }
+
+        // integer -> float.
+        if !self.types.is_integer(from) && !self.types.is_ptr(from) {
+            return Err(err(loc, format!("cannot convert {} to a floating-point value", self.types.name_of(from))));
+        }
+        let suf = self.fs(to);
+        let size = self.types.size_of(from);
+        let signed = self.types.is_signed(from) && !self.types.is_ptr(from);
+        if size == 8 && !signed {
+            // An unsigned 64-bit source. Halve it, convert, and double the
+            // result: the halving loses at most the low bit, which is put back
+            // first. This is the sequence gcc emits, and it is exact.
+            let n = self.next_label();
+            self.emit("test %rax, %rax");
+            let j = format!("js .Lif{n}");
+            self.emit(&j);
+            let s = format!("cvtsi2{suf}q %rax, %xmm0");
+            self.emit(&s);
+            let j = format!("jmp .Lifd{n}");
+            self.emit(&j);
+            let l = format!(".Lif{n}:");
+            self.raw(&l);
+            self.emit("mov %rax, %rdx");
+            self.emit("shr %rdx");
+            self.emit("and $1, %eax");
+            self.emit("or %rax, %rdx");
+            let s = format!("cvtsi2{suf}q %rdx, %xmm0");
+            self.emit(&s);
+            let s = format!("add{suf} %xmm0, %xmm0");
+            self.emit(&s);
+            let l = format!(".Lifd{n}:");
+            self.raw(&l);
+            return Ok(());
+        }
+        if size == 8 || !signed {
+            // A 64-bit signed source converts directly; an unsigned source
+            // narrower than 64 bits is zero-extended into one, where it is
+            // exact and positive.
+            if size < 8 {
+                self.emit("mov %eax, %eax");
+            }
+            let s = format!("cvtsi2{suf}q %rax, %xmm0");
+            self.emit(&s);
+            return Ok(());
+        }
+        // A signed source of 32 bits or fewer. Loads and casts already leave
+        // such a value sign-extended in %eax.
+        let s = format!("cvtsi2{suf}l %eax, %xmm0");
+        self.emit(&s);
+        Ok(())
+    }
+
     fn binary(
         &mut self,
         op: BinOp,
@@ -765,7 +1254,7 @@ function that reads whatever was in those registers",
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let n = self.next_label();
             self.expr(a, f)?;
-            self.test_rax(a.ty);
+            self.test_cond(a.ty);
             let j = if matches!(op, BinOp::LogAnd) {
                 format!("je .Lfalse{n}")
             } else {
@@ -773,7 +1262,7 @@ function that reads whatever was in those registers",
             };
             self.emit(&j);
             self.expr(b, f)?;
-            self.test_rax(b.ty);
+            self.test_cond(b.ty);
             let j = if matches!(op, BinOp::LogAnd) {
                 format!("je .Lfalse{n}")
             } else {
@@ -801,7 +1290,7 @@ function that reads whatever was in those registers",
         }
 
         if self.types.is_float(a.ty) || self.types.is_float(b.ty) {
-            return Err(err(e.loc, "floating-point arithmetic is not implemented"));
+            return self.fbinary(op, a, b, e, f);
         }
 
         // Right first, then left, so the left ends up in %rax where the
@@ -919,6 +1408,238 @@ function that reads whatever was in those registers",
         Ok(())
     }
 
+    /// Floating-point arithmetic and comparison.
+    ///
+    /// THE COMPARISONS ARE NOT SYMMETRICAL, which is the whole difficulty.
+    /// `ucomis*` reports "unordered" by setting CF, ZF and PF together, so the
+    /// below-conditions (`setb`, `setbe`) come out TRUE for a NaN - and in C
+    /// every comparison with a NaN except `!=` is false. The fix is the one
+    /// gcc uses: compare the other way round and use the above-conditions,
+    /// which are false when CF is set. So `a < b` is emitted as `b > a`.
+    fn fbinary(
+        &mut self,
+        op: BinOp,
+        a: &Expr,
+        b: &Expr,
+        e: &Expr,
+        f: &Fn,
+    ) -> Result<(), Error> {
+        // The usual arithmetic conversions have already made both sides the
+        // same type; this reads the width off one of them.
+        let ty = if self.types.is_float(a.ty) { a.ty } else { b.ty };
+        let suf = self.fs(ty);
+
+        self.expr(b, f)?;
+        self.pushf();
+        self.expr(a, f)?;
+        self.popf("%xmm1");
+        // %xmm0 is the left side, %xmm1 the right.
+
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                let m = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    BinOp::Mul => "mul",
+                    _ => "div",
+                };
+                let s = format!("{m}{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                Ok(())
+            }
+            BinOp::Lt | BinOp::Le => {
+                // Swapped, as above: `a < b` is `b > a`.
+                let s = format!("ucomi{suf} %xmm0, %xmm1");
+                self.emit(&s);
+                let cc = if matches!(op, BinOp::Lt) { "seta" } else { "setae" };
+                let s = format!("{cc} %al");
+                self.emit(&s);
+                self.emit("movzbl %al, %eax");
+                Ok(())
+            }
+            BinOp::Gt | BinOp::Ge => {
+                let s = format!("ucomi{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                let cc = if matches!(op, BinOp::Gt) { "seta" } else { "setae" };
+                let s = format!("{cc} %al");
+                self.emit(&s);
+                self.emit("movzbl %al, %eax");
+                Ok(())
+            }
+            BinOp::Eq => {
+                // Equal AND ordered: a NaN sets ZF the same way equality does,
+                // and the parity flag is what tells them apart.
+                let s = format!("ucomi{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                self.emit("sete %al");
+                self.emit("setnp %dl");
+                self.emit("and %dl, %al");
+                self.emit("movzbl %al, %eax");
+                Ok(())
+            }
+            BinOp::Ne => {
+                // Unequal OR unordered, which is why `x != x` is true for NaN.
+                let s = format!("ucomi{suf} %xmm1, %xmm0");
+                self.emit(&s);
+                self.emit("setne %al");
+                self.emit("setp %dl");
+                self.emit("or %dl, %al");
+                self.emit("movzbl %al, %eax");
+                Ok(())
+            }
+            // These have no floating-point form at all. C rejects them on a
+            // double rather than converting, and so does the parser; this is
+            // the backstop.
+            BinOp::Rem
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor => Err(err(
+                e.loc,
+                format!("`{op:?}` has no meaning on a floating-point value"),
+            )),
+            BinOp::LogAnd | BinOp::LogOr => unreachable!("short-circuited above"),
+        }
+    }
+
+    /// An atomic read-modify-write.
+    ///
+    /// `xchg` and the `lock`-prefixed instructions are the only things on this
+    /// target that make a read and a write indivisible. `and`, `or` and `xor`
+    /// have no form that returns the old value, so those go through the
+    /// compare-exchange loop that every lock-free algorithm is built on: read
+    /// it, compute the new value, swap it in if nothing else changed it, and
+    /// go round again if something did.
+    fn atomic(
+        &mut self,
+        op: AtomicOp,
+        ptr: &Expr,
+        val: &Expr,
+        exp: Option<&Expr>,
+        e: &Expr,
+        f: &Fn,
+    ) -> Result<(), Error> {
+        let Some(inner) = self.types.target(ptr.ty) else {
+            return Err(err(e.loc, "an atomic operation needs a pointer"));
+        };
+        let width = self.types.size_of(inner);
+        // The accumulator, the value and the pointer, at this width. %rax is
+        // reserved: `cmpxchg` compares against it and `xadd` is written with
+        // it nowhere, but the loop below needs it as the old value.
+        let (ax, di, suffix) = match width {
+            1 => ("%al", "%dil", "b"),
+            2 => ("%ax", "%di", "w"),
+            4 => ("%eax", "%edi", "l"),
+            _ => ("%rax", "%rdi", "q"),
+        };
+
+        if op == AtomicOp::CompareExchange {
+            let Some(exp) = exp else {
+                return Err(err(e.loc, "a compare-exchange needs an expected value"));
+            };
+            // %rcx = the object, %rsi = where the expected value lives,
+            // %rdi = the desired value, %rax = the expected value.
+            self.expr(ptr, f)?;
+            self.push();
+            self.expr(exp, f)?;
+            self.push();
+            self.expr(val, f)?;
+            self.emit("mov %rax, %rdi");
+            self.pop("%rsi");
+            self.pop("%rcx");
+            let s = format!("mov{suffix} (%rsi), {ax}");
+            self.emit(&s);
+            let s = format!("lock cmpxchg{suffix} {di}, (%rcx)");
+            self.emit(&s);
+            // On failure the instruction leaves the CURRENT value in the
+            // accumulator, and C says it must be written back through the
+            // expected pointer - that is how a caller retries.
+            let n = self.next_label();
+            self.emit("sete %dl");
+            let j = format!("je .Lcx{n}");
+            self.emit(&j);
+            let s = format!("mov{suffix} {ax}, (%rsi)");
+            self.emit(&s);
+            let l = format!(".Lcx{n}:");
+            self.raw(&l);
+            self.emit("movzbl %dl, %eax");
+            return Ok(());
+        }
+
+        // %rcx = the object's address, %rdi = the value.
+        self.expr(ptr, f)?;
+        self.push();
+        self.expr(val, f)?;
+        self.emit("mov %rax, %rdi");
+        self.pop("%rcx");
+
+        match op {
+            AtomicOp::Xchg => {
+                // Atomic without a `lock` prefix, and a full barrier, which is
+                // exactly what a sequentially consistent store needs.
+                let s = format!("xchg{suffix} {di}, (%rcx)");
+                self.emit(&s);
+                let s = format!("mov %rdi, %rax");
+                self.emit(&s);
+            }
+            AtomicOp::Add | AtomicOp::Sub => {
+                if op == AtomicOp::Sub {
+                    let s = format!("neg {di}");
+                    self.emit(&s);
+                }
+                // `xadd` puts the OLD value in the source register, which is
+                // what `__atomic_fetch_add` returns.
+                let s = format!("lock xadd{suffix} {di}, (%rcx)");
+                self.emit(&s);
+                self.emit("mov %rdi, %rax");
+            }
+            AtomicOp::And | AtomicOp::Or | AtomicOp::Xor => {
+                let m = match op {
+                    AtomicOp::And => "and",
+                    AtomicOp::Or => "or",
+                    _ => "xor",
+                };
+                let n = self.next_label();
+                let s = format!("mov{suffix} (%rcx), {ax}");
+                self.emit(&s);
+                let l = format!(".Lat{n}:");
+                self.raw(&l);
+                self.emit("mov %rax, %rdx");
+                let dx = match width {
+                    1 => "%dl",
+                    2 => "%dx",
+                    4 => "%edx",
+                    _ => "%rdx",
+                };
+                let s = format!("{m} {di}, {dx}");
+                self.emit(&s);
+                // Swap the new value in only if the object still holds the old
+                // one; if it does not, `cmpxchg` has loaded what it does hold
+                // into the accumulator, so going straight round again is
+                // correct.
+                let s = format!("lock cmpxchg{suffix} {dx}, (%rcx)");
+                self.emit(&s);
+                let j = format!("jne .Lat{n}");
+                self.emit(&j);
+            }
+            AtomicOp::CompareExchange => unreachable!("handled above"),
+        }
+        // The result is the OLD value, in %rax, and a narrow one arrives with
+        // the high bits holding whatever was there.
+        if width < 4 {
+            let s = if self.types.is_signed(inner) {
+                if width == 1 { "movsbl %al, %eax" } else { "movswl %ax, %eax" }
+            } else if width == 1 {
+                "movzbl %al, %eax"
+            } else {
+                "movzwl %ax, %eax"
+            };
+            self.emit(s);
+        }
+        Ok(())
+    }
+
     fn call(
         &mut self,
         callee: &Expr,
@@ -926,64 +1647,154 @@ function that reads whatever was in those registers",
         e: &Expr,
         f: &Fn,
     ) -> Result<(), Error> {
-        if args.len() > 6 {
-            return Err(err(
-                e.loc,
-                format!("this call passes {} arguments; more than six need stack arguments", args.len()),
-            ));
+        // WHICH REGISTER AN ARGUMENT GOES IN depends on how many arguments of
+        // ITS OWN KIND came before it, not on its position: `f(1, 1.5, 2)`
+        // passes 1 in %rdi, 1.5 in %xmm0 and 2 in %rsi. Working that out
+        // before emitting anything also gives the count of vector registers
+        // that %al has to carry.
+        #[derive(Clone, Copy)]
+        enum Dest {
+            Int(usize),
+            Flt(usize),
+            Stack,
         }
+        let mut plan: Vec<Dest> = Vec::with_capacity(args.len());
+        let mut ni = 0usize;
+        let mut nf = 0usize;
+        let mut ns = 0usize;
         for a in args {
-            if self.types.is_float(a.ty) {
-                return Err(err(a.loc, "a floating-point argument needs the SSE registers"));
-            }
             if matches!(self.types.kind(a.ty), TyKind::Record(_)) {
                 return Err(err(a.loc, "passing a struct by value is not implemented"));
+            }
+            if self.types.is_float(a.ty) {
+                if nf >= 8 {
+                    plan.push(Dest::Stack);
+                    ns += 1;
+                } else {
+                    plan.push(Dest::Flt(nf));
+                    nf += 1;
+                }
+            } else if ni >= 6 {
+                plan.push(Dest::Stack);
+                ns += 1;
+            } else {
+                plan.push(Dest::Int(ni));
+                ni += 1;
             }
         }
         if matches!(self.types.kind(e.ty), TyKind::Record(_)) {
             return Err(err(e.loc, "returning a struct by value is not implemented"));
         }
 
-        // Evaluate left to right into the stack, then move into the argument
-        // registers. Loading them one at a time would let a later argument's
-        // own call clobber an earlier one.
-        for a in args {
-            self.expr(a, f)?;
+        // ARGUMENTS PAST THE REGISTERS GO ON THE STACK, the leftmost of them at
+        // %rsp and each following one eight bytes higher. A push moves
+        // DOWNWARDS, so they are pushed rightmost first and the leftmost ends
+        // up on top - at %rsp - which is where the callee looks for it.
+        //
+        // The register-bound arguments are then pushed on top of that block
+        // and popped straight back off into their registers, which leaves the
+        // block untouched below them. Evaluating an argument into a register
+        // directly would let the next argument's own call overwrite it.
+        //
+        // %rsp must be a multiple of 16 at the call. Every push is eight
+        // bytes, so what matters is whether the number of eightbytes live at
+        // that moment is even: the outer expression's pushes, plus the stack
+        // arguments, plus any padding. glibc's SSE code faults rather than
+        // misbehaves when this is wrong, so it is computed rather than hoped
+        // for.
+        //
+        // AN INDIRECT CALLEE IS EVALUATED FIRST, before any argument. It used
+        // to be evaluated last, right before `call *%rax` - which is wrong the
+        // moment the callee is anything but a plain variable: `table[i](1, 2)`
+        // computes the index with the same %rdi that already holds the first
+        // argument. Nothing in the suite caught it, because the one function
+        // pointer tested was a local read straight out of its frame slot.
+        //
+        // Its value goes to the BOTTOM of everything pushed here, so the
+        // stack-argument block above it stays exactly where the callee expects
+        // it, and the call reads the pointer back with a load rather than a
+        // pop.
+        let indirect = !matches!(
+            &callee.kind,
+            ExprKind::Addr(inner) if matches!(inner.kind, ExprKind::Global(_))
+        );
+        if indirect {
+            match &callee.kind {
+                ExprKind::Addr(inner) => self.addr(inner, f)?,
+                _ => self.expr(callee, f)?,
+            }
             self.push();
         }
-        for i in (0..args.len()).rev() {
-            self.pop(ARGS64[i]);
-        }
-
-        // The ABI wants %rsp 16-byte aligned at the call. The prologue leaves
-        // it aligned, so only an odd number of live pushes needs correcting.
-        let misaligned = self.depth % 2 == 1;
-        if misaligned {
+        let pad = (self.depth + ns) % 2;
+        if pad == 1 {
             self.emit("sub $8, %rsp");
+            self.depth += 1;
         }
-        // %al is the number of vector registers used, which a variadic callee
-        // reads. Zero, because floating point is refused above.
-        self.emit("mov $0, %al");
-
-        match &callee.kind {
-            // A direct call to a name, which is what almost every call is.
-            ExprKind::Addr(inner) => match &inner.kind {
-                ExprKind::Global(name) => {
-                    let s = format!("call {name}");
-                    self.emit(&s);
-                }
-                _ => {
-                    self.addr(inner, f)?;
-                    self.emit("call *%rax");
-                }
-            },
-            _ => {
-                self.expr(callee, f)?;
-                self.emit("call *%rax");
+        for i in (0..args.len()).rev() {
+            if !matches!(plan[i], Dest::Stack) {
+                continue;
+            }
+            self.expr(&args[i], f)?;
+            if self.types.is_float(args[i].ty) {
+                self.pushf();
+            } else {
+                self.push();
             }
         }
-        if misaligned {
-            self.emit("add $8, %rsp");
+        for i in (0..args.len()).rev() {
+            if matches!(plan[i], Dest::Stack) {
+                continue;
+            }
+            self.expr(&args[i], f)?;
+            if self.types.is_float(args[i].ty) {
+                self.pushf();
+            } else {
+                self.push();
+            }
+        }
+        for i in 0..args.len() {
+            match plan[i] {
+                Dest::Int(k) => self.pop(ARGS64[k]),
+                Dest::Flt(k) => self.popf(ARGSF[k]),
+                Dest::Stack => {}
+            }
+        }
+        // %al is the number of vector registers used, which a variadic callee
+        // reads to know how much of its register save area holds arguments.
+        // `printf("%f", 1.0)` with this left at zero prints garbage.
+        let s = format!("mov ${nf}, %al");
+        self.emit(&s);
+
+        if indirect {
+            // Just above the stack-argument block AND the padding. %r11 is
+            // caller-saved and is not an argument register, and it is loaded in
+            // the instruction before the call, so nothing can get between the
+            // two.
+            //
+            // The padding was left out of this offset at first, which read the
+            // pad slot instead of the callee and jumped to whatever was in it:
+            // four function-pointer cases went from passing to SIGSEGV. The
+            // padding is pushed AFTER the callee, so it sits between the callee
+            // and the stack arguments, and both have to be stepped over.
+            let s = format!("mov {}(%rsp), %r11", 8 * (ns + pad));
+            self.emit(&s);
+            self.emit("call *%r11");
+        } else {
+            let ExprKind::Addr(inner) = &callee.kind else {
+                return Err(err(e.loc, "a direct call needs a function name"));
+            };
+            let ExprKind::Global(name) = &inner.kind else {
+                return Err(err(e.loc, "a direct call needs a function name"));
+            };
+            let s = format!("call {name}");
+            self.emit(&s);
+        }
+        // Reclaim the stack arguments, the padding, and the callee slot.
+        let slots = ns + pad + usize::from(indirect);
+        if slots > 0 {
+            let s = format!("add ${}, %rsp", 8 * slots);
+            self.emit(&s);
+            self.depth -= slots;
         }
 
         // A narrow return value arrives with the high bits undefined.
@@ -1010,6 +1821,13 @@ struct Fn<'a> {
     locals: &'a [Local],
     offsets: &'a [i64],
     name: &'a str,
+    /// Frame offset of the register save area, or 0 if this function is not
+    /// variadic.
+    va_base: i64,
+    /// How many named parameters of each kind the function has, which is where
+    /// `va_start` sets its two offsets to.
+    named_gp: usize,
+    named_fp: usize,
 }
 
 /// A diagnostic with the source line under it.

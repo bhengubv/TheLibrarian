@@ -18,6 +18,13 @@ CC=${CC:-cc}
 W=${W:-/tmp/librarian-check}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# The system include path, for the cases that use a real header. `cc` has it
+# built in and `librarian cc` deliberately does not - a path that changes the
+# result is a declared fact, not ambient state - so without this the two
+# compilers are not being given the same problem, and a case that includes
+# <stdatomic.h> fails as "no such file" against a control that found it.
+mapfile -t SYS < <(bash "$HERE/sysinclude.sh")
+
 die() { echo "ABORTED: $*" >&2; exit 1; }
 [ -x "$L" ] || die "no librarian at $L"
 command -v "$CC" >/dev/null 2>&1 || die "no $CC"
@@ -30,8 +37,16 @@ fail=0
 
 # check <name> <source>
 check() {
-  local name=$1 src=$2
-  printf '%s' "$src" > "$W/$name.c"
+  local name=$1 src=$2 need=${3:-}
+  # A case may ask for a header. Writing `#include <stdatomic.h>` into the
+  # source rather than into the case keeps the one-line-per-case shape, and
+  # these cases exist to test the header's macros, not a hand-written stand-in
+  # for them.
+  if [ -n "$need" ]; then
+    { echo "#include <$need.h>"; printf '%s' "$src"; } > "$W/$name.c"
+  else
+    printf '%s' "$src" > "$W/$name.c"
+  fi
 
   # The control first. A case the real compiler rejects is a bad case, not a
   # finding - and it would otherwise be scored as a librarian bug.
@@ -44,7 +59,7 @@ check() {
   want_out=$("$W/$name.cc" 2>&1)
   want_rc=$?
 
-  if ! "$L" cc -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"; then
+  if ! "$L" cc "${SYS[@]}" -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"; then
     fail=$((fail + 1))
     printf '  FAIL %-28s %s\n' "$name" "$(head -1 "$W/$name.lberr" | cut -c1-90)"
     printf '%s\tcompile: %s\n' "$name" "$(head -3 "$W/$name.lberr" | tr '\n' ' ')" \
@@ -112,6 +127,12 @@ check recursion 'int fact(int n) { if (n <= 1) return 1; return n * fact(n - 1);
 check fib 'int fib(int n) { if (n < 2) return n; return fib(n-1) + fib(n-2); } int main(void) { return fib(10); }'
 check six_args 'int f(int a, int b, int c, int d, int e, int g) { return a+b+c+d+e+g; } int main(void) { return f(1,2,3,4,5,6); }'
 check func_ptr 'int add(int a, int b) { return a + b; } int main(void) { int (*fp)(int, int) = add; return fp(19, 23); }'
+# A callee that is itself an expression - the case that caught the callee being
+# evaluated after the argument registers were already loaded.
+check func_ptr_table 'int add(int a, int b) { return a + b; } int sub(int a, int b) { return a - b; } int main(void) { int (*t[2])(int, int); t[0] = add; t[1] = sub; int i = 1; return t[i](30, 9) + t[0](3, 4); }'
+check func_ptr_from_call 'int add(int a, int b) { return a + b; } int (*pick(int n))(int, int) { return add; } int main(void) { return pick(0)(20, 22); }'
+check func_ptr_struct 'struct ops { int (*run)(int, int); }; int add(int a, int b) { return a + b; } int main(void) { struct ops o; o.run = add; return o.run(21, 21); }'
+check func_ptr_many_args 'int f(int a, int b, int c, int d, int e, int g, int h) { return a+b+c+d+e+g+h; } int main(void) { int (*t[1])(int, int, int, int, int, int, int); t[0] = f; int i = 0; return t[i](1,2,3,4,5,6,7); }'
 check post_inc 'int main(void) { int i = 5; int j = i++; return i + j; }'
 check pre_inc 'int main(void) { int i = 5; int j = ++i; return i + j; }'
 check ptr_inc 'int main(void) { int a[3]; a[1] = 7; int *p = a; p++; return *p; }'
@@ -127,6 +148,194 @@ check bool_type 'int main(void) { _Bool b = 5; int i = b; return i; }'
 check comma_operator 'int main(void) { int a = (1, 2, 3); return a; }'
 check nested_calls 'int id(int x) { return x; } int main(void) { return id(id(id(7))); }'
 check struct_assign 'struct p { int x; int y; }; int main(void) { struct p a; struct p b; a.x = 1; a.y = 2; b = a; return b.x + b.y; }'
+
+# ---------------------------------------------------------------- atomics
+#
+# These check the VALUES, which is all a single-threaded control can check:
+# that `fetch_and` returns the old value and leaves the new one, that a failed
+# compare-exchange writes the current value back through its expected pointer,
+# and that each width works. The atomicity itself is a property of the
+# instructions chosen - xchg, lock xadd, lock cmpxchg - and the assembly is
+# where that is visible, not the exit status.
+#
+# The second group goes through <stdatomic.h>, which is the path libuv takes:
+# those macros are statement expressions full of __auto_type and __typeof__, so
+# they test the front end as much as the back end.
+check atomic_fetch_add 'int main(void) { int v = 10; int old = __atomic_fetch_add(&v, 5, 5); return old + v; }'
+check atomic_fetch_sub 'int main(void) { int v = 10; int old = __atomic_fetch_sub(&v, 3, 5); return old + v; }'
+check atomic_fetch_and 'int main(void) { int v = 12; int old = __atomic_fetch_and(&v, 10, 5); return old * 10 + v; }'
+check atomic_fetch_or 'int main(void) { int v = 5; int old = __atomic_fetch_or(&v, 2, 5); return old * 10 + v; }'
+check atomic_fetch_xor 'int main(void) { int v = 6; int old = __atomic_fetch_xor(&v, 3, 5); return old * 10 + v; }'
+check atomic_exchange_n 'int main(void) { int v = 7; int old = __atomic_exchange_n(&v, 9, 5); return old * 10 + v; }'
+check atomic_store_load_n 'int main(void) { int v = 0; __atomic_store_n(&v, 42, 5); return __atomic_load_n(&v, 5); }'
+check atomic_cas_success 'int main(void) { int v = 3; int want = 3; int ok = __atomic_compare_exchange_n(&v, &want, 8, 0, 5, 5); return ok * 100 + v + want; }'
+check atomic_cas_failure 'int main(void) { int v = 3; int want = 4; int ok = __atomic_compare_exchange_n(&v, &want, 8, 0, 5, 5); return ok * 100 + v * 10 + want; }'
+check atomic_char '_Bool b; int main(void) { unsigned char v = 200; unsigned char old = __atomic_fetch_and(&v, 15, 5); return old / 8 + v; }'
+check atomic_short 'int main(void) { short v = 1000; short old = __atomic_fetch_add(&v, 24, 5); return (old + v) % 256; }'
+check atomic_long 'int main(void) { long v = 1; long old = __atomic_fetch_add(&v, 100, 5); return (int)(old + v); }'
+check atomic_ptr 'int main(void) { int a = 1; int b = 2; int *p = &a; int *old = __atomic_exchange_n(&p, &b, 5); return *old + *p; }'
+check atomic_loop 'int main(void) { int v = 0; for (int i = 0; i < 10; i++) __atomic_fetch_add(&v, 2, 5); return v; }'
+check stdatomic_load 'int main(void) { _Atomic int v = 17; return atomic_load_explicit(&v, memory_order_relaxed); }' stdatomic
+check stdatomic_store 'int main(void) { _Atomic int v = 0; atomic_store_explicit(&v, 23, memory_order_relaxed); return atomic_load_explicit(&v, memory_order_relaxed); }' stdatomic
+check stdatomic_fetch_and 'int main(void) { _Atomic int v = 12; int old = atomic_fetch_and(&v, 10); return old * 10 + atomic_load(&v); }' stdatomic
+check stdatomic_fetch_add_explicit 'int main(void) { _Atomic int v = 1; int old = atomic_fetch_add_explicit(&v, 4, memory_order_relaxed); return old * 10 + atomic_load(&v); }' stdatomic
+check stdatomic_flag 'int main(void) { _Atomic unsigned long v = 0; atomic_store(&v, 7); return (int)atomic_load(&v); }' stdatomic
+check stdatomic_cas 'int main(void) { _Atomic int v = 5; int want = 5; _Bool ok = atomic_compare_exchange_strong(&v, &want, 11); return ok * 100 + atomic_load(&v); }' stdatomic
+check stdatomic_exchange 'int main(void) { _Atomic int v = 4; int old = atomic_exchange(&v, 6); return old * 10 + atomic_load(&v); }' stdatomic
+
+# ------------------------------------------- arguments past the registers
+#
+# Six integers and eight doubles fit in registers; everything after that goes
+# on the stack, and %rsp must still be a multiple of 16 when the call happens.
+# The odd counts are the ones that catch a wrong alignment, and a nested call
+# inside an argument is what catches an argument evaluated straight into its
+# register.
+check seven_args 'int f(int a, int b, int c, int d, int e, int g, int h) { return a+b+c+d+e+g+h; } int main(void) { return f(1,2,3,4,5,6,7); }'
+check eight_args 'int f(int a, int b, int c, int d, int e, int g, int h, int i) { return a+b+c+d+e+g+h+i; } int main(void) { return f(1,2,3,4,5,6,7,8); }'
+check twelve_args 'int f(int a, int b, int c, int d, int e, int g, int h, int i, int j, int k, int l, int m) { return a+b+c+d+e+g+h+i+j+k+l+m; } int main(void) { return f(1,2,3,4,5,6,7,8,9,10,11,12); }'
+check nine_doubles 'int f(double a, double b, double c, double d, double e, double g, double h, double i, double j) { return (int)(a+b+c+d+e+g+h+i+j); } int main(void) { return f(1,2,3,4,5,6,7,8,9); }'
+check stack_args_mixed 'int f(int a, double b, int c, double d, int e, double g, int h, double i, int j, double k, int l, double m) { return a+c+e+h+j+l+(int)(b+d+g+i+k+m); } int main(void) { return f(1,1.5,2,2.5,3,3.5,4,4.5,5,5.5,6,6.5); }'
+check stack_args_nested_call 'int id(int x) { return x; } int f(int a, int b, int c, int d, int e, int g, int h, int i) { return a+b+c+d+e+g+h+i; } int main(void) { return f(id(1),id(2),id(3),id(4),id(5),id(6),id(7),id(8)); }'
+check stack_args_narrow 'int f(char a, short b, int c, long d, char e, short g, char h, short i) { return a+b+c+(int)d+e+g+h+i; } int main(void) { return f(1,2,3,4,5,6,7,8); }'
+check stack_param_write 'int f(int a, int b, int c, int d, int e, int g, int h) { h += 10; return a+b+c+d+e+g+h; } int main(void) { return f(1,2,3,4,5,6,7); }'
+check stack_args_printf 'int printf(const char *f, ...); int main(void) { printf("%d %d %d %d %d %d %d %d\n", 1, 2, 3, 4, 5, 6, 7, 8); return 0; }'
+
+# ---------------------------------------------------------------- varargs
+#
+# These are the only tests in the suite that exercise the register save area.
+# The seventh integer argument and the ninth double are the ones that matter:
+# they arrive on the STACK, so va_arg has to walk the overflow pointer rather
+# than the save area, and a compiler that only ever tested three arguments
+# would never find out.
+check va_sum 'int va_s(int n, ...); int va_s(int n, ...) { __builtin_va_list ap; int s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int); __builtin_va_end(ap); return s; } int main(void) { return va_s(4, 1, 2, 3, 4); }'
+check va_stack_spill 'int va_s(int n, ...) { __builtin_va_list ap; int s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int); __builtin_va_end(ap); return s; } int main(void) { return va_s(10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10); }'
+check va_doubles 'int va_d(int n, ...) { __builtin_va_list ap; double s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, double); __builtin_va_end(ap); return (int)s; } int main(void) { return va_d(3, 1.5, 2.5, 3.0); }'
+check va_doubles_spill 'int va_d(int n, ...) { __builtin_va_list ap; double s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, double); __builtin_va_end(ap); return (int)s; } int main(void) { return va_d(10, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0); }'
+check va_mixed 'int va_m(int n, ...) { __builtin_va_list ap; int s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) { s += __builtin_va_arg(ap, int); s += (int)__builtin_va_arg(ap, double); } __builtin_va_end(ap); return s; } int main(void) { return va_m(3, 1, 1.5, 2, 2.5, 3, 3.5); }'
+check va_pointers 'int plen(int n, ...) { __builtin_va_list ap; int s = 0; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) { char *p = __builtin_va_arg(ap, char *); while (*p) { s++; p++; } } __builtin_va_end(ap); return s; } int main(void) { return plen(2, "abc", "de"); }'
+check va_two_named 'int va_s(int a, int n, ...) { __builtin_va_list ap; int s = a; __builtin_va_start(ap, n); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int); __builtin_va_end(ap); return s; } int main(void) { return va_s(100, 3, 1, 2, 3); }'
+check va_copy_test 'int va_s(int n, ...) { __builtin_va_list ap; __builtin_va_list bp; int s = 0; __builtin_va_start(ap, n); __builtin_va_copy(bp, ap); for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int); for (int i = 0; i < n; i++) s += __builtin_va_arg(bp, int); __builtin_va_end(ap); __builtin_va_end(bp); return s; } int main(void) { return va_s(3, 1, 2, 3); }'
+check va_stdarg 'int va_s(int n, ...);
+int va_s(int n, ...) { __builtin_va_list ap; int s = 0; __builtin_va_start(ap, n); while (n-- > 0) s += __builtin_va_arg(ap, int); __builtin_va_end(ap); return s; }
+int main(void) { return va_s(5, 10, 20, 30, 40, 50) % 256; }'
+check va_vprintf 'int vprintf(const char *f, __builtin_va_list ap); int say(const char *f, ...) { __builtin_va_list ap; __builtin_va_start(ap, f); int r = vprintf(f, ap); __builtin_va_end(ap); return r; } int main(void) { say("%d and %.1f\n", 7, 2.5); return 0; }'
+
+# ------------------------------------------- local aggregates with braces
+#
+# `uv_buf_t buf = { NULL, 0 };` is the shape that failed: a STRUCT local with
+# a brace initialiser. An array one worked by accident, because decay turns an
+# array local into the pointer the offset arithmetic wanted.
+check local_struct_init 'struct p { int x; int y; }; int main(void) { struct p a = { 3, 4 }; return a.x * a.y; }'
+check local_struct_init_partial 'struct p { int x; int y; int z; }; int main(void) { struct p a = { 7 }; return a.x + a.y + a.z; }'
+check local_array_init_partial 'int main(void) { int a[6] = { 1, 2 }; int s = 0; for (int i = 0; i < 6; i++) s += a[i]; return s; }'
+check local_array_init_partial_big 'int main(void) { int a[64] = { 5 }; int s = 0; for (int i = 0; i < 64; i++) s += a[i]; return s; }'
+check local_char_array_partial 'int main(void) { char s[8] = "ab"; int n = 0; for (int i = 0; i < 8; i++) n += s[i]; return n; }'
+check local_struct_partial_nested 'struct in { int a; int b; }; struct out { struct in i; int c; }; int main(void) { struct out v = { { 1 } }; return v.i.a + v.i.b + v.c; }'
+check local_struct_init_ptr 'struct b { char *base; unsigned long len; }; int main(void) { struct b v = { 0, 5 }; return (int)v.len + (v.base == 0); }'
+check local_struct_nested 'struct in { int a; int b; }; struct out { struct in i; int c; }; int main(void) { struct out v = { { 1, 2 }, 3 }; return v.i.a + v.i.b * 10 + v.c * 100; }'
+check local_array_of_struct 'struct p { int x; int y; }; int main(void) { struct p t[2] = { { 1, 2 }, { 3, 4 } }; return t[0].x + t[1].y; }'
+check local_struct_in_loop 'struct p { int x; int y; }; int main(void) { int s = 0; for (int i = 0; i < 3; i++) { struct p a = { i, i + 1 }; s += a.x + a.y; } return s; }'
+check local_array_init 'int main(void) { int a[4] = { 1, 2, 3, 4 }; return a[0] + a[3]; }'
+# ---------------------------------------------------- designated initialisers
+#
+# C99 6.7.8. libuv's linux.c builds a uv_cpu_info_t with them, including a
+# nested compound literal, and it was the last unit of libuv that can compile
+# on Linux and did not.
+check designated_struct 'struct p { int x; int y; int z; }; int main(void) { struct p a = { .y = 5, .x = 2 }; return a.x * 10 + a.y + a.z; }'
+check designated_then_positional 'struct p { int x; int y; int z; }; int main(void) { struct p a = { .x = 1, 2, 3 }; return a.x * 100 + a.y * 10 + a.z; }'
+check designated_array 'int main(void) { int a[5] = { [1] = 7, [3] = 9 }; int s = 0; for (int i = 0; i < 5; i++) s += a[i]; return s; }'
+check designated_array_then_positional 'int main(void) { int a[5] = { [1] = 7, 8 }; return a[1] * 10 + a[2]; }'
+check designated_global 'struct p { int x; int y; }; struct p g = { .y = 4 }; int main(void) { return g.x * 10 + g.y; }'
+check designated_global_array 'int t[4] = { [2] = 6 }; int main(void) { return t[0] + t[2]; }'
+check designated_nested 'struct in { int a; int b; }; struct out { struct in i; int c; }; int main(void) { struct out v = { .i = { .b = 3 }, .c = 4 }; return v.i.a * 100 + v.i.b * 10 + v.c; }'
+check designated_compound_literal 'struct p { int x; int y; }; int sum(struct p *q) { return q->x * 10 + q->y; } int main(void) { return sum(&(struct p){ .y = 7, .x = 2 }); }'
+check designated_union 'union u { int i; long l; }; int main(void) { union u v = { .l = 7 }; return (int)v.l; }'
+check designated_anon_member 'struct s { int a; union { int x; long y; }; }; int main(void) { struct s v = { .a = 1, .x = 6 }; return v.a * 10 + v.x; }'
+check positional_with_anon_member 'struct s { int a; union { int x; long y; }; }; int main(void) { struct s v; v.a = 1; v.x = 2; return v.a * 10 + v.x; }'
+check local_2d_init 'int main(void) { int a[2][2] = { { 1, 2 }, { 3, 4 } }; return a[0][0] + a[1][1]; }'
+check local_struct_double 'struct v { double x; double y; }; int main(void) { struct v p = { 1.5, 2.5 }; return (int)(p.x + p.y); }'
+
+# ----------------------------------------------------- layout, against cc
+#
+# Every one of these is `sizeof` or an offset, so the control is the real
+# compiler's own layout. The anonymous-union case is here because libuv's
+# STATIC_ASSERT caught this compiler laying one out as three separate members.
+check anon_union_size 'struct s { unsigned char a; union { unsigned int x; unsigned int y; unsigned int z; }; unsigned long t; }; int main(void) { return sizeof(struct s); }'
+check anon_union_access 'struct s { int a; union { int x; int y; }; }; int main(void) { struct s v; v.x = 7; return v.y + v.x; }'
+check anon_struct_size 'struct s { int a; struct { int b; int c; }; int d; }; int main(void) { return sizeof(struct s); }'
+check anon_struct_access 'struct s { int a; struct { int b; int c; }; }; int main(void) { struct s v; v.a = 1; v.b = 2; v.c = 4; return v.a + v.b + v.c; }'
+check anon_nested 'struct s { union { struct { unsigned short lo; unsigned short hi; }; unsigned int both; }; }; int main(void) { struct s v; v.both = 0; v.hi = 1; return v.both / 65536; }'
+check offsetof_basic 'int main(void) { struct s { char a; int b; double c; }; return __builtin_offsetof(struct s, c); }'
+check offsetof_array 'struct s { int a; int t[4]; }; int main(void) { return __builtin_offsetof(struct s, t[3]); }'
+check offsetof_nested 'struct inner { int p; int q; }; struct s { int a; struct inner i; }; int main(void) { return __builtin_offsetof(struct s, i.q); }'
+check offsetof_anon 'struct s { int a; union { int x; long y; }; }; int main(void) { return __builtin_offsetof(struct s, y) + sizeof(struct s); }'
+check func_name 'int puts(const char *s); int main(void) { puts(__func__); return 0; }'
+check func_name_two 'int puts(const char *s); void helper(void) { puts(__func__); } int main(void) { helper(); puts(__func__); return 0; }'
+check stmt_expr 'int main(void) { int n = ({ int t = 3; t * 4; }); return n; }'
+check stmt_expr_nested 'int main(void) { return ({ int a = 2; ({ int b = 3; a * b; }); }) + 1; }'
+check stmt_expr_in_cond 'int main(void) { int n = 0; if (({ n = 5; n > 3; })) return n; return 0; }'
+check compound_literal 'struct p { int x; int y; }; int sum(struct p *q) { return q->x + q->y; } int main(void) { struct p v = (struct p){3, 4}; return sum(&v); }'
+check compound_literal_addr 'struct p { int x; int y; }; int sum(struct p *q) { return q->x + q->y; } int main(void) { return sum(&(struct p){5, 6}); }'
+check compound_literal_array 'int main(void) { int *t = (int[3]){7, 8, 9}; return t[0] + t[2]; }'
+check auto_type 'int main(void) { __auto_type n = 3 * 4; return n; }'
+check typeof_expr 'int main(void) { int v = 5; __typeof__(v) w = v * 2; return w; }'
+check typeof_deref 'int main(void) { long v = 7; long *p = &v; __typeof__(*p) w = *p; return (int)w; }'
+check typeof_comma 'int main(void) { int v = 9; __typeof__((void)0, v) w = v; return w; }'
+check typeof_type 'int main(void) { __typeof__(short) w = 3; return w; }'
+check typeof_double 'int main(void) { double d = 2.5; __typeof__(d) e = d * 2; return (int)e; }'
+check auto_type_ptr 'int main(void) { int v = 7; __auto_type p = &v; return *p; }'
+check auto_type_double 'int main(void) { __auto_type d = 1.5; return (int)(d * 4); }'
+check auto_type_struct 'struct p { int x; }; int main(void) { struct p v; v.x = 9; __auto_type q = &v; return q->x; }'
+check signed_keyword 'typedef __signed__ char s8; typedef __signed char s8b; int main(void) { s8 a = -1; s8b b = 2; return (int)a + (int)b + 42; }'
+check compound_literal_lvalue 'int main(void) { return (int[3]){7, 8, 9}[1]; }'
+check compound_literal_cond 'struct p { int x; }; int get(struct p *q) { return q->x; } int main(void) { int n = 1; return get(n ? &(struct p){5} : &(struct p){9}); }'
+
+# ---------------------------------------------------------- floating point
+#
+# The edges are the point of these, not the arithmetic. A NaN is false under
+# every comparison but `!=`, `-0.0` is not `0.0`, a `float` is not a `double`,
+# and x86-64 has no unsigned 64-bit conversion instruction in either direction.
+# Each of those is a place where plausible code is wrong code.
+check float_constant 'int main(void) { double d = 1.5; return (int)(d * 2); }'
+check float_arith 'int main(void) { double a = 7; double b = 2; return (int)((a / b) * 10); }'
+check float_precision 'int main(void) { double a = 7; double b = 2; return (int)(a / b) + ((a / b) == 3.5 ? 10 : 20); }'
+check float_compare 'int main(void) { double a = 1.5; double b = 2.5; return (a < b) + (a > b) * 2 + (a <= b) * 4 + (a == a) * 8; }'
+check float_global 'double g = 1.5; int main(void) { return (int)(g * 4); }'
+check float_global_int_init 'double g = 1; int main(void) { return g == 1.0 ? 7 : 0; }'
+check float_global_array 'double t[3] = { 1.5, 2.5, 3.5 }; int main(void) { return (int)(t[0] + t[2]); }'
+check float_narrow_global 'float g = 2.5f; int main(void) { return (int)(g * 4); }'
+check float_is_not_double 'int main(void) { float f = 0.1f; double d = 0.1; return f == d ? 1 : 2; }'
+check float_param 'int sc(double d, int n) { return (int)(d * n); } int main(void) { return sc(1.5, 8); }'
+check float_mixed_args 'int m(int a, double b, int c, double d) { return a + (int)b + c + (int)d; } int main(void) { return m(1, 2.5, 3, 4.5); }'
+check float_return 'double half(double d) { return d / 2; } int main(void) { return (int)(half(9.0) * 2); }'
+# A real variadic prototype, which is also the only test of %al: a variadic
+# callee reads it to find out how much of its register save area holds
+# arguments, so printf("%f", ...) with it left at zero prints garbage.
+check float_printf 'int printf(const char *f, ...); int main(void) { printf("%.3f\n", 1.0 / 8); return 0; }'
+check float_printf_mixed 'int printf(const char *f, ...); int main(void) { printf("%d %.1f %d %.1f\n", 1, 2.5, 3, 4.5); return 0; }'
+check float_truthy 'int main(void) { double d = 0.5; double z = 0.0; int n = 0; if (d) n += 1; if (z) n += 2; return n; }'
+check float_not 'int main(void) { double z = 0.0; return !z + !1.5; }'
+check float_neg 'int main(void) { double d = 2.5; return (int)(-d * -2); }'
+check float_neg_zero 'int main(void) { double z = 0.0; double n = -z; return 1.0 / n < 0 ? 5 : 6; }'
+check float_nan 'int main(void) { double z = 0.0; double n = z / z; return (n != n) + (n == n) * 2 + (n < 1.0) * 4 + (n >= 1.0) * 8; }'
+check float_postinc 'int main(void) { double d = 1.5; double e = d++; return (int)(d * 2) + (int)(e * 2); }'
+check float_compound 'int main(void) { double d = 1.0; d += 2.5; d *= 2; d -= 1; return (int)d; }'
+check float_int_mix 'int main(void) { int i = 7; return (int)(i / 2.0 * 4); }'
+check float_to_int_trunc 'int main(void) { double d = 2.9; double e = -2.9; return (int)d * 10 + (int)e; }'
+check uint_to_double 'int main(void) { unsigned int u = 4000000000u; double d = u; return (int)(d / 1000000000); }'
+check ulong_to_double 'int main(void) { unsigned long u = 18446744073709551615UL; double d = u; return (int)(d / 1000000000000000000.0); }'
+check double_to_ulong 'int main(void) { double d = 10000000000000000000.0; unsigned long u = d; return (int)(u / 1000000000000000000UL); }'
+check long_to_double 'int main(void) { long l = 1234567890123; double d = l; return (int)(d / 1000000000); }'
+check double_to_bool 'int main(void) { double a = 0.4; double z = 0.0; _Bool x = a; _Bool y = z; return x * 2 + y; }'
+check float_ternary 'int main(void) { double d = 1 > 0 ? 1.5 : 2.5; return (int)(d * 2); }'
+check float_struct 'struct v { double x; double y; }; int main(void) { struct v p; p.x = 1.5; p.y = 2.5; return (int)(p.x + p.y); }'
+check float_ptr 'int main(void) { double d = 1.5; double *q = &d; *q = 3.5; return (int)(d * 2); }'
+check float_array_local 'int main(void) { double a[3]; for (int i = 0; i < 3; i++) a[i] = i + 0.5; return (int)(a[0] + a[1] + a[2]); }'
+check float_short_circuit 'int main(void) { double z = 0.0; double d = 1.5; return (z && 1) + (d || 0) * 2 + (z || d) * 4; }'
+check float_while 'int main(void) { double d = 0.0; int n = 0; while (d < 10.0) { d += 2.5; n++; } return n; }'
+check float_cast_chain 'int main(void) { double d = 1e10; float f = (float)d; return (int)((double)f / 1e9); }'
+check char_to_double 'int main(void) { char c = 100; double d = c; return (int)(d / 4); }'
+check unsigned_char_to_double 'int main(void) { unsigned char c = 200; double d = c; return (int)(d / 8); }'
 
 echo
 echo "######## $pass passed, $fail failed ########"

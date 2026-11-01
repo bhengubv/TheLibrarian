@@ -283,6 +283,135 @@ impl Types {
         }
     }
 
+    /// A type as the KEY must see it, which is not the same as how a
+    /// diagnostic should print it. `name_of` renders a function type as
+    /// `int ()` - fine to read, useless as a key, because changing a
+    /// parameter would not change the text. A record is named rather than
+    /// expanded here: its own row carries its layout, and the use-set closure
+    /// is what brings that row in.
+    pub fn render_for_key(&self, id: TypeId) -> String {
+        self.render_for_key_at(id, 0)
+    }
+
+    fn render_for_key_at(&self, id: TypeId, depth: usize) -> String {
+        // AN ANONYMOUS AGGREGATE HAS NO ROW OF ITS OWN, so it has to be
+        // expanded here. A named type is referred to by name and reached
+        // through the use-set closure, which brings in its own row - but
+        // nothing can cite `anonymous union`, so a change inside one would
+        // have been invisible to every key.
+        //
+        // The outer struct's size and offsets catch a change that moves
+        // anything. They do NOT catch a field inside the anonymous member
+        // changing from `int` to `unsigned int`, which changes which compare
+        // instruction a dependent unit emits, or being renamed, which breaks
+        // one outright. Both are silent misses, and a silent miss is the one
+        // outcome this project treats as fatal.
+        if depth < 8 {
+            match self.kind(id) {
+                TyKind::Record(r) if self.records[*r].name.is_none() => {
+                    return self.render_layout_at(id, depth + 1)
+                }
+                TyKind::Enum(e) if self.enums[*e].name.is_none() => {
+                    return self.render_layout_at(id, depth + 1)
+                }
+                _ => {}
+            }
+        }
+        match self.kind(id) {
+            TyKind::Ptr(t) => format!("{}*", self.render_for_key_at(*t, depth + 1)),
+            TyKind::Array(t, Some(n)) => {
+                format!("{}[{}]", self.render_for_key_at(*t, depth + 1), n)
+            }
+            TyKind::Array(t, None) => format!("{}[]", self.render_for_key_at(*t, depth + 1)),
+            TyKind::Func(f) => {
+                let mut s = String::new();
+                s.push_str(&self.render_for_key_at(f.ret, depth + 1));
+                s.push('(');
+                for (i, p) in f.params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&self.render_for_key_at(p.ty, depth + 1));
+                }
+                if f.variadic {
+                    if !f.params.is_empty() {
+                        s.push(',');
+                    }
+                    s.push_str("...");
+                }
+                if !f.has_proto {
+                    // `int f()` and `int f(void)` are different declarations,
+                    // and a unit compiled against one of them is not compiled
+                    // against the other.
+                    s.push('?');
+                }
+                s.push(')');
+                s
+            }
+            _ => self.name_of(id),
+        }
+    }
+
+    /// Everything about a declared TYPE that a dependent unit's object bytes
+    /// can depend on: for a record, every field with its offset, width and
+    /// bit position, and the size and alignment the layout came to; for an
+    /// enum, every constant and its value.
+    ///
+    /// The offsets are in the render on purpose. Two structs with the same
+    /// field names and types but different packing are different types to
+    /// every program that uses them, and a key that cannot tell them apart
+    /// would hand back a stale object.
+    pub fn render_layout(&self, id: TypeId) -> String {
+        self.render_layout_at(id, 0)
+    }
+
+    fn render_layout_at(&self, id: TypeId, depth: usize) -> String {
+        if depth >= 8 {
+            // A nesting this deep is either generated code or a cycle. Saying
+            // so is better than recursing: a key that cannot be computed is a
+            // rebuild, and a stack overflow is a compiler that died.
+            return format!("{}(nested beyond 8)", self.name_of(id));
+        }
+        match self.kind(id) {
+            TyKind::Record(r) => {
+                let rec = &self.records[*r];
+                let what = if rec.is_union { "union" } else { "struct" };
+                let mut s = format!("{what} {}{{", rec.name.as_deref().unwrap_or(""));
+                for (i, f) in rec.fields.iter().enumerate() {
+                    if i > 0 {
+                        s.push(';');
+                    }
+                    s.push_str(&f.name);
+                    s.push(':');
+                    s.push_str(&self.render_for_key_at(f.ty, depth + 1));
+                    s.push('@');
+                    s.push_str(&f.offset.to_string());
+                    if let Some(w) = f.bit_width {
+                        s.push_str(&format!(":{}+{}", w, f.bit_offset));
+                    }
+                }
+                s.push_str(&format!("}}size={},align={}", rec.size, rec.align));
+                if !rec.complete {
+                    s.push_str(",incomplete");
+                }
+                s
+            }
+            TyKind::Enum(e) => {
+                let en = &self.enums[*e];
+                let mut s = format!("enum {}{{", en.name.as_deref().unwrap_or(""));
+                for (i, (n, v)) in en.values.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&format!("{n}={v}"));
+                }
+                s.push('}');
+                s
+            }
+            _ => self.render_for_key_at(id, depth),
+        }
+    }
+
     pub fn name_of(&self, id: TypeId) -> String {
         match self.kind(id) {
             TyKind::Void => "void".into(),
@@ -360,6 +489,24 @@ pub enum UnOp {
     BitNot,
 }
 
+/// The atomic read-modify-write operations, which are single instructions or
+/// short loops rather than anything a C expression can be lowered to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOp {
+    /// `xchg`, which is atomic on x86 without a `lock` prefix and is also a
+    /// full barrier - so it is what a sequentially consistent STORE lowers to,
+    /// not a plain `mov`.
+    Xchg,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    /// `lock cmpxchg`. The value is the desired one, the third operand the
+    /// expected one, and the result is whether the exchange happened.
+    CompareExchange,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i64),
@@ -390,6 +537,21 @@ pub enum ExprKind {
     /// An lvalue read. Inserted by sema wherever a value is wanted from a
     /// place, so codegen never has to guess which it is looking at.
     Load(Box<Expr>),
+    /// A GNU statement expression, `({ ... })`: the statements first, then the
+    /// value of the last one. glibc writes `CPU_SET` with one, so this is not
+    /// an extension that can be left out and still read a real header.
+    StmtExpr(Vec<Stmt>, Box<Expr>),
+    /// `va_start(ap, last)`. The operand is the ADDRESS of the `va_list`, and
+    /// the rest comes from the function being generated: how many named
+    /// parameters it has of each kind, and where its register save area is.
+    VaStart(Box<Expr>),
+    /// `va_arg(ap, T)`. The operand is the address of the `va_list`; `Expr.ty`
+    /// is T, so the node carries no type of its own.
+    VaArg(Box<Expr>),
+    /// An atomic read-modify-write: the object's address, the value, and for a
+    /// compare-exchange the address of the expected value. The width comes from
+    /// the pointer's target type.
+    Atomic(AtomicOp, Box<Expr>, Box<Expr>, Option<Box<Expr>>),
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +577,17 @@ pub enum Stmt {
     Continue,
     Goto(String),
     Label(String, Box<Stmt>),
+    /// Inline assembly, kept as its source text. It is PARSED so that a unit
+    /// containing one can be read, and REFUSED by the code generator, because
+    /// emitting nothing for it would silently drop a memory barrier or a
+    /// hand-written instruction the program depends on.
+    Asm(String),
+    /// Fill a local with zero bytes, by index. A partial initialiser -
+    /// `struct p a = { 7 };` - zero-fills every member it did not mention,
+    /// and so does `int a[100] = { 1 };`. Writing those zeros as individual
+    /// assignments would be one statement per byte, so this is a statement of
+    /// its own that lowers to a block fill.
+    Zero(usize),
     /// A declaration with an initialiser becomes assignments.
     Nothing,
 }
@@ -463,10 +636,72 @@ pub struct Global {
     pub loc: Loc,
 }
 
+/// One row of the PUBLISHED SURFACE: a declaration, every name a unit could
+/// cite it by, and a canonical rendering of everything about it that can change
+/// a dependent unit's object bytes.
+///
+/// The rendering carries NO FILE PATH AND NO LINE NUMBER. That is not a
+/// stylistic choice: a key that moves when a declaration moves rebuilds the
+/// world for a comment, and this repository has found that same defect four
+/// times - in 017 twice, in 026, and again in 031's second gate, where 43 of
+/// 44 units disagreed because one renderer leaked `(unnamed at uv.h:874:1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// A type's full layout: a tagged struct or union, an enum, or a typedef.
+    Layout,
+    /// A function or an object, with its storage class.
+    Object,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeclRow {
+    /// Every name a unit could write to reach this declaration. Empty is a
+    /// REFUSAL rather than an omission - a declaration nobody can cite is one
+    /// nobody can be excluded from - so those are counted instead.
+    pub names: Vec<String>,
+    /// What to render, rendered at the END of the parse rather than here.
+    ///
+    /// THE TYPE IS KEPT, NOT ITS TEXT. `typedef struct uv_timer_s uv_timer_t;`
+    /// comes before `struct uv_timer_s { ... }` in uv.h, so a row rendered when
+    /// the typedef was parsed said `size=0,incomplete` for the rest of the run.
+    /// The closure still caught a layout change through the tag's own row, so
+    /// the key was not wrong - but a row that describes the type as it was
+    /// halfway through the file is a trap waiting for the next person, and
+    /// there is nothing to gain by rendering early.
+    pub ty: TypeId,
+    pub kind: RowKind,
+    /// `static ` or `extern ` or nothing, for an object or function.
+    pub storage: &'static str,
+    /// Whether the declaration introduced a typedef name, which is part of what
+    /// a dependent unit sees.
+    pub is_typedef: bool,
+    /// Declared in the unit being compiled rather than in a header.
+    pub is_unit: bool,
+}
+
 #[derive(Default)]
 pub struct Unit {
     pub functions: Vec<Function>,
     pub globals: Vec<Global>,
     /// String literals, by the label they will be emitted under.
     pub strings: Vec<(String, Vec<u8>)>,
+    /// The published surface, in the order the declarations were first seen.
+    /// Filled by the parser as it goes, from the SAME parse that produces the
+    /// code - which is the whole reason this compiler exists.
+    pub decls: Vec<DeclRow>,
+    /// Declarations with no citable name.
+    pub anon: usize,
+    /// EVERY IDENTIFIER THE UNIT ITSELF WRITES, from its own tokens.
+    ///
+    /// The use set cannot be seeded from the unit's declarations alone. A unit
+    /// that calls `uv_timer_init` names it nowhere except in the body of a
+    /// function - there is no declaration of the unit's own that mentions it -
+    /// so seeding from declarations missed every function a unit CALLS. The
+    /// prototype could change its return type and the key would not move,
+    /// which is the one failure that must not happen.
+    ///
+    /// Taking it from the token stream is both simpler and strictly safer: an
+    /// identifier that appears for any reason counts as mentioned, so the seed
+    /// can only be too large.
+    pub mentions: Vec<String>,
 }
