@@ -143,19 +143,50 @@ bytes**:
 | 08 macro value | area scale | area scale | **exact** |
 | 09 c body | area | area | **exact** |
 
-**0 missed changes, 5 patterns over-reporting.** The asymmetry is the whole
-point: a declaration that moves when nothing changed costs a rebuild, and one
-that stays still when the object bytes moved **ships a stale artifact**. Only
-the second makes a scheme unusable, and there are none.
+**0 missed changes, 5 patterns over-reporting** — and the over-reporting was
+the spike's omission rather than the scheme's. That table compares each unit's
+**whole published surface**, so any change to any published declaration moves
+every unit. The evidence was which rows came out exact: 08 and 09 are precisely
+the patterns whose change lands in a unit's **own** declarations.
 
-**The over-reporting is the spike's omission, not the scheme's.** `patterns.sh`
-compares each unit's **whole published surface** rather than the transitive
-use-set it actually cites, so any change to any published declaration moves
-every unit. The evidence is which rows came out exact: 08 and 09 are precisely
-the patterns whose change lands in a unit's **own** declarations rather than in
-the shared header. Every over-reporting row is a header change. Implementing the
-use-set is the next piece, and whether it then reaches 010's 2-of-290 is
-**unmeasured**.
+### With the transitive use-set: 8 of 9 exact
+
+The use-set is now implemented. It is seeded from the identifiers in the unit's
+own declarations and **closed transitively**, because a cited declaration may
+name another and a change to that one reaches this unit through the first.
+Leaving the closure out would be a false negative, which is the failure that
+ships.
+
+| pattern | moved, libclang | 010 says | |
+| --- | --- | --- | --- |
+| 01 header comment | none | none | **exact** |
+| 02 header reorder | none | none | **exact** |
+| 03 header new decl | none | none | **exact** |
+| 04 inline same result | scale | scale | **exact** |
+| 05 inline new result | scale | scale | **exact** |
+| 06 decl changed | perim main | perim main | **exact** |
+| 07 struct layout | area perim **name** main | area perim main | wasted: name |
+| 08 macro value | area scale | area scale | **exact** |
+| 09 c body | area | area | **exact** |
+
+| | whole surface | the use-set |
+| --- | --- | --- |
+| missed changes | **0** | **0** |
+| patterns over-reporting | 5 | **1** |
+| published rows at the base | 30 | **13** |
+
+**8 of 9 exact, 0 missed, 1 wasted.** In 010's own units that is 11 units moved
+across 45 decisions against 010's 10 — one extra wasted rebuild, on the struct
+reordering, where `name.c` is pulled in by a word in a canonical type spelling.
+That is the over-approximation this scheme documents and the direction it is
+allowed to be wrong in.
+
+Published rows falling from 30 to 13 is the use-set doing its job: each unit now
+cites what it names rather than everything the headers publish.
+
+**What this does not establish is that the scheme matches 010.** 010's figure is
+2 wasted of 290 over two fixtures; this is one fixture of 45 decisions. The
+comparison above is like-for-like on the nine patterns and nothing more.
 
 ### The first version missed four patterns, and one cause explains all four
 
@@ -189,12 +220,10 @@ subtrees: patterns 01 and 02 - a comment added, a header reordered - come out
 
 ## What this does not show
 
-- **The transitive use-set**, which is why five patterns over-report. The
-  spike compares whole published surfaces, which is conservative by
-  construction: it can waste a rebuild and cannot miss one.
 - **A key.** `publish.c` emits a rendering, not an identity: nothing is hashed,
-  no fingerprint is computed, no catalogue is touched. Whether this scheme
-  reaches 010's 2-wasted-of-290 after the use-set is implemented is unmeasured.
+  no fingerprint is computed, no catalogue is touched. 010's 2-wasted-of-290 is
+  measured over two fixtures and 290 decisions; this is 45 decisions on one.
+- **The 49-unit fixture**, which is where 010's figure mostly comes from.
 - **The anonymous-declaration rules.** 010 and 017 found four defects in
   `publish_names` - a typedef'd tag, an enum reached by its constants - and this
   fixture has **0** anonymous declarations, so none of those rules is exercised

@@ -1,60 +1,264 @@
-/* The spike for porting interface.rs's walk onto libclang.
+/* The libclang extraction scheme, with the transitive use-set.
  *
- * WHY THIS IS NOT A PORT, WHICH DECIDES WHAT HAS TO BE PROVED FIRST.
+ * WHY THIS IS A SECOND SCHEME AND NOT A PORT.
  *
  * `interface.rs` renders a canonical string from arbitrary fields of clang's
  * AST JSON, with an OMIT list of ten keys dropped because each one was caught
  * by a failed measurement. libclang's C API does not expose arbitrary node
- * fields - it exposes CURSORS: kind, spelling, type, children, USR. A
- * byte-identical rendering is impossible, so this is a SECOND extraction
- * scheme whose keys differ from the JSON scheme's, not a reimplementation of
- * it. A second scheme needs its own validation, and this is that validation
- * rather than the scheme's shipping form.
+ * fields - it exposes CURSORS: kind, spelling, type, children, referenced
+ * cursor. A byte-identical rendering is impossible, so the keys differ and this
+ * has to earn its own validation. `patterns.sh` is that validation.
  *
- * One thing the cursor API gives for free. Half of OMIT exists to strip
- * per-unit contamination - `isUsed`, `isReferenced`, `needsImplicit` - which
- * made a header's published surface depend on which .c file read it. **The
- * cursor API does not expose those flags at all**, so that entire class of
- * defect cannot leak in here. The other half of OMIT - ids, locations, ranges -
- * is equally absent, because a cursor carries no addresses and this renders no
- * locations.
+ * TWO THINGS THE CURSOR API GIVES FOR FREE, AND THEY ARE THE TWO THAT COST
+ * THIS PROJECT THE MOST.
  *
- * WHAT IT RENDERS, AND WHY EACH PART IS THERE.
+ * Five of OMIT's ten keys - isUsed, isReferenced, needsImplicit,
+ * needsOverloadResolution, and the ids - exist to strip per-unit contamination
+ * that made a header's published surface depend on which .c file read it. The
+ * cursor API does not expose those flags at all, and a cursor carries no
+ * addresses. That whole class of defect is absent by construction rather than
+ * by a list of the cases we thought of.
  *
- * Per project-header declaration, by name:
- *   the cursor kind              a struct becoming a union is a change
- *   the canonical type spelling  the compiler's own normalisation
- *   records: ordered fields      name, type, bit width - layout IS published
- *   enums: constants and values  a changed constant moves everything citing it
- *   functions: return + params   the signature
- *   typedefs: the underlying type
+ * And nothing here renders a location, so reordering a header cannot move a
+ * key: 010's pattern 02, measured exact.
  *
- * What it deliberately does not render: any location, any USR containing a
- * path, any declaration outside the project root. Reordering a header must not
- * move a key, which is pattern 02 in 010's table and the reason position is
- * excluded everywhere in this project.
+ * WHAT IT DOES.
  *
- * Output is one `name<TAB>canonical` line per published declaration, sorted by
- * the caller. Hashing is left to the harness so that a difference can be read
- * rather than only detected.
+ *   1. Walk the top level. Every declaration inside the project root is
+ *      rendered - its WHOLE subtree, bodies included - and the identifiers it
+ *      mentions are collected.
+ *   2. The unit's own declarations are marked. Their identifiers are the seed
+ *      of the use-set.
+ *   3. Close the use-set transitively: a cited declaration may name another,
+ *      and a change to that one reaches this unit through the first. Missing
+ *      this is a false negative, which is the failure that ships.
+ *   4. Emit the unit's own rows plus only the published rows it cites.
+ *
+ * `--whole` emits every published row instead, which is conservative by
+ * construction - it can waste a rebuild and cannot miss one - and is kept so
+ * the experiment can report the use-set's effect rather than only its result.
+ *
+ * Identifiers are over-approximated from names, including every word in a
+ * canonical type spelling. Over-approximation costs a rebuild; the other
+ * direction ships a stale artifact. That is the same trade `interface.rs`
+ * makes and for the same reason.
  */
+#define _GNU_SOURCE
 #include <clang-c/Index.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* ------------------------------------------------------------------ string set */
+
+struct strset {
+    char **v;
+    size_t n, cap;
+};
+
+static void sfree(struct strset *s)
+{
+    for (size_t i = 0; i < s->n; i++)
+        free(s->v[i]);
+    free(s->v);
+    s->v = NULL;
+    s->n = s->cap = 0;
+}
+
+static int shas(const struct strset *s, const char *k)
+{
+    for (size_t i = 0; i < s->n; i++)
+        if (strcmp(s->v[i], k) == 0)
+            return 1;
+    return 0;
+}
+
+/* Linear, because the fixture this is validated on has 30 published rows and
+ * correctness comes before the data structure. On libuv's 748 it is still
+ * trivial; on a tree of thousands it would want a hash and the comment should
+ * be read as a known limit rather than an oversight. */
+static int sadd(struct strset *s, const char *k)
+{
+    if (!k || !*k || shas(s, k))
+        return 0;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 16;
+        char **v = realloc(s->v, cap * sizeof *v);
+        if (!v)
+            return 0;
+        s->v = v;
+        s->cap = cap;
+    }
+    s->v[s->n] = strdup(k);
+    if (!s->v[s->n])
+        return 0;
+    s->n++;
+    return 1;
+}
+
+/* Every identifier-shaped word in a string. A canonical type spelling is a
+ * string - "struct rect", "unsigned long" - and the only thing in it to match
+ * on is a word. interface.rs matches identifiers the same way and for the same
+ * reason. */
+static void add_words(struct strset *s, const char *text)
+{
+    if (!text)
+        return;
+    const char *p = text;
+    while (*p) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *start = p;
+            while (*p && (isalnum((unsigned char)*p) || *p == '_'))
+                p++;
+            size_t len = (size_t)(p - start);
+            char *w = malloc(len + 1);
+            if (w) {
+                memcpy(w, start, len);
+                w[len] = 0;
+                sadd(s, w);
+                free(w);
+            }
+        } else {
+            p++;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ rendering */
+
+struct render_ctx {
+    FILE *f;
+    struct strset *mentions;
+    int depth;
+};
+
+static void render_subtree(CXCursor cur, struct render_ctx *rc);
+
+static enum CXChildVisitResult render_kid(CXCursor cur, CXCursor parent,
+                                          CXClientData data)
+{
+    struct render_ctx *rc = (struct render_ctx *)data;
+    (void)parent;
+    struct render_ctx kid = {rc->f, rc->mentions, rc->depth + 1};
+    render_subtree(cur, &kid);
+    return CXChildVisit_Continue;
+}
+
+static void put_str(FILE *f, struct strset *m, CXString s)
+{
+    const char *c = clang_getCString(s);
+    if (f)
+        fputs(c ? c : "?", f);
+    if (m)
+        add_words(m, c);
+    clang_disposeString(s);
+}
+
+/* The whole subtree, bodies included.
+ *
+ * The first version of this rendered signatures only and missed FOUR of 010's
+ * nine patterns: an inline body changing, an inline body changing its result,
+ * a macro's value changing, and a .c file's own body changing. One cause for
+ * all four - interface.rs renders a declaration's ENTIRE subtree and a
+ * signature is not a subtree. An inline function in a header publishes its
+ * body, because the body is inlined into every caller; a macro is not a
+ * declaration at all, but its value lands in the expanded body of whoever
+ * uses it.
+ *
+ * clang_Cursor_Evaluate is what makes the macro case work: the literal in the
+ * expanded body evaluates to the new value, where the source token would still
+ * spell the macro's name.
+ */
+static void render_subtree(CXCursor cur, struct render_ctx *rc)
+{
+    if (rc->depth > 64)          /* a cycle would hang rather than be wrong */
+        return;
+    FILE *f = rc->f;
+    enum CXCursorKind k = clang_getCursorKind(cur);
+
+    if (f)
+        fputc('(', f);
+    put_str(f, NULL, clang_getCursorKindSpelling(k));
+    put_str(f, rc->mentions, clang_getCursorSpelling(cur));
+
+    CXType t = clang_getCanonicalType(clang_getCursorType(cur));
+    if (t.kind != CXType_Invalid) {
+        if (f)
+            fputc(':', f);
+        put_str(f, rc->mentions, clang_getTypeSpelling(t));
+    }
+
+    if (clang_isExpression(k)) {
+        CXEvalResult ev = clang_Cursor_Evaluate(cur);
+        if (ev) {
+            CXEvalResultKind ek = clang_EvalResult_getKind(ev);
+            if (f && ek == CXEval_Int)
+                fprintf(f, "=%lld", clang_EvalResult_getAsLongLong(ev));
+            else if (f && ek == CXEval_Float)
+                fprintf(f, "=%.17g", clang_EvalResult_getAsDouble(ev));
+            else if (f && ek == CXEval_StrLiteral) {
+                const char *str = clang_EvalResult_getAsStr(ev);
+                if (str)
+                    fprintf(f, "=\"%s\"", str);
+            }
+            clang_EvalResult_dispose(ev);
+        }
+    }
+
+    /* A reference by NAME, never by id: an id is an address and differs
+     * between runs of identical input. */
+    CXCursor ref = clang_getCursorReferenced(cur);
+    if (!clang_Cursor_isNull(ref) && !clang_equalCursors(ref, cur)) {
+        if (f)
+            fputs("->", f);
+        put_str(f, rc->mentions, clang_getCursorSpelling(ref));
+    }
+
+    clang_visitChildren(cur, render_kid, rc);
+    if (f)
+        fputc(')', f);
+}
+
+/* ------------------------------------------------------------------ declarations */
+
+struct decl {
+    char *name;
+    char *render;
+    struct strset mentions;
+    int is_unit;
+};
+
 struct ctx {
     const char *root;
     size_t root_len;
-    const char *unit;      /* the .c file itself: its own decls are separate */
-    FILE *out;
+    const char *unit;
+    struct decl *v;
+    size_t n, cap;
+    unsigned anon;
 };
+
+static struct decl *push(struct ctx *c)
+{
+    if (c->n == c->cap) {
+        size_t cap = c->cap ? c->cap * 2 : 64;
+        struct decl *v = realloc(c->v, cap * sizeof *v);
+        if (!v)
+            return NULL;
+        c->v = v;
+        c->cap = cap;
+    }
+    struct decl *d = &c->v[c->n++];
+    memset(d, 0, sizeof *d);
+    return d;
+}
 
 static int in_project(const struct ctx *c, CXCursor cur, int *is_unit)
 {
     CXFile file;
     unsigned line, col, off;
-    clang_getFileLocation(clang_getCursorLocation(cur), &file, &line, &col, &off);
+    clang_getFileLocation(clang_getCursorLocation(cur), &file, &line, &col,
+                          &off);
     *is_unit = 0;
     if (!file)
         return 0;
@@ -70,127 +274,6 @@ static int in_project(const struct ctx *c, CXCursor cur, int *is_unit)
     return ok;
 }
 
-static void put(FILE *f, CXString s)
-{
-    const char *c = clang_getCString(s);
-    fputs(c ? c : "?", f);
-    clang_disposeString(s);
-}
-
-/* Fields of a record, in order. Order matters: 010's pattern 07 reorders a
- * struct's fields and the object bytes move, so a scheme that sorted them
- * would report no change and be wrong in the direction that ships. */
-static enum CXChildVisitResult field(CXCursor cur, CXCursor parent,
-                                     CXClientData data)
-{
-    FILE *f = (FILE *)data;
-    (void)parent;
-    enum CXCursorKind k = clang_getCursorKind(cur);
-    if (k == CXCursor_FieldDecl) {
-        fputs(" field:", f);
-        put(f, clang_getCursorSpelling(cur));
-        fputc(':', f);
-        put(f, clang_getTypeSpelling(clang_getCanonicalType(clang_getCursorType(cur))));
-        int bits = clang_getFieldDeclBitWidth(cur);
-        if (bits >= 0)
-            fprintf(f, ":bits%d", bits);
-    } else if (k == CXCursor_EnumConstantDecl) {
-        fputs(" const:", f);
-        put(f, clang_getCursorSpelling(cur));
-        fprintf(f, ":%lld", clang_getEnumConstantDeclValue(cur));
-    }
-    return CXChildVisit_Continue;
-}
-
-/* A declaration's whole subtree, bodies included.
- *
- * The first version of this rendered signatures only - kind, type, fields,
- * parameters - and the spike in patterns.sh caught it missing FOUR of 010's
- * nine patterns: an inline body changing, an inline body changing its result,
- * a macro's value changing, and a .c file's own body changing. One cause for
- * all four: `interface.rs` renders a declaration's ENTIRE AST subtree, and a
- * signature is not a subtree.
- *
- * An inline function in a header publishes its body, because the body is
- * inlined into every caller. A macro's value is not a declaration at all, but
- * it lands in the expanded body of whoever uses it - which is exactly how the
- * JSON scheme sees it and why it must be rendered here too.
- *
- * `clang_Cursor_Evaluate` is what makes the macro case work: the literal in
- * the expanded body evaluates to the new value, where the source token would
- * still spell the macro's name.
- *
- * No location, no USR, no address: a subtree is rendered by shape and content
- * so that moving a declaration within a header does not move its identity,
- * which is 010's pattern 02.
- */
-struct kid_ctx {
-    FILE *f;
-    int depth;
-};
-
-static void render_subtree(CXCursor cur, FILE *f, int depth);
-
-static enum CXChildVisitResult render_kid(CXCursor cur, CXCursor parent,
-                                          CXClientData data)
-{
-    struct kid_ctx *k = (struct kid_ctx *)data;
-    (void)parent;
-    render_subtree(cur, k->f, k->depth);
-    return CXChildVisit_Continue;
-}
-
-static void render_subtree(CXCursor cur, FILE *f, int depth)
-{
-    if (depth > 64)              /* a cycle would hang rather than be wrong */
-        return;
-    fputc('(', f);
-    put(f, clang_getCursorKindSpelling(clang_getCursorKind(cur)));
-    CXString sp = clang_getCursorSpelling(cur);
-    const char *s = clang_getCString(sp);
-    if (s && *s) {
-        fputc(' ', f);
-        fputs(s, f);
-    }
-    clang_disposeString(sp);
-
-    CXType t = clang_getCanonicalType(clang_getCursorType(cur));
-    if (t.kind != CXType_Invalid) {
-        fputc(':', f);
-        put(f, clang_getTypeSpelling(t));
-    }
-
-    /* The evaluated value, where there is one. This is the macro case: the
-     * literal a macro expanded to, not the macro's name. */
-    if (clang_isExpression(clang_getCursorKind(cur))) {
-        CXEvalResult ev = clang_Cursor_Evaluate(cur);
-        if (ev) {
-            if (clang_EvalResult_getKind(ev) == CXEval_Int)
-                fprintf(f, "=%lld", clang_EvalResult_getAsLongLong(ev));
-            else if (clang_EvalResult_getKind(ev) == CXEval_Float)
-                fprintf(f, "=%.17g", clang_EvalResult_getAsDouble(ev));
-            else if (clang_EvalResult_getKind(ev) == CXEval_StrLiteral) {
-                const char *str = clang_EvalResult_getAsStr(ev);
-                if (str) fprintf(f, "=\"%s\"", str);
-            }
-            clang_EvalResult_dispose(ev);
-        }
-    }
-
-    /* A reference is rendered by the NAME it refers to, never by an id. The
-     * JSON scheme does the same for `referencedDecl`, because an id is an
-     * address and differs between runs of identical input. */
-    CXCursor ref = clang_getCursorReferenced(cur);
-    if (!clang_Cursor_isNull(ref) && !clang_equalCursors(ref, cur)) {
-        fputs(" ->", f);
-        put(f, clang_getCursorSpelling(ref));
-    }
-
-    struct kid_ctx kids = {f, depth + 1};
-    clang_visitChildren(cur, render_kid, &kids);
-    fputc(')', f);
-}
-
 static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
                                    CXClientData data)
 {
@@ -200,87 +283,124 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
     if (!in_project(c, cur, &is_unit))
         return CXChildVisit_Continue;
 
-    enum CXCursorKind k = clang_getCursorKind(cur);
     CXString sp = clang_getCursorSpelling(cur);
     const char *name = clang_getCString(sp);
 
     /* A declaration nothing can name cannot be cited, so it cannot be excluded
-     * from anybody's key either. interface.rs refuses outright here; this spike
-     * reports it so the harness can count how often it would have to. */
+     * from anybody's key either. interface.rs refuses outright; this counts
+     * them so the harness can report how often it would have to. The medium
+     * fixture has none, which is exactly why libuv found four defects here. */
     if (!name || !*name) {
-        fprintf(c->out, "%s\t<unnamed %s>\n", is_unit ? "UNIT" : "ANON",
-                clang_getCString(clang_getCursorKindSpelling(k)));
+        c->anon++;
         clang_disposeString(sp);
         return CXChildVisit_Continue;
     }
 
-    fprintf(c->out, "%s\t%s\t", is_unit ? "UNIT" : "PUB", name);
-    put(c->out, clang_getCursorKindSpelling(k));
-    fputc(' ', c->out);
-    put(c->out, clang_getTypeSpelling(clang_getCanonicalType(clang_getCursorType(cur))));
-
-    if (k == CXCursor_StructDecl || k == CXCursor_UnionDecl ||
-        k == CXCursor_EnumDecl)
-        clang_visitChildren(cur, field, c->out);
-
-    if (k == CXCursor_TypedefDecl) {
-        fputs(" under:", c->out);
-        put(c->out, clang_getTypeSpelling(
-                        clang_getCanonicalType(
-                            clang_getTypedefDeclUnderlyingType(cur))));
+    struct decl *d = push(c);
+    if (!d) {
+        clang_disposeString(sp);
+        return CXChildVisit_Break;
     }
-
-    if (k == CXCursor_FunctionDecl) {
-        fputs(" ret:", c->out);
-        put(c->out, clang_getTypeSpelling(
-                        clang_getCanonicalType(clang_getCursorResultType(cur))));
-        int n = clang_Cursor_getNumArguments(cur);
-        for (int i = 0; i < n; i++) {
-            fputs(" arg:", c->out);
-            put(c->out, clang_getTypeSpelling(clang_getCanonicalType(
-                            clang_getCursorType(clang_Cursor_getArgument(cur, i)))));
-        }
-    }
-
-    /* The whole subtree, bodies included. Four of 010's nine patterns were
-     * missed without this; see render_subtree. */
-    fputc(' ', c->out);
-    render_subtree(cur, c->out, 0);
-
-    fputc('\n', c->out);
+    d->name = strdup(name);
+    d->is_unit = is_unit;
     clang_disposeString(sp);
+
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *mem = open_memstream(&buf, &len);
+    if (!mem)
+        return CXChildVisit_Break;
+    struct render_ctx rc = {mem, &d->mentions, 0};
+    render_subtree(cur, &rc);
+    fclose(mem);
+    d->render = buf;
     return CXChildVisit_Continue;
+}
+
+/* ------------------------------------------------------------------ the use-set */
+
+/* Which published declarations this unit cites, closed transitively.
+ *
+ * Seeded from the identifiers in the unit's OWN declarations, then closed: a
+ * cited declaration may name another, and a change to that one reaches this
+ * unit through the first. Leaving the closure out is a false negative, and a
+ * false negative ships a stale object.
+ */
+static void use_set(struct ctx *c, struct strset *used)
+{
+    struct strset seed = {0};
+    for (size_t i = 0; i < c->n; i++) {
+        if (!c->v[i].is_unit)
+            continue;
+        add_words(&seed, c->v[i].name);
+        for (size_t j = 0; j < c->v[i].mentions.n; j++)
+            sadd(&seed, c->v[i].mentions.v[j]);
+    }
+    for (size_t i = 0; i < c->n; i++)
+        if (!c->v[i].is_unit && shas(&seed, c->v[i].name))
+            sadd(used, c->v[i].name);
+
+    for (;;) {
+        int added = 0;
+        for (size_t i = 0; i < c->n; i++) {
+            if (c->v[i].is_unit || !shas(used, c->v[i].name))
+                continue;
+            for (size_t m = 0; m < c->v[i].mentions.n; m++) {
+                const char *w = c->v[i].mentions.v[m];
+                if (shas(used, w))
+                    continue;
+                for (size_t j = 0; j < c->n; j++)
+                    if (!c->v[j].is_unit && strcmp(c->v[j].name, w) == 0) {
+                        added |= sadd(used, w);
+                        break;
+                    }
+            }
+        }
+        if (!added)
+            break;
+    }
+    sfree(&seed);
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
+    int whole = 0, first = 1;
+    for (; first < argc; first++) {
+        if (strcmp(argv[first], "--whole") == 0)
+            whole = 1;
+        else
+            break;
+    }
+    if (argc - first < 3) {
         fprintf(stderr,
-                "usage: %s <project-root> <unit.c> <out|-> [clang args...]\n",
-                argv[0]);
+                "usage: %s [--whole] <project-root> <unit.c> <out|-> "
+                "[clang args...]\n", argv[0]);
         return 2;
     }
-    struct ctx c;
-    c.root = argv[1];
-    c.root_len = strlen(argv[1]);
-    c.unit = argv[2];
-    c.out = strcmp(argv[3], "-") == 0 ? stdout : fopen(argv[3], "w");
-    if (!c.out) {
-        fprintf(stderr, "cannot write %s\n", argv[3]);
+    struct ctx c = {0};
+    c.root = argv[first];
+    c.root_len = strlen(argv[first]);
+    c.unit = argv[first + 1];
+    FILE *out = strcmp(argv[first + 2], "-") == 0
+                    ? stdout : fopen(argv[first + 2], "w");
+    if (!out) {
+        fprintf(stderr, "cannot write %s\n", argv[first + 2]);
         return 1;
     }
 
     CXIndex idx = clang_createIndex(0, 0);
     CXTranslationUnit tu = clang_parseTranslationUnit(
-        idx, argv[2], (const char *const *)(argv + 4), argc - 4, NULL, 0,
-        CXTranslationUnit_None);
+        idx, c.unit, (const char *const *)(argv + first + 3),
+        argc - first - 3, NULL, 0, CXTranslationUnit_None);
     if (!tu) {
-        fprintf(stderr, "clang_parseTranslationUnit failed for %s\n", argv[2]);
+        fprintf(stderr, "clang_parseTranslationUnit failed for %s\n", c.unit);
         return 1;
     }
 
-    /* Unknown is never "unchanged". A parse with errors would publish a
-     * shorter list and every comparison built on it would be wrong. */
+    /* Unknown is never "unchanged". A parse with errors publishes a shorter
+     * list, and every comparison built on it would be wrong in the direction
+     * that ships. 003 reported a PASS for an input that never compiled by
+     * looking for an output file instead of a status. */
     unsigned n = clang_getNumDiagnostics(tu), errors = 0;
     for (unsigned i = 0; i < n; i++) {
         CXDiagnostic d = clang_getDiagnostic(tu, i);
@@ -296,13 +416,28 @@ int main(int argc, char **argv)
     }
     if (errors) {
         fprintf(stderr, "%u error(s) parsing %s; publishing nothing\n", errors,
-                argv[2]);
+                c.unit);
         return 1;
     }
 
     clang_visitChildren(clang_getTranslationUnitCursor(tu), top, &c);
-    if (c.out != stdout)
-        fclose(c.out);
+
+    struct strset used = {0};
+    if (!whole)
+        use_set(&c, &used);
+
+    for (size_t i = 0; i < c.n; i++) {
+        struct decl *d = &c.v[i];
+        if (d->is_unit)
+            fprintf(out, "UNIT\t%s\t%s\n", d->name, d->render ? d->render : "");
+        else if (whole || shas(&used, d->name))
+            fprintf(out, "PUB\t%s\t%s\n", d->name, d->render ? d->render : "");
+    }
+    if (c.anon)
+        fprintf(out, "ANON\t%u\tdeclarations with no citable name\n", c.anon);
+
+    if (out != stdout)
+        fclose(out);
     clang_disposeTranslationUnit(tu);
     clang_disposeIndex(idx);
     return 0;

@@ -303,15 +303,23 @@ Depends on: an environment decision.
 > `libclang.so` — 138 ms cold against 50 ms warm — and a build linking it into
 > one process would pay that once for 37 units rather than 37 times.
 >
-> **And the walk ports.** Rendering a published surface from cursors rather than
-> from AST JSON is a *second scheme*, not a port, because the cursor API exposes
-> no arbitrary node fields. Run over 010's nine change patterns and compared
-> against what 010 measured in object bytes: **0 missed changes**, with 01, 02,
-> 08 and 09 **exact**. Five patterns over-report because the spike compares
-> whole surfaces rather than the transitive use-set — the evidence being that
-> the two exact rows are the ones whose change lands in a unit's own
-> declarations. The use-set is the next piece and whether it reaches 010's
-> 2-of-290 is unmeasured.
+> **And the walk ports, use-set included.** Rendering a published surface from
+> cursors rather than from AST JSON is a *second scheme*, not a port, because
+> the cursor API exposes no arbitrary node fields. Run over 010's nine change
+> patterns against what 010 measured in object bytes:
+>
+> | | whole surface | the use-set |
+> | --- | --- | --- |
+> | missed changes | **0** | **0** |
+> | patterns over-reporting | 5 | **1** |
+> | published rows at the base | 30 | **13** |
+>
+> **8 of 9 patterns exact, 0 missed, 1 wasted** — 11 units moved across 45
+> decisions against 010's 10. The one extra is `name.c` on the struct
+> reordering, pulled in by a word in a canonical type spelling, which is the
+> over-approximation this scheme documents and the direction it may be wrong in.
+> It does **not** establish parity with 010's 2-of-290, which is 290 decisions
+> over two fixtures against this one's 45.
 >
 > Its first version rendered signatures only and missed four patterns, all from
 > one cause: `interface.rs` renders a whole subtree and a signature is not one.

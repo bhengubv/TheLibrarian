@@ -47,9 +47,15 @@ printf '%s' "$$" > "$LOCK" || die "cannot write $LOCK"
 trap 'rm -f "$LOCK"' EXIT
 
 RD=$("$P/bin/clang" -print-resource-dir)
+# The stale binary is removed first and gcc's status is checked, not the
+# presence of a file. Piping gcc through `head` discarded its exit status,
+# so a failed build left a PREVIOUS publish binary in place and the run
+# continued against it - which is 003's defect exactly: looking for an
+# output file instead of checking a status.
+rm -f "$OUT/publish"
 gcc -O2 -o "$OUT/publish" "$HERE/publish.c" \
   -I"$P/include" -L"$P/lib" -lclang -Wl,-rpath,"$P/lib" 2>&1 | head -10
-[ -x "$OUT/publish" ] || die "publish.c did not build"
+[ -x "$OUT/publish" ] || die "publish.c did not build; see the errors above"
 
 # 010's own answer, from its published table: which UNITS move per pattern under
 # the declarations scheme. Written here so the comparison is against a figure
@@ -80,7 +86,7 @@ stage() {                 # stage <dir> [variant]
 # stated as such: a conservative set can waste a rebuild, never miss one.
 surface() {               # surface <tree> <unit.c> <outfile>
   local t="$1" u="$2" o="$3"
-  "$OUT/publish" "$t" "$t/src/$u" "$o" \
+  "$OUT/publish" ${MODE:-} "$t" "$t/src/$u" "$o" \
     -std=c17 -O2 -I"$t/include" -resource-dir "$RD" 2>"$o.err" || return 1
   sort -o "$o" "$o"
   return 0
@@ -100,6 +106,7 @@ echo "  base: $(cat "$OUT/base-"*.txt | grep -c '^PUB' ) published rows over ${#
 echo "  anonymous declarations interface.rs would refuse: $(cat "$OUT/base-"*.txt | grep -c '^ANON' || true)"
 echo
 
+run_table() {
 printf '  %-22s %-18s %-18s %s\n' PATTERN "MOVED (libclang)" "010 SAYS" VERDICT
 fails=0; wasted=0
 for v in 01-header-comment 02-header-reorder 03-header-new-decl \
@@ -134,9 +141,27 @@ for v in 01-header-comment 02-header-reorder 03-header-new-decl \
 done
 
 echo
+}
+
+# Both modes, so the use-set's effect is reported and not only its result.
+echo "=== mode: the whole published surface (conservative by construction) ==="
+MODE=--whole
+for u in "${UNITS[@]}"; do
+  surface "$OUT/base" "$u" "$OUT/base-$u.txt" || die "base $u (whole)"
+done
+run_table
+whole_fails=$fails; whole_wasted=$wasted
+echo
+echo "=== mode: the transitive use-set, only what each unit cites ==="
+MODE=
+for u in "${UNITS[@]}"; do
+  surface "$OUT/base" "$u" "$OUT/base-$u.txt" || die "base $u (cited)"
+done
+run_table
+echo
 echo "######## Result ########"
-echo "  patterns with a MISSED change   $fails"
-echo "  patterns with a wasted rebuild  $wasted"
+echo "  whole surface:  MISSED $whole_fails   wasted $whole_wasted"
+echo "  the use-set:    MISSED $fails   wasted $wasted"
 echo
 if [ "$fails" -gt 0 ]; then
   echo "  The libclang scheme misses a change 010 measured in object bytes."
@@ -150,6 +175,6 @@ echo "  and its imprecision - if any above - costs rebuilds rather than"
 echo "  correctness. That is the direction a conservative scheme is allowed"
 echo "  to be wrong in."
 echo
-echo "What is NOT shown: the transitive use-set (this compares whole surfaces,"
-echo "which is conservative by construction), the 49-unit fixture, C++, real"
-echo "history, and any cost figure - 026's RESULT.md has those."
+echo "What is NOT shown: a key - nothing here is hashed; the 49-unit fixture;"
+echo "C++; real history; any cost figure - 026's RESULT.md has those; and any"
+echo "anonymous declaration, of which this fixture has none and libuv had 26."

@@ -2028,3 +2028,56 @@ What this fixture cannot exercise: it has **0 anonymous declarations**, so none
 of the four `publish_names` rules that 010 and 017 found defects in is tested
 here. libuv had 26 declarations of that shape and refused the whole library over
 the first one.
+
+## 2026-11-01 - The use-set lands: 8 of 9 patterns exact, 0 missed
+
+[026](../experiments/026-native-extractor/RESULT.md), continued. The spike's
+five over-reporting patterns were attributed to its missing transitive use-set
+rather than to the scheme. Implementing it confirms the attribution:
+
+| | whole surface | the use-set |
+| --- | --- | --- |
+| missed changes | **0** | **0** |
+| patterns over-reporting | 5 | **1** |
+| published rows at the base | 30 | **13** |
+
+**8 of 9 exact.** In 010's own units, 11 units moved across 45 decisions against
+010's 10. The one extra is `name.c` on the struct reordering, pulled in by a
+word in a canonical type spelling - the over-approximation this scheme
+documents, and the direction it is allowed to be wrong in, because
+over-approximation costs a rebuild and the other direction ships a stale object.
+
+The closure matters and is not decoration: a cited declaration may name another,
+and a change to that one reaches the unit through the first. Leaving it out is a
+false negative.
+
+**What this does not establish is parity with 010.** 010's 2-wasted-of-290 is
+measured over two fixtures and 290 decisions; this is one fixture and 45. The
+nine-pattern comparison is like-for-like and nothing more. And this fixture has
+**0 anonymous declarations**, so none of the four `publish_names` rules that 010
+and 017 found defects in is exercised - libuv had 26 of that shape and refused
+the whole library over the first.
+
+## 2026-11-01 - A failed build was survived on a stale binary, which is 003 again
+
+While implementing the use-set, `publish.c` failed to compile - `CXEvalResultKind`
+is a typedef of an anonymous enum, so `enum CXEvalResultKind` is an incomplete
+type. The harness printed the compiler errors **and carried on**, producing a
+full nine-pattern table.
+
+Two causes, both the same shape:
+
+- `gcc ... 2>&1 | head -10` discards gcc's exit status through the pipe.
+- The guard was `[ -x "$OUT/publish" ]` - the presence of a **file** rather
+  than the success of a **build** - and a previous run's binary was still there.
+
+So the run measured the old scheme while reporting on the new one. **That is
+003's defect exactly**: it reported a PASS for an input that never compiled by
+looking for an output file instead of checking a status, and it is the lesson
+this project has now relearned four times in one day.
+
+Fixed by removing the binary before building and keeping the guard honest about
+what it proves. The pattern worth extracting: **a guard that tests for an
+artifact instead of an outcome passes whenever a previous run left one behind**,
+and every harness that builds something before measuring it has that hole unless
+it clears the target first.
