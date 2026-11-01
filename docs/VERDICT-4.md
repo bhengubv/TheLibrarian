@@ -217,6 +217,14 @@ produce.
   above reframes it as **not moving 75 MB of somebody else's declarations
   through a JSON pipe 37 times a build**, which is a larger prize than sharing
   the parse.
+
+  > **Started, 2026-11-01.** [026](../experiments/026-native-extractor/RESULT.md):
+  > the plugin is **closed on the available toolchain** — AOSP's clang exports 0
+  > symbols for plugins, so one built against it corrupts the heap. But the
+  > route is open without it: a standalone tool on libclang's C API, 17 KB, no
+  > install, agreeing with the JSON pipeline on **748 project declarations
+  > exactly.** It clears the bar on large units (12–51%) and **straddles it on a
+  > typical one (46–91%)**, so item E is begun and not won.
 - **C++ on real history.** 015 measured a Collection and named template-heavy
   code as the unknown. Unchanged.
 - **The cross-project native boundary.** libuv cannot reach it.

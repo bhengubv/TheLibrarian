@@ -1910,3 +1910,73 @@ needing it.
 What is still not bounded: only the compile's floor was measured, not the AST
 dump's. The cancellation is inferred from the quotient being steadier than its
 denominator, not measured on both halves.
+
+## 2026-11-01 - The plugin is closed on this toolchain. The route is open without it
+
+[Experiment 026](../experiments/026-native-extractor/RESULT.md), Plan 5 item E,
+started after three plans of deferral.
+
+**On Linux the plugin needed no install**, which is why it was finally tried:
+AOSP's prebuilt clang ships 683 clang headers, 2000 LLVM headers,
+`FrontendPluginRegistry.h`, `libclang-cpp.so`, accepts `-Xclang -load`, and has
+assertions off so a normally-built plugin matches by default. Everything looked
+present.
+
+**It compiles to a 29 KB shared object, loads, and corrupts the heap.**
+`nm -D` on `clang-21`: **0 exported clang symbols, 0 FrontendPluginRegistry.**
+Not built with `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS`, so the plugin's undefined
+symbols have nothing to resolve against; linking it against `libclang-cpp.so` -
+which is what made the build succeed - gives the process a second copy of LLVM,
+the plugin registers into its own registry, and two sets of LLVM globals corrupt
+the heap. **A successful build that produces a broken plugin, failing as memory
+corruption rather than as anything naming the cause.** A property of this build,
+not of Linux.
+
+**But the constraint was never "a plugin", and noticing that is the finding.**
+021 and 022 measured the cost as the JSON round trip - 70-86% of a derivation -
+and the figure they gate is `(parse + walk) / compile` with a **separate** parse.
+That is precisely what a standalone tool pays. `libclang.so` is here and exports
+the C API: **17 KB, plain gcc, nothing installed, no ABI matching, no symbol
+export needed.**
+
+**And it agrees with the JSON pipeline on the number a key is made of: 748
+project declarations, exactly.** Two entirely different mechanisms - one
+serialising 27 MB of JSON and parsing it back in Rust, one walking cursors in
+process in C. The totals differ (3542 against 3790) because libclang's visitor
+and `-ast-dump=json` do not enumerate implicit declarations identically, and a
+result that needed those to match would be measuring the enumeration.
+
+| unit | size | ratio (median) | |
+| --- | --- | --- | --- |
+| `src/fs-poll.c` | 8 KB | **46-91% (70%)** | **straddles 77.1%** |
+| `src/unix/core.c` | 52 KB | 30-51% (33%) | clears |
+| `src/unix/linux.c` | 75 KB | 12-34% (22%) | clears |
+
+**022's prediction of 49-62% was wrong in both directions** - far too
+pessimistic on large units, too optimistic on the small one - and **the
+straddling case is the typical one**, because 016 measured libuv's median unit at
+8.7 KB. So item E is **begun and not won**: the route clears comfortably on large
+units and does not clearly clear on a typical one.
+
+Not measured, and it cuts in our favour, so it is stated and not leaned on: each
+invocation loads a 125 MB `libclang.so`, 138 ms cold against 50 ms warm, and a
+build linking it into one process would pay that once for 37 units rather than
+37 times.
+
+## 2026-11-01 - A refusal gate saved the only number that mattered
+
+026's extractor failed first with `fatal error: 'stddef.h' file not found`. The
+clang **driver** passes `-resource-dir` implicitly; libclang does not, so a tool
+has to.
+
+What matters is how it surfaced. The extractor refuses to report counts from a
+parse that produced errors, so it said so and exited. **Without that check it
+would have reported a smaller and entirely plausible declaration count from a
+half-parsed unit** - and 748, the one figure that corroborates the whole route
+against the JSON pipeline, would have been some other number with nothing to
+mark it wrong.
+
+003 reported a PASS for an input that never compiled, by looking for an output
+file instead of checking a status. This is that lesson built in rather than
+written down - which, after a day in which three recorded lessons had to be
+relearned, is the only form that has worked.

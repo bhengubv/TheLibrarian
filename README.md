@@ -124,8 +124,13 @@ than every libuv header put together. Ninety percent of what each derivation
 serialises, pipes and reads back is the Windows SDK, which the key already
 declines to cover.
 
-[Plan 5](docs/PLAN-5.md) is the one inequality that is left, and its first item
-is already answered — **no**. Sharing a header's surface across the units that
+[Plan 5](docs/PLAN-5.md) is the one inequality that is left. Its first item is
+answered — **no** — and item E is **started**: the clang plugin cannot work with
+the toolchain available (0 exported symbols, and a plugin built against it
+corrupts the heap), but the route is open without one. A standalone extractor on
+libclang's C API — 17 KB, no install — agrees with the JSON pipeline on **748
+project declarations exactly**, clears the bar on large units at 12–51% of a
+compile, and **straddles it at 46–91% on a unit of libuv's median size**. Sharing a header's surface across the units that
 read it removes 4% of a derivation, because a unit's own declarations and its
 use-set come from its own AST and neither is shareable. The 32-dumps-for-one-
 header arithmetic was right and was never the cost.
@@ -215,6 +220,7 @@ it does not show.
 | [023](experiments/023-linux-determinism/RESULT.md) | C's determinism gate on Linux: PASS with no flag, and a positive control that is the only reason the PASS means anything |
 | [024](experiments/024-linux-precision/RESULT.md) | 010's precision question against glibc: identical to the unit, and the caveat is bigger than the result |
 | [025](experiments/025-machine-resolution/RESULT.md) | What this machine can resolve: not a constant — 21% to 129% in a day — and a parallelism hypothesis raised and withdrawn in one experiment |
+| [026](experiments/026-native-extractor/RESULT.md) | The plugin is closed on this toolchain; the route is open without one, and straddles the bar on a typical unit |
 
 ## Licence
 

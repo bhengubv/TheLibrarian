@@ -98,9 +98,10 @@ measured, not in order to be believed.
   D. Linux          ──┐ DONE - no install needed; the FAIL is not
      the FAIL holds    │        platform-specific, but the plugin
                        │        route clears the bar on Linux
-  E. A', the plugin  ──┘ blocked on an environment decision
-     priced at 80% on Windows (straddles the bar),
-     49-62% on Linux (clears it on 5 of 5 repeats)
+  E. A', the plugin  ──┘ STARTED. The plugin is closed on this
+     toolchain (0 exported symbols); the standalone
+     extractor is open with no install, and measures
+     46-91% on a typical unit, 12-51% on large ones
 ```
 
 A, B and C need nothing this machine does not have. D and E need a decision that
@@ -266,7 +267,43 @@ environment, and choosing how is not mine to decide.
 
 Depends on: an environment decision.
 
-### E. A′ — ask the compiler for 903 declarations instead of 11,025
+### E. A′ — **started, and the plugin is closed while the route is open**
+
+> **The plugin cannot work with this toolchain**, measured in
+> [experiment 026](../experiments/026-native-extractor/RESULT.md). AOSP's clang
+> ships every header a plugin needs and accepts `-Xclang -load`, and a plugin
+> built against it compiles, loads and then corrupts the heap:
+> `nm -D` reports **0 exported clang symbols**, so the plugin's symbols resolve
+> against its own second copy of LLVM. A successful build producing a broken
+> plugin, failing as memory corruption rather than as anything naming the cause.
+> That is this build, not Linux.
+>
+> **The constraint was never "a plugin".** 021 and 022 measured the cost as the
+> JSON round trip, and the figure they gate is `(parse + walk) / compile` with a
+> *separate* parse — which is what a standalone tool pays. `libclang.so` is
+> already here and exports the C API: **17 KB, built with plain gcc, nothing
+> installed, no ABI matching.**
+>
+> **It sees the same AST on the number that matters: 748 project declarations,
+> exactly**, against the JSON pipeline's 748. Two entirely different mechanisms,
+> one serialising 27 MB and parsing it in Rust, one walking cursors in C.
+>
+> | unit | size | ratio (median) | |
+> | --- | --- | --- | --- |
+> | `src/fs-poll.c` | 8 KB | **46–91% (70%)** | **straddles 77.1%** |
+> | `src/unix/core.c` | 52 KB | 30–51% (33%) | clears |
+> | `src/unix/linux.c` | 75 KB | 12–34% (22%) | clears |
+>
+> **022's 49–62% was wrong in both directions**, and the straddling case is the
+> typical one: 016 measured libuv's median unit at 8.7 KB. So this route clears
+> the bar comfortably on large units and **does not clearly clear it on a
+> typical one.**
+>
+> Not measured, and it cuts the other way: each invocation loads a 125 MB
+> `libclang.so` — 138 ms cold against 50 ms warm — and a build linking it into
+> one process would pay that once for 37 units rather than 37 times.
+
+### E. A′ — the original statement
 
 The clang plugin, carried unchanged through Plans 3 and 4, with its value
 restated. Plan 3 framed it as *one parse, two products* — worth about a second
