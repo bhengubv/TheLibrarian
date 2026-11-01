@@ -330,10 +330,19 @@ Depends on: an environment decision.
 > Both fixed: **679 names, 0 disagreements, 44 of 62 units keyed**, and the nine
 > patterns unchanged.
 >
-> **One hole stays open.** `publish_names` is not ported, so **29** declarations
-> with no citable name are silently excluded from every key where
-> `interface.rs` refuses. Those are the four rules 010 and 017 found defects in,
-> and they are the next piece.
+> **`publish_names` is ported and the hole is closed**: declarations with no
+> citable name go **29 → 0**, published names **679 → 963** as enums publish
+> under each constant and anonymous tags under their typedef, the gate stays at
+> **0** disagreements over 44 units, and the nine patterns are unchanged.
+>
+> Adding the rules exposed a defect in the port: it applied the naming
+> requirement to the unit's **own** declarations, which `interface.rs` never
+> does — own declarations go into one `own_stream` unnamed, because they are
+> published to nobody. Five units refused over a bare `_Static_assert` in a
+> `.c` file until that was fixed.
+>
+> Still open: no key is computed. Renderings and a use-set exist; an identity, a
+> fingerprint and a catalogue do not.
 >
 > Its first version rendered signatures only and missed four patterns, all from
 > one cause: `interface.rs` renders a whole subtree and a signature is not one.

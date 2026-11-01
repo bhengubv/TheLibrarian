@@ -289,7 +289,70 @@ the whole argument for a real tree in one sentence.
 The gate passes, and the patterns did not regress — which had to be checked,
 because both fixes changed the rendering.
 
-### The hole still open: 29 declarations with no citable name
+### `publish_names` ported, and the hole closed
+
+| | before | after |
+| --- | --- | --- |
+| declarations with no citable name | **29** | **0** |
+| distinct published names | 679 | **963** |
+| names rendering more than one way | 0 | **0** |
+| units keyed | 44 of 62 | **44 of 62** |
+| the nine patterns | 8 of 9 exact | **unchanged** |
+
+The four rules, as `interface.rs` has them:
+
+- a declaration's **own** name;
+- for a tag with no name of its own, **the typedef that owns it** — taken from
+  `clang_getTypeDeclaration` on the typedef's underlying type, which is the
+  compiler stating the relation. Pairing them by position would be a parser of
+  our own, which is principle 4's mistake;
+- for an enum, **every enumerator**, because nothing refers to an enum by its
+  tag: a unit writes `UV_HANDLE_CLOSING` and the enum's own name appears nowhere
+  in it. 017 found that as a shipped silent failure;
+- empty means **refuse**, not "quietly excluded".
+
+Published names rising 679 → 963 is those rules working: enums now publish under
+each constant, and anonymous tags under the typedef that names them.
+
+### The port defect libuv found, and it was mine
+
+Adding the rules made **5 units refuse** with
+`an unnamed StaticAssert publishes no name a unit could cite`. The chain, traced
+rather than guessed: `src/uv-common.h` includes `<assert.h>`, glibc defines
+`static_assert`, so libuv's
+
+```c
+#if defined(static_assert) && !defined(__TINYC__)
+#define STATIC_ASSERT(expr) static_assert(expr, #expr)
+#else
+#define STATIC_ASSERT(expr) void uv__static_assertNN(int ...)   /* NAMED */
+#endif
+```
+
+takes the C11 branch and `STATIC_ASSERT(sizeof(uv_barrier_t) == ...)` in
+`src/thread-common.c:31` becomes a bare, unnamed `_Static_assert`.
+
+**`interface.rs` never refuses that, and the reason is the defect:**
+
+```rust
+if full == self.source {
+    self.own_stream.push_str(&canonical(decl)?);   // no name required
+    continue;
+}
+```
+
+**The unit's own declarations never go through `publish_names`.** A declaration
+in the `.c` file is published to nobody — it is hashed wholesale into the unit's
+own identity — so there is nothing for a dependent to cite and nothing to be
+excluded from. Only **header** declarations have to be nameable. This port
+applied the requirement to everything.
+
+Worth recording about the original scheme too: because it never asks,
+**a `_Static_assert` in a `.c` file is never refused by it** — and all of
+libuv's are in `.c` files. One in a *header* would be, and that path remains
+unexercised on the construction `publish_names`' own documentation names first.
+
+### What this leaves open
 
 `interface.rs` **refuses** a declaration it cannot name, because one nobody can
 cite is one nobody can be excluded from — a silent wrong answer waiting. This
@@ -310,9 +373,8 @@ those 29 declarations are excluded from every key silently.
   no fingerprint is computed, no catalogue is touched. 010's 2-wasted-of-290 is
   measured over two fixtures and 290 decisions; this is 45 decisions on one.
 - **The 49-unit fixture**, which is where 010's figure mostly comes from.
-- **`publish_names`.** The four rules for naming a declaration a unit could
-  cite are not ported, so 29 of libuv's declarations are silently excluded from
-  every key rather than refused or published under a citable name.
+- **A key.** Still nothing hashed. The scheme produces renderings and a
+  use-set; an identity, a fingerprint and a catalogue are all untouched.
 - **Precision on libuv.** The consistency gate is a correctness check, not a
   precision measurement: nothing here compares object bytes on this tree the
   way 010 does on the Collection.

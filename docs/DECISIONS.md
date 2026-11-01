@@ -2135,3 +2135,42 @@ publishing under every name a unit could write, its own, the typedef's if it has
 none, each of its enumerators' - which are the four rules 010 and 017 found
 defects in, and **none is ported**. Until then those 29 are excluded from every
 key silently.
+
+## 2026-11-01 - publish_names ported, the hole closed, and one more port defect
+
+[026](../experiments/026-native-extractor/RESULT.md), continued. The libclang
+scheme was **counting** declarations it could not name - 29 of them - where
+`interface.rs` refuses, because one nobody can cite is one nobody can be
+excluded from. The four rules are now ported:
+
+| | before | after |
+| --- | --- | --- |
+| declarations with no citable name | **29** | **0** |
+| distinct published names | 679 | **963** |
+| names rendering more than one way | 0 | **0** |
+| the nine patterns | 8 of 9 exact | unchanged |
+
+The typedef-owner relation comes from `clang_getTypeDeclaration` on the
+typedef's underlying type - the compiler stating it, not a positional pairing,
+which is principle 4. Enums publish under **every enumerator**, because nothing
+refers to an enum by its tag and 017 found that as a shipped silent failure.
+Published names rising 679 to 963 is those two rules working.
+
+**And adding them exposed a defect in the port.** Five units refused over
+`an unnamed StaticAssert`. Traced rather than guessed: `src/uv-common.h`
+includes `<assert.h>`, glibc defines `static_assert`, so libuv's STATIC_ASSERT
+takes its C11 branch and becomes a bare unnamed `_Static_assert` in
+`src/thread-common.c:31` - where the fallback branch would have been a *named*
+function declaration.
+
+`interface.rs` never refuses that, and the reason is the defect: **the unit's
+own declarations never go through `publish_names`.** They go straight into one
+`own_stream`, unnamed, because a declaration in the `.c` file is published to
+nobody - hashed wholesale into the unit's own identity, with nothing for a
+dependent to cite. Only **header** declarations have to be nameable. The port
+applied the requirement to everything.
+
+One thing this says about the original scheme, worth recording: because it never
+asks, **a `_Static_assert` in a `.c` file is never refused by it**, and all of
+libuv's are in `.c` files. One in a header would be - so that path is still
+unexercised on the construction `publish_names`' own documentation names first.

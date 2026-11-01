@@ -269,6 +269,126 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
         fputc(')', f);
 }
 
+/* ------------------------------------------------------------------ owners */
+
+/* Which anonymous tags a typedef names, by the compiler's own say.
+ *
+ * `typedef union { ... } uv_cond_t;` is two declarations: an unnamed UnionDecl
+ * and the TypedefDecl that names it. Pairing them by POSITION would be a parser
+ * of our own, which is principle 4's mistake. In the JSON scheme clang states
+ * the relation as `ownedTagDecl`; here it is `clang_getTypeDeclaration` on the
+ * typedef's underlying type, which is the same statement from the same source.
+ *
+ * Only tags with no name of their own are collected. `typedef struct pair
+ * { ... } pair_t;` names its tag, so the tag publishes `pair` and the typedef
+ * publishes `pair_t`, exactly as without this.
+ */
+struct owners {
+    CXCursor *tag;
+    char **name;
+    size_t n, cap;
+};
+
+static void owners_add(struct owners *o, CXCursor tag, const char *name)
+{
+    if (o->n == o->cap) {
+        size_t cap = o->cap ? o->cap * 2 : 32;
+        CXCursor *t = realloc(o->tag, cap * sizeof *t);
+        char **nm = realloc(o->name, cap * sizeof *nm);
+        if (!t || !nm) {
+            free(t);
+            free(nm);
+            return;
+        }
+        o->tag = t;
+        o->name = nm;
+        o->cap = cap;
+    }
+    o->tag[o->n] = tag;
+    o->name[o->n] = strdup(name);
+    o->n++;
+}
+
+static const char *owners_find(const struct owners *o, CXCursor tag)
+{
+    for (size_t i = 0; i < o->n; i++)
+        if (clang_equalCursors(o->tag[i], tag))
+            return o->name[i];
+    return NULL;
+}
+
+static enum CXChildVisitResult collect_owners(CXCursor cur, CXCursor parent,
+                                              CXClientData data)
+{
+    struct owners *o = (struct owners *)data;
+    (void)parent;
+    if (clang_getCursorKind(cur) != CXCursor_TypedefDecl)
+        return CXChildVisit_Continue;
+    CXString tn = clang_getCursorSpelling(cur);
+    const char *name = clang_getCString(tn);
+    if (name && *name) {
+        CXType under = clang_getTypedefDeclUnderlyingType(cur);
+        CXCursor tag = clang_getTypeDeclaration(under);
+        if (!clang_Cursor_isNull(tag)) {
+            CXString ts = clang_getCursorSpelling(tag);
+            const char *tags = clang_getCString(ts);
+            if (!tags || !*tags)        /* no name of its own */
+                owners_add(o, tag, name);
+            clang_disposeString(ts);
+        }
+    }
+    clang_disposeString(tn);
+    return CXChildVisit_Continue;
+}
+
+/* Every name a unit could write to reach this declaration.
+ *
+ * Empty means uncitable, which is a refusal rather than a declaration quietly
+ * left out of everybody's key - because one nobody can cite is one nobody can
+ * be excluded from, and that is a silent wrong answer waiting.
+ *
+ * An enum is reached through its CONSTANTS and essentially never through its
+ * tag: a unit writes `UV_HANDLE_CLOSING`, and the enum's own name appears
+ * nowhere in it. 017 found that as a shipped silent failure - the enum was
+ * published, nobody cited it, and changing a constant moved no key while the
+ * object bytes changed. So the constants are published names whether the enum
+ * has a tag or not.
+ *
+ * Sorted and deduplicated, so the set is a property of the declaration rather
+ * than of the order the cursor API hands things over.
+ */
+static enum CXChildVisitResult collect_enumerators(CXCursor cur,
+                                                   CXCursor parent,
+                                                   CXClientData data)
+{
+    struct strset *out = (struct strset *)data;
+    (void)parent;
+    if (clang_getCursorKind(cur) == CXCursor_EnumConstantDecl) {
+        CXString s = clang_getCursorSpelling(cur);
+        sadd(out, clang_getCString(s));
+        clang_disposeString(s);
+    }
+    return CXChildVisit_Continue;
+}
+
+static void publish_names(CXCursor cur, const struct owners *o,
+                          struct strset *out)
+{
+    CXString sp = clang_getCursorSpelling(cur);
+    const char *name = clang_getCString(sp);
+    if (name && *name)
+        sadd(out, name);
+    else {
+        const char *owner = owners_find(o, cur);
+        if (owner)
+            sadd(out, owner);
+    }
+    clang_disposeString(sp);
+
+    if (clang_getCursorKind(cur) == CXCursor_EnumDecl)
+        clang_visitChildren(cur, collect_enumerators, out);
+}
+
 /* ------------------------------------------------------------------ declarations */
 
 struct decl {
@@ -285,6 +405,8 @@ struct ctx {
     struct decl *v;
     size_t n, cap;
     unsigned anon;
+    struct owners owners;
+    char *refused;        /* the first uncitable declaration, if any */
 };
 
 static struct decl *push(struct ctx *c)
@@ -332,16 +454,52 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
     if (!in_project(c, cur, &is_unit))
         return CXChildVisit_Continue;
 
-    CXString sp = clang_getCursorSpelling(cur);
-    const char *name = clang_getCString(sp);
+    /* THE UNIT'S OWN DECLARATIONS NEED NO NAME, AND THAT IS NOT A SHORTCUT.
+     *
+     * interface.rs puts them straight into one `own_stream` and never calls
+     * publish_names on them:
+     *
+     *     if full == self.source {
+     *         self.own_stream.push_str(&canonical(decl)?);
+     *         continue;
+     *     }
+     *
+     * A declaration in the .c file is published to nobody - it is hashed
+     * wholesale into the unit's own identity - so there is nothing for a
+     * dependent to cite and nothing to be excluded from. Only HEADER
+     * declarations have to be nameable.
+     *
+     * This port applied the naming requirement to everything, and libuv
+     * refused 5 units over `_Static_assert` in a .c file: `uv-common.h`
+     * includes <assert.h>, glibc defines `static_assert`, and the C11 branch of
+     * libuv's STATIC_ASSERT expands to a bare unnamed `_Static_assert`. The
+     * Windows build takes the same branch; interface.rs never refused it
+     * because it never asked.
+     */
+    struct strset names = {0};
+    if (is_unit)
+        sadd(&names, "<own>");
+    else
+        publish_names(cur, &c->owners, &names);
 
     /* A declaration nothing can name cannot be cited, so it cannot be excluded
-     * from anybody's key either. interface.rs refuses outright; this counts
-     * them so the harness can report how often it would have to. The medium
-     * fixture has none, which is exactly why libuv found four defects here. */
-    if (!name || !*name) {
+     * from anybody's key either - which makes it a silent wrong answer waiting.
+     * interface.rs refuses, and so does this now: counting them was a spike's
+     * shortcut and left 29 of libuv's declarations out of every key. */
+    if (names.n == 0) {
         c->anon++;
-        clang_disposeString(sp);
+        if (!c->refused) {
+            CXString ks = clang_getCursorKindSpelling(clang_getCursorKind(cur));
+            const char *k = clang_getCString(ks);
+            size_t len = strlen(k ? k : "declaration") + 64;
+            c->refused = malloc(len);
+            if (c->refused)
+                snprintf(c->refused, len,
+                         "an unnamed %s in a header publishes no name a unit "
+                         "could cite", k ? k : "declaration");
+            clang_disposeString(ks);
+        }
+        sfree(&names);
         return CXChildVisit_Continue;
     }
 
@@ -357,43 +515,54 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
      * a header. Fold the redeclarations together rather than letting the last
      * one win." Folding in document order keeps that a property of the header.
      */
-    struct decl *d = NULL;
-    for (size_t i = 0; i < c->n; i++)
-        if (c->v[i].is_unit == is_unit && strcmp(c->v[i].name, name) == 0) {
-            d = &c->v[i];
-            break;
-        }
-    if (!d) {
-        d = push(c);
-        if (!d) {
-            clang_disposeString(sp);
-            return CXChildVisit_Break;
-        }
-        d->name = strdup(name);
-        d->is_unit = is_unit;
-    }
-    clang_disposeString(sp);
-
+    /* Render once, then fold the same body under EVERY name, which is what
+     * interface.rs does: `cond_t` gets the tag's body and then the typedef's;
+     * every constant of a flag enum gets the whole enum. Imprecise in the
+     * direction that costs a rebuild - touch one constant and every constant
+     * moves - which is the trade the use-set already makes. */
     char *buf = NULL;
     size_t len = 0;
     FILE *mem = open_memstream(&buf, &len);
-    if (!mem)
+    if (!mem) {
+        sfree(&names);
         return CXChildVisit_Break;
-    struct render_ctx rc = {mem, &d->mentions, 0};
+    }
+    struct strset mentions = {0};
+    struct render_ctx rc = {mem, &mentions, 0};
     render_subtree(cur, &rc);
     fclose(mem);
 
-    if (!d->render) {
-        d->render = buf;
-    } else {
-        size_t a = strlen(d->render), b = strlen(buf);
-        char *both = realloc(d->render, a + b + 1);
-        if (both) {
-            memcpy(both + a, buf, b + 1);
-            d->render = both;
+    for (size_t k = 0; k < names.n; k++) {
+        const char *nm = names.v[k];
+        struct decl *d = NULL;
+        for (size_t i = 0; i < c->n; i++)
+            if (c->v[i].is_unit == is_unit && strcmp(c->v[i].name, nm) == 0) {
+                d = &c->v[i];
+                break;
+            }
+        if (!d) {
+            d = push(c);
+            if (!d)
+                break;
+            d->name = strdup(nm);
+            d->is_unit = is_unit;
         }
-        free(buf);
+        for (size_t m = 0; m < mentions.n; m++)
+            sadd(&d->mentions, mentions.v[m]);
+        if (!d->render) {
+            d->render = strdup(buf);
+        } else {
+            size_t a = strlen(d->render), b = strlen(buf);
+            char *both = realloc(d->render, a + b + 1);
+            if (both) {
+                memcpy(both + a, buf, b + 1);
+                d->render = both;
+            }
+        }
     }
+    free(buf);
+    sfree(&mentions);
+    sfree(&names);
     return CXChildVisit_Continue;
 }
 
@@ -500,7 +669,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Owners first: a declaration's names can depend on a typedef that appears
+     * after it, so the relation has to be known before anything is published. */
+    clang_visitChildren(clang_getTranslationUnitCursor(tu), collect_owners,
+                        &c.owners);
     clang_visitChildren(clang_getTranslationUnitCursor(tu), top, &c);
+
+    if (c.refused) {
+        fprintf(stderr, "%s in %s, so it cannot be keyed precisely\n",
+                c.refused, c.unit);
+        return 1;
+    }
 
     struct strset used = {0};
     if (!whole)
