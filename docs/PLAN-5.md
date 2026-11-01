@@ -299,9 +299,13 @@ Depends on: an environment decision.
 > the bar comfortably on large units and **does not clearly clear it on a
 > typical one.**
 >
-> Not measured, and it cuts the other way: each invocation loads a 125 MB
-> `libclang.so` — 138 ms cold against 50 ms warm — and a build linking it into
-> one process would pay that once for 37 units rather than 37 times.
+> **The one favourable unmeasured term is now measured, and it is small.**
+> Mapping the 125 MB `libclang.so` costs **4 ms** per invocation — measured as
+> the difference between an empty `main` linked against it and one not, since
+> the linker maps it before `main`. That is 3–7 points of the median unit's
+> compile, so 46–91% becomes roughly **39–88%**, which **still straddles** the
+> bar. The 138 ms cold against 50 ms warm seen earlier was page cache, not
+> mapping.
 >
 > **And the walk ports, use-set included.** Rendering a published surface from
 > cursors rather than from AST JSON is a *second scheme*, not a port, because

@@ -2209,3 +2209,48 @@ which is the in-run gate 025 argued for, applied where it is load-bearing.
 the harness, so the number exists without deciding whether this scheme ships
 beside the JSON one or replaces it. That is an architecture decision with a
 catalogue-invalidation cost attached, and it is not a measurement.
+
+## 2026-11-01 - The amortisation is 4 ms, and it does not rescue the straddle
+
+026 reported the extractor at 46-91% of a compile on a unit of libuv's median
+size - straddling Plan 4's 77.1% bar - and named one unmeasured factor that cuts
+in our favour: each invocation maps a 125 MB `libclang.so`, so a build of 37
+units pays that once if it is one process and 37 times if it is not. 022 left it
+unquantified deliberately, because guessing in our own favour is how five
+figures in this sequence went wrong.
+
+**Measured: 4 ms per invocation.** Taken as the difference between an empty
+`main` linked against libclang and one not, because the dynamic linker maps the
+library *before* `main` runs and no timer inside the process can see it. 40
+alternating runs each; the link is checked with `ldd` rather than assumed,
+because `--as-needed` drops an unused dependency and the measurement would then
+be of two empty programs.
+
+Against the median unit's 61-120 ms compile that is **3 to 7 percentage
+points**: the 46-91% band (median 70%) becomes roughly **39-88% (median 66%)**.
+**It still straddles the bar.** The term is real and it is small, and the parse
+and walk it leaves behind are the bulk of the figure.
+
+**It also corrects an inference.** The 138 ms cold against 50 ms warm observed in
+026 was read as the cost of mapping the library. It is not - mapping costs 4 ms,
+and that gap was the page cache warming pages already mapped. Two effects, and
+only the smaller is what a batch removes.
+
+So the favourable hedge is closed, in the direction that does not help: item E's
+cost verdict on a typical unit stands as a straddle rather than a clearance.
+
+## 2026-11-01 - Stop writing shell and C through a Python heredoc
+
+Five times in this session a `backslash-n` written inside a Python heredoc
+reached a file as a real newline, breaking a C string literal or an awk program.
+Twice it cost a build; once the repair itself dropped a closing quote and had to
+be rolled back from git.
+
+The cause is three escaping layers - the Bash tool, the heredoc, Python's string
+literal - and the fix is not to be more careful in them. **Whole files go through
+the file-writing tool, which has no escaping layers.** Patch scripts stay for
+Markdown, where no escapes are needed.
+
+Worth recording next to the other recurrences, because it is the same shape as
+all of them: the careful-this-time approach failed five times, and the
+structural one worked immediately.

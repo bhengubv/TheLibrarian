@@ -426,14 +426,25 @@ those 29 declarations are excluded from every key silently.
   parse. Still blocked, now on a narrower thing than before: an LLVM built with
   `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS`, which on Linux is an ordinary cmake build
   of hours and tens of GB rather than the ABI dead end it was on Windows.
-- **In-process amortisation, which cuts the other way and is not measured.**
-  Each invocation here loads a 125 MB `libclang.so`; the first call on a cold
-  cache took 138 ms where a warm one takes 50. A build linking libclang into
-  one process would pay that once for all 37 units instead of 37 times. That
-  would lower the figures above and **nothing here measures by how much** — it
-  is stated because leaving it out would overstate the cost, and quantified
-  nowhere because guessing in our own favour is how five figures went wrong
-  earlier in this sequence.
+- **In-process amortisation — now measured, and it is small.** Each invocation
+  maps a 125 MB `libclang.so`. Measured as the difference between an empty
+  `main` linked against libclang and one not — because the linker maps it
+  *before* `main`, so no timer inside the process can see it — that costs
+  **4 ms**, over 40 alternating runs each.
+
+  Against the median unit's 61–120 ms compile that is **3 to 7 percentage
+  points**, so the 46–91% band (median 70%) becomes roughly **39–88% (median
+  66%)**. **It still straddles the 77.1% bar.** The amortisation is real and it
+  does not change the verdict on a typical unit; the parse and the walk it
+  leaves behind are the bulk of the figure.
+
+  **And it corrects an inference made above.** The 138 ms cold against 50 ms
+  warm was read as the cost of mapping the library. It is not — mapping costs
+  4 ms, and that gap was the page cache warming pages already mapped. Two
+  effects, and only the smaller one is what a batch removes.
+
+  What it is still **not**: a measurement of a batch. Nothing runs many units in
+  one process; this is the size of the term a batch would remove.
 - **A quiet machine**, WSL 2 scheduling, or a floor for the extractor itself —
   only the ratio's spread over 15 rounds.
 - **C++**, templates, or anything but these three C units.
