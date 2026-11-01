@@ -192,6 +192,11 @@ relicensing when it is ready.
   compile? Two items are answered. Sharing a header's surface removes 4%, and
   the cost problem is not a Windows artefact — but the clang plugin, which
   straddles the bar on Windows, clears it comfortably on Linux.
+- [Plan 6](docs/PLAN-6.md) — the other side of the inequality. Plan 5 could not
+  move `D`, so this one goes looking for a tree where `C` is large — starting
+  from the measurement that a tree fourteen times larger than libuv has
+  **smaller** units, so every figure so far may have been quoted on the wrong
+  summary statistic.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not

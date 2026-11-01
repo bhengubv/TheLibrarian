@@ -52,35 +52,109 @@
 
 /* ------------------------------------------------------------------ string set */
 
+/* Insertion-ordered, with an open-addressed index for membership.
+ *
+ * THE ORDER IS NOT AN IMPLEMENTATION DETAIL, so the array stays and the index
+ * sits beside it. `names` is iterated to fold one rendered body under every
+ * published name, and the order declarations are first created in is the order
+ * rows are emitted. A set that reordered would publish the same key under a
+ * different layout and every catalogue entry would move for nothing.
+ *
+ * WHY IT CHANGED. The previous version said: "Linear, because the fixture this
+ * is validated on has 30 published rows and correctness comes before the data
+ * structure. On libuv's 748 it is still trivial." It was not trivial.
+ * [030](../030-publish-cost/RESULT.md) measured `publish - extract` - this
+ * file's work, with the parse taken out - at 45-62% of a whole derivation,
+ * because `sadd` called `shas` once per word of every canonical type spelling
+ * and `shas` scanned every name already held.
+ *
+ * Load factor is kept at or below one half, which is what makes linear probing
+ * behave. The index is rebuilt before an insert that would breach it, never
+ * after, so a failed allocation cannot leave a member absent from the index.
+ */
 struct strset {
     char **v;
     size_t n, cap;
+    size_t *idx;          /* idx[h] = slot + 1; 0 is empty */
+    size_t mask;          /* idx holds mask + 1 slots, a power of two */
 };
+
+static size_t fnv1a(const char *s)
+{
+    size_t h = (size_t)0xcbf29ce484222325ULL;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= (size_t)0x100000001b3ULL;
+    }
+    return h;
+}
 
 static void sfree(struct strset *s)
 {
     for (size_t i = 0; i < s->n; i++)
         free(s->v[i]);
     free(s->v);
+    free(s->idx);
     s->v = NULL;
-    s->n = s->cap = 0;
+    s->idx = NULL;
+    s->n = s->cap = s->mask = 0;
+}
+
+/* Where k is, or where it would go. *found is the slot + 1, or 0. */
+static size_t sprobe(const struct strset *s, const char *k, size_t *found)
+{
+    size_t h = fnv1a(k) & s->mask;
+    for (;;) {
+        size_t e = s->idx[h];
+        if (e == 0) {
+            *found = 0;
+            return h;
+        }
+        if (strcmp(s->v[e - 1], k) == 0) {
+            *found = e;
+            return h;
+        }
+        h = (h + 1) & s->mask;
+    }
+}
+
+static int sreindex(struct strset *s, size_t want)
+{
+    size_t cap = 16;
+    while (cap < want * 2)
+        cap *= 2;
+    size_t *idx = calloc(cap, sizeof *idx);
+    if (!idx)
+        return 0;
+    free(s->idx);
+    s->idx = idx;
+    s->mask = cap - 1;
+    for (size_t i = 0; i < s->n; i++) {
+        size_t h = fnv1a(s->v[i]) & s->mask;
+        while (s->idx[h])
+            h = (h + 1) & s->mask;
+        s->idx[h] = i + 1;
+    }
+    return 1;
 }
 
 static int shas(const struct strset *s, const char *k)
 {
-    for (size_t i = 0; i < s->n; i++)
-        if (strcmp(s->v[i], k) == 0)
-            return 1;
-    return 0;
+    if (!s->idx || !k)
+        return 0;
+    size_t found;
+    sprobe(s, k, &found);
+    return found != 0;
 }
 
-/* Linear, because the fixture this is validated on has 30 published rows and
- * correctness comes before the data structure. On libuv's 748 it is still
- * trivial; on a tree of thousands it would want a hash and the comment should
- * be read as a known limit rather than an oversight. */
 static int sadd(struct strset *s, const char *k)
 {
-    if (!k || !*k || shas(s, k))
+    if (!k || !*k)
+        return 0;
+    if ((s->n + 1) * 2 > s->mask + 1 && !sreindex(s, s->n + 1))
+        return 0;
+    size_t found, h = sprobe(s, k, &found);
+    if (found)
         return 0;
     if (s->n == s->cap) {
         size_t cap = s->cap ? s->cap * 2 : 16;
@@ -94,6 +168,7 @@ static int sadd(struct strset *s, const char *k)
     if (!s->v[s->n])
         return 0;
     s->n++;
+    s->idx[h] = s->n;
     return 1;
 }
 
@@ -407,6 +482,8 @@ struct ctx {
     unsigned anon;
     struct owners owners;
     char *refused;        /* the first uncitable declaration, if any */
+    size_t *didx;         /* declarations by (name, is_unit); slot + 1 */
+    size_t dmask;
 };
 
 static struct decl *push(struct ctx *c)
@@ -422,6 +499,69 @@ static struct decl *push(struct ctx *c)
     struct decl *d = &c->v[c->n++];
     memset(d, 0, sizeof *d);
     return d;
+}
+
+/* Declarations by (name, is_unit), for the same reason as the string set.
+ *
+ * `top` found a declaration by scanning every one already pushed, once per
+ * published name; `use_set` did the same to find the declaration a mention
+ * names, once per mention per pass of a fixpoint loop. libuv publishes 748.
+ *
+ * Keyed on the PAIR because one name can be both a unit's own declaration and
+ * a published one, and those are two rows that must not fold together.
+ * Indices, not pointers, because `push` reallocates the array.
+ */
+static size_t dhash(const char *name, int is_unit)
+{
+    return fnv1a(name) ^ (is_unit ? (size_t)0x9e3779b97f4a7c15ULL : 0);
+}
+
+static size_t dprobe(struct ctx *c, const char *name, int is_unit,
+                     size_t *found)
+{
+    size_t h = dhash(name, is_unit) & c->dmask;
+    for (;;) {
+        size_t e = c->didx[h];
+        if (e == 0) {
+            *found = 0;
+            return h;
+        }
+        if (c->v[e - 1].is_unit == is_unit &&
+            strcmp(c->v[e - 1].name, name) == 0) {
+            *found = e;
+            return h;
+        }
+        h = (h + 1) & c->dmask;
+    }
+}
+
+static int dreindex(struct ctx *c, size_t want)
+{
+    size_t cap = 64;
+    while (cap < want * 2)
+        cap *= 2;
+    size_t *idx = calloc(cap, sizeof *idx);
+    if (!idx)
+        return 0;
+    free(c->didx);
+    c->didx = idx;
+    c->dmask = cap - 1;
+    for (size_t i = 0; i < c->n; i++) {
+        size_t h = dhash(c->v[i].name, c->v[i].is_unit) & c->dmask;
+        while (c->didx[h])
+            h = (h + 1) & c->dmask;
+        c->didx[h] = i + 1;
+    }
+    return 1;
+}
+
+static struct decl *dfind(struct ctx *c, const char *name, int is_unit)
+{
+    if (!c->didx || !name)
+        return NULL;
+    size_t found;
+    dprobe(c, name, is_unit, &found);
+    return found ? &c->v[found - 1] : NULL;
 }
 
 static int in_project(const struct ctx *c, CXCursor cur, int *is_unit)
@@ -534,18 +674,23 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
 
     for (size_t k = 0; k < names.n; k++) {
         const char *nm = names.v[k];
-        struct decl *d = NULL;
-        for (size_t i = 0; i < c->n; i++)
-            if (c->v[i].is_unit == is_unit && strcmp(c->v[i].name, nm) == 0) {
-                d = &c->v[i];
-                break;
-            }
+        struct decl *d = dfind(c, nm, is_unit);
         if (!d) {
+            /* Reindex BEFORE probing, so the slot h stays valid across the
+             * insert. push() reallocates c->v but never touches the index. */
+            if ((c->n + 1) * 2 > c->dmask + 1 && !dreindex(c, c->n + 1))
+                break;
+            size_t found, h = dprobe(c, nm, is_unit, &found);
             d = push(c);
             if (!d)
                 break;
             d->name = strdup(nm);
+            if (!d->name) {
+                c->n--;      /* never leave a nameless row the index points at */
+                break;
+            }
             d->is_unit = is_unit;
+            c->didx[h] = c->n;
         }
         for (size_t m = 0; m < mentions.n; m++)
             sadd(&d->mentions, mentions.v[m]);
@@ -598,11 +743,8 @@ static void use_set(struct ctx *c, struct strset *used)
                 const char *w = c->v[i].mentions.v[m];
                 if (shas(used, w))
                     continue;
-                for (size_t j = 0; j < c->n; j++)
-                    if (!c->v[j].is_unit && strcmp(c->v[j].name, w) == 0) {
-                        added |= sadd(used, w);
-                        break;
-                    }
+                if (dfind(c, w, 0))
+                    added |= sadd(used, w);
             }
         }
         if (!added)
