@@ -1983,6 +1983,12 @@ relearned, is the only form that has worked.
 
 ## 2026-11-01 - The walk ports onto cursors: 0 missed changes, and position does not leak
 
+> **"Position does not leak" was wrong, later the same day.** It rested on
+> patterns 01 and 02 passing, and they passed while an anonymous member's
+> type spelling carried a source path and line number - because the medium
+> fixture has no anonymous members. libuv found it in one run. See *libuv
+> found two defects in one run that nine patterns could not*.
+
 [026](../experiments/026-native-extractor/RESULT.md), continued. Porting
 `interface.rs`'s walk onto libclang is **not a port**: that walk renders a
 canonical string from arbitrary fields of clang's AST JSON, with an `OMIT` list
@@ -2020,9 +2026,12 @@ contamination that made a header's surface depend on which `.c` file read it.
 **The cursor API does not expose those flags at all**, and a cursor carries no
 addresses: the class of defect `published_consistently` was written to catch is
 absent by construction rather than by a list of things we thought of. And
-**position does not leak**, which was the real risk in rendering whole subtrees -
-patterns 01 and 02 are exact, so nothing in the rendering depends on where a
-declaration sits.
+**position appeared not to leak** - patterns 01 and 02 came out exact, which was
+the real risk in rendering whole subtrees. **That conclusion was wrong**, and
+the entry below records how: those two patterns passed while an anonymous
+member's type spelling carried its own path and line number, because the medium
+fixture has no anonymous members to carry one. Two patterns written to catch
+position leakage passed on a scheme that embedded line numbers.
 
 What this fixture cannot exercise: it has **0 anonymous declarations**, so none
 of the four `publish_names` rules that 010 and 017 found defects in is tested

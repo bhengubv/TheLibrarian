@@ -214,7 +214,11 @@ and a cursor carries no addresses. The class of defect that
 `published_consistently` was written to catch is absent by construction rather
 than by a list of things we thought of.
 
-**And position does not leak**, which was the real risk in rendering whole
+**And position appeared not to leak** - a conclusion that was wrong, and is
+corrected in the libuv section below: patterns 01 and 02 passed while an
+anonymous member's type spelling carried its own path and line number. What
+follows was the reasoning at the time, and it was the real risk in rendering
+whole
 subtrees: patterns 01 and 02 - a comment added, a header reordered - come out
 **exact**, so nothing in the rendering depends on where a declaration sits.
 
