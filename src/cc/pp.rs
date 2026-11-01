@@ -1,0 +1,1737 @@
+//! The preprocessor.
+//!
+//! This is the stage that decides whether a C compiler can read real code.
+//! Everything else in the language is written down in a grammar; this is the
+//! part where headers do things.
+//!
+//! THE ONE RULE THAT IS EASY TO GET WRONG AND SILENTLY WRONG.
+//!
+//! A macro is not expanded inside its own expansion - C11 6.10.3.4. The
+//! standard's wording is per TOKEN, not per expansion: when `F` expands to
+//! something containing `F`, that inner `F` is painted blue forever, even if it
+//! later ends up somewhere `F` would otherwise expand. So the set of macros a
+//! token must not be expanded by travels ON the token (`Token::no_expand`) and
+//! not on a stack of "currently expanding" names. A stack gets
+//!
+//!     #define F(x) x
+//!     F(F)(1)
+//!
+//! wrong, and gets infinite recursion on anything self-referential.
+//!
+//! A FUNCTION-LIKE MACRO INVOCATION CROSSES LINES. `UV_ERRNO_MAP(XX)` in
+//! libuv's `uv.h` spans dozens of them. So expansion cannot work on one line at
+//! a time: it reads from a pushback queue first and then from the main stream,
+//! skipping newlines while collecting arguments.
+//!
+//! INCLUDES ARE PROCESSED BY RECURSION, which is what gives each file its own
+//! conditional stack for free while leaving `#define`s in the shared table -
+//! exactly the asymmetry the standard describes.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use super::lex::{self, FileId, Kind, Loc, Sources, Token};
+
+pub type Error = lex::Error;
+
+fn err(loc: Loc, message: impl Into<String>) -> Error {
+    Error { loc, message: message.into() }
+}
+
+#[derive(Clone, Debug)]
+pub struct Macro {
+    pub name: String,
+    /// `None` for an object-like macro. The distinction is a space before the
+    /// parenthesis in the definition and nothing else.
+    pub params: Option<Vec<String>>,
+    pub variadic: bool,
+    pub body: Vec<Token>,
+    /// Built in rather than defined in a file. `#undef` of one is allowed and
+    /// `__FILE__`-style ones are expanded specially.
+    pub builtin: bool,
+}
+
+pub struct Pp {
+    pub macros: HashMap<String, Macro>,
+    /// ONE ordered search list, `-I` entries first, then `-isystem`.
+    ///
+    /// It is one list rather than two because of `#include_next`, which means
+    /// "search the path from after wherever the current file was found". That
+    /// is impossible to answer with two independent lists, and clang's own
+    /// resource headers use it on their first line: `vadefs.h` does
+    /// `#include_next <vadefs.h>` to reach the platform's copy after providing
+    /// its own. A preprocessor without it cannot read the system headers of
+    /// the toolchain it is standing next to.
+    dirs: Vec<PathBuf>,
+    /// Where the file being preprocessed right now was found in `dirs`. `None`
+    /// for the main file, or one found via the including file's own directory -
+    /// gcc makes `#include_next` behave like `#include` in that case.
+    cur_dir: Option<usize>,
+    pragma_once: HashSet<PathBuf>,
+    /// Every file actually opened, in order, so a unit's identity can name what
+    /// it read. This is the list `units.rs` gets from `cc -H` today.
+    pub opened: Vec<PathBuf>,
+    depth: usize,
+}
+
+const MAX_INCLUDE_DEPTH: usize = 200;
+
+impl Pp {
+    pub fn new() -> Pp {
+        let mut pp = Pp {
+            macros: HashMap::new(),
+            dirs: Vec::new(),
+            cur_dir: None,
+            pragma_once: HashSet::new(),
+            opened: Vec::new(),
+            depth: 0,
+        };
+        pp.define_builtins();
+        pp
+    }
+
+    pub fn add_quote_dir(&mut self, p: impl Into<PathBuf>) {
+        let p = p.into();
+        if !self.dirs.contains(&p) {
+            self.dirs.push(p);
+        }
+    }
+
+    pub fn add_system_dir(&mut self, p: impl Into<PathBuf>) {
+        let p = p.into();
+        if !self.dirs.contains(&p) {
+            self.dirs.push(p);
+        }
+    }
+
+    /// `-D name` or `-D name=value`, the command line's own definitions.
+    pub fn define_from_arg(&mut self, arg: &str, src: &mut Sources) -> Result<(), Error> {
+        let (name, value) = match arg.split_once('=') {
+            Some((n, v)) => (n, v),
+            None => (arg, "1"),
+        };
+        let file = src.add(format!("<command line: -D{name}>"), value.to_string());
+        let body = strip_ends(lex::tokenise(file, value)?);
+        self.macros.insert(
+            name.to_string(),
+            Macro {
+                name: name.to_string(),
+                params: None,
+                variadic: false,
+                body,
+                builtin: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn undefine(&mut self, name: &str) {
+        self.macros.remove(name);
+    }
+
+    fn define_builtins(&mut self) {
+        // Values, not behaviour. `__FILE__` and `__LINE__` are handled where
+        // they are expanded, because their value depends on the token's own
+        // location rather than on the definition.
+        for (name, value) in [
+            ("__STDC__", "1"),
+            ("__STDC_VERSION__", "201112L"),
+            ("__STDC_HOSTED__", "1"),
+            ("__librarian__", "1"),
+            ("__x86_64__", "1"),
+            ("__LP64__", "1"),
+            ("__CHAR_BIT__", "8"),
+            ("__SIZEOF_INT__", "4"),
+            ("__SIZEOF_LONG__", "8"),
+            ("__SIZEOF_POINTER__", "8"),
+        ] {
+            self.macros.insert(
+                name.to_string(),
+                Macro {
+                    name: name.to_string(),
+                    params: None,
+                    variadic: false,
+                    body: vec![number_token(value)],
+                    builtin: true,
+                },
+            );
+        }
+        for name in ["__FILE__", "__LINE__"] {
+            self.macros.insert(
+                name.to_string(),
+                Macro {
+                    name: name.to_string(),
+                    params: None,
+                    variadic: false,
+                    body: Vec::new(),
+                    builtin: true,
+                },
+            );
+        }
+    }
+
+    /// Preprocess one file and return its tokens, expanded, with no newlines
+    /// and no directives left.
+    pub fn run(&mut self, path: &Path, src: &mut Sources) -> Result<Vec<Token>, Error> {
+        self.run_found(path, None, src)
+    }
+
+    /// `found_in` is the index in `dirs` this file was found under, which is
+    /// what `#include_next` from inside it needs.
+    fn run_found(
+        &mut self,
+        path: &Path,
+        found_in: Option<usize>,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| err(Loc::new(FileId(0), 0, 0), format!("{}: {e}", path.display())))?;
+        let file = src.add(path.display().to_string(), text.clone());
+        self.opened.push(path.to_path_buf());
+        let toks = lex::tokenise(file, &text)?;
+        let saved = self.cur_dir;
+        self.cur_dir = found_in;
+        let r = self.run_tokens(toks, path, src);
+        self.cur_dir = saved;
+        r
+    }
+
+    /// Preprocess an in-memory source, for tests and for `-D` bodies.
+    pub fn run_text(
+        &mut self,
+        name: &str,
+        text: &str,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let file = src.add(name.to_string(), text.to_string());
+        let toks = lex::tokenise(file, text)?;
+        self.run_tokens(toks, Path::new(name), src)
+    }
+
+    fn run_tokens(
+        &mut self,
+        toks: Vec<Token>,
+        path: &Path,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let mut st = Stream { toks, i: 0, back: VecDeque::new() };
+        let mut out = Vec::new();
+        let mut conds: Vec<Cond> = Vec::new();
+        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+
+        loop {
+            // Skipping: inside a false conditional only directives are read,
+            // and only the ones that can change the state. Everything else -
+            // including nonsense and unbalanced quotes - is skipped, which is
+            // what `#if 0` is for.
+            if conds.iter().any(|c| !c.taking) {
+                match st.next_raw() {
+                    None => break,
+                    Some(t) if t.kind == Kind::Eof => break,
+                    Some(t) if t.is_punct("#") && t.at_bol => {
+                        let line = st.rest_of_line();
+                        // ONLY the conditional directives. A first version
+                        // passed every directive here and crashed on the first
+                        // `#define` inside an `#if 0` - which is most headers.
+                        // A `#define`, `#include` or `#error` in a skipped
+                        // branch must do nothing at all, not be interpreted.
+                        if matches!(
+                            line.first().map(|t| t.text.as_str()),
+                            Some("if" | "ifdef" | "ifndef" | "elif" | "else" | "endif")
+                        ) {
+                            self.conditional(&t, &line, &mut conds, &dir, src, true)?;
+                        }
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+
+            let t = match st.next_raw() {
+                None => break,
+                Some(t) => t,
+            };
+            if t.kind == Kind::Eof {
+                break;
+            }
+            if t.kind == Kind::Newline {
+                continue;
+            }
+            if t.is_punct("#") && t.at_bol {
+                let line = st.rest_of_line();
+                self.directive(&t, &line, &mut conds, &dir, &mut out, src)?;
+                continue;
+            }
+            // The lexer could not refuse an unterminated literal, because the
+            // whole file is tokenised before `#if 0` gets a say. Here the token
+            // is live, so it is refused - otherwise `char *s = "oops;` would
+            // quietly become a string literal and compile.
+            if lex::unterminated(&t) {
+                return Err(err(
+                    t.loc,
+                    format!(
+                        "unterminated {}",
+                        if t.kind == Kind::Str { "string literal" } else { "character constant" }
+                    ),
+                ));
+            }
+            st.push_front(t);
+            self.expand_one(&mut st, &mut out, src)?;
+        }
+
+        if let Some(c) = conds.last() {
+            return Err(err(c.loc, "unterminated #if"));
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ directives
+
+    fn directive(
+        &mut self,
+        hash: &Token,
+        line: &[Token],
+        conds: &mut Vec<Cond>,
+        dir: &Path,
+        out: &mut Vec<Token>,
+        src: &mut Sources,
+    ) -> Result<(), Error> {
+        let Some(name) = line.first() else {
+            return Ok(()); // `#` alone is a null directive
+        };
+        match name.text.as_str() {
+            "define" => self.do_define(line),
+            "undef" => {
+                let Some(n) = line.get(1) else {
+                    return Err(err(name.loc, "#undef needs a name"));
+                };
+                self.macros.remove(&n.text);
+                Ok(())
+            }
+            "include" => self.do_include(name, &line[1..], dir, out, src, false),
+            "include_next" => self.do_include(name, &line[1..], dir, out, src, true),
+            "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif" => {
+                self.conditional(hash, line, conds, dir, src, false)
+            }
+            "error" => Err(err(name.loc, format!("#error {}", join(&line[1..])))),
+            "warning" => {
+                eprintln!("warning: #warning {}", join(&line[1..]));
+                Ok(())
+            }
+            "pragma" => {
+                if line.get(1).map(|t| t.text.as_str()) == Some("once") {
+                    if let Some(p) = self.opened.last().cloned() {
+                        self.pragma_once.insert(canon(&p));
+                    }
+                }
+                Ok(())
+            }
+            "line" => Ok(()), // accepted and ignored: it moves diagnostics only
+            other => Err(err(name.loc, format!("unknown directive #{other}"))),
+        }
+    }
+
+    fn do_define(&mut self, line: &[Token]) -> Result<(), Error> {
+        let Some(name) = line.get(1) else {
+            return Err(err(line[0].loc, "#define needs a name"));
+        };
+        if name.kind != Kind::Ident {
+            return Err(err(name.loc, "a macro name must be an identifier"));
+        }
+        let rest = &line[2..];
+
+        // THE SPACE IS THE WHOLE DISTINCTION. `F(x)` is function-like; `F (x)`
+        // is an object-like macro whose body begins with a parenthesis.
+        let function_like =
+            matches!(rest.first(), Some(t) if t.is_punct("(") && !t.space_before);
+
+        if !function_like {
+            self.macros.insert(
+                name.text.clone(),
+                Macro {
+                    name: name.text.clone(),
+                    params: None,
+                    variadic: false,
+                    body: trim_space(rest.to_vec()),
+                    builtin: false,
+                },
+            );
+            return Ok(());
+        }
+
+        let mut params = Vec::new();
+        let mut variadic = false;
+        let mut i = 1; // past the '('
+        loop {
+            let Some(t) = rest.get(i) else {
+                return Err(err(name.loc, "unterminated macro parameter list"));
+            };
+            if t.is_punct(")") {
+                i += 1;
+                break;
+            }
+            if t.is_punct("...") {
+                variadic = true;
+                params.push("__VA_ARGS__".to_string());
+                i += 1;
+                continue;
+            }
+            if t.kind == Kind::Ident {
+                // `#define F(a...)` - the GNU named-variadic form, which real
+                // headers use. The name takes the place of __VA_ARGS__.
+                if rest.get(i + 1).map(|n| n.is_punct("...")) == Some(true) {
+                    variadic = true;
+                    params.push(t.text.clone());
+                    i += 2;
+                    continue;
+                }
+                params.push(t.text.clone());
+                i += 1;
+                if rest.get(i).map(|n| n.is_punct(",")) == Some(true) {
+                    i += 1;
+                }
+                continue;
+            }
+            if t.is_punct(",") {
+                i += 1;
+                continue;
+            }
+            return Err(err(t.loc, format!("unexpected {t} in a macro parameter list")));
+        }
+
+        self.macros.insert(
+            name.text.clone(),
+            Macro {
+                name: name.text.clone(),
+                params: Some(params),
+                variadic,
+                body: trim_space(rest[i..].to_vec()),
+                builtin: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn do_include(
+        &mut self,
+        name: &Token,
+        rest: &[Token],
+        dir: &Path,
+        out: &mut Vec<Token>,
+        src: &mut Sources,
+        next: bool,
+    ) -> Result<(), Error> {
+        if self.depth >= MAX_INCLUDE_DEPTH {
+            return Err(err(name.loc, "#include nested too deeply"));
+        }
+        // The header name may itself come from a macro: `#include FOO`. So the
+        // line is expanded first unless it already looks like a header name.
+        let (want, angled) = match self.header_name(rest, src)? {
+            Some(x) => x,
+            None => {
+                let expanded = self.expand_tokens(rest.to_vec(), src)?;
+                match self.header_name(&expanded, src)? {
+                    Some(x) => x,
+                    None => {
+                        return Err(err(name.loc, "#include needs \"a header\" or <a header>"))
+                    }
+                }
+            }
+        };
+
+        // `#include_next` starts after the directory the CURRENT file came
+        // from; a plain `#include` starts at the beginning.
+        let from = if next { self.cur_dir.map(|i| i + 1).unwrap_or(0) } else { 0 };
+        let Some((found, found_in)) = self.find_header(&want, angled || next, dir, from) else {
+            return Err(err(
+                name.loc,
+                format!("{want}: no such file on the include path"),
+            ));
+        };
+        if self.pragma_once.contains(&canon(&found)) {
+            return Ok(());
+        }
+        self.depth += 1;
+        let toks = self.run_found(&found, found_in, src);
+        self.depth -= 1;
+        out.extend(toks?);
+        Ok(())
+    }
+
+    /// `"stdio.h"` or `<stdio.h>` from a token line. `None` if it is neither,
+    /// which means the line has to be macro-expanded first.
+    fn header_name(&self, line: &[Token], src: &Sources) -> Result<Option<(String, bool)>, Error> {
+        let line: Vec<&Token> = line.iter().filter(|t| t.kind != Kind::Newline).collect();
+        let Some(first) = line.first() else {
+            return Ok(None);
+        };
+        if first.kind == Kind::Str && first.text.starts_with('"') {
+            return Ok(Some((first.text.trim_matches('"').to_string(), false)));
+        }
+        if first.is_punct("<") {
+            // `<sys/types.h>` lexes as many tokens, and reassembling them from
+            // their text would lose the spacing that `< a / b >` needs. The
+            // source line between the angle brackets is the header name - C11
+            // 6.4.7 says the sequence of characters, not of tokens.
+            let last = line.iter().rposition(|t| t.is_punct(">"));
+            let Some(last) = last else {
+                return Err(err(first.loc, "unterminated <header> name"));
+            };
+            let text = src.line_text(first.loc);
+            let open = text.find('<');
+            let close = text.rfind('>');
+            if let (Some(a), Some(b)) = (open, close) {
+                if b > a {
+                    return Ok(Some((text[a + 1..b].to_string(), true)));
+                }
+            }
+            // Fall back to joining tokens, which is right for a single-token
+            // name and wrong only for one with spaces in it.
+            let joined: String = line[1..last].iter().map(|t| t.text.as_str()).collect();
+            return Ok(Some((joined, true)));
+        }
+        Ok(None)
+    }
+
+    /// Returns the file and the index in `dirs` it was found under, which is
+    /// `None` when it was found relative to the including file or absolutely.
+    fn find_header(
+        &self,
+        want: &str,
+        angled: bool,
+        dir: &Path,
+        from: usize,
+    ) -> Option<(PathBuf, Option<usize>)> {
+        let w = Path::new(want);
+        if w.is_absolute() && w.is_file() {
+            return Some((w.to_path_buf(), None));
+        }
+        if !angled && from == 0 {
+            // The directory of the including file first - C11 6.4.7. Skipped
+            // for `#include_next`, which is explicitly asking not to find the
+            // file it is standing in.
+            let p = dir.join(w);
+            if p.is_file() {
+                return Some((p, None));
+            }
+        }
+        for (i, d) in self.dirs.iter().enumerate().skip(from) {
+            let p = d.join(w);
+            if p.is_file() {
+                return Some((p, Some(i)));
+            }
+        }
+        None
+    }
+
+    fn conditional(
+        &mut self,
+        _hash: &Token,
+        line: &[Token],
+        conds: &mut Vec<Cond>,
+        dir: &Path,
+        src: &mut Sources,
+        skipping: bool,
+    ) -> Result<(), Error> {
+        let name = &line[0];
+        match name.text.as_str() {
+            "if" | "ifdef" | "ifndef" => {
+                // Inside a skipped region the nesting still has to be tracked,
+                // or the matching #endif closes the wrong #if. The condition
+                // itself is NOT evaluated there: `#if 0` is how a header hides
+                // code that does not even parse.
+                let taking = if skipping {
+                    false
+                } else {
+                    match name.text.as_str() {
+                        "ifdef" => self.defined(line.get(1), name)?,
+                        "ifndef" => !self.defined(line.get(1), name)?,
+                        _ => self.eval_cond(&line[1..], dir, src)? != 0,
+                    }
+                };
+                conds.push(Cond { loc: name.loc, taking, taken: taking, seen_else: false });
+                Ok(())
+            }
+            "elif" => {
+                if conds.is_empty() {
+                    return Err(err(name.loc, "#elif without #if"));
+                }
+                // An #elif inside an outer FALSE branch must stay false, and
+                // its condition must not be evaluated. Read the outer state
+                // before taking a mutable borrow of the innermost.
+                let outer_false = conds[..conds.len() - 1].iter().any(|c| !c.taking);
+                let c = conds.last_mut().unwrap();
+                if c.seen_else {
+                    return Err(err(name.loc, "#elif after #else"));
+                }
+                if outer_false || c.taken {
+                    c.taking = false;
+                    return Ok(());
+                }
+                let taking = self.eval_cond(&line[1..], dir, src)? != 0;
+                let c = conds.last_mut().unwrap();
+                c.taking = taking;
+                c.taken = taking;
+                Ok(())
+            }
+            "else" => {
+                let outer_false = conds.len() > 1
+                    && conds[..conds.len() - 1].iter().any(|c| !c.taking);
+                let Some(c) = conds.last_mut() else {
+                    return Err(err(name.loc, "#else without #if"));
+                };
+                if c.seen_else {
+                    return Err(err(name.loc, "#else after #else"));
+                }
+                c.seen_else = true;
+                c.taking = !c.taken && !outer_false;
+                Ok(())
+            }
+            "endif" => {
+                if conds.pop().is_none() {
+                    return Err(err(name.loc, "#endif without #if"));
+                }
+                Ok(())
+            }
+            // Not unreachable, as a first version asserted: the skipping path
+            // used to route every directive here. A compiler must not panic on
+            // its input, whatever its author believes about the call sites.
+            other => Err(err(name.loc, format!("#{other} is not a conditional directive"))),
+        }
+    }
+
+    fn defined(&self, t: Option<&Token>, at: &Token) -> Result<bool, Error> {
+        let Some(t) = t else {
+            return Err(err(at.loc, format!("#{} needs a name", at.text)));
+        };
+        Ok(self.macros.contains_key(&t.text))
+    }
+
+    /// Evaluate an `#if` condition. `defined X` is resolved before expansion,
+    /// every remaining identifier becomes 0, and the result is a signed 64-bit
+    /// integer - C11 6.10.1.
+    fn eval_cond(
+        &mut self,
+        line: &[Token],
+        dir: &Path,
+        src: &mut Sources,
+    ) -> Result<i64, Error> {
+        let at = line.first().map(|t| t.loc).unwrap_or(Loc::new(FileId(0), 0, 0));
+        // `defined` first, because expanding it would lose the name.
+        let mut pre: Vec<Token> = Vec::new();
+        let mut i = 0;
+        while i < line.len() {
+            let t = &line[i];
+            if t.is_ident("defined") {
+                let (name, next) = if line.get(i + 1).map(|t| t.is_punct("(")) == Some(true) {
+                    let n = line.get(i + 2).ok_or_else(|| err(t.loc, "defined( needs a name"))?;
+                    if line.get(i + 3).map(|t| t.is_punct(")")) != Some(true) {
+                        return Err(err(t.loc, "defined( needs a closing parenthesis"));
+                    }
+                    (n, i + 4)
+                } else {
+                    let n = line.get(i + 1).ok_or_else(|| err(t.loc, "defined needs a name"))?;
+                    (n, i + 2)
+                };
+                let v = if self.macros.contains_key(&name.text) { "1" } else { "0" };
+                pre.push(number_token(v));
+                i = next;
+                continue;
+            }
+            // THE `__has_*` FAMILY.
+            //
+            // clang's own resource headers open with
+            //
+            //     #if defined(__MVS__) && __has_include_next(<stddef.h>)
+            //
+            // and use `__has_builtin`, `__has_attribute`, `__has_feature` and
+            // `__has_extension` throughout. An unknown identifier evaluates to
+            // 0, which is right, but its ARGUMENT LIST is left behind and then
+            // fails to parse - so the whole family has to be consumed here
+            // whether or not it is understood.
+            //
+            // `__has_include` is answered for real, because a header that asks
+            // whether a header exists and is told "no" when it does will take a
+            // different branch and produce a different program.
+            //
+            // The rest answer 0: this compiler does not have those builtins,
+            // attributes or extensions, and claiming otherwise would make a
+            // header compile code against a feature that is not there.
+            // The rule is general rather than a list of names, because a list
+            // is whack-a-mole: `__has_include_next` was followed by
+            // `__has_feature`, then by `__building_module`, each one a separate
+            // failure three headers deeper than the last.
+            //
+            // An identifier in an `#if` that is NOT a known macro and IS
+            // followed by `(` can only be a compiler predicate. The standard
+            // already says the identifier is 0; the argument list is what is
+            // left behind to fail parsing. Checking the macro table first is
+            // what keeps a real function-like macro call from being swallowed.
+            if t.kind == Kind::Ident && !self.macros.contains_key(&t.text) {
+                let has_args = line.get(i + 1).map(|n| n.is_punct("(")) == Some(true);
+                if has_args {
+                    let (inner, after) = balanced(line, i + 1)
+                        .ok_or_else(|| err(t.loc, format!("unterminated {} argument", t.text)))?;
+                    let v = match t.text.as_str() {
+                        "__has_include" | "__has_include_next" => {
+                            let next = t.text == "__has_include_next";
+                            match self.header_name(inner, src)? {
+                                Some((want, angled)) => {
+                                    let from = if next {
+                                        self.cur_dir.map(|i| i + 1).unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    let found =
+                                        self.find_header(&want, angled || next, dir, from);
+                                    if found.is_some() {
+                                        "1"
+                                    } else {
+                                        "0"
+                                    }
+                                }
+                                None => "0",
+                            }
+                        }
+                        _ => "0",
+                    };
+                    pre.push(number_token(v));
+                    i = after;
+                    continue;
+                }
+            }
+            pre.push(t.clone());
+            i += 1;
+        }
+
+        let mut expanded = self.expand_tokens(pre, src)?;
+        expanded.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
+        if expanded.is_empty() {
+            return Err(err(at, "#if with no condition"));
+        }
+        let mut ev = CondEval { toks: &expanded, i: 0, live: true };
+        let v = ev.ternary()?;
+        if ev.i != ev.toks.len() {
+            return Err(err(expanded[ev.i].loc, format!("unexpected {} in #if", expanded[ev.i])));
+        }
+        Ok(v)
+    }
+
+    // ------------------------------------------------------------- expansion
+
+    /// Take one token from the stream and either expand it or emit it.
+    fn expand_one(
+        &mut self,
+        st: &mut Stream,
+        out: &mut Vec<Token>,
+        src: &mut Sources,
+    ) -> Result<(), Error> {
+        let Some(t) = st.next_raw() else { return Ok(()) };
+        if t.kind == Kind::Newline || t.kind == Kind::Eof {
+            return Ok(());
+        }
+        if t.kind != Kind::Ident || t.no_expand.contains(&t.text) {
+            out.push(t);
+            return Ok(());
+        }
+        let Some(m) = self.macros.get(&t.text).cloned() else {
+            out.push(t);
+            return Ok(());
+        };
+
+        if m.builtin && (m.name == "__FILE__" || m.name == "__LINE__") {
+            let tok = if m.name == "__LINE__" {
+                number_token(&t.loc.line.to_string())
+            } else {
+                let mut s = String::from("\"");
+                s.push_str(&src.name(t.loc.file).replace('\\', "\\\\"));
+                s.push('"');
+                Token { kind: Kind::Str, text: s, ..t.clone() }
+            };
+            out.push(Token { loc: t.loc, space_before: t.space_before, ..tok });
+            return Ok(());
+        }
+
+        let body = match &m.params {
+            None => m.body.clone(),
+            Some(params) => {
+                // A function-like macro name not followed by `(` is just an
+                // identifier - C11 6.10.3p10. The lookahead may have to cross
+                // newlines, and must be put back untouched if it is not a call.
+                if !st.peek_is_lparen() {
+                    out.push(t);
+                    return Ok(());
+                }
+                let args = st.collect_args(&t, params.len(), m.variadic)?;
+                self.substitute(&m, params, &args, &t, src)?
+            }
+        };
+
+        // Paint every token of the expansion, and push it back to be
+        // rescanned. The painting is per token and permanent, which is what
+        // makes self-reference terminate.
+        //
+        // THE SET IS INHERITED, not just extended. A first version pushed only
+        // this macro's own name, and
+        //
+        //     #define f(x) g(x)
+        //     #define g(x) f(x)
+        //     f(1)
+        //
+        // never terminated: the `f` inside g's body was painted `g` alone, so
+        // it looked expandable, and the `g` inside f's body was painted `f`
+        // alone, so it did too. The invoking token already knew it was inside
+        // an `f`, and that knowledge has to travel into the expansion -
+        // Prosser's hide set, C11 6.10.3.4.
+        let mut hide = t.no_expand.clone();
+        if !hide.contains(&m.name) {
+            hide.push(m.name.clone());
+        }
+        let mut painted: Vec<Token> = Vec::with_capacity(body.len());
+        for (k, b) in body.into_iter().enumerate() {
+            let mut b = b;
+            for h in &hide {
+                if !b.no_expand.contains(h) {
+                    b.no_expand.push(h.clone());
+                }
+            }
+            b.loc = t.loc;
+            if k == 0 {
+                b.space_before = t.space_before;
+                b.at_bol = t.at_bol;
+            } else {
+                b.at_bol = false;
+            }
+            painted.push(b);
+        }
+        st.push_front_all(painted);
+        Ok(())
+    }
+
+    /// Expand a whole token vector until nothing more expands.
+    fn expand_tokens(
+        &mut self,
+        toks: Vec<Token>,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let mut st = Stream { toks, i: 0, back: VecDeque::new() };
+        let mut out = Vec::new();
+        while st.peek_raw().is_some() {
+            self.expand_one(&mut st, &mut out, src)?;
+        }
+        Ok(out)
+    }
+
+    /// Replace parameters in a body, then run `#` and `##`.
+    ///
+    /// AN ARGUMENT IS MACRO-EXPANDED BEFORE IT IS SUBSTITUTED - C11 6.10.3.1p1
+    /// - EXCEPT as an operand of `#` or `##`, which see it raw. A first version
+    /// substituted every argument raw and rescanned afterwards, which looks
+    /// equivalent and is not: the two-level stringisation idiom
+    ///
+    ///     #define STR(x) #x
+    ///     #define XSTR(x) STR(x)
+    ///     XSTR(VERSION)
+    ///
+    /// gave `"VERSION"` instead of `"3"`, because by the time `STR` saw its
+    /// argument it was still the token `VERSION`. That idiom is in every
+    /// non-trivial header, and nothing about the output looked wrong.
+    fn substitute(
+        &mut self,
+        m: &Macro,
+        params: &[String],
+        args: &[Vec<Token>],
+        at: &Token,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let index = |name: &str| params.iter().position(|p| p == name);
+        // Expanded lazily: an argument used only by `#` is never expanded, and
+        // one used twice is expanded once.
+        let mut expanded: Vec<Option<Vec<Token>>> = vec![None; args.len()];
+        let mut out: Vec<Token> = Vec::new();
+        let mut i = 0;
+        while i < m.body.len() {
+            let t = &m.body[i];
+
+            // `#param` - stringise the argument's tokens BEFORE expansion.
+            if t.is_punct("#") && m.params.is_some() {
+                let Some(next) = m.body.get(i + 1) else {
+                    return Err(err(t.loc, "# with nothing after it in a macro body"));
+                };
+                let Some(p) = index(&next.text) else {
+                    return Err(err(next.loc, "# must be followed by a macro parameter"));
+                };
+                let empty = Vec::new();
+                let a = args.get(p).unwrap_or(&empty);
+                out.push(Token {
+                    kind: Kind::Str,
+                    text: stringise(a),
+                    loc: t.loc,
+                    space_before: t.space_before,
+                    at_bol: false,
+                    no_expand: Vec::new(),
+                });
+                i += 2;
+                continue;
+            }
+
+            // `a ## b ## c` - paste, before expansion, and a CHAIN.
+            //
+            // A first version handled one `##` and advanced by three, so
+            // libuv's `#define XX(u, l) int u##_##l;` produced `A_##b`: the
+            // second `##` was left in the output as a punctuator. The result
+            // also came out as `intA_` because the pasted token took its
+            // spacing from the ARGUMENT rather than from the body token it
+            // replaced, so `int` and `A_` ran together. Both are fixed by
+            // treating the whole run as one operation.
+            if m.body.get(i + 1).map(|n| n.is_punct("##")) == Some(true) {
+                // An operand is a parameter's argument tokens, or itself.
+                let operand = |tok: &Token| -> Vec<Token> {
+                    match index(&tok.text) {
+                        Some(p) => args.get(p).cloned().unwrap_or_default(),
+                        None => vec![tok.clone()],
+                    }
+                };
+                let lead_space = t.space_before;
+                let mut acc: Vec<Token> = operand(t);
+                let mut j = i + 1;
+                while m.body.get(j).map(|n| n.is_punct("##")) == Some(true) {
+                    let Some(rhs_tok) = m.body.get(j + 1) else {
+                        return Err(err(t.loc, "## with nothing after it"));
+                    };
+                    let rhs = operand(rhs_tok);
+                    let variadic_rhs = index(&rhs_tok.text)
+                        .map(|p| m.variadic && p + 1 == params.len())
+                        == Some(true);
+
+                    if variadic_rhs {
+                        // `, ## __VA_ARGS__` is a comma-DELETER, not a paste.
+                        // With an empty tail the comma goes; with a non-empty
+                        // one both sides are emitted untouched. Pasting them
+                        // instead refused `p(1, ##__VA_ARGS__)` on `L(1,2)`,
+                        // because `,` and `2` do not form one token - which is
+                        // true, and not what the construct means.
+                        if rhs.is_empty() {
+                            if acc.last().map(|l| l.is_punct(",")) == Some(true) {
+                                acc.pop();
+                            }
+                        } else {
+                            acc.extend(rhs);
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if rhs.is_empty() {
+                        j += 2;
+                        continue; // pasting with nothing leaves the left side
+                    }
+                    match acc.pop() {
+                        None => acc.extend(rhs),
+                        Some(last) => {
+                            let mut text = last.text.clone();
+                            text.push_str(&rhs[0].text);
+                            // The paste must produce a single valid token.
+                            // Re-lexing it is the only way to find out, and a
+                            // paste that does not is undefined behaviour the
+                            // standard says to diagnose.
+                            let probe = lex::tokenise(last.loc.file, &text)?;
+                            let real: Vec<&Token> = probe
+                                .iter()
+                                .filter(|p| p.kind != Kind::Newline && p.kind != Kind::Eof)
+                                .collect();
+                            if real.len() != 1 {
+                                return Err(err(
+                                    last.loc,
+                                    format!(
+                                        "`{}` ## `{}` does not paste into one token",
+                                        last.text, rhs[0].text
+                                    ),
+                                ));
+                            }
+                            acc.push(Token {
+                                kind: real[0].kind,
+                                text,
+                                loc: last.loc,
+                                space_before: last.space_before,
+                                at_bol: false,
+                                no_expand: Vec::new(),
+                            });
+                            acc.extend(rhs[1..].iter().cloned());
+                        }
+                    }
+                    j += 2;
+                }
+                // The spacing of the body token this run started at, not of
+                // whatever argument was substituted into it.
+                if let Some(first) = acc.first_mut() {
+                    first.space_before = lead_space;
+                }
+                out.extend(acc);
+                i = j;
+                continue;
+            }
+
+            if let Some(p) = index(&t.text) {
+                if expanded.get(p).map(|e| e.is_none()) == Some(true) {
+                    let raw = args.get(p).cloned().unwrap_or_default();
+                    let e = self.expand_tokens(raw, src)?;
+                    expanded[p] = Some(e);
+                }
+                let empty = Vec::new();
+                let a = expanded.get(p).and_then(|e| e.as_ref()).unwrap_or(&empty);
+                let mut first = true;
+                for x in a {
+                    let mut x = x.clone();
+                    if first {
+                        x.space_before = t.space_before;
+                        first = false;
+                    }
+                    out.push(x);
+                }
+                i += 1;
+                continue;
+            }
+
+            let mut t = t.clone();
+            t.loc = at.loc;
+            out.push(t);
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+impl Default for Pp {
+    fn default() -> Self {
+        Pp::new()
+    }
+}
+
+struct Cond {
+    loc: Loc,
+    /// Taking tokens from this branch right now.
+    taking: bool,
+    /// Some branch of this #if has already been taken, so no later #elif or
+    /// #else may be.
+    taken: bool,
+    seen_else: bool,
+}
+
+/// A token stream with pushback, so an expansion can be rescanned and a
+/// lookahead can be returned untouched.
+struct Stream {
+    toks: Vec<Token>,
+    i: usize,
+    back: VecDeque<Token>,
+}
+
+impl Stream {
+    fn next_raw(&mut self) -> Option<Token> {
+        if let Some(t) = self.back.pop_front() {
+            return Some(t);
+        }
+        let t = self.toks.get(self.i).cloned();
+        if t.is_some() {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn peek_raw(&self) -> Option<&Token> {
+        if let Some(t) = self.back.front() {
+            return Some(t);
+        }
+        self.toks.get(self.i)
+    }
+
+    fn push_front(&mut self, t: Token) {
+        self.back.push_front(t);
+    }
+
+    fn push_front_all(&mut self, ts: Vec<Token>) {
+        for t in ts.into_iter().rev() {
+            self.back.push_front(t);
+        }
+    }
+
+    /// Everything up to and including the next newline, newline dropped.
+    fn rest_of_line(&mut self) -> Vec<Token> {
+        let mut out = Vec::new();
+        while let Some(t) = self.next_raw() {
+            if t.kind == Kind::Newline {
+                break;
+            }
+            if t.kind == Kind::Eof {
+                self.push_front(t);
+                break;
+            }
+            out.push(t);
+        }
+        out
+    }
+
+    /// Is the next non-newline token a `(`? Newlines are consumed only if it
+    /// is, so a function-like macro name at the end of a line is left alone.
+    fn peek_is_lparen(&mut self) -> bool {
+        let mut skipped = Vec::new();
+        loop {
+            match self.next_raw() {
+                None => {
+                    self.push_front_all(skipped);
+                    return false;
+                }
+                Some(t) if t.kind == Kind::Newline => skipped.push(t),
+                Some(t) => {
+                    let is = t.is_punct("(");
+                    self.push_front(t);
+                    if !is {
+                        self.push_front_all(skipped);
+                    }
+                    return is;
+                }
+            }
+        }
+    }
+
+    /// The arguments of a function-like macro call. Commas inside parentheses
+    /// and brackets do not separate arguments; newlines inside a call are
+    /// whitespace.
+    fn collect_args(
+        &mut self,
+        at: &Token,
+        nparams: usize,
+        variadic: bool,
+    ) -> Result<Vec<Vec<Token>>, Error> {
+        // The '(' itself.
+        match self.next_raw() {
+            Some(t) if t.is_punct("(") => {}
+            _ => return Err(err(at.loc, "expected ( after a function-like macro")),
+        }
+        let mut args: Vec<Vec<Token>> = Vec::new();
+        let mut cur: Vec<Token> = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            let Some(t) = self.next_raw() else {
+                return Err(err(at.loc, format!("unterminated call to `{}`", at.text)));
+            };
+            if t.kind == Kind::Eof {
+                return Err(err(at.loc, format!("unterminated call to `{}`", at.text)));
+            }
+            if t.kind == Kind::Newline {
+                if let Some(last) = cur.last_mut() {
+                    let _ = last;
+                }
+                // A newline inside a call is whitespace before the next token.
+                if let Some(next) = self.back.front_mut() {
+                    next.space_before = true;
+                }
+                continue;
+            }
+            if t.is_punct("(") || t.is_punct("[") {
+                depth += 1;
+            } else if t.is_punct(")") && depth == 0 {
+                // The last argument may be empty, and `F()` on a one-parameter
+                // macro is one empty argument rather than none.
+                if !cur.is_empty() || !args.is_empty() || nparams > 0 {
+                    args.push(trim_space(cur));
+                }
+                break;
+            } else if t.is_punct(")") || t.is_punct("]") {
+                depth -= 1;
+            } else if t.is_punct(",") && depth == 0 {
+                // Inside the variadic tail a comma is part of the argument.
+                let in_tail = variadic && args.len() + 1 >= nparams;
+                if !in_tail {
+                    args.push(trim_space(cur));
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            cur.push(t);
+        }
+
+        if variadic {
+            while args.len() < nparams {
+                args.push(Vec::new());
+            }
+        }
+        if args.len() != nparams {
+            return Err(err(
+                at.loc,
+                format!(
+                    "`{}` takes {} argument{}, given {}",
+                    at.text,
+                    nparams,
+                    if nparams == 1 { "" } else { "s" },
+                    args.len()
+                ),
+            ));
+        }
+        Ok(args)
+    }
+}
+
+/// `#if` arithmetic. Signed 64-bit, every unknown identifier zero.
+struct CondEval<'a> {
+    toks: &'a [Token],
+    i: usize,
+    /// False while parsing a short-circuited operand. The tokens still have to
+    /// be consumed to find where the expression ends, but nothing they say may
+    /// cause an error - `#if defined(X) && (1/X)` is the ordinary idiom, and
+    /// `1/X` is `1/0` whenever the guard is doing its job.
+    live: bool,
+}
+
+impl<'a> CondEval<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.toks.get(self.i)
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        if self.peek().map(|t| t.is_punct(s)) == Some(true) {
+            self.i += 1;
+            return true;
+        }
+        false
+    }
+
+    fn here(&self) -> Loc {
+        self.peek()
+            .map(|t| t.loc)
+            .or_else(|| self.toks.last().map(|t| t.loc))
+            .unwrap_or(Loc::new(FileId(0), 0, 0))
+    }
+
+    fn ternary(&mut self) -> Result<i64, Error> {
+        let c = self.binary(0)?;
+        if self.eat("?") {
+            let a = self.ternary()?;
+            if !self.eat(":") {
+                return Err(err(self.here(), "expected : in #if"));
+            }
+            let b = self.ternary()?;
+            return Ok(if c != 0 { a } else { b });
+        }
+        Ok(c)
+    }
+
+    /// Precedence climbing, so the table is the grammar rather than ten
+    /// near-identical functions.
+    fn binary(&mut self, min: u8) -> Result<i64, Error> {
+        let mut lhs = self.unary()?;
+        loop {
+            let Some(t) = self.peek() else { break };
+            if t.kind != Kind::Punct {
+                break;
+            }
+            let (prec, op) = match t.text.as_str() {
+                "||" => (1, "||"),
+                "&&" => (2, "&&"),
+                "|" => (3, "|"),
+                "^" => (4, "^"),
+                "&" => (5, "&"),
+                "==" => (6, "=="),
+                "!=" => (6, "!="),
+                "<" => (7, "<"),
+                ">" => (7, ">"),
+                "<=" => (7, "<="),
+                ">=" => (7, ">="),
+                "<<" => (8, "<<"),
+                ">>" => (8, ">>"),
+                "+" => (9, "+"),
+                "-" => (9, "-"),
+                "*" => (10, "*"),
+                "/" => (10, "/"),
+                "%" => (10, "%"),
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            let loc = t.loc;
+            self.i += 1;
+            // Short circuit properly: `#if defined(X) && X > 2` must not
+            // evaluate the right side when X is undefined, and division by a
+            // zero that is never reached must not be an error.
+            if (op == "||" && lhs != 0) || (op == "&&" && lhs == 0) {
+                let was = self.live;
+                self.live = false;
+                let r = self.binary(prec + 1);
+                self.live = was;
+                r?;
+                lhs = if op == "||" { 1 } else { 0 };
+                continue;
+            }
+            let rhs = self.binary(prec + 1)?;
+            lhs = match op {
+                "||" => (lhs != 0 || rhs != 0) as i64,
+                "&&" => (lhs != 0 && rhs != 0) as i64,
+                "|" => lhs | rhs,
+                "^" => lhs ^ rhs,
+                "&" => lhs & rhs,
+                "==" => (lhs == rhs) as i64,
+                "!=" => (lhs != rhs) as i64,
+                "<" => (lhs < rhs) as i64,
+                ">" => (lhs > rhs) as i64,
+                "<=" => (lhs <= rhs) as i64,
+                ">=" => (lhs >= rhs) as i64,
+                "<<" => lhs.wrapping_shl(rhs as u32),
+                ">>" => lhs.wrapping_shr(rhs as u32),
+                "+" => lhs.wrapping_add(rhs),
+                "-" => lhs.wrapping_sub(rhs),
+                "*" => lhs.wrapping_mul(rhs),
+                "/" | "%" => {
+                    if rhs == 0 {
+                        // Not reachable in a live expression without being an
+                        // error, and not an error in a short-circuited one.
+                        if self.live {
+                            return Err(err(loc, "division by zero in #if"));
+                        }
+                        0
+                    } else if op == "/" {
+                        lhs.wrapping_div(rhs)
+                    } else {
+                        lhs.wrapping_rem(rhs)
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> Result<i64, Error> {
+        if self.eat("!") {
+            return Ok((self.unary()? == 0) as i64);
+        }
+        if self.eat("-") {
+            return Ok(self.unary()?.wrapping_neg());
+        }
+        if self.eat("+") {
+            return self.unary();
+        }
+        if self.eat("~") {
+            return Ok(!self.unary()?);
+        }
+        if self.eat("(") {
+            let v = self.ternary()?;
+            if !self.eat(")") {
+                return Err(err(self.here(), "expected ) in #if"));
+            }
+            return Ok(v);
+        }
+        let Some(t) = self.peek().cloned() else {
+            return Err(err(self.here(), "#if ended in the middle of an expression"));
+        };
+        self.i += 1;
+        match t.kind {
+            Kind::Number => parse_int(&t.text).ok_or_else(|| {
+                err(t.loc, format!("`{}` is not an integer constant in #if", t.text))
+            }),
+            // An identifier that survived expansion is zero - C11 6.10.1p4.
+            // This is also how `#if __GNUC__ > 4` is false rather than an error
+            // on a compiler that is not gcc.
+            Kind::Ident => Ok(0),
+            Kind::Char => char_value(&t.text)
+                .ok_or_else(|| err(t.loc, "unsupported character constant in #if")),
+            _ => Err(err(t.loc, format!("unexpected {t} in #if"))),
+        }
+    }
+}
+
+// ------------------------------------------------------------------- helpers
+
+/// The tokens inside a parenthesised group starting at `open`, and the index
+/// just past its closing parenthesis. `None` if it never closes.
+fn balanced(line: &[Token], open: usize) -> Option<(&[Token], usize)> {
+    if !line.get(open)?.is_punct("(") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < line.len() {
+        if line[i].is_punct("(") {
+            depth += 1;
+        } else if line[i].is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&line[open + 1..i], i + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn number_token(s: &str) -> Token {
+    Token {
+        kind: Kind::Number,
+        text: s.to_string(),
+        loc: Loc::new(FileId(0), 0, 0),
+        space_before: true,
+        at_bol: false,
+        no_expand: Vec::new(),
+    }
+}
+
+fn strip_ends(mut t: Vec<Token>) -> Vec<Token> {
+    t.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
+    t
+}
+
+fn trim_space(mut t: Vec<Token>) -> Vec<Token> {
+    t.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
+    if let Some(first) = t.first_mut() {
+        first.space_before = false;
+    }
+    t
+}
+
+fn join(t: &[Token]) -> String {
+    let mut s = String::new();
+    for (i, x) in t.iter().filter(|t| t.kind != Kind::Newline).enumerate() {
+        if i > 0 && x.space_before {
+            s.push(' ');
+        }
+        s.push_str(&x.text);
+    }
+    s
+}
+
+/// `#x` - the argument's spelling, with `\` and `"` escaped inside string and
+/// character literals only. C11 6.10.3.2.
+fn stringise(arg: &[Token]) -> String {
+    let mut s = String::from("\"");
+    for (i, t) in arg.iter().enumerate() {
+        if i > 0 && t.space_before {
+            s.push(' ');
+        }
+        if t.kind == Kind::Str || t.kind == Kind::Char {
+            for c in t.text.chars() {
+                if c == '"' || c == '\\' {
+                    s.push('\\');
+                }
+                s.push(c);
+            }
+        } else {
+            s.push_str(&t.text);
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// An integer constant with its base and suffix. Used by `#if` and by the
+/// parser, so it lives here and is shared rather than written twice.
+pub fn parse_int(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    let body: &str = lower.trim_end_matches(|c| matches!(c, 'u' | 'l'));
+    if body.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(h) = body.strip_prefix("0x") {
+        (h, 16)
+    } else if let Some(b) = body.strip_prefix("0b") {
+        (b, 2)
+    } else if body.len() > 1 && body.starts_with('0') {
+        (&body[1..], 8)
+    } else {
+        (body, 10)
+    };
+    if digits.is_empty() {
+        return if radix == 8 { Some(0) } else { None };
+    }
+    match u64::from_str_radix(digits, radix) {
+        Ok(v) => Some(v as i64),
+        Err(_) => None,
+    }
+}
+
+/// The value of a character constant, for `#if 'a' == 97`.
+pub fn char_value(text: &str) -> Option<i64> {
+    let body = text.trim_start_matches(|c| matches!(c, 'L' | 'u' | 'U' | '8'));
+    let inner = body.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut chars = inner.chars();
+    let c = chars.next()?;
+    if c != '\\' {
+        return Some(c as i64);
+    }
+    let e = chars.next()?;
+    Some(match e {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        '0' => 0,
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'v' => 11,
+        '\\' => 92,
+        '\'' => 39,
+        '"' => 34,
+        '?' => 63,
+        'x' => {
+            let hex: String = chars.take_while(|c| c.is_ascii_hexdigit()).collect();
+            i64::from_str_radix(&hex, 16).ok()?
+        }
+        d if d.is_digit(8) => {
+            let mut oct = String::from(d);
+            for c in chars {
+                if c.is_digit(8) {
+                    oct.push(c);
+                } else {
+                    break;
+                }
+            }
+            i64::from_str_radix(&oct, 8).ok()?
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pp(text: &str) -> String {
+        let mut src = Sources::default();
+        let mut p = Pp::new();
+        let toks = p.run_text("t.c", text, &mut src).expect("should preprocess");
+        join(&toks)
+    }
+
+    fn pp_err(text: &str) -> String {
+        let mut src = Sources::default();
+        let mut p = Pp::new();
+        p.run_text("t.c", text, &mut src).err().expect("should fail").message
+    }
+
+    #[test]
+    fn object_like_expansion() {
+        assert_eq!(pp("#define X 1\nX"), "1");
+    }
+
+    #[test]
+    fn the_space_decides_which_form_a_define_is() {
+        assert_eq!(pp("#define F(x) x\nF(7)"), "7");
+        // `F (x) x` is object-like: F expands to `(x) x`.
+        assert_eq!(pp("#define F (x) x\nF"), "(x) x");
+    }
+
+    #[test]
+    fn a_self_referential_macro_terminates() {
+        // The painting rule. Without it this recurses forever.
+        assert_eq!(pp("#define X X\nX"), "X");
+        assert_eq!(pp("#define a a b\n#define b b a\na"), "a b a");
+    }
+
+    #[test]
+    fn indirect_recursion_terminates() {
+        assert_eq!(pp("#define f(x) g(x)\n#define g(x) f(x)\nf(1)"), "f(1)");
+    }
+
+    #[test]
+    fn a_function_like_name_without_a_call_is_an_identifier() {
+        assert_eq!(pp("#define F(x) x\nF"), "F");
+        assert_eq!(pp("#define F(x) x\nF + 1"), "F + 1");
+    }
+
+    #[test]
+    fn a_call_may_span_lines() {
+        // libuv's uv.h does this across dozens of lines.
+        assert_eq!(pp("#define F(a,b) a b\nF(1,\n  2)"), "1 2");
+    }
+
+    #[test]
+    fn stringise_keeps_spelling() {
+        assert_eq!(pp("#define S(x) #x\nS(a + b)"), "\"a + b\"");
+        assert_eq!(pp("#define S(x) #x\nS(\"q\")"), "\"\\\"q\\\"\"");
+    }
+
+    #[test]
+    fn paste_makes_one_token() {
+        assert_eq!(pp("#define C(a,b) a##b\nC(fo,o)"), "foo");
+        assert_eq!(pp("#define C(a,b) a##b\nC(1,2)"), "12");
+    }
+
+    #[test]
+    fn a_paste_that_is_not_one_token_is_refused() {
+        // Undefined behaviour the standard says to diagnose, rather than
+        // silently emitting two tokens.
+        assert!(pp_err("#define C(a,b) a##b\nC(1,+)").contains("one token"));
+    }
+
+    #[test]
+    fn the_xx_map_pattern_works() {
+        // This is uv.h's shape, and the reason the preprocessor exists.
+        let out = pp(
+            "#define MAP(XX) XX(A, a) XX(B, b)\n\
+             #define XX(u, l) int u##_##l;\n\
+             MAP(XX)",
+        );
+        assert_eq!(out, "int A_a; int B_b;");
+    }
+
+    #[test]
+    fn variadic_macros() {
+        // __VA_ARGS__ is the whole tail INCLUDING its commas. This test first
+        // expected "1 2 3", which is what the construct looks like it should
+        // do rather than what it does.
+        assert_eq!(pp("#define F(a, ...) a __VA_ARGS__\nF(1, 2, 3)"), "1 2, 3");
+        assert_eq!(pp("#define F(...) __VA_ARGS__\nF(1, 2)"), "1, 2");
+    }
+
+    #[test]
+    fn gnu_comma_swallowing() {
+        // `, ## __VA_ARGS__` drops the comma when the tail is empty. Real
+        // headers rely on it for logging macros.
+        assert_eq!(pp("#define L(f, ...) p(f, ##__VA_ARGS__)\nL(1)"), "p(1)");
+        assert_eq!(pp("#define L(f, ...) p(f, ##__VA_ARGS__)\nL(1,2)"), "p(1,2)");
+    }
+
+    #[test]
+    fn gnu_named_variadic() {
+        assert_eq!(pp("#define F(a, rest...) a rest\nF(1, 2, 3)"), "1 2, 3");
+    }
+
+    #[test]
+    fn conditionals() {
+        assert_eq!(pp("#if 1\na\n#else\nb\n#endif"), "a");
+        assert_eq!(pp("#if 0\na\n#else\nb\n#endif"), "b");
+        assert_eq!(pp("#if 0\na\n#elif 1\nb\n#else\nc\n#endif"), "b");
+        assert_eq!(pp("#ifdef X\na\n#endif\nb"), "b");
+        assert_eq!(pp("#define X\n#ifdef X\na\n#endif"), "a");
+        assert_eq!(pp("#ifndef X\na\n#endif"), "a");
+    }
+
+    #[test]
+    fn if_zero_hides_code_that_does_not_lex() {
+        // Real headers put prose inside `#if 0`, apostrophes and all. The
+        // whole file is tokenised before any directive runs, so an unterminated
+        // literal cannot be fatal in the lexer.
+        assert_eq!(pp("#if 0\nthis ' is not C \"\n#endif\nok"), "ok");
+    }
+
+    #[test]
+    fn an_unterminated_literal_in_live_code_is_still_refused() {
+        // The other half of that decision. Having made it survive lexing, it
+        // must not survive into a program.
+        assert!(pp_err("char *s = \"hello;\n").contains("unterminated"));
+        assert!(pp_err("int c = 'a;\n").contains("unterminated"));
+    }
+
+    #[test]
+    fn only_one_branch_is_taken() {
+        assert_eq!(pp("#if 1\na\n#elif 1\nb\n#endif"), "a");
+    }
+
+    #[test]
+    fn nested_conditionals_track_the_outer_state() {
+        assert_eq!(pp("#if 0\n#if 1\na\n#endif\n#endif\nb"), "b");
+        assert_eq!(pp("#if 0\n#else\n#if 0\na\n#else\nb\n#endif\n#endif"), "b");
+    }
+
+    #[test]
+    fn if_arithmetic_and_precedence() {
+        assert_eq!(pp("#if 2 + 3 * 4 == 14\nok\n#endif"), "ok");
+        assert_eq!(pp("#if (1 << 4) == 16\nok\n#endif"), "ok");
+        assert_eq!(pp("#if 1 ? 2 : 3\nok\n#endif"), "ok");
+        assert_eq!(pp("#if -1 < 0\nok\n#endif"), "ok");
+        assert_eq!(pp("#if 'a' == 97\nok\n#endif"), "ok");
+        assert_eq!(pp("#if 0x10 == 16 && 010 == 8\nok\n#endif"), "ok");
+    }
+
+    #[test]
+    fn an_unknown_identifier_in_if_is_zero() {
+        assert_eq!(pp("#if __GNUC__ > 4\na\n#else\nb\n#endif"), "b");
+    }
+
+    #[test]
+    fn short_circuit_protects_the_right_hand_side() {
+        // `#if defined(X) && 1/X` must not divide by zero.
+        assert_eq!(pp("#if defined(X) && (1/X)\na\n#else\nb\n#endif"), "b");
+    }
+
+    #[test]
+    fn defined_survives_expansion() {
+        assert_eq!(pp("#define X 1\n#if defined X\nok\n#endif"), "ok");
+        assert_eq!(pp("#define X 1\n#if defined(X)\nok\n#endif"), "ok");
+    }
+
+    #[test]
+    fn undef() {
+        assert_eq!(pp("#define X 1\n#undef X\n#ifdef X\na\n#else\nb\n#endif"), "b");
+    }
+
+    #[test]
+    fn line_and_file() {
+        assert_eq!(pp("__LINE__"), "1");
+        assert_eq!(pp("\n\n__LINE__"), "3");
+        assert_eq!(pp("__FILE__"), "\"t.c\"");
+    }
+
+    #[test]
+    fn error_is_an_error() {
+        assert!(pp_err("#error nope").contains("nope"));
+    }
+
+    #[test]
+    fn an_unterminated_conditional_is_refused() {
+        assert!(pp_err("#if 1\na").contains("unterminated"));
+        assert!(pp_err("#endif").contains("without"));
+    }
+
+    #[test]
+    fn an_unknown_directive_is_refused() {
+        // Silently ignoring one would change the program.
+        assert!(pp_err("#nonsense").contains("unknown directive"));
+    }
+
+    #[test]
+    fn wrong_argument_count_is_refused() {
+        assert!(pp_err("#define F(a,b) a\nF(1)").contains("takes 2"));
+    }
+
+    #[test]
+    fn empty_arguments_are_arguments() {
+        assert_eq!(pp("#define F(a) [a]\nF()"), "[]");
+        assert_eq!(pp("#define F(a,b) [a|b]\nF(,)"), "[|]");
+    }
+
+    #[test]
+    fn commas_inside_parentheses_do_not_split_arguments() {
+        assert_eq!(pp("#define F(a) [a]\nF(g(1,2))"), "[g(1,2)]");
+    }
+
+    #[test]
+    fn a_macro_in_an_argument_is_expanded() {
+        assert_eq!(pp("#define X 9\n#define F(a) [a]\nF(X)"), "[9]");
+    }
+
+    #[test]
+    fn an_argument_is_expanded_before_substitution() {
+        // The two-level stringisation idiom, which is in every non-trivial
+        // header and which a raw substitution gets wrong while looking right.
+        assert_eq!(
+            pp("#define STR(x) #x
+#define XSTR(x) STR(x)
+#define V 3
+XSTR(V)"),
+            "\"3\""
+        );
+        assert_eq!(pp("#define ID(x) x
+#define V 3
+#define F(a) [ID(a)]
+F(V)"), "[3]");
+    }
+
+    #[test]
+    fn stringise_does_not_expand_its_argument() {
+        assert_eq!(pp("#define X 9\n#define S(a) #a\nS(X)"), "\"X\"");
+    }
+}

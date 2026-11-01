@@ -17,6 +17,7 @@ use std::process::Command;
 mod assessments;
 mod benchmarking;
 mod build;
+mod cc;
 mod catalogue;
 mod citations;
 mod identity;
@@ -113,6 +114,21 @@ librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
               through this same code so that a baseline is not a different
               program with a different process model.
 
+librarian cc [-E] [-I dir] [-isystem dir] [-D name[=value]] [-U name] [-H]
+             [-o out] <source.c>
+
+  The compiler. Not a wrapper around one: experiment 030 measured that a
+  separate tool pays a SECOND parse of the same source, 78-94% of a whole
+  compile on libuv's median unit, which is the cost no amount of caching can
+  recover. The only way out measured so far is to be inside the compiler.
+
+  -E  preprocess only. The first mode, because a preprocessor tested only
+      against its own author's imagination is not tested - and pointing it at
+      a real header is worth more than another twenty unit tests.
+
+  -H  list every file opened, as `cc -H` does. That list is what a unit's
+      identity is built from.
+
 librarian assess [--catalogue <dir>]
 
   Inventory this machine's resources and classify each limit as physical or
@@ -171,6 +187,13 @@ fn main() {
         }
         "build-c" => {
             if let Err(e) = cmd_build_c(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "cc" => {
+            if let Err(e) = cc::driver::run(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
