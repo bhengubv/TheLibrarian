@@ -97,6 +97,42 @@ static int sadd(struct strset *s, const char *k)
     return 1;
 }
 
+/* Strip the source position out of an anonymous type's spelling.
+ *
+ * clang spells an anonymous member's type with its own location in it:
+ *
+ *   union (anonymous at /tmp/.../include/uv.h:1523:3)
+ *
+ * A key holding that depends on where the tree sits on disk and MOVES WHEN A
+ * HEADER IS REORDERED, which is the opposite of what this whole project keys
+ * on. 017 found exactly this in the JSON scheme - `unused_` inside `uv_cond_t`
+ * spelled `struct uv_cond_t::(unnamed at ...win.h:251:3)` - and fixed it by
+ * stripping the position while keeping the tag word and the enclosing type.
+ * The same treatment here.
+ *
+ * It was not caught by the nine change patterns because the medium Collection
+ * has no anonymous members. Pointing the scheme at libuv found it in one run,
+ * which is 010's own restatement for the fifth time: a Collection exercises its
+ * author's imagination.
+ */
+static void scrub_positions(char *s)
+{
+    static const char *marks[] = {"(anonymous at ", "(unnamed at "};
+    for (size_t m = 0; m < 2; m++) {
+        const char *mark = marks[m];
+        size_t keep = strlen(mark) - 4;   /* "(anonymous" / "(unnamed" */
+        char *p;
+        while ((p = strstr(s, mark)) != NULL) {
+            char *close = strchr(p, ')');
+            if (!close)
+                break;
+            /* "(anonymous at PATH:L:C)" -> "(anonymous)" */
+            memmove(p + keep, close, strlen(close) + 1);
+            s = p + keep + 1;
+        }
+    }
+}
+
 /* Every identifier-shaped word in a string. A canonical type spelling is a
  * string - "struct rect", "unsigned long" - and the only thing in it to match
  * on is a word. interface.rs matches identifiers the same way and for the same
@@ -186,7 +222,20 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
     if (t.kind != CXType_Invalid) {
         if (f)
             fputc(':', f);
-        put_str(f, rc->mentions, clang_getTypeSpelling(t));
+        /* Through the scrubber: an anonymous type's spelling carries its own
+         * source position, and a key must not. */
+        CXString ts = clang_getTypeSpelling(t);
+        const char *raw = clang_getCString(ts);
+        char *copy = raw ? strdup(raw) : NULL;
+        if (copy) {
+            scrub_positions(copy);
+            if (f)
+                fputs(copy, f);
+            if (rc->mentions)
+                add_words(rc->mentions, copy);
+            free(copy);
+        }
+        clang_disposeString(ts);
     }
 
     if (clang_isExpression(k)) {
@@ -296,13 +345,33 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
         return CXChildVisit_Continue;
     }
 
-    struct decl *d = push(c);
+    /* FOLD REDECLARATIONS OF ONE NAME, in document order.
+     *
+     * `struct uv_write_s;` and its later full definition are two declarations
+     * of one name, and libuv's headers are full of that shape. Emitting a row
+     * per cursor made the consistency gate report 70 of 679 names as rendering
+     * two ways - not because units disagreed, but because every unit produced
+     * both the forward declaration and the definition.
+     *
+     * interface.rs says it plainly: "A name can be declared more than once in
+     * a header. Fold the redeclarations together rather than letting the last
+     * one win." Folding in document order keeps that a property of the header.
+     */
+    struct decl *d = NULL;
+    for (size_t i = 0; i < c->n; i++)
+        if (c->v[i].is_unit == is_unit && strcmp(c->v[i].name, name) == 0) {
+            d = &c->v[i];
+            break;
+        }
     if (!d) {
-        clang_disposeString(sp);
-        return CXChildVisit_Break;
+        d = push(c);
+        if (!d) {
+            clang_disposeString(sp);
+            return CXChildVisit_Break;
+        }
+        d->name = strdup(name);
+        d->is_unit = is_unit;
     }
-    d->name = strdup(name);
-    d->is_unit = is_unit;
     clang_disposeString(sp);
 
     char *buf = NULL;
@@ -313,7 +382,18 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
     struct render_ctx rc = {mem, &d->mentions, 0};
     render_subtree(cur, &rc);
     fclose(mem);
-    d->render = buf;
+
+    if (!d->render) {
+        d->render = buf;
+    } else {
+        size_t a = strlen(d->render), b = strlen(buf);
+        char *both = realloc(d->render, a + b + 1);
+        if (both) {
+            memcpy(both + a, buf, b + 1);
+            d->render = both;
+        }
+        free(buf);
+    }
     return CXChildVisit_Continue;
 }
 

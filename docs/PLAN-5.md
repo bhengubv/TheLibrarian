@@ -321,6 +321,20 @@ Depends on: an environment decision.
 > It does **not** establish parity with 010's 2-of-290, which is 290 decisions
 > over two fixtures against this one's 45.
 >
+> **And pointed at libuv it found two defects the Collection could not.** The
+> consistency gate failed at **70 of 679** names: redeclarations were not
+> folded, so every unit produced both `struct uv_write_s;` and its definition.
+> And an anonymous member's type spelling carried **a source path and line
+> number** — a key that moves when a header is reordered, which is 017's fourth
+> defect verbatim, and which patterns 01 and 02 passed exact while it was live.
+> Both fixed: **679 names, 0 disagreements, 44 of 62 units keyed**, and the nine
+> patterns unchanged.
+>
+> **One hole stays open.** `publish_names` is not ported, so **29** declarations
+> with no citable name are silently excluded from every key where
+> `interface.rs` refuses. Those are the four rules 010 and 017 found defects in,
+> and they are the next piece.
+>
 > Its first version rendered signatures only and missed four patterns, all from
 > one cause: `interface.rs` renders a whole subtree and a signature is not one.
 > `clang_Cursor_Evaluate` is what makes the macro case work.

@@ -218,12 +218,103 @@ than by a list of things we thought of.
 subtrees: patterns 01 and 02 - a comment added, a header reordered - come out
 **exact**, so nothing in the rendering depends on where a declaration sits.
 
+## On a real tree: two defects the Collection could not see
+
+Eight of nine patterns exact is not enough, and this project knows exactly why.
+010 concluded "interface extraction works for C" with 2 wasted of 290 and
+**zero** missed changes; pointed at libuv it hit **four defects, two of them
+silent wrong answers**. The Collection has **0 anonymous declarations**, so
+nothing in it could have caught them. A second scheme validated only there has
+the first one's blind spot.
+
+`libuv.sh` points it at libuv's unix units and asks the three questions a real
+tree can answer. It found two defects in one run.
+
+### 1. Redeclarations were not folded — 70 names of 679 "disagreed"
+
+The consistency gate — `published_consistently`, the gate that caught two of
+010's four — failed at **70 of 679 published names rendering more than one
+way.** Diagnosed rather than guessed:
+
+```
+  uv_write_s rendering 1: (StructDecl uv_write_s (FieldDecl data:void *) ...)
+  uv_write_s rendering 2: (StructDecl uv_write_s)
+  rendering 1: 43 units      rendering 2: 43 units
+  rows per unit for this name: 2
+```
+
+**Every unit produced both.** Not a disagreement between units — a forward
+declaration `struct uv_write_s;` and its later full definition, two
+declarations of one name, which libuv's headers are full of and the Collection
+has none of.
+
+`interface.rs` says it plainly: *"A name can be declared more than once in a
+header. Fold the redeclarations together rather than letting the last one
+win."* The scheme emitted a row per cursor. Folding in document order is what
+makes a surface a property of the header.
+
+### 2. Anonymous type spellings carried a source path and line number
+
+The same rendering held this:
+
+```
+  (UnionDecl union (anonymous at /tmp/librarian-026c/libuv/include/uv.h:1523:3))
+```
+
+**A path and a line number inside a key.** It would depend on where the tree
+sits on disk, and it would **move when a header is reordered** — the precise
+opposite of what this project keys on, and 017's fourth defect verbatim:
+`unused_` inside `uv_cond_t` spelled
+`struct uv_cond_t::(unnamed at …win.h:251:3)`. 017 fixed it by stripping the
+position and keeping the tag word and enclosing type; the same treatment here.
+
+**Patterns 01 and 02 — a comment added, a header reordered — passed exact with
+this defect live**, because the medium fixture has no anonymous members. That is
+the whole argument for a real tree in one sentence.
+
+### After both fixes
+
+| | |
+| --- | --- |
+| units keyed | **44 of 62** |
+| would not parse | 18 — other platforms' units, needing flags only libuv's build has |
+| distinct published names | **679** |
+| names rendering more than one way | **0** |
+| the nine patterns, re-run | unchanged: 8 of 9 exact, 0 missed |
+
+The gate passes, and the patterns did not regress — which had to be checked,
+because both fixes changed the rendering.
+
+### The hole still open: 29 declarations with no citable name
+
+`interface.rs` **refuses** a declaration it cannot name, because one nobody can
+cite is one nobody can be excluded from — a silent wrong answer waiting. This
+scheme **counts** them: 29 across the units that keyed, against the 26 the JSON
+walk found on libuv's Windows units.
+
+Counting was deliberate for a spike and is not acceptable in a scheme. The fix
+is not to refuse, which is where the JSON walk started before it refused the
+whole library: it is `publish_names` — publishing each declaration under **every
+name a unit could write to reach it**, its own, the typedef's if it has none,
+and each of its enumerators'. Those are the four rules 010 and 017 found defects
+in, and **none of them is ported.** That is the next piece, and until it is done
+those 29 declarations are excluded from every key silently.
+
 ## What this does not show
 
 - **A key.** `publish.c` emits a rendering, not an identity: nothing is hashed,
   no fingerprint is computed, no catalogue is touched. 010's 2-wasted-of-290 is
   measured over two fixtures and 290 decisions; this is 45 decisions on one.
 - **The 49-unit fixture**, which is where 010's figure mostly comes from.
+- **`publish_names`.** The four rules for naming a declaration a unit could
+  cite are not ported, so 29 of libuv's declarations are silently excluded from
+  every key rather than refused or published under a citable name.
+- **Precision on libuv.** The consistency gate is a correctness check, not a
+  precision measurement: nothing here compares object bytes on this tree the
+  way 010 does on the Collection.
+- **libuv's Windows units.** These are its unix units; the 37 a Windows build
+  compiles are a different list, and the four defects 017 found were found
+  there.
 - **The anonymous-declaration rules.** 010 and 017 found four defects in
   `publish_names` - a typedef'd tag, an enum reached by its constants - and this
   fixture has **0** anonymous declarations, so none of those rules is exercised

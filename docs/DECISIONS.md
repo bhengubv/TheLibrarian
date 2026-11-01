@@ -2081,3 +2081,48 @@ what it proves. The pattern worth extracting: **a guard that tests for an
 artifact instead of an outcome passes whenever a previous run left one behind**,
 and every harness that builds something before measuring it has that hole unless
 it clears the target first.
+
+## 2026-11-01 - libuv found two defects in one run that nine patterns could not
+
+[026](../experiments/026-native-extractor/RESULT.md), continued. The libclang
+scheme was 8 of 9 patterns exact with 0 missed changes on the medium Collection.
+Pointed at libuv's unix units, the consistency gate failed immediately: **70 of
+679 published names rendering more than one way.**
+
+**Defect 1: redeclarations were not folded.** Diagnosed rather than guessed -
+every unit produced *both* `(StructDecl uv_write_s)` and
+`(StructDecl uv_write_s (FieldDecl data...) ...)`, a forward declaration and its
+later definition. Not units disagreeing; one name declared twice in each, which
+libuv's headers are full of and the Collection has none of. `interface.rs` says
+it outright: "A name can be declared more than once in a header. Fold the
+redeclarations together rather than letting the last one win."
+
+**Defect 2: anonymous type spellings carried a source path and line number.**
+
+    (UnionDecl union (anonymous at /tmp/.../libuv/include/uv.h:1523:3))
+
+A path and a line number **inside a key**. It would depend on where the tree
+sits on disk and would **move when a header is reordered** - the opposite of
+what this project keys on. This is 017's fourth defect verbatim: `unused_`
+inside `uv_cond_t` spelled `struct uv_cond_t::(unnamed at ...win.h:251:3)`,
+fixed there by stripping the position and keeping the tag word.
+
+**Patterns 01 and 02 - a comment added, a header reordered - passed EXACT with
+that defect live**, because the medium fixture has no anonymous members. That is
+the argument for a real tree in one sentence, and it is the fifth time in this
+session that pointing something at libuv found what a fixture could not.
+
+After both fixes: **679 published names, 0 rendering more than one way, 44 of 62
+units keyed** (the other 18 are other platforms' units, needing flags only
+libuv's build has). The nine patterns re-run unchanged at 8 of 9 exact - which
+had to be checked, because both fixes changed the rendering.
+
+**One hole stays open and it is the silent kind.** `interface.rs` refuses a
+declaration it cannot name, because one nobody can cite is one nobody can be
+excluded from. This scheme **counts** them: 29 across the units that keyed,
+against the 26 the JSON walk found on the Windows units. Counting was deliberate
+for a spike and is not acceptable in a scheme. The fix is `publish_names` -
+publishing under every name a unit could write, its own, the typedef's if it has
+none, each of its enumerators' - which are the four rules 010 and 017 found
+defects in, and **none is ported**. Until then those 29 are excluded from every
+key silently.
