@@ -231,6 +231,16 @@ The honest summary is that the piece everyone expected to be impossible works,
 and the part nobody worried about — paying for it — is where this fails. One of
 the four criteria now fires.
 
+**And [Plan 5's verdict](VERDICT-5.md) narrows the claim rather than the
+mechanism.** Five routes were measured for bringing a derivation under a compile
+and none that this project can assume reaches it. The reason is not only that
+deriving is dear: a precompiled header made libuv's median unit compile 44%
+faster and its extraction 34% faster, so the ratio got **worse**. The compile
+cost is on the other side of the inequality and this project does not control
+it. What the measurements support is **"content identity is worth running where
+compiling is expensive"** — and libuv at `-O2`, small C units over a large
+system-header surface, is close to the worst fixture available for proving it.
+
 **The unmeasured question has been measured, and it went the wrong way.** This
 paragraph previously called the loss "a narrower problem than it looked" and
 named one open question: whether editing a shared header behaves the same on

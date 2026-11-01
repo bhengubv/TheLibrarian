@@ -2350,3 +2350,46 @@ pointed.
 So: **a route priced by arithmetic on measured shares is a hypothesis, and this
 one has never been right.** Plan 5 is now fully answered, and the only route
 that reaches the bar is the plugin, which is closed on the available toolchain.
+
+## 2026-11-01 - Plan 5's verdict: a FAIL, and the question was the wrong shape
+
+[VERDICT-5.md](VERDICT-5.md). Five routes measured for bringing a derivation
+under a compile:
+
+| | route | measured |
+| --- | --- | --- |
+| A | one extraction per header | removes **4%** |
+| B | discard the unread JSON | capped at **228-266%** of a compile |
+| C | a precompiled header | **raises** the ratio, 80% to 94% |
+| D | Linux | the FAIL is **not** platform-specific |
+| E | the plugin | **closed** on the toolchain; the route around it straddles at 39-88% |
+
+The bar is 77%. Two of the four criteria fire - **break-even is not reached**,
+and **the only route that reaches it needs a toolchain we cannot assume**. Two
+do not: a header's surface *is* a property of the header, confirmed on a second
+independent scheme at 963 names with 0 disagreements, and nothing was traded
+away on precision - 026 measures 31/3/0 against 010's 30/2/0. Item F is moot
+because no route delivered a change worth re-measuring, recorded rather than
+quietly dropped.
+
+**The denominator is the finding.** Plan 5 spent five items shrinking `D`. 027
+measured why that is the wrong target: `C` is on the right-hand side of the
+inequality and this project does not control it. So the claim the measurements
+support is narrower than anything Plans 1 to 4 stated:
+
+> **Content identity is worth running where compiling is expensive.**
+
+And it reframes the fixture. 020's 4.53x comes from 8 KB C units over a large
+system-header surface - close to the *worst* case this project could have chosen
+for the thing it is trying to prove. The next plan needs a tree where the
+denominator is large, which 015 already named as C++'s unknown.
+
+Five figures restated, listed in the verdict. The sharpest is that **021's route
+arithmetic is 0 for 4 with three errors in our favour**: a route priced by
+arithmetic on measured shares is a hypothesis, not a result.
+
+What the plan built anyway, because the plugin's closure forced a better route:
+a standalone extractor on libclang's C API - 17 KB, no install, no symbol
+export - at parity on precision with the shipped scheme, with `publish_names`
+ported and uncitable declarations at 0. None of it is in src/, and no key is
+computed.

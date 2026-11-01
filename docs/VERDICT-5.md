@@ -1,0 +1,145 @@
+# Plan 5 — the verdict
+
+[Plan 5](PLAN-5.md) had one question and five routes to it:
+
+> **Can a derivation cost less than a compile?**
+
+**No — and the question was the wrong shape.**
+
+## The five routes, measured
+
+| | route | measured | |
+| --- | --- | --- | --- |
+| **A** | one extraction per header | removes **4%** of a derivation | [026b](../experiments/026-native-extractor/RESULT.md) |
+| **B** | discard the unread JSON | capped at **228–266%** of a compile | [028](../experiments/028-discard-unread/RESULT.md) |
+| **C** | a precompiled header | **raises** the ratio, 80% → 94% | [027](../experiments/027-precompiled-header/RESULT.md) |
+| **D** | Linux | the FAIL is **not** platform-specific | [022](../experiments/022-linux-derivation/RESULT.md) |
+| **E** | the plugin | **closed** on the available toolchain; the route around it straddles at 39–88% | [026](../experiments/026-native-extractor/RESULT.md) |
+
+The bar is `D < C(1 − R/S)` — **0.77 of a compile** over libuv's shared-header
+commits. Nothing available without an environment decision comes near it.
+
+Item **F**, re-measuring over 020's 99 commits, is **moot**: no route delivered
+a change worth re-measuring. Recorded rather than quietly dropped.
+
+## The four criteria, written before the work
+
+### A header's published surface is not a property of the header — does not fire
+
+[019](../experiments/019-libuv-replay/RESULT.md) measured it across 37 units and
+[026](../experiments/026-native-extractor/RESULT.md) confirmed it on a second,
+independent scheme: **963 published names, 0 rendering more than one way, across
+44 libuv units.** Item A failed for an entirely different reason — what sharing
+the surface removes is the walk, and the walk is 4%.
+
+### Break-even is not reached — **fires**
+
+This is the FAIL, and it is the plan's subject. A derivation is **269% to 445%**
+of a compile through the JSON scheme and **39% to 88%** through the standalone
+extractor on a unit of libuv's median size. The bar is 77%. The extractor
+straddles it on a typical unit and clears it only on large ones.
+
+### The fix costs precision — does not fire
+
+[026](../experiments/026-native-extractor/RESULT.md): **31 moved, 3 wasted, 0
+wrong** over the same 290 decisions 010 measures, against 010's 30/2/0, with the
+245-decision large fixture **exact**. Whatever is wrong with the economics,
+nothing was traded away to get them.
+
+### The only route left is a toolchain this project cannot assume — **fires**
+
+The plugin is the only route that reaches the bar, and it needs an LLVM built
+with `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS`. On Windows that is an ABI dead end
+against the `+Asserts` toolchain in use; on Linux it is an ordinary cmake build
+of hours and tens of GB. So the claim narrows the way this criterion
+anticipated: **it holds for trees whose toolchain is ours to pin.**
+
+## The finding that outlives the plan: identity competes with the denominator
+
+Plan 5 spent five items trying to shrink `D`. 027 measured the thing that makes
+that the wrong target.
+
+**A precompiled header made libuv's median unit compile 44% faster and its
+extraction only 34% faster, so the ratio went from 80% to 94%.** A unit that was
+straddling the bar failed it — not because deriving got worse, but because
+compiling got better.
+
+`C` is on the **right-hand side of the inequality**, and this project does not
+control it. Every improvement to a compiler raises every ratio in this
+repository with none of our own measurements changing: a faster front end,
+cached header parsing, module maps, better hardware on the compile path.
+
+It cuts the other way, and that is the usable half. **A tree whose compiles are
+expensive is where identity pays.** 020 measured 4.53x on libuv at `-O2` —
+small C units over a large system-header surface, which is close to the *worst*
+fixture this project could have chosen for the thing it is trying to prove.
+
+So the honest claim is not "content identity is worth running" and not "it is
+not". It is:
+
+> **Content identity is worth running where compiling is expensive.**
+
+That is narrower than anything Plans 1 to 4 stated, and it is the first version
+of the claim that the measurements actually support.
+
+## What has to be restated
+
+| published | where | restated |
+| --- | --- | --- |
+| the plugin route at **49–62%** of a compile | [022](../experiments/022-linux-derivation/RESULT.md) | **46–91%** measured with a real tool; 43.1% before that was one ungated sample |
+| item B at **161–209%** | [021](../experiments/021-derivation-phases/RESULT.md) | **228–266%** — it assumed 90% of the read-back could go; the scan floor says a third |
+| a precompiled header **reduces** the loss | 021 | it **raises** the ratio on a typical unit |
+| parallelism explains 014's noise floor | [025](../experiments/025-machine-resolution/RESULT.md) | withdrawn — the ordering inverted under alternation |
+| "identity is worth running" | Plans 1–4, passim | **"where compiling is expensive"** |
+
+**021's route arithmetic is 0 for 4, and three of the four errors favoured us.**
+The decomposition under it is sound — four shares, measured, reconciling. The
+step from shares to *what a route would cost* is where the bias lives, and it
+points the same way every other error in this sequence has pointed. **A route
+priced by arithmetic on measured shares is a hypothesis**, and this one has
+never once been right.
+
+## What Plan 5 built anyway
+
+The plugin's closure forced a better route, and it works:
+
+- a standalone extractor on libclang's C API — **17 KB, plain gcc, no install,
+  no symbol export, no ABI matching**;
+- a second extraction scheme at **parity on precision** with the shipped one;
+- **0 disagreements** on libuv's published surface, with `publish_names`'
+  four rules ported and uncitable declarations at **0**;
+- and four defects libuv found that nine change patterns could not — unfolded
+  redeclarations, source paths inside keys, uncitable declarations silently
+  dropped, and a naming requirement wrongly applied to a unit's own
+  declarations.
+
+None of it is in `src/`. No key is computed, no fingerprint, no catalogue.
+
+## The exit condition
+
+> *020 re-run over its own 99 commits with `D < C` measured, or a FAIL saying
+> content identity is not worth running on native code.*
+
+**A FAIL, with the second clause narrowed.** `D < C` is not reached by any route
+this project can assume. The claim is not that identity is worthless on native
+code — 020's 73.1% avoided and 026's 0 missed changes say otherwise — but that
+**on a tree like libuv it costs more than it saves, and the reason is as much
+about how cheap the compile is as about how dear the derivation is.**
+
+## What the next plan is
+
+Not another route. Two things, and the first is a fixture:
+
+- **A tree where the denominator is large.** 027 says the claim can only hold
+  where compiling is expensive, and every figure in Plans 4 and 5 comes from
+  8 KB C units over `windows.h` or glibc. Template-heavy C++, or a tree built
+  with LTO, is where the ratio has room — and [015](../experiments/015-cpp/RESULT.md)
+  already named template-heavy code as C++'s unknown.
+- **The plugin, if the environment decision is made.** It is the only route that
+  reaches the bar, it is now much better evidenced on Linux than the Windows
+  attempt that was declined, and 026 has the walk ready to move into it.
+
+And one thing deliberately still not decided here: whether the libclang scheme
+ships beside the JSON one or replaces it. That bumps `EXTRACTION_RULES` and
+invalidates every catalogue entry, and it is an architecture decision rather
+than a measurement.

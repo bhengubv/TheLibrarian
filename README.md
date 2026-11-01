@@ -181,6 +181,11 @@ relicensing when it is ready.
   history**, the first kill criterion to fire. The recognition holds and
   improves; a derivation has to get 5.6x cheaper, and 90% of what one moves is
   an AST the key never reads.
+- [Plan 5's verdict](docs/VERDICT-5.md) — **a FAIL, and the question was the
+  wrong shape.** No assumable route brings a derivation under a compile; two of
+  four criteria fire. The denominator is the finding: anything that makes
+  compiling cheaper makes this case worse, so the claim narrows to **"worth
+  running where compiling is expensive"**.
 - [Plan 5](docs/PLAN-5.md) — one subject: can a derivation cost less than a
   compile? Two items are answered. Sharing a header's surface removes 4%, and
   the cost problem is not a Windows artefact — but the clang plugin, which

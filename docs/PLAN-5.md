@@ -439,7 +439,26 @@ the comparison meaningless, so the harness does not change.
 
 Depends on: A, B, C.
 
-### G. Verdict
+### G. Verdict — **done: a FAIL, and the question was the wrong shape**
+
+> [VERDICT-5.md](VERDICT-5.md). No route this project can assume brings a
+> derivation under a compile. Two of the four criteria fire: **break-even is not
+> reached**, and **the only route that reaches the bar needs a toolchain we
+> cannot assume**. Two do not: a header's surface *is* a property of the header,
+> and nothing was traded away on precision — 026 measures **31/3/0** against
+> 010's 30/2/0.
+>
+> **And the denominator is the finding.** A precompiled header made the median
+> unit compile 44% faster and its extraction 34% faster, so the ratio went
+> 80% → 94%. `C` is on the right-hand side of the inequality and this project
+> does not control it. The claim the measurements support is narrower than any
+> plan has stated: **content identity is worth running where compiling is
+> expensive** — and libuv at `-O2` is close to the worst fixture available for
+> proving it.
+>
+> Item F is **moot**: no route delivered a change worth re-measuring.
+
+### G. Verdict — the original statement
 
 Whether a derivation is cheaper than a compile, with the number, and whether
 kill criterion 3 can be un-fired — which is a thing this project has never done
