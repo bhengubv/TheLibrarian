@@ -2306,3 +2306,47 @@ The control that works is a `.c` file naming `uv_loop_t`, including nothing,
 compiled with no `-I` at all - it can only resolve that type from the PCH. Same
 shape as 025's positive control and 023's: show the instrument detecting
 something before trusting it to detect nothing.
+
+## 2026-11-01 - Item B is capped at 228-266%, and 021's route arithmetic is 0 for 4
+
+[Experiment 028](../experiments/028-discard-unread/RESULT.md), Plan 5 item B.
+It proposes streaming the AST dump and discarding the 75-90% of declarations
+that are not the project's. 021 priced it at 161-209% of a compile.
+
+**A streaming parser cannot avoid the scan.** To skip a subtree it has to find
+where the subtree ends, and that means reading every byte in between. What it
+saves is *building* the discarded nodes - and that is a third of the read-back,
+not all of it:
+
+| | `fs-poll.c` 27 MB | `unix/linux.c` 48 MB |
+| --- | --- | --- |
+| scan only | 31 ms | 55 ms |
+| scan + per-node allocation | 47 ms | 84 ms |
+| **the scan is** | **66%** | **66%** |
+
+Two dumps of very different sizes agreeing to the percentage point is what makes
+that a bound rather than a sample. Carried through the measured shares, item B
+removes 15.1% of a derivation on Windows and 11.5% on Linux: **268.8% to about
+228%**, and **300.6% to about 266%**, of a compile. Nowhere near the 77.1% bar,
+and the compiler still serialises the whole dump regardless, because
+`-ast-dump=json` has no filter.
+
+**The more useful finding is about the predictions.** 021's route arithmetic is
+now 0 for 4:
+
+| prediction | measured |
+| --- | --- |
+| the plugin route at 49-62% | **46-91%** |
+| parallelism explains 014's floor | ordering **inverted** under alternation |
+| a precompiled header reduces the loss | **raises** the ratio 80% to 94% |
+| item B at 161-209% | **228-266%** |
+
+Four predictions, four wrong, and **three of the four in the project's own
+favour.** The decomposition underneath is sound - 021's four shares are measured
+and they reconcile - but the step from shares to "what a route would cost" has a
+systematic bias, pointing the same way every other error in this sequence has
+pointed.
+
+So: **a route priced by arithmetic on measured shares is a hypothesis, and this
+one has never been right.** Plan 5 is now fully answered, and the only route
+that reaches the bar is the plugin, which is closed on the available toolchain.

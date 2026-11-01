@@ -223,6 +223,7 @@ it does not show.
 | [025](experiments/025-machine-resolution/RESULT.md) | What this machine can resolve: not a constant — 21% to 129% in a day — and a parallelism hypothesis raised and withdrawn in one experiment |
 | [026](experiments/026-native-extractor/RESULT.md) | The plugin is closed on this toolchain; the route is open without one, and straddles the bar on a typical unit |
 | [027](experiments/027-precompiled-header/RESULT.md) | A precompiled header makes the ratio **worse** on a typical unit — and identity competes with the denominator |
+| [028](experiments/028-discard-unread/RESULT.md) | Discarding the unread JSON is capped at 34% of the read-back, and four route predictions are now 0 for 4 |
 
 ## Licence
 

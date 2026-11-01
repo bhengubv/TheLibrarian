@@ -84,6 +84,11 @@ measured, not in order to be believed.
 
 ## The graph
 
+Every item is now answered. A removes 4%; B is capped at 228-266%; C makes the
+ratio worse; D shows the FAIL is not platform-specific; E is parity on precision
+and a straddle on cost. **The only route that reaches the bar is the plugin, and
+it is closed on the available toolchain.**
+
 ```
   A. One extraction per header ──┐  DONE - removes 4%, does not work
      not per reading unit        │
@@ -162,7 +167,28 @@ What has to hold, and each is a way this fails:
 
 Depends on: nothing.
 
-### B. Stop reading the 90% that is not ours
+### B. Stop reading the 90% that is not ours — **done, and it is capped far above the bar**
+
+> **At most 34% of the read-back**, measured in
+> [experiment 028](../experiments/028-discard-unread/RESULT.md). A streaming
+> parser cannot avoid the **scan**: to skip a subtree it must find where the
+> subtree ends, and that means reading every byte in between. What it saves is
+> *building* the discarded nodes.
+>
+> | | `fs-poll.c` 27 MB | `unix/linux.c` 48 MB |
+> | --- | --- | --- |
+> | scan only | 31 ms | 55 ms |
+> | scan + per-node allocation | 47 ms | 84 ms |
+> | **the scan is** | **66%** | **66%** |
+>
+> Two dumps of very different sizes agree to the percentage point. Carried
+> through the measured shares: item B removes 15.1% of a derivation on Windows
+> and 11.5% on Linux, so **268.8% → ≈228%** and **300.6% → ≈266%** of a
+> compile. 021 priced it at 161–209% by assuming 90% of the read-back could go.
+> **It is not close to the 77.1% bar**, and the compiler still serialises the
+> whole dump either way.
+
+### B. Stop reading the 90% that is not ours — the original statement
 
 The read-back is our own code and ~700–900 ms of a derivation. 90% of the JSON
 is declarations from outside the project, which the key does not cover. Stream
