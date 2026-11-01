@@ -176,7 +176,32 @@ derivation this project owns outright.
 
 Depends on: nothing.
 
-### C. The precompiled header — the cheap control
+### C. The precompiled header — **done, and it makes things worse**
+
+> **It raises the ratio on a typical unit**, measured in
+> [experiment 027](../experiments/027-precompiled-header/RESULT.md):
+>
+> | unit | compile | +PCH | extract | +PCH | ratio | +PCH |
+> | --- | --- | --- | --- | --- | --- | --- |
+> | `fs-poll.c` 8 KB | 84 ms | **47 ms** | 67 ms | 44 ms | 80% | **94%** |
+> | `unix/core.c` 52 KB | 204 ms | 161 ms | 70 ms | 55 ms | 34% | 34% |
+> | `unix/linux.c` 75 KB | 317 ms | 281 ms | 81 ms | 62 ms | 26% | **22%** |
+>
+> The PCH makes the compile 44% faster and the extraction only 34% faster on the
+> median unit, so **the denominator shrank more than the numerator** and a unit
+> that was straddling the 77.1% bar now fails it. 021 priced this item as
+> reducing the loss; it is a third wrong prediction from that arithmetic, in a
+> direction nobody had priced.
+>
+> **And the general form is the finding.** Every figure in Plans 4 and 5 is a
+> ratio, and two plans have gone into shrinking the numerator. **The denominator
+> is not fixed: anything that makes compiling cheaper makes this project's case
+> worse**, with none of our numbers changing. It cuts the other way too — a tree
+> whose compiles are expensive is where identity pays — so the claim available
+> is "worth running where compiling is expensive", which is narrower than any
+> plan has stated.
+
+### C. The precompiled header — the original statement
 
 [017](../experiments/017-parse-against-compile/RESULT.md) named it and nothing
 has tested it. It should remove most of the parse, since 88–94% of a parse is

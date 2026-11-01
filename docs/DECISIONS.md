@@ -2254,3 +2254,55 @@ Markdown, where no escapes are needed.
 Worth recording next to the other recurrences, because it is the same shape as
 all of them: the careful-this-time approach failed five times, and the
 structural one worked immediately.
+
+## 2026-11-01 - The precompiled header makes it worse, and the reason generalises
+
+[Experiment 027](../experiments/027-precompiled-header/RESULT.md), Plan 5 item
+C. 017 named the PCH as the obvious untested route; 021 priced it at 206-276% of
+a compile by arithmetic, and 022 called it "even less use" on Linux where the
+parse is 9.2% of a derivation. Both treated it as helping less than hoped.
+
+**It does not help. On the median unit it raises the ratio from 80% to 94%.**
+
+| unit | compile | +PCH | extract | +PCH | ratio | +PCH |
+| --- | --- | --- | --- | --- | --- | --- |
+| `fs-poll.c` 8 KB | 84 ms | **47 ms** | 67 ms | 44 ms | 80% | **94%** |
+| `unix/core.c` 52 KB | 204 ms | 161 ms | 70 ms | 55 ms | 34% | 34% |
+| `unix/linux.c` 75 KB | 317 ms | 281 ms | 81 ms | 62 ms | 26% | **22%** |
+
+The PCH makes the compile 44% faster and the extraction 34% faster on that unit,
+so **the denominator shrank more than the numerator**. A unit that straddled the
+77.1% bar now fails it. That is 021's arithmetic wrong a third time - after the
+plugin route (predicted 49-62%, measured 46-91%) and the parallelism sweep - and
+this time in a direction nobody had priced at all.
+
+**The general form is the finding, and it is uncomfortable.** Every figure in
+Plans 4 and 5 is a ratio: what deciding costs against what compiling costs. Two
+plans have gone into shrinking the numerator - narrowing the fingerprint,
+sharing the parse, dropping the JSON, batching the process. **The denominator is
+not fixed. Anything that makes a compiler faster makes this project's case
+worse**, with none of our own numbers changing: a faster front end, cached header
+parsing, module maps, better hardware on the compile path.
+
+It cuts the other way and the honest version says so: **a tree whose compiles
+are expensive is where identity pays.** 020 measured 4.53x on libuv at -O2; a
+template-heavy tree, or one built with LTO, has a larger denominator and is a
+better case. So the claim available is not "identity is worth running" but
+**"identity is worth running where compiling is expensive"** - narrower than any
+plan has stated, and it should be stated that way.
+
+## 2026-11-01 - A null result from an ignored PCH would have looked like a result
+
+027's first control compiled the prefix HEADER with `-include-pch`. That
+conflicts - the PCH injects declarations the header then re-declares, and clang
+refuses for a reason that has nothing to do with whether the PCH works - so the
+run aborted reporting the PCH unusable.
+
+The failure mode it was written against is worse than the false abort: **a PCH
+that is silently ignored makes every figure identical**, which reads as "a PCH
+changes nothing" and is really two runs of one configuration reported as two.
+
+The control that works is a `.c` file naming `uv_loop_t`, including nothing,
+compiled with no `-I` at all - it can only resolve that type from the PCH. Same
+shape as 025's positive control and 023's: show the instrument detecting
+something before trusting it to detect nothing.
