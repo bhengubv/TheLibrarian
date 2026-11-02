@@ -1680,7 +1680,7 @@ impl<'a> Parser<'a> {
         let loc = self.here();
         if self.eat("=") {
             let rhs = self.assignment()?;
-            let rhs = self.rvalue(rhs);
+            let rhs = self.assign_rhs(&lhs, rhs);
             return self.make_assign(lhs, rhs, loc);
         }
         // The compound assignments. `a += b` is `a = a + b` with `a` evaluated
@@ -2063,7 +2063,10 @@ impl<'a> Parser<'a> {
             }
             if self.eat(".") {
                 let name = self.ident()?;
-                e = self.member(e, &name, loc)?;
+                // `f().member` - the call's result needs an address before a
+                // member of it can have one.
+                let base = self.materialise(e);
+                e = self.member(base, &name, loc)?;
                 continue;
             }
             if self.eat("->") {
@@ -2586,8 +2589,89 @@ implemented",
 
     // --------------------------------------------------- types in expressions
 
+    /// A CALL THAT RETURNS A STRUCT IS GIVEN SOMEWHERE TO PUT IT.
+    ///
+    /// Every other struct value in this tree is a PLACE - a local, a global, a
+    /// member, a dereference - and codegen represents a struct value by the
+    /// address of its storage, because no register is wide enough to hold one.
+    /// A call's result has no storage of its own: it arrives in registers, or in
+    /// a buffer the caller nominates. So the call is bound to an unnamed local,
+    /// exactly as a compound literal is, and the expression becomes that local:
+    ///
+    ///     f(x)   ->   *(tmp = f(x), &tmp)
+    ///
+    /// which keeps the one invariant codegen needs - a struct value always has
+    /// an address - and makes `f(x).member` work for free.
+    ///
+    /// THIS RUNS WHERE THE VALUE IS WANTED, not where the call is built. Doing
+    /// it in `postfix_suffixes` would also make `f() = x` an assignment to a
+    /// place, and `cc` rejects that: accepting it would be a program no other
+    /// compiler takes. A call whose value is DISCARDED is left alone, and
+    /// codegen gives it a scratch buffer if the ABI needs one.
+    ///
+    /// The comma's right operand is reached through as well, because
+    /// `expression` builds one out of operands that were never passed through
+    /// here: `(void)0, f()` as a struct value would otherwise be a call with
+    /// nowhere to land.
+    fn materialise(&mut self, e: Expr) -> Expr {
+        if !self.in_func || !matches!(self.types.kind(e.ty), TyKind::Record(_)) {
+            return e;
+        }
+        let ty = e.ty;
+        let loc = e.loc;
+        match e.kind {
+            ExprKind::Comma(a, b) => {
+                let b = self.materialise(*b);
+                let bty = b.ty;
+                Expr { kind: ExprKind::Comma(a, Box::new(b)), ty: bty, loc }
+            }
+            ExprKind::Call(..) => {
+                let idx = self.locals.len();
+                self.locals.push(Local {
+                    name: format!(".Lrv{idx}"),
+                    ty,
+                    offset: 0,
+                    is_param: false,
+                });
+                let place = Expr { kind: ExprKind::Local(idx), ty, loc };
+                let assign = Expr {
+                    kind: ExprKind::Assign(Box::new(place.clone()), Box::new(e)),
+                    ty,
+                    loc,
+                };
+                let pty = self.types.ptr(ty);
+                let addr = Expr { kind: ExprKind::Addr(Box::new(place)), ty: pty, loc };
+                let comma = Expr {
+                    kind: ExprKind::Comma(Box::new(assign), Box::new(addr)),
+                    ty: pty,
+                    loc,
+                };
+                Expr { kind: ExprKind::Deref(Box::new(comma)), ty, loc }
+            }
+            other => Expr { kind: other, ty, loc },
+        }
+    }
+
+    /// The right-hand side of an assignment.
+    ///
+    /// A struct-returning call is left as a CALL when the destination can
+    /// receive it directly, rather than going through `materialise`: codegen can
+    /// hand the call the destination itself, so binding it to an unnamed local
+    /// first would cost a second copy of the struct for nothing.
+    fn assign_rhs(&mut self, lhs: &Expr, rhs: Expr) -> Expr {
+        if matches!(rhs.kind, ExprKind::Call(..))
+            && matches!(self.types.kind(rhs.ty), TyKind::Record(_))
+            && is_place(&lhs.kind)
+            && self.types.compatible(lhs.ty, rhs.ty)
+        {
+            return rhs;
+        }
+        self.rvalue(rhs)
+    }
+
     /// Wrap a place in a load, or decay an array or function to its address.
     fn rvalue(&mut self, e: Expr) -> Expr {
+        let e = self.materialise(e);
         match self.types.kind(e.ty) {
             TyKind::Array(of, _) => {
                 let of = *of;
@@ -2865,9 +2949,12 @@ implemented",
             }
         }
         let rhs = self.assignment()?;
-        let rhs = self.rvalue(rhs);
         let lty = self.locals[idx].ty;
         let place = Expr { kind: ExprKind::Local(idx), ty: lty, loc };
+        // `uv_buf_t buf = uv_buf_init(p, n);` - the declaration's own slot is
+        // the destination the call can write into, so the call is not bound to
+        // a second one first. Same reason as in `assignment`.
+        let rhs = self.assign_rhs(&place, rhs);
         out.push(Stmt::Expr(self.make_assign(place, rhs, loc)?));
         Ok(out)
     }

@@ -38,24 +38,35 @@
 //! a clang plugin at 8-13% of a compile. Here there is no plugin and no host to
 //! export symbols, because the walk and the codegen read the same tree.
 
-//! WHAT IT READS AND WHAT IT EMITS, which are not the same number: **44 of
-//! libuv's 62 units parse and 40 compile.** Sixteen of the rest open another
-//! platform's headers - `mach/mach.h`, `FindDirectory.h`, `kvm.h` - one reads a
-//! `uv_loop_s` member that exists only where the poll backend is used, and one
-//! calls `setproctitle`, which nothing on this machine declares. `cc` compiles
-//! that last one with a warning, under the implicit-declaration rule C89 had
-//! and C99 removed; this compiler refuses it, which is a deliberate difference.
+//! WHAT IT READS AND WHAT IT EMITS, which are now the same number for a reason
+//! rather than by accident: **44 of libuv's 62 units parse, and all 44 compile
+//! to object files.** Sixteen of the rest open another platform's headers -
+//! `mach/mach.h`, `FindDirectory.h`, `kvm.h` - one reads a `uv_loop_s` member
+//! that exists only where the poll backend is used, and one calls
+//! `setproctitle`, which nothing on this machine declares. `cc` compiles that
+//! last one with a warning, under the implicit-declaration rule C89 had and C99
+//! removed; this compiler refuses it, which is a deliberate difference and the
+//! only unit where the two disagree about whether the program is valid.
 //!
-//! The four units that parse and do not compile are all ONE gap: a struct
-//! passed or returned by value, which needs System V's eightbyte
-//! classification. `uv_buf_init` returns one and `buf = uv_buf_init(...)`
-//! assigns the result, so it is the next thing worth doing rather than an
-//! exotic corner.
+//! The four that used to parse and not compile were all ONE gap - a struct
+//! passed or returned by value - and `x86::classify` closes it with System V's
+//! eightbyte classification. `uv_buf_init` returns a struct and
+//! `buf = uv_buf_init(...)` assigns the result, which is why those four were
+//! `uv-common.c`, `fs.c`, `stream.c` and `udp.c` rather than an exotic corner.
 //!
-//! Those two numbers were the same for a while, and the reason was a harness
-//! defect rather than a property of the compiler: `sweep-obj.sh` was running
-//! `-fsyntax-only`, so it reported the parse rate twice and "the back end adds
-//! no failures of its own" was never measured. It has a self-check now.
+//! THE ABI IS CHECKED AGAINST `cc`, NOT AGAINST ITSELF. The caller's plan and
+//! the callee's plan come from one function precisely so they cannot disagree,
+//! which is exactly what would make a shared mistake invisible: both sides
+//! would put the struct in the same wrong place and every test would pass. So
+//! `check.sh`'s `cross` cases compile one half of a call with each compiler and
+//! link them, in both directions.
+//!
+//! Those two numbers were also the same once before, and that time the reason
+//! was a harness defect rather than a property of the compiler: `sweep-obj.sh`
+//! was running `-fsyntax-only`, so it reported the parse rate twice and "the
+//! back end adds no failures of its own" was never measured. It has a
+//! self-check now - it refuses to report a rate if no object file was written -
+//! and the 44 above is that harness compiling.
 //!
 //! A SECOND DECLARATION IS NOW CHECKED AGAINST THE FIRST, which 032's M5
 //! found missing: `long uv_run(uv_loop_t*, uv_run_mode);` followed by a

@@ -15,10 +15,17 @@ including it, so this denominator is sound.
 **A number quoted beside it was not.** The sweep that reported "44 of 62 units
 COMPILE" was running `-fsyntax-only` - the parse rate, measured twice - because
 the edit that was supposed to give it `-c` silently did not apply and nothing
-checked. The real figures, once the harness compiled: **44 parse, 40 compile.**
-The four units that parse and do not compile are all the same gap, a struct
-passed or returned by value. The harness now refuses to report a rate when no
-object file was written.
+checked. The real figures, once the harness compiled, were **44 parse, 40
+compile** - the four units that parsed and did not compile being one gap, a
+struct passed or returned by value. The harness now refuses to report a rate
+when no object file was written.
+
+**That gap is closed, so the two numbers are now the same number for a reason
+rather than by accident: 44 parse and 44 compile.** System V's eightbyte
+classification is implemented, and the compiler's choices are checked against
+`cc`'s the only way they can be - by compiling one half of a call with each
+compiler and linking the two, in both directions, so that the two halves have
+to agree with the ABI rather than with each other.
 
 ## Correctness, which comes first
 

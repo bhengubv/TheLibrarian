@@ -25,12 +25,25 @@
 //! instruction on the wrong register and nothing downstream can notice, so
 //! there is no fallback in that function on purpose.
 //!
-//! WHAT IS REFUSED RATHER THAN GUESSED. Passing or returning a struct by value
-//! needs System V's eightbyte classification, and this emits a diagnostic for
-//! it instead of plausible-looking wrong code. A compiler that silently
-//! miscompiles is worse than one that says no: the first costs a day of
-//! debugging somebody else's program, and `false-pass-is-a-lie` is the rule
-//! this project holds itself to.
+//! A STRUCT VALUE IS THE ADDRESS OF ITS STORAGE, in `%rax`, because no register
+//! is wide enough for the thing itself. Every struct value in the tree comes
+//! from a place - a local, a global, a member, a dereference, or the unnamed
+//! local the parser binds a call's result to - so that address always points at
+//! real storage. `load` of a record is therefore nothing at all, and the three
+//! things that consume a struct value (an assignment, an argument, a `return`)
+//! read its bytes from there.
+//!
+//! PASSING AND RETURNING ONE goes through System V's eightbyte classification -
+//! see `classify` and `plan_args`. The plan is computed by ONE function that
+//! both sides call: the caller asks it which register each argument goes in and
+//! the callee asks it which register each parameter arrives in, and those have
+//! to be the same answer. A struct the caller puts in registers and the callee
+//! reads off the stack is not a diagnostic, it is a wrong program.
+//!
+//! WHAT IS STILL REFUSED RATHER THAN GUESSED: `va_arg` of a struct, and a
+//! struct as an inline-assembly operand. Both say so by name. A compiler that
+//! silently miscompiles is worse than one that says no, and
+//! `false-pass-is-a-lie` is the rule this project holds itself to.
 
 use std::fmt::Write as _;
 
@@ -59,6 +72,13 @@ const ARGS8: [&str; 6] = ["%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b"];
 /// `%xmm1` - not the fourth register of one list.
 const ARGSF: [&str; 8] =
     ["%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"];
+
+/// Where a struct comes BACK in: the integer eightbytes in `%rax` then `%rdx`,
+/// the SSE ones in `%xmm0` then `%xmm1`, each file counted on its own. So
+/// `struct { double a; long b; }` returns in `%xmm0` and `%rax` - not in the
+/// first two of one list.
+const RETI: [&str; 2] = ["%rax", "%rdx"];
+const RETF: [&str; 2] = ["%xmm0", "%xmm1"];
 
 pub struct Gen<'a> {
     out: String,
@@ -203,6 +223,61 @@ impl<'a> Gen<'a> {
         self.emit("setp %dl");
         self.emit("or %dl, %al");
         self.emit("movzbl %al, %eax");
+    }
+
+    // -------------------------------------------------- partial-width moves
+
+    /// Load the low `n` bytes at `off(base)` into `dst`, zero-extended. `n` is
+    /// 1 to 8; `%r11` is the scratch, so neither `dst` nor `base` may be it.
+    ///
+    /// AN ODD TAIL IS READ A BYTE AT A TIME rather than as a whole eightbyte. A
+    /// 12-byte struct's second eightbyte holds four bytes of object and four of
+    /// nothing, and those four may be the first bytes of a page that is not
+    /// mapped - a struct at the end of an allocation is an ordinary thing, not a
+    /// corner. gcc reads it piecewise for the same reason.
+    fn load_bytes(&mut self, dst: &str, base: &str, off: i64, n: u64) {
+        let s = match n {
+            8 => format!("mov {off}({base}), {dst}"),
+            4 => format!("mov {off}({base}), {}", reg_at(dst, 4)),
+            2 => format!("movzwl {off}({base}), {}", reg_at(dst, 4)),
+            1 => format!("movzbl {off}({base}), {}", reg_at(dst, 4)),
+            _ => {
+                let z = format!("xor {}, {}", reg_at(dst, 4), reg_at(dst, 4));
+                self.emit(&z);
+                for k in (0..n).rev() {
+                    let s = format!("shl $8, {dst}");
+                    self.emit(&s);
+                    let s = format!("movzbl {}({base}), %r11d", off + k as i64);
+                    self.emit(&s);
+                    let s = format!("or %r11, {dst}");
+                    self.emit(&s);
+                }
+                return;
+            }
+        };
+        self.emit(&s);
+    }
+
+    /// Store the low `n` bytes of `src` to `off(base)`. DESTROYS `src`, which
+    /// is why every caller hands it a scratch copy rather than the register the
+    /// value arrived in.
+    fn store_bytes(&mut self, src: &str, base: &str, off: i64, n: u64) {
+        let s = match n {
+            8 => format!("mov {src}, {off}({base})"),
+            4 => format!("mov {}, {off}({base})", reg_at(src, 4)),
+            2 => format!("mov {}, {off}({base})", reg_at(src, 2)),
+            1 => format!("mov {}, {off}({base})", reg_at(src, 1)),
+            _ => {
+                for k in 0..n {
+                    let s = format!("mov {}, {}({base})", reg_at(src, 1), off + k as i64);
+                    self.emit(&s);
+                    let s = format!("shr $8, {src}");
+                    self.emit(&s);
+                }
+                return;
+            }
+        };
+        self.emit(&s);
     }
 
     fn unit(&mut self, unit: &Unit) -> Result<(), Error> {
@@ -366,6 +441,20 @@ impl<'a> Gen<'a> {
         // which faults on a misaligned address rather than being slow.
         let fty = self.types.as_func(f.ty);
         let variadic = fty.map(|x| x.variadic).unwrap_or(false);
+        let ret_ty = fty.map(|x| x.ret).unwrap_or(VOID);
+        // A MEMORY-CLASS RETURN VALUE IS WRITTEN THROUGH A HIDDEN POINTER that
+        // the caller passes in %rdi. %rdi does not survive the body, so it is
+        // spilled to a frame slot of its own on entry, and the epilogue hands
+        // it back in %rax - which the ABI requires even of a caller that
+        // already knows where it told the callee to write.
+        let sret = matches!(self.types.kind(ret_ty), TyKind::Record(_))
+            && classify(self.types, ret_ty).is_none();
+        let mut sret_slot: i64 = 0;
+        if sret {
+            off += 8;
+            off = (off + 7) / 8 * 8;
+            sret_slot = -off;
+        }
         let mut va_base: i64 = 0;
         if variadic {
             off = (off + 15) / 16 * 16;
@@ -390,6 +479,10 @@ impl<'a> Gen<'a> {
             self.emit(&s);
         }
         self.depth = 0;
+        if sret {
+            let s = format!("mov %rdi, {sret_slot}(%rbp)");
+            self.emit(&s);
+        }
 
         // Parameters arrive in registers; a function's body only knows frame
         // slots, so they are stored on entry.
@@ -417,72 +510,102 @@ impl<'a> Gen<'a> {
             let l = format!(".Lnofp{n}:");
             self.raw(&l);
         }
-        // The two register files are counted separately, so a float parameter
-        // does not consume an integer register or the other way round.
-        let mut ni = 0usize;
-        let mut nf = 0usize;
-        let mut stack_params = 0usize;
+        // WHERE EACH PARAMETER ARRIVES IS THE CALLER'S PLAN, READ BACK. The two
+        // register files are counted separately, so a float parameter does not
+        // consume an integer register or the other way round, and a struct may
+        // consume one of each.
+        let ptys: Vec<TypeId> = f.locals[..f.params].iter().map(|l| l.ty).collect();
+        let (plan, _, _) = plan_args(self.types, &ptys, sret);
         for i in 0..f.params {
-            let ty = f.locals[i].ty;
-            if self.types.is_float(ty) {
-                if nf >= 8 {
-                    offsets[i] = 16 + 8 * stack_params as i64;
-                    stack_params += 1;
-                    continue;
+            let ty = ptys[i];
+            match &plan[i] {
+                // A PARAMETER PAST THE REGISTERS ARRIVES ON THE STACK, just
+                // above the saved %rbp and the return address, one eightbyte
+                // per slot. Rather than copying it into a frame slot, the
+                // parameter IS that slot: its offset is positive instead of
+                // negative, and everything else in the compiler goes on
+                // treating it as an ordinary local. A narrow parameter sits in
+                // the low bytes of its eightbyte, which is what little-endian
+                // means, so reading one byte from the same address is right -
+                // and a MEMORY-class struct is simply laid out there already.
+                Slot::Stack(idx, _) => offsets[i] = 16 + 8 * *idx as i64,
+                Slot::Flt(k) => {
+                    let s = format!("mov{} {}, {}(%rbp)", self.fs(ty), ARGSF[*k], offsets[i]);
+                    self.emit(&s);
                 }
-                let s = format!("mov{} {}, {}(%rbp)", self.fs(ty), ARGSF[nf], offsets[i]);
-                self.emit(&s);
-                nf += 1;
-                continue;
+                Slot::Int(k) => {
+                    let s = match self.types.size_of(ty) {
+                        1 => format!("mov {}, {}(%rbp)", ARGS8[*k], offsets[i]),
+                        2 => format!("mov {}, {}(%rbp)", ARGS16[*k], offsets[i]),
+                        4 => format!("mov {}, {}(%rbp)", ARGS32[*k], offsets[i]),
+                        _ => format!("mov {}, {}(%rbp)", ARGS64[*k], offsets[i]),
+                    };
+                    self.emit(&s);
+                }
+                Slot::Parts(parts) => {
+                    // A struct that arrived in registers is written into its
+                    // frame slot eightbyte by eightbyte, so that the rest of
+                    // the compiler sees an ordinary local with an address.
+                    // %r11 is the scratch: it is caller-saved and is not an
+                    // argument register, so nothing still to be stored is in
+                    // it.
+                    let size = self.types.size_of(ty);
+                    let parts: Vec<Part> = parts.clone();
+                    for (j, p) in parts.iter().enumerate() {
+                        let n = eb_bytes(size, j);
+                        let at = offsets[i] + 8 * j as i64;
+                        match p {
+                            Part::Flt(k) if n == 8 => {
+                                let s = format!("movsd {}, {}(%rbp)", ARGSF[*k], at);
+                                self.emit(&s);
+                            }
+                            Part::Flt(k) if n == 4 => {
+                                let s = format!("movss {}, {}(%rbp)", ARGSF[*k], at);
+                                self.emit(&s);
+                            }
+                            Part::Flt(k) => {
+                                let s = format!("movq {}, %r11", ARGSF[*k]);
+                                self.emit(&s);
+                                self.store_bytes("%r11", "%rbp", at, n);
+                            }
+                            Part::Int(k) => {
+                                let s = format!("mov {}, %r11", ARGS64[*k]);
+                                self.emit(&s);
+                                self.store_bytes("%r11", "%rbp", at, n);
+                            }
+                        }
+                    }
+                }
             }
-            if matches!(self.types.kind(ty), TyKind::Record(_)) {
-                return Err(err(
-                    f.loc,
-                    format!(
-                        "`{}` takes a struct by value, which needs System V's eightbyte classification",
-                        f.name
-                    ),
-                ));
-            }
-            if ni >= 6 {
-                // A PARAMETER PAST THE SIXTH ARRIVES ON THE STACK, just above
-                // the saved %rbp and the return address, one eightbyte each.
-                // Rather than copying it into a frame slot, the parameter IS
-                // that slot: its offset is positive instead of negative, and
-                // everything else in the compiler goes on treating it as an
-                // ordinary local. A narrow parameter sits in the low bytes of
-                // its eightbyte, which is what little-endian means, so reading
-                // one byte from the same address is right.
-                offsets[i] = 16 + 8 * stack_params as i64;
-                stack_params += 1;
-                continue;
-            }
-            let size = self.types.size_of(ty);
-            let s = match size {
-                1 => format!("mov {}, {}(%rbp)", ARGS8[ni], offsets[i]),
-                2 => format!("mov {}, {}(%rbp)", ARGS16[ni], offsets[i]),
-                4 => format!("mov {}, {}(%rbp)", ARGS32[ni], offsets[i]),
-                _ => format!("mov {}, {}(%rbp)", ARGS64[ni], offsets[i]),
-            };
-            self.emit(&s);
-            ni += 1;
         }
 
         // Where `va_start` must start reading: past the named parameters of
-        // each kind, counted separately.
-        let mut named_gp = 0usize;
+        // each kind, counted from the plan rather than from the parameter list,
+        // because a parameter is not always one register - a struct can be two,
+        // one of each file, and a parameter that arrived on the stack is none.
+        let mut named_gp = usize::from(sret);
         let mut named_fp = 0usize;
-        for i in 0..f.params {
-            if self.types.is_float(f.locals[i].ty) {
-                named_fp += 1;
-            } else {
-                named_gp += 1;
+        for s in &plan {
+            match s {
+                Slot::Int(_) => named_gp += 1,
+                Slot::Flt(_) => named_fp += 1,
+                Slot::Parts(ps) => {
+                    for p in ps {
+                        match p {
+                            Part::Int(_) => named_gp += 1,
+                            Part::Flt(_) => named_fp += 1,
+                        }
+                    }
+                }
+                Slot::Stack(..) => {}
             }
         }
         let fctx = Fn {
             locals: &f.locals,
             offsets: &offsets,
             name: &f.name,
+            ret: ret_ty,
+            sret: sret_slot,
             va_base,
             named_gp,
             named_fp,
@@ -495,6 +618,13 @@ impl<'a> Gen<'a> {
         // allowed to do and what every other function gets for free.
         let e = format!(".Lret.{}:", f.name);
         self.raw(&e);
+        if sret {
+            // Every path out of a MEMORY-returning function returns the pointer
+            // it was given, so it is loaded here once rather than at each
+            // `return` - including the path that runs off the end.
+            let s = format!("mov {sret_slot}(%rbp), %rax");
+            self.emit(&s);
+        }
         self.emit("mov %rbp, %rsp");
         self.emit("pop %rbp");
         self.emit("ret");
@@ -541,7 +671,11 @@ impl<'a> Gen<'a> {
                 Ok(())
             }
             Stmt::Return(Some(e)) => {
-                self.expr(e, f)?;
+                if matches!(self.types.kind(f.ret), TyKind::Record(_)) {
+                    self.return_struct(e, f)?;
+                } else {
+                    self.expr(e, f)?;
+                }
                 let j = format!("jmp .Lret.{}", f.name);
                 self.emit(&j);
                 Ok(())
@@ -702,6 +836,76 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `return s;` where the function returns a struct.
+    ///
+    /// The source is an ADDRESS, like every other struct value here. Where it
+    /// has to go is the ABI's decision: into the caller's buffer if the type is
+    /// MEMORY class, otherwise into up to two registers of each file.
+    fn return_struct(&mut self, e: &Expr, f: &Fn) -> Result<(), Error> {
+        let ty = f.ret;
+        if !self.types.compatible(ty, e.ty) {
+            return Err(err(
+                e.loc,
+                format!(
+                    "returning {} from a function that returns {}",
+                    self.types.name_of(e.ty),
+                    self.types.name_of(ty)
+                ),
+            ));
+        }
+        let size = self.types.size_of(ty);
+        self.expr(e, f)?;
+        match classify(self.types, ty) {
+            None => {
+                // The pointer is in the frame slot the prologue spilled it to,
+                // and %rax already holds the source. `rep movsb` clobbers
+                // %rdi, %rsi and %rcx, none of which is live between
+                // statements in this machine model, and the direction flag is
+                // clear by the ABI on entry and is never set here.
+                self.emit("mov %rax, %rsi");
+                let s = format!("mov {}(%rbp), %rdi", f.sret);
+                self.emit(&s);
+                let s = format!("mov ${size}, %rcx");
+                self.emit(&s);
+                self.emit("rep movsb");
+            }
+            Some(ebs) => {
+                // The source address moves out of %rax first, because %rax is
+                // where the first integer eightbyte has to end up.
+                self.emit("mov %rax, %r10");
+                let mut ni = 0usize;
+                let mut nf = 0usize;
+                for (j, c) in ebs.iter().enumerate() {
+                    let n = eb_bytes(size, j);
+                    let at = 8 * j as i64;
+                    match c {
+                        Eb::Int => {
+                            let r = RETI[ni];
+                            self.load_bytes(r, "%r10", at, n);
+                            ni += 1;
+                        }
+                        Eb::Sse => {
+                            let r = RETF[nf];
+                            if n == 8 {
+                                let s = format!("movsd {at}(%r10), {r}");
+                                self.emit(&s);
+                            } else if n == 4 {
+                                let s = format!("movss {at}(%r10), {r}");
+                                self.emit(&s);
+                            } else {
+                                self.load_bytes("%rax", "%r10", at, n);
+                                let s = format!("movq %rax, {r}");
+                                self.emit(&s);
+                            }
+                            nf += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Set the flags from the value in hand, so a following `je` jumps when it
     /// is zero. Comparing only `%eax` when the value is a 64-bit pointer makes
     /// `if (p)` wrong for any pointer whose low 32 bits are zero, which is why
@@ -763,16 +967,26 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn load(&mut self, ty: TypeId, loc: Loc) -> Result<(), Error> {
+    fn load(&mut self, ty: TypeId, _loc: Loc) -> Result<(), Error> {
         if matches!(self.types.kind(ty), TyKind::Array(..) | TyKind::Func(_)) {
             // An array's value IS its address; there is nothing to load.
             return Ok(());
         }
         if matches!(self.types.kind(ty), TyKind::Record(_)) {
-            // A struct rvalue would have to be copied somewhere. Refused
-            // rather than loading its first eight bytes and calling it the
-            // struct.
-            return Err(err(loc, "reading a whole struct by value is not implemented"));
+            // A STRUCT VALUE IS THE ADDRESS OF ITS STORAGE, which `addr` has
+            // just put in %rax, so there is nothing to load. No register is
+            // wide enough to hold the thing itself, and copying it somewhere
+            // here would need a temporary that outlives this expression.
+            //
+            // That address always points at real storage, because a struct
+            // value in this tree only ever comes from a place: a local, a
+            // global, a member, a dereference, or the unnamed local the parser
+            // binds a call's result to - see `materialise` in `parse.rs`.
+            //
+            // This used to be a refusal, and the refusal was right while
+            // nothing downstream could do anything with an address. Now
+            // assignment, argument passing and `return` all can.
+            return Ok(());
         }
         if self.types.is_float(ty) {
             let s = format!("mov{} (%rax), %xmm0", self.fs(ty));
@@ -797,14 +1011,22 @@ impl<'a> Gen<'a> {
         self.pop("%rdi");
         if matches!(self.types.kind(ty), TyKind::Record(_)) {
             let size = self.types.size_of(ty);
-            // A struct assignment is a copy. Byte at a time: correct, and slow
-            // in a way a later pass can fix without changing what it means.
-            for k in 0..size {
-                let s = format!("mov {k}(%rax), %r10b");
-                self.emit(&s);
-                let s = format!("mov %r10b, {k}(%rdi)");
-                self.emit(&s);
-            }
+            // A STRUCT ASSIGNMENT IS A COPY, and `rep movsb` is the instruction
+            // for it. This was a byte-at-a-time loop - two instructions per
+            // byte of struct - which was fine while a struct was copied only by
+            // an explicit `b = a;`. Now that a call's result goes through an
+            // unnamed local, copies are common enough for that to have become
+            // the bulk of the output.
+            //
+            // The destination is kept in %r10 across the copy because `movsb`
+            // advances %rdi, and the VALUE of an assignment expression is its
+            // left operand - which here means the destination's address.
+            self.emit("mov %rdi, %r10");
+            self.emit("mov %rax, %rsi");
+            let s = format!("mov ${size}, %rcx");
+            self.emit(&s);
+            self.emit("rep movsb");
+            self.emit("mov %r10, %rax");
             return Ok(());
         }
         if self.types.is_float(ty) {
@@ -854,36 +1076,22 @@ impl<'a> Gen<'a> {
                 self.load(e.ty, e.loc)
             }
             ExprKind::Assign(lhs, rhs) => {
+                // `buf = uv_buf_init(NULL, 0);` - A STRUCT ARRIVING FROM A CALL
+                // is the one right-hand side that cannot go through the
+                // ordinary path, because the value does not exist until the
+                // call has been made and where it lands is the ABI's decision
+                // rather than this expression's. See `assign_call`.
+                if matches!(self.types.kind(lhs.ty), TyKind::Record(_)) {
+                    if let ExprKind::Call(callee, args) = &rhs.kind {
+                        return self.assign_call(lhs, callee, args, rhs, f);
+                    }
+                }
                 self.addr(lhs, f)?;
                 self.push();
-                // A STRUCT ASSIGNMENT IS A COPY, so the right side wants its
-                // ADDRESS and not its value. The parser wraps every rvalue in
-                // a `Load`, and loading a struct is refused - correctly, since
-                // a struct does not fit in a register - so `b = a;` failed
-                // with "reading a whole struct by value is not implemented".
-                // `store` already copies record bytes from (%rax) to (%rdi);
-                // all that was missing was handing it an address.
-                if matches!(self.types.kind(lhs.ty), TyKind::Record(_)) {
-                    match &rhs.kind {
-                        ExprKind::Load(inner) => self.addr(inner, f)?,
-                        // `buf = uv_buf_init(NULL, 0);` - the right side is a
-                        // struct arriving in registers, with no address to
-                        // copy from. It used to reach `addr` and come out as
-                        // "this expression has no address", which is true and
-                        // tells nobody what is wrong. It is the same
-                        // eightbyte-classification gap as returning one, and
-                        // says so now: two of libuv's units stop here.
-                        ExprKind::Call(..) => {
-                            return Err(err(
-                                e.loc,
-                                "assigning a struct returned by value needs System V's eightbyte classification, which is not implemented",
-                            ))
-                        }
-                        _ => self.addr(rhs, f)?,
-                    }
-                } else {
-                    self.expr(rhs, f)?;
-                }
+                // A struct right-hand side leaves its ADDRESS in %rax, which is
+                // what `store` copies the record's bytes from. Nothing special
+                // is needed here for it any more.
+                self.expr(rhs, f)?;
                 self.store(lhs.ty, e.loc)?;
                 Ok(())
             }
@@ -1096,7 +1304,12 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Atomic(op, ptr, val, exp) => self.atomic(*op, ptr, val, exp.as_deref(), e, f),
             ExprKind::Bin(op, a, b) => self.binary(*op, a, b, e, f),
-            ExprKind::Call(callee, args) => self.call(callee, args, e, f),
+            // A call reached as a plain expression has nowhere to put a struct,
+            // so its value is being discarded - `f();` as a statement, or the
+            // left side of a comma. Every struct-valued call whose value is
+            // USED is bound to an unnamed local by the parser first, so it
+            // arrives here as the right-hand side of an assignment instead.
+            ExprKind::Call(callee, args) => self.call(callee, args, e, f, None),
         }
     }
 
@@ -2017,50 +2230,117 @@ impl<'a> Gen<'a> {
         Ok(out)
     }
 
+    /// `s = f(...)` where the value is a struct.
+    ///
+    /// WHERE IT ARRIVES IS THE ABI'S DECISION. A MEMORY-class return value is
+    /// written by the callee through a pointer this call passes in %rdi, and the
+    /// destination of the assignment is exactly the right buffer to hand it -
+    /// which is what gcc does too, and why there is no temporary on that path. A
+    /// register-class one comes back in up to two registers of each file and has
+    /// to be stored.
+    ///
+    /// THE DESTINATION'S ADDRESS IS COMPUTED ONCE either way. Recomputing it
+    /// after the call would be simpler and would make `*p++ = f()` increment
+    /// twice, so for the register case it is kept on the stack across the call -
+    /// there is no register that survives one.
+    fn assign_call(
+        &mut self,
+        lhs: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+        call: &Expr,
+        f: &Fn,
+    ) -> Result<(), Error> {
+        let ty = lhs.ty;
+        let size = self.types.size_of(ty);
+        let Some(ebs) = classify(self.types, ty) else {
+            // MEMORY. The callee fills the destination itself and hands the
+            // pointer back in %rax, which is the value of the assignment.
+            return self.call(callee, args, call, f, Some(lhs));
+        };
+        if ebs.is_empty() {
+            // An empty struct: the call still happens, and there is nothing to
+            // store. The destination's address is still evaluated exactly once,
+            // for the same reason as below.
+            self.addr(lhs, f)?;
+            self.push();
+            self.call(callee, args, call, f, None)?;
+            self.pop("%rax");
+            return Ok(());
+        }
+        // `dest` is for the hidden pointer and this is not that case, so the
+        // call is told nothing: the value comes back in registers and the
+        // storing is done here.
+        self.addr(lhs, f)?;
+        self.push();
+        self.call(callee, args, call, f, None)?;
+        let n = ebs.len();
+        let mut ni = 0usize;
+        let mut nf = 0usize;
+        for c in &ebs {
+            match c {
+                Eb::Int => {
+                    let s = format!("push {}", RETI[ni]);
+                    self.emit(&s);
+                    self.depth += 1;
+                    ni += 1;
+                }
+                Eb::Sse => {
+                    // Through %r11 rather than %rax, because %rax may be
+                    // carrying the other eightbyte.
+                    let s = format!("movq {}, %r11", RETF[nf]);
+                    self.emit(&s);
+                    self.emit("push %r11");
+                    self.depth += 1;
+                    nf += 1;
+                }
+            }
+        }
+        let s = format!("mov {}(%rsp), %rdi", 8 * n);
+        self.emit(&s);
+        for j in (0..n).rev() {
+            self.pop("%r10");
+            self.store_bytes("%r10", "%rdi", 8 * j as i64, eb_bytes(size, j));
+        }
+        // The destination's address is the value of the assignment.
+        self.pop("%rax");
+        Ok(())
+    }
+
     fn call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         e: &Expr,
         f: &Fn,
+        dest: Option<&Expr>,
     ) -> Result<(), Error> {
         // WHICH REGISTER AN ARGUMENT GOES IN depends on how many arguments of
         // ITS OWN KIND came before it, not on its position: `f(1, 1.5, 2)`
-        // passes 1 in %rdi, 1.5 in %xmm0 and 2 in %rsi. Working that out
-        // before emitting anything also gives the count of vector registers
-        // that %al has to carry.
-        #[derive(Clone, Copy)]
-        enum Dest {
-            Int(usize),
-            Flt(usize),
-            Stack,
-        }
-        let mut plan: Vec<Dest> = Vec::with_capacity(args.len());
-        let mut ni = 0usize;
-        let mut nf = 0usize;
-        let mut ns = 0usize;
-        for a in args {
-            if matches!(self.types.kind(a.ty), TyKind::Record(_)) {
-                return Err(err(a.loc, "passing a struct by value is not implemented"));
-            }
-            if self.types.is_float(a.ty) {
-                if nf >= 8 {
-                    plan.push(Dest::Stack);
-                    ns += 1;
-                } else {
-                    plan.push(Dest::Flt(nf));
-                    nf += 1;
-                }
-            } else if ni >= 6 {
-                plan.push(Dest::Stack);
-                ns += 1;
-            } else {
-                plan.push(Dest::Int(ni));
-                ni += 1;
-            }
-        }
-        if matches!(self.types.kind(e.ty), TyKind::Record(_)) {
-            return Err(err(e.loc, "returning a struct by value is not implemented"));
+        // passes 1 in %rdi, 1.5 in %xmm0 and 2 in %rsi. `plan_args` works that
+        // out - for the callee as well as here, from the same code - and also
+        // gives the count of vector registers that %al has to carry.
+        let ret_record = matches!(self.types.kind(e.ty), TyKind::Record(_));
+        let sret = ret_record && classify(self.types, e.ty).is_none();
+        let atys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
+        let (plan, nf, ns) = plan_args(self.types, &atys, sret);
+
+        // A MEMORY-CLASS RETURN VALUE WITH NOWHERE TO GO still has to be
+        // written somewhere: the callee writes through that pointer
+        // unconditionally, and `uv_fs_t f; stat_it();` - a struct-returning
+        // call whose value is discarded - is ordinary C. A buffer at the bottom
+        // of this call's stack use serves, and is reclaimed with everything
+        // else. When there IS a destination it is used directly instead, so
+        // this costs nothing in the common case.
+        let bslots = if sret && dest.is_none() {
+            ((self.types.size_of(e.ty) + 7) / 8).max(1) as usize
+        } else {
+            0
+        };
+        if bslots > 0 {
+            let s = format!("sub ${}, %rsp", 8 * bslots);
+            self.emit(&s);
+            self.depth += bslots;
         }
 
         // ARGUMENTS PAST THE REGISTERS GO ON THE STACK, the leftmost of them at
@@ -2107,8 +2387,21 @@ impl<'a> Gen<'a> {
             self.emit("sub $8, %rsp");
             self.depth += 1;
         }
+        // A STRUCT SPANNING SEVERAL EIGHTBYTES IS PUSHED FROM ITS LAST TO ITS
+        // FIRST, for the same reason the arguments are: a push moves
+        // downwards, so the eightbyte pushed last ends up lowest, and the
+        // callee reads the struct's first eightbyte at the lowest address.
         for i in (0..args.len()).rev() {
-            if !matches!(plan[i], Dest::Stack) {
+            let Slot::Stack(_, slots) = &plan[i] else { continue };
+            let slots = *slots;
+            if matches!(self.types.kind(args[i].ty), TyKind::Record(_)) {
+                let size = self.types.size_of(args[i].ty);
+                self.expr(&args[i], f)?;
+                self.emit("mov %rax, %r10");
+                for j in (0..slots).rev() {
+                    self.load_bytes("%rax", "%r10", 8 * j as i64, eb_bytes(size, j));
+                    self.push();
+                }
                 continue;
             }
             self.expr(&args[i], f)?;
@@ -2119,22 +2412,72 @@ impl<'a> Gen<'a> {
             }
         }
         for i in (0..args.len()).rev() {
-            if matches!(plan[i], Dest::Stack) {
-                continue;
+            match &plan[i] {
+                Slot::Stack(..) => continue,
+                Slot::Parts(parts) => {
+                    let np = parts.len();
+                    if np == 0 {
+                        // An empty struct argument: the expression is still
+                        // evaluated, because it may have side effects, and
+                        // nothing is passed.
+                        self.expr(&args[i], f)?;
+                        continue;
+                    }
+                    let size = self.types.size_of(args[i].ty);
+                    self.expr(&args[i], f)?;
+                    self.emit("mov %rax, %r10");
+                    for j in (0..np).rev() {
+                        self.load_bytes("%rax", "%r10", 8 * j as i64, eb_bytes(size, j));
+                        self.push();
+                    }
+                }
+                Slot::Int(_) => {
+                    self.expr(&args[i], f)?;
+                    self.push();
+                }
+                Slot::Flt(_) => {
+                    self.expr(&args[i], f)?;
+                    self.pushf();
+                }
             }
-            self.expr(&args[i], f)?;
-            if self.types.is_float(args[i].ty) {
-                self.pushf();
-            } else {
-                self.push();
+        }
+        // THE HIDDEN RETURN POINTER, when there is a destination to use. It is
+        // computed after every argument is already on the stack, so that
+        // whatever `addr` does on the way cannot disturb one - and before the
+        // pops, because `addr` may use the very registers they fill. No
+        // argument can be in %rdi: `plan_args` was told about the pointer and
+        // started at the second register.
+        if sret {
+            if let Some(d) = dest {
+                self.addr(d, f)?;
+                self.emit("mov %rax, %rdi");
             }
         }
         for i in 0..args.len() {
-            match plan[i] {
-                Dest::Int(k) => self.pop(ARGS64[k]),
-                Dest::Flt(k) => self.popf(ARGSF[k]),
-                Dest::Stack => {}
+            match &plan[i] {
+                Slot::Int(k) => self.pop(ARGS64[*k]),
+                Slot::Flt(k) => self.popf(ARGSF[*k]),
+                Slot::Parts(parts) => {
+                    for p in parts.clone() {
+                        match p {
+                            Part::Int(k) => self.pop(ARGS64[k]),
+                            Part::Flt(k) => self.popf(ARGSF[k]),
+                        }
+                    }
+                }
+                Slot::Stack(..) => {}
             }
+        }
+        // The scratch buffer's address, now that the stack above it is exactly
+        // the argument block, the padding and the callee slot. A `lea` touches
+        // nothing else, so this is safe after the registers are loaded - which
+        // `addr` would not be.
+        if bslots > 0 {
+            let s = format!(
+                "lea {}(%rsp), %rdi",
+                8 * (ns + pad + usize::from(indirect))
+            );
+            self.emit(&s);
         }
         // %al is the number of vector registers used, which a variadic callee
         // reads to know how much of its register save area holds arguments.
@@ -2166,8 +2509,9 @@ impl<'a> Gen<'a> {
             let s = format!("call {name}");
             self.emit(&s);
         }
-        // Reclaim the stack arguments, the padding, and the callee slot.
-        let slots = ns + pad + usize::from(indirect);
+        // Reclaim the stack arguments, the padding, the callee slot and any
+        // buffer for a discarded return value.
+        let slots = ns + pad + usize::from(indirect) + bslots;
         if slots > 0 {
             let s = format!("add ${}, %rsp", 8 * slots);
             self.emit(&s);
@@ -2289,11 +2633,251 @@ fn reg_at(reg64: &str, size: u64) -> String {
     }
 }
 
+// ------------------------------------------- System V eightbyte classification
+
+/// One eightbyte's class.
+///
+/// The ABI has more of them - X87, X87UP, COMPLEX_X87 - but this compiler maps
+/// `long double` to `double` (a narrowing recorded in `ast.rs` rather than
+/// pretended away) and has no complex types, so these two are the only ones
+/// that can arise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Eb {
+    Int,
+    Sse,
+}
+
+/// WHICH REGISTER FILE EACH EIGHTBYTE OF AN AGGREGATE BELONGS IN, which decides
+/// everything about how a struct is passed and returned.
+///
+/// `None` is the MEMORY class: on the stack as an argument, through a hidden
+/// pointer as a return value. Anything larger than two eightbytes is MEMORY,
+/// and so is anything this cannot classify - an incomplete array member, a
+/// nesting deeper than eight levels, a leaf that reaches past the size the
+/// layout came to. That default is safe in one direction only, and it is this
+/// one: MEMORY is always a CORRECT way to pass an object, merely a slower one,
+/// while a register class guessed wrongly puts half a struct in the wrong file
+/// and nothing downstream can notice.
+///
+/// `Some(classes)` has one entry per eightbyte. The fields are walked down to
+/// their scalar leaves and each leaf merges its own class into every eightbyte
+/// it touches; INTEGER beats SSE, because a pointer sharing an eightbyte with a
+/// float has to arrive in a general register for the pointer to be usable.
+///
+/// A UNION NEEDS NOTHING SPECIAL. Every member is at offset 0, so the walk
+/// merges them all into the same eightbyte - which is exactly what the ABI says
+/// to do. Nor do the aliases this compiler appends for an anonymous member's
+/// fields: merging is idempotent, so counting those bytes twice cannot change
+/// the answer.
+///
+/// NOT IMPLEMENTED: a field at an offset its own alignment does not permit makes
+/// the whole object MEMORY. That cannot arise here, because there is no
+/// `__attribute__((packed))` and `layout` always aligns a field naturally - and
+/// the day there is one, this is where the check belongs.
+fn classify(types: &Types, ty: TypeId) -> Option<Vec<Eb>> {
+    let size = types.size_of(ty);
+    if size == 0 {
+        // An empty struct: GNU C allows one, and it occupies no register and no
+        // stack slot. Not the same thing as MEMORY, which would pass zero bytes
+        // of stack and still consume a slot.
+        return Some(Vec::new());
+    }
+    if size > 16 {
+        return None;
+    }
+    let n = ((size + 7) / 8) as usize;
+    let mut cls: Vec<Option<Eb>> = vec![None; n];
+    if !classify_into(types, ty, 0, &mut cls, 0) {
+        return None;
+    }
+    // An eightbyte of nothing but padding has no class of its own. INTEGER is
+    // the answer gcc gives, and a general register can carry padding bytes that
+    // an SSE one would be the wrong file for.
+    Some(cls.into_iter().map(|c| c.unwrap_or(Eb::Int)).collect())
+}
+
+/// The walk down to the scalar leaves. `false` means MEMORY.
+fn classify_into(
+    types: &Types,
+    ty: TypeId,
+    at: u64,
+    cls: &mut [Option<Eb>],
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match types.kind(ty) {
+        TyKind::Record(r) => {
+            for fld in &types.records[*r].fields {
+                if !classify_into(types, fld.ty, at + fld.offset, cls, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        TyKind::Array(elem, Some(k)) => {
+            let elem = *elem;
+            let esz = types.size_of(elem);
+            if esz == 0 {
+                return true;
+            }
+            for i in 0..*k {
+                if !classify_into(types, elem, at + i * esz, cls, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        // An incomplete array is a flexible member, which cannot be passed by
+        // value at all. MEMORY rather than a guess.
+        TyKind::Array(_, None) => false,
+        TyKind::Func(_) => false,
+        TyKind::Void => true,
+        TyKind::Float(_) => merge_class(cls, at, types.size_of(ty), Eb::Sse),
+        // An integer, a pointer, an enum - and a bit-field, whose `offset` is
+        // its storage unit's and whose type is the unit's, which is the right
+        // thing to merge.
+        _ => merge_class(cls, at, types.size_of(ty), Eb::Int),
+    }
+}
+
+fn merge_class(cls: &mut [Option<Eb>], at: u64, size: u64, c: Eb) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let first = (at / 8) as usize;
+    let last = ((at + size - 1) / 8) as usize;
+    if last >= cls.len() {
+        // A leaf reaching past the record's own size. Nothing should produce
+        // one; MEMORY rather than writing outside the vector or ignoring it.
+        return false;
+    }
+    for i in first..=last {
+        cls[i] = Some(match cls[i] {
+            None => c,
+            Some(Eb::Int) => Eb::Int,
+            Some(Eb::Sse) => {
+                if c == Eb::Int {
+                    Eb::Int
+                } else {
+                    Eb::Sse
+                }
+            }
+        });
+    }
+    true
+}
+
+/// How many bytes of the object the `i`th eightbyte actually holds. The last
+/// one of a 12-byte struct holds four, and reading eight would read four bytes
+/// that are not part of the object.
+fn eb_bytes(size: u64, i: usize) -> u64 {
+    size.saturating_sub(8 * i as u64).min(8)
+}
+
+/// Where ONE argument goes.
+#[derive(Clone, Debug)]
+enum Slot {
+    Int(usize),
+    Flt(usize),
+    /// A struct in registers: one entry per eightbyte, in order.
+    Parts(Vec<Part>),
+    /// On the stack: the index of its first eightbyte slot in the argument
+    /// block, and how many slots it takes. A scalar takes one; a MEMORY-class
+    /// struct takes one per eightbyte.
+    Stack(usize, usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    Int(usize),
+    Flt(usize),
+}
+
+/// THE ARGUMENT PLAN, computed once and read by both sides of the call.
+///
+/// `sret` says the function returns a MEMORY-class struct, which spends `%rdi`
+/// on the hidden pointer before any argument is placed.
+///
+/// A STRUCT THAT WOULD NOT FIT GOES WHOLLY ON THE STACK. There is no splitting
+/// one half into a register and the other into the argument block - the ABI is
+/// explicit about it - and getting that wrong would be invisible on every call
+/// where the registers happened to be free.
+///
+/// Returns the slots, how many vector registers were used (which `%al` has to
+/// carry to a variadic callee), and how many eightbytes of stack the argument
+/// block needs.
+fn plan_args(types: &Types, tys: &[TypeId], sret: bool) -> (Vec<Slot>, usize, usize) {
+    let mut ni = usize::from(sret);
+    let mut nf = 0usize;
+    let mut ns = 0usize;
+    let mut out: Vec<Slot> = Vec::with_capacity(tys.len());
+    for &ty in tys {
+        if matches!(types.kind(ty), TyKind::Record(_)) {
+            let size = types.size_of(ty);
+            let slots = ((size + 7) / 8) as usize;
+            match classify(types, ty) {
+                None => {
+                    out.push(Slot::Stack(ns, slots));
+                    ns += slots;
+                }
+                Some(ebs) if ebs.is_empty() => out.push(Slot::Parts(Vec::new())),
+                Some(ebs) => {
+                    let want_i = ebs.iter().filter(|c| **c == Eb::Int).count();
+                    let want_f = ebs.len() - want_i;
+                    if ni + want_i <= 6 && nf + want_f <= 8 {
+                        let mut parts = Vec::with_capacity(ebs.len());
+                        for c in &ebs {
+                            match c {
+                                Eb::Int => {
+                                    parts.push(Part::Int(ni));
+                                    ni += 1;
+                                }
+                                Eb::Sse => {
+                                    parts.push(Part::Flt(nf));
+                                    nf += 1;
+                                }
+                            }
+                        }
+                        out.push(Slot::Parts(parts));
+                    } else {
+                        out.push(Slot::Stack(ns, slots));
+                        ns += slots;
+                    }
+                }
+            }
+            continue;
+        }
+        if types.is_float(ty) {
+            if nf >= 8 {
+                out.push(Slot::Stack(ns, 1));
+                ns += 1;
+            } else {
+                out.push(Slot::Flt(nf));
+                nf += 1;
+            }
+        } else if ni >= 6 {
+            out.push(Slot::Stack(ns, 1));
+            ns += 1;
+        } else {
+            out.push(Slot::Int(ni));
+            ni += 1;
+        }
+    }
+    (out, nf, ns)
+}
+
 /// The function being generated: its locals and their frame offsets.
 struct Fn<'a> {
     locals: &'a [Local],
     offsets: &'a [i64],
     name: &'a str,
+    /// What the function returns, which `return` needs in order to know how.
+    ret: TypeId,
+    /// Frame offset of the hidden pointer a MEMORY-class return value is
+    /// written through, or 0 when the return value is not one.
+    sret: i64,
     /// Frame offset of the register save area, or 0 if this function is not
     /// variadic.
     va_base: i64,

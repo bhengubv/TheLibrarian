@@ -111,6 +111,82 @@ reject() {
     "$(head -1 "$W/$name.lberr" | sed 's/^error: //' | cut -c1-58)"
 }
 
+# cross <name> <callee source> <caller source>
+#
+# THE ONLY TEST HERE THAT CAN CATCH A WRONG ABI.
+#
+# Every other case compiles both sides of a call with the same compiler, so a
+# classification that is wrong in the SAME WAY on both sides passes: the caller
+# puts the struct wherever the callee looks for it, and they agree with each
+# other while agreeing with nothing else. That is not a hypothetical - the
+# caller's plan and the callee's plan come from one function in this compiler
+# precisely so they cannot disagree, which is exactly what makes a shared
+# mistake invisible.
+#
+# So each case is built twice more: once with `librarian cc` compiling the
+# CALLEE and `cc` the caller, once the other way round, linked and run both
+# times. Now the two halves have to agree with the ABI rather than with each
+# other, and the control is still `cc` building both.
+cross() {
+  local name=$1 callee=$2 caller=$3
+  printf '%s' "$callee" > "$W/$name.ce.c"
+  printf '%s' "$caller" > "$W/$name.cr.c"
+  if ! "$CC" -w -o "$W/$name.both" "$W/$name.ce.c" "$W/$name.cr.c" \
+       2>"$W/$name.ccerr"; then
+    printf '  SKIP %-28s cc itself rejects it: %s\n' "$name" \
+      "$(head -1 "$W/$name.ccerr")"
+    return
+  fi
+  local want_out want_rc
+  want_out=$("$W/$name.both" 2>&1)
+  want_rc=$?
+
+  local half other
+  for half in ce cr; do
+    other=cr
+    if [ "$half" = cr ]; then other=ce; fi
+    if ! "$L" cc "${SYS[@]}" -c -o "$W/$name.$half.o" "$W/$name.$half.c" \
+         2>"$W/$name.$half.err"; then
+      fail=$((fail + 1))
+      printf '  FAIL %-28s %s\n' "$name/$half" \
+        "$(head -1 "$W/$name.$half.err" | cut -c1-80)"
+      printf '%s\tcompile: %s\n' "$name/$half" \
+        "$(head -3 "$W/$name.$half.err" | tr '\n' ' ')" >> "$W/failures.txt"
+      continue
+    fi
+    if ! "$CC" -w -c -o "$W/$name.$other.o" "$W/$name.$other.c" \
+         2>>"$W/$name.$half.err"; then
+      printf '  SKIP %-28s cc cannot compile the other half on its own\n' \
+        "$name/$half"
+      continue
+    fi
+    if ! "$CC" -o "$W/$name.$half.bin" "$W/$name.ce.o" "$W/$name.cr.o" \
+         2>>"$W/$name.$half.err"; then
+      fail=$((fail + 1))
+      printf '  FAIL %-28s link: %s\n' "$name/$half" \
+        "$(tail -1 "$W/$name.$half.err" | cut -c1-70)"
+      printf '%s\tlink failed\n' "$name/$half" >> "$W/failures.txt"
+      continue
+    fi
+    local got_out got_rc
+    got_out=$("$W/$name.$half.bin" 2>&1)
+    got_rc=$?
+    if [ "$got_rc" = "$want_rc" ] && [ "$got_out" = "$want_out" ]; then
+      pass=$((pass + 1))
+      printf '  ok   %-28s rc=%s (librarian built the %s)\n' \
+        "$name/$half" "$got_rc" \
+        "$([ "$half" = ce ] && echo callee || echo caller)"
+    else
+      fail=$((fail + 1))
+      printf '  WRONG %-27s rc %s/%s  out %q vs %q\n' \
+        "$name/$half" "$got_rc" "$want_rc" "$got_out" "$want_out"
+      printf '%s\tABI disagreement: rc %s want %s, out %q want %q\n' \
+        "$name/$half" "$got_rc" "$want_rc" "$got_out" "$want_out" \
+        >> "$W/failures.txt"
+    fi
+  done
+}
+
 echo "######## librarian cc, against $($CC --version 2>/dev/null | head -1) ########"
 echo
 
@@ -416,6 +492,147 @@ check asm_long_operand 'int main(void) { long x = 100; long y; __asm__ ("movq %1
 check asm_byte_modifier 'int main(void) { int x = 0; __asm__ ("movb $5, %b0" : "=r"(x)); return x & 0xff; }'
 check asm_in_loop 'int main(void) { int s = 0; for (int i = 0; i < 4; i++) { int t = i; __asm__ ("addl $1, %0" : "+r"(t)); s += t; } return s; }'
 check asm_percent_literal 'int printf(const char *f, ...); int main(void) { int x = 9; __asm__ ("addl $1, %0" : "+r"(x)); printf("%d\n", x); return 0; }'
+
+# ------------------------------------------------ structs by value, both ways
+#
+# System V's eightbyte classification, which was the last codegen gap libuv
+# reached: `uv_buf_init` returns a struct and `buf = uv_buf_init(...)` assigns
+# the result.
+#
+# THE EDGES ARE THE POINT, not the two-int case. A struct of 16 bytes or less
+# comes apart into eightbytes and each one goes in the file its own contents
+# demand - so `{ double; long; }` arrives in %xmm0 and %rax, and `{ long;
+# double; }` in %rax and %xmm0. Anything larger goes in memory, and a MEMORY
+# return value is written through a hidden pointer that spends %rdi before the
+# first argument gets a register. A struct that would need two registers when
+# one is left goes wholly on the stack, not half and half. Each of those is a
+# place where plausible code is wrong code, and the control is the only thing
+# that can tell.
+check struct_arg_pair 'struct p { int x; int y; }; int sum(struct p a) { return a.x * 10 + a.y; } int main(void) { struct p v = { 3, 4 }; return sum(v); }'
+check struct_arg_small 'struct s { int x; }; int get(struct s a) { return a.x; } int main(void) { struct s v = { 7 }; return get(v); }'
+check struct_arg_char3 'struct s { char a; char b; char c; }; int get(struct s v) { return v.a * 100 + v.b * 10 + v.c; } int main(void) { struct s v = { 1, 2, 3 }; return get(v); }'
+check struct_arg_odd12 'struct s { int a; int b; int c; }; int get(struct s v) { return v.a * 100 + v.b * 10 + v.c; } int main(void) { struct s v = { 1, 2, 3 }; return get(v); }'
+check struct_arg_memory 'struct s { long a; long b; long c; }; int get(struct s v) { return (int)(v.a * 100 + v.b * 10 + v.c); } int main(void) { struct s v = { 1, 2, 3 }; return get(v); }'
+check struct_arg_memory_odd 'struct s { long a; long b; int c; }; int get(struct s v) { return (int)(v.a * 100 + v.b * 10) + v.c; } int main(void) { struct s v = { 1, 2, 3 }; return get(v); }'
+check struct_arg_doubles 'struct v { double x; double y; }; int get(struct v p) { return (int)(p.x * 10 + p.y); } int main(void) { struct v p = { 1.5, 2.5 }; return get(p); }'
+check struct_arg_mixed_df 'struct m { double d; long n; }; int get(struct m v) { return (int)v.d * 10 + (int)v.n; } int main(void) { struct m v = { 2.5, 3 }; return get(v); }'
+check struct_arg_mixed_fd 'struct m { long n; double d; }; int get(struct m v) { return (int)v.n * 10 + (int)v.d; } int main(void) { struct m v = { 3, 2.5 }; return get(v); }'
+check struct_arg_float_pair 'struct f2 { float a; float b; }; int get(struct f2 v) { return (int)(v.a * 10 + v.b); } int main(void) { struct f2 v = { 1.5f, 2.5f }; return get(v); }'
+check struct_arg_float3 'struct f3 { float a; float b; float c; }; int get(struct f3 v) { return (int)(v.a + v.b + v.c); } int main(void) { struct f3 v = { 1.5f, 2.5f, 3.0f }; return get(v); }'
+check struct_arg_ptr_double 'struct pd { int *p; double d; }; int get(struct pd v) { return *v.p * 10 + (int)v.d; } int main(void) { int n = 4; struct pd v = { &n, 2.5 }; return get(v); }'
+check struct_arg_int_float_share 'struct s { int a; float b; }; int get(struct s v) { return v.a * 10 + (int)v.b; } int main(void) { struct s v = { 3, 4.5f }; return get(v); }'
+check struct_arg_after_five 'struct s { int x; }; int f(int a, int b, int c, int d, int e, struct s g) { return a+b+c+d+e+g.x; } int main(void) { struct s v = { 6 }; return f(1,2,3,4,5,v); }'
+check struct_arg_exhausts_regs 'struct p { long a; long b; }; int f(int a, int b, int c, int d, int e, struct p g) { return a+b+c+d+e+(int)(g.a*10+g.b); } int main(void) { struct p v = { 1, 2 }; return f(1,2,3,4,5,v); }'
+check struct_arg_two_structs 'struct p { int x; int y; }; int f(struct p a, struct p b) { return a.x+a.y*10+b.x*100+b.y*1000; } int main(void) { struct p u = {1,2}; struct p v = {3,4}; return f(u,v) % 256; }'
+check struct_arg_with_scalars 'struct p { int x; int y; }; int f(int a, struct p b, int c, double d) { return a + b.x + b.y + c + (int)d; } int main(void) { struct p v = {2,3}; return f(1,v,4,5.5); }'
+check struct_arg_member 'struct in { int a; int b; }; struct out { struct in i; int c; }; int get(struct in v) { return v.a * 10 + v.b; } int main(void) { struct out o = { { 3, 4 }, 5 }; return get(o.i); }'
+check struct_arg_deref 'struct p { int x; int y; }; int get(struct p v) { return v.x + v.y; } int main(void) { struct p a = { 5, 6 }; struct p *q = &a; return get(*q); }'
+check struct_arg_array_member 'struct s { char c[16]; }; int get(struct s v) { return v.c[0] + v.c[15]; } int main(void) { struct s v; for (int i = 0; i < 16; i++) v.c[i] = i; return get(v); }'
+check struct_arg_union 'union u { float f; int i; }; struct s { union u u; int n; }; int get(struct s v) { return v.u.i + v.n; } int main(void) { struct s v; v.u.i = 7; v.n = 2; return get(v); }'
+check struct_arg_al_count 'int printf(const char *f, ...); struct v { double x; double y; }; int add(struct v a, double b) { return (int)(a.x + a.y + b); } int main(void) { struct v p = { 1.5, 2.5 }; printf("%d\n", add(p, 3.5)); return 0; }'
+check struct_param_modified 'struct p { int x; int y; }; int f(struct p v) { v.x += 10; return v.x + v.y; } int main(void) { struct p a = { 1, 2 }; int r = f(a); return r + a.x; }'
+check struct_param_memory_modified 'struct s { long a; long b; long c; }; int f(struct s v) { v.a += 10; return (int)(v.a + v.b + v.c); } int main(void) { struct s a = { 1, 2, 3 }; int r = f(a); return r + (int)a.a; }'
+check struct_arg_compound_literal 'struct p { int x; int y; }; int sum(struct p v) { return v.x * 10 + v.y; } int main(void) { return sum((struct p){ 4, 5 }); }'
+# An empty struct is GNU C rather than C, and it occupies no register and no
+# stack slot - which is not the same as being passed in memory. If `cc` refuses
+# it the case says so and is not scored.
+check struct_empty 'struct e {}; int take(struct e v, int n) { return n; } struct e mk(void) { struct e r; return r; } int main(void) { struct e v = mk(); return take(v, 7); }'
+
+check struct_return_pair 'struct p { int x; int y; }; struct p mk(int a, int b) { struct p r; r.x = a; r.y = b; return r; } int main(void) { struct p v = mk(3, 4); return v.x * 10 + v.y; }'
+check struct_return_buf 'typedef struct { char *base; unsigned long len; } buf_t; buf_t mk(char *b, unsigned long l) { buf_t r; r.base = b; r.len = l; return r; } int main(void) { buf_t b = mk("hi", 2); return (int)b.len * 10 + (b.base[0] == 104); }'
+check struct_return_memory 'struct s { long a; long b; long c; }; struct s mk(void) { struct s r; r.a = 1; r.b = 2; r.c = 3; return r; } int main(void) { struct s v = mk(); return (int)(v.a * 100 + v.b * 10 + v.c); }'
+check struct_return_doubles 'struct v { double x; double y; }; struct v mk(double a, double b) { struct v r; r.x = a; r.y = b; return r; } int main(void) { struct v p = mk(1.5, 2.5); return (int)(p.x * 10 + p.y); }'
+check struct_return_mixed 'struct m { double d; long n; }; struct m mk(void) { struct m r; r.d = 2.5; r.n = 3; return r; } int main(void) { struct m v = mk(); return (int)v.d * 10 + (int)v.n; }'
+check struct_return_odd12 'struct s { int a; int b; int c; }; struct s mk(void) { struct s r; r.a = 1; r.b = 2; r.c = 3; return r; } int main(void) { struct s v = mk(); return v.a * 100 + v.b * 10 + v.c; }'
+check struct_return_char3 'struct s { char a; char b; char c; }; struct s mk(void) { struct s r; r.a = 1; r.b = 2; r.c = 3; return r; } int main(void) { struct s v = mk(); return v.a * 100 + v.b * 10 + v.c; }'
+check struct_return_float3 'struct f3 { float a; float b; float c; }; struct f3 mk(void) { struct f3 r; r.a = 1.5f; r.b = 2.5f; r.c = 3.0f; return r; } int main(void) { struct f3 v = mk(); return (int)(v.a + v.b + v.c); }'
+check struct_return_member 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 4; r.y = 5; return r; } int main(void) { return mk().x * 10 + mk().y; }'
+check struct_return_discarded 'struct s { long a; long b; long c; }; int n; struct s mk(void) { n++; struct s r; r.a = 1; r.b = 2; r.c = 3; return r; } int main(void) { mk(); mk(); return n; }'
+check struct_return_discarded_small 'struct p { int x; int y; }; int n; struct p mk(void) { n += 3; struct p r; r.x = 1; r.y = 2; return r; } int main(void) { mk(); return n; }'
+check struct_roundtrip 'struct p { int x; int y; }; struct p twice(struct p v) { struct p r; r.x = v.x * 2; r.y = v.y * 2; return r; } int main(void) { struct p a = { 3, 4 }; struct p b = twice(twice(a)); return b.x + b.y; }'
+check struct_return_nested 'struct p { int x; int y; }; struct p mk(int a) { struct p r; r.x = a; r.y = a + 1; return r; } int sum(struct p v) { return v.x + v.y; } int main(void) { return sum(mk(10)); }'
+check struct_return_through_ptr 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 6; r.y = 7; return r; } int main(void) { struct p a; struct p *q = &a; *q = mk(); return a.x + a.y; }'
+check struct_return_in_loop 'struct p { int x; int y; }; struct p mk(int i) { struct p r; r.x = i; r.y = i * 2; return r; } int main(void) { int s = 0; for (int i = 0; i < 4; i++) { struct p v = mk(i); s += v.x + v.y; } return s; }'
+check struct_return_func_ptr 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 20; r.y = 22; return r; } int main(void) { struct p (*fp)(void) = mk; struct p v = fp(); return v.x + v.y; }'
+check struct_return_memory_param 'struct s { long a; long b; long c; }; struct s shift(struct s v) { struct s r; r.a = v.b; r.b = v.c; r.c = v.a; return r; } int main(void) { struct s v = { 1, 2, 3 }; struct s w = shift(v); return (int)(w.a * 100 + w.b * 10 + w.c); }'
+check struct_return_assign_chain 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 1; r.y = 2; return r; } int main(void) { struct p a; struct p b; a = b = mk(); return a.x + a.y + b.x + b.y; }'
+check struct_return_reassign 'struct p { int x; int y; }; struct p mk(int n) { struct p r; r.x = n; r.y = n; return r; } int main(void) { struct p v = mk(1); v = mk(20); return v.x + v.y; }'
+check struct_return_void_mix 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 3; r.y = 4; return r; } int use(int a, struct p b, int c) { return a + b.x + b.y + c; } int main(void) { return use(1, mk(), 2); }'
+check struct_return_many_args 'struct p { int x; int y; }; struct p mk(int a, int b, int c, int d, int e, int f, int g) { struct p r; r.x = a+b+c; r.y = d+e+f+g; return r; } int main(void) { struct p v = mk(1,2,3,4,5,6,7); return v.x + v.y; }'
+# A MEMORY return spends %rdi on the hidden pointer, so the SIXTH integer
+# argument is the first one that lands on the stack rather than the seventh.
+check struct_memory_return_six_args 'struct s { long a; long b; long c; }; struct s mk(int a, int b, int c, int d, int e, int f) { struct s r; r.a = a+b; r.b = c+d; r.c = e+f; return r; } int main(void) { struct s v = mk(1,2,3,4,5,6); return (int)(v.a + v.b + v.c); }'
+check struct_cond 'struct p { int x; int y; }; int main(void) { struct p a = {1,2}; struct p b = {3,4}; int n = 1; struct p c = n ? a : b; return c.x * 10 + c.y; }'
+check struct_comma 'struct p { int x; int y; }; struct p mk(void) { struct p r; r.x = 2; r.y = 3; return r; } int main(void) { int n = 0; struct p v = (n = 1, mk()); return v.x * 10 + v.y + n; }'
+check struct_return_recursive 'struct p { int x; int y; }; struct p walk(int n) { struct p r; if (n == 0) { r.x = 0; r.y = 1; return r; } r = walk(n - 1); r.x = r.y; r.y = r.x + n; return r; } int main(void) { struct p v = walk(4); return v.x + v.y; }'
+reject struct_call_is_not_an_lvalue 'struct p { int x; }; struct p mk(void) { struct p r; r.x = 1; return r; } int main(void) { mk() = mk(); return 0; }'
+
+# ------------------------------------- the same thing, across the ABI boundary
+#
+# Each of these is run twice more with the two halves built by different
+# compilers - see `cross`. A struct put in %xmm0 by one side and read out of
+# %rax by the other is the failure these exist to find, and nothing above can.
+cross abi_pair \
+  'struct p { int x; int y; }; int sum(struct p a) { return a.x * 10 + a.y; }' \
+  'struct p { int x; int y; }; int sum(struct p a); int main(void) { struct p v = { 3, 4 }; return sum(v); }'
+cross abi_doubles \
+  'struct v { double x; double y; }; int sum(struct v a) { return (int)(a.x * 10 + a.y); }' \
+  'struct v { double x; double y; }; int sum(struct v a); int main(void) { struct v v = { 1.5, 2.5 }; return sum(v); }'
+cross abi_mixed_df \
+  'struct m { double d; long n; }; int sum(struct m a) { return (int)a.d * 10 + (int)a.n; }' \
+  'struct m { double d; long n; }; int sum(struct m a); int main(void) { struct m v = { 2.5, 3 }; return sum(v); }'
+cross abi_mixed_fd \
+  'struct m { long n; double d; }; int sum(struct m a) { return (int)a.n * 10 + (int)a.d; }' \
+  'struct m { long n; double d; }; int sum(struct m a); int main(void) { struct m v = { 3, 2.5 }; return sum(v); }'
+cross abi_memory \
+  'struct s { long a; long b; long c; }; int sum(struct s v) { return (int)(v.a * 100 + v.b * 10 + v.c); }' \
+  'struct s { long a; long b; long c; }; int sum(struct s v); int main(void) { struct s v = { 1, 2, 3 }; return sum(v); }'
+cross abi_odd12 \
+  'struct s { int a; int b; int c; }; int sum(struct s v) { return v.a * 100 + v.b * 10 + v.c; }' \
+  'struct s { int a; int b; int c; }; int sum(struct s v); int main(void) { struct s v = { 1, 2, 3 }; return sum(v); }'
+cross abi_char3 \
+  'struct s { char a; char b; char c; }; int sum(struct s v) { return v.a * 100 + v.b * 10 + v.c; }' \
+  'struct s { char a; char b; char c; }; int sum(struct s v); int main(void) { struct s v = { 1, 2, 3 }; return sum(v); }'
+cross abi_float_pair \
+  'struct f2 { float a; float b; }; int sum(struct f2 v) { return (int)(v.a * 10 + v.b); }' \
+  'struct f2 { float a; float b; }; int sum(struct f2 v); int main(void) { struct f2 v = { 1.5f, 2.5f }; return sum(v); }'
+cross abi_int_float_share \
+  'struct s { int a; float b; }; int sum(struct s v) { return v.a * 10 + (int)v.b; }' \
+  'struct s { int a; float b; }; int sum(struct s v); int main(void) { struct s v = { 3, 4.5f }; return sum(v); }'
+cross abi_exhausts_regs \
+  'struct p { long a; long b; }; int f(int a, int b, int c, int d, int e, struct p g) { return a+b+c+d+e+(int)(g.a*10+g.b); }' \
+  'struct p { long a; long b; }; int f(int a, int b, int c, int d, int e, struct p g); int main(void) { struct p v = { 1, 2 }; return f(1,2,3,4,5,v); }'
+cross abi_return_pair \
+  'struct p { int x; int y; }; struct p mk(int a, int b) { struct p r; r.x = a; r.y = b; return r; }' \
+  'struct p { int x; int y; }; struct p mk(int a, int b); int main(void) { struct p v = mk(3, 4); return v.x * 10 + v.y; }'
+cross abi_return_memory \
+  'struct s { long a; long b; long c; }; struct s mk(void) { struct s r; r.a = 1; r.b = 2; r.c = 3; return r; }' \
+  'struct s { long a; long b; long c; }; struct s mk(void); int main(void) { struct s v = mk(); return (int)(v.a * 100 + v.b * 10 + v.c); }'
+cross abi_return_doubles \
+  'struct v { double x; double y; }; struct v mk(void) { struct v r; r.x = 1.5; r.y = 2.5; return r; }' \
+  'struct v { double x; double y; }; struct v mk(void); int main(void) { struct v p = mk(); return (int)(p.x * 10 + p.y); }'
+cross abi_return_odd12 \
+  'struct s { int a; int b; int c; }; struct s mk(void) { struct s r; r.a = 1; r.b = 2; r.c = 3; return r; }' \
+  'struct s { int a; int b; int c; }; struct s mk(void); int main(void) { struct s v = mk(); return v.a * 100 + v.b * 10 + v.c; }'
+cross abi_return_float3 \
+  'struct f3 { float a; float b; float c; }; struct f3 mk(void) { struct f3 r; r.a = 1.5f; r.b = 2.5f; r.c = 3.0f; return r; }' \
+  'struct f3 { float a; float b; float c; }; struct f3 mk(void); int main(void) { struct f3 v = mk(); return (int)(v.a + v.b + v.c); }'
+# `uv_buf_init`, which is the shape that stopped four of libuv's units.
+cross abi_buf_init \
+  'typedef struct { char *base; unsigned long len; } buf_t; buf_t mk(char *b, unsigned long l) { buf_t r; r.base = b; r.len = l; return r; }' \
+  'typedef struct { char *base; unsigned long len; } buf_t; buf_t mk(char *b, unsigned long l); int main(void) { buf_t b = mk("hi", 2); return (int)b.len * 10 + (b.base[0] == 104); }'
+cross abi_memory_return_six_args \
+  'struct s { long a; long b; long c; }; struct s mk(int a, int b, int c, int d, int e, int f) { struct s r; r.a = a+b; r.b = c+d; r.c = e+f; return r; }' \
+  'struct s { long a; long b; long c; }; struct s mk(int a, int b, int c, int d, int e, int f); int main(void) { struct s v = mk(1,2,3,4,5,6); return (int)(v.a + v.b + v.c); }'
+cross abi_two_structs \
+  'struct p { int x; int y; }; int f(struct p a, struct p b) { return a.x+a.y*10+b.x*100+b.y*1000; }' \
+  'struct p { int x; int y; }; int f(struct p a, struct p b); int main(void) { struct p u = {1,2}; struct p v = {3,4}; return f(u,v) % 256; }'
+cross abi_array_member \
+  'struct s { char c[16]; }; int sum(struct s v) { return v.c[0] + v.c[15]; }' \
+  'struct s { char c[16]; }; int sum(struct s v); int main(void) { struct s v; for (int i = 0; i < 16; i++) v.c[i] = i; return sum(v); }'
+cross abi_roundtrip \
+  'struct p { int x; int y; }; struct p twice(struct p v) { struct p r; r.x = v.x * 2; r.y = v.y * 2; return r; }' \
+  'struct p { int x; int y; }; struct p twice(struct p v); int main(void) { struct p a = { 3, 4 }; struct p b = twice(twice(a)); return b.x + b.y; }'
 
 echo
 echo "######## $pass passed, $fail failed ########"
