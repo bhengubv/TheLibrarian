@@ -1670,6 +1670,13 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     let mut jobs = 1usize;
     let mut policy = native::Policy::Deferred;
     let mut per_unit = false;
+    // The system include path for our own compiler, which `--policy published`
+    // needs and nothing else does. Declared on the command line rather than
+    // discovered, because it changes the key: `src/cc/sysinclude.sh` is how a
+    // caller finds it, and it reads the list out of the toolchain standing next
+    // to us rather than guessing /usr/include.
+    let mut sysinclude: Vec<PathBuf> = Vec::new();
+    let mut route = native::Route::AstJson;
     let mut i = 0;
     while i < mine.len() {
         let need = |i: usize| -> Result<&String, String> {
@@ -1703,6 +1710,16 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
                 per_unit = true;
                 i += 1;
             }
+            "--key-isystem" => {
+                sysinclude.push(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--derive" => {
+                let v = need(i)?;
+                route = native::Route::parse(v)
+                    .ok_or_else(|| format!("unknown derivation route: {v}"))?;
+                i += 2;
+            }
             other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
             other => {
                 sources.push(PathBuf::from(other));
@@ -1717,6 +1734,12 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     let shelf = catalogue::Catalogue::open(&catalogue_root);
     let machine = assessments::saved_description(&catalogue_root);
 
+    if (policy == native::Policy::Published || route == native::Route::OwnParse)
+        && sysinclude.is_empty()
+    {
+        return Err("--policy published derives the key with our own compiler, which needs the system include path: pass --key-isystem <dir> for each directory `src/cc/sysinclude.sh` prints. Guessing it would put a wrong fact in every key."
+            .into());
+    }
     let outcome = native::build(
         &sources,
         &toolchain,
@@ -1725,9 +1748,29 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         machine,
         jobs,
         policy,
+        &sysinclude,
+        route,
     )
     .map_err(|e| e.to_string())?;
 
+    println!("route     {}", route.name());
+    if route == native::Route::OwnParse {
+        // Loud, specific, and in front of every result this route produces.
+        // 038 measured 4 units served from the shelf whose objects had moved,
+        // on the commit that edits `src/queue.h` - ten `static inline`
+        // functions, whose BODIES are not in the published key because
+        // `publish::render_row` renders a declaration's storage and type and
+        // nothing else. A route with a known missed change is not a route
+        // anybody should reach for without being told.
+        eprintln!(
+            "WARNING: --derive own-parse has a KNOWN MISSED CHANGE. A function \
+defined in a header carries its body into every unit that includes it, and the \
+published key does not cover that body, so editing an inline function's body \
+moves the object and not the key. Measured on libuv: 4 units served stale over \
+`src/queue.h`. See experiments/038-wiring-the-own-parse-key/RESULT.md. Use \
+--derive ast-json for anything whose answer has to be right."
+        );
+    }
     println!(
         "{:<8} {:>6} {:>11} {:>9} {:>8} {:>11} {:>11} {:>11}",
         "POLICY", "UNITS", "RECOGNISED", "COMPILED", "DERIVED", "WALL", "DEFERRED", "TOTAL"
@@ -1743,6 +1786,25 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         benchmarking::ms(outcome.deferred_us),
         benchmarking::ms(outcome.total_us())
     );
+    if !outcome.unkeyable.is_empty() {
+        // Named, not just counted. These units were keyed by the OTHER route,
+        // so a reader can see how much of a result attributed to one route was
+        // actually produced by the other.
+        println!(
+            "fellback\t{}\tunit(s) our own compiler could not describe, keyed \
+by the AST-JSON route instead",
+            outcome.unkeyable.len()
+        );
+        for (path, why) in outcome.unkeyable.iter().take(5) {
+            println!("  {}\t{}", path.display(), why.lines().next().unwrap_or(""));
+        }
+    }
+    if outcome.walk_us > 0 {
+        // The marginal cost of every key this build produced, from inside the
+        // compiler. On its own line so a parser of the table above is not
+        // affected by its arrival.
+        println!("walk	{}", outcome.walk_us);
+    }
     if per_unit {
         // Machine-readable and stable: one line per unit, tab separated, after
         // a marker. A replay parses this, so the columns are fixed and the

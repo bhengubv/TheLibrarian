@@ -90,7 +90,21 @@ command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 \
 
 # /tmp does not survive between wsl.exe invocations, so the binary is rebuilt
 # rather than assumed. 024 measured this at 13 seconds, offline.
+#
+# ALWAYS re-staged and rebuilt, not just when the binary is missing. The first
+# version of this script skipped the build whenever a binary was there, and the
+# next run of it measured a binary from before `--derive` existed: every commit
+# came back `skip: unknown argument`. A binary nobody rebuilt is a binary
+# nobody checked, which is 017's and 032's defect in a third form - a harness
+# reporting on work that did not happen. REUSE_BIN=1 is for iterating on the
+# harness itself and says what it is doing.
 BIN="$BUILD/target/release/librarian"
+if [ "${REUSE_BIN:-0}" = 1 ] && [ -x "$BIN" ]; then
+  echo "=== REUSE_BIN=1: measuring the binary already at $BIN ==="
+  echo "    $(md5sum "$BIN" | cut -c1-12)  built $(date -r "$BIN" '+%F %T')"
+else
+  rm -f "$BIN"
+fi
 if [ ! -x "$BIN" ]; then
   echo "=== building librarian for linux, offline ==="
   rm -rf "$BUILD/src"
@@ -109,12 +123,14 @@ if [ ! -x "$BIN" ]; then
     || die "the offline build failed"
 fi
 [ -x "$BIN" ] || die "no binary at $BIN"
+echo "librarian $(md5sum "$BIN" | cut -c1-12), built $(date -r "$BIN" '+%F %T')"
 
 echo "######## Experiment 037: the replay, on Linux ########"
 echo "harness: 020, parameterised by PLATFORM - same arms, same alternation,"
 echo "         same object-byte ground truth, same two correctness gates"
 echo "fixture: libuv, decided in item C: AnyPS5 has one commit and cannot be"
 echo "         replayed, and 035 measured it the worse fixture anyway"
+echo "derive:  ${DERIVE:-ast-json}"
 echo
 
 export PLATFORM=linux
@@ -124,6 +140,10 @@ export LIBUV
 export COMMITS
 export JOBS
 export VERIFY_OBJECTS=${VERIFY_OBJECTS:-1}
+# Which parser answers "what does this unit use". The default is the route 020
+# published, so this script reproduces 037's own figure unless asked otherwise;
+# DERIVE=own-parse is 032's route, now wired into `build-c`.
+export DERIVE=${DERIVE:-ast-json}
 export TMPDIR=/tmp
 
 exec python3 "$REPO/experiments/020-replay-measured/measure.py"

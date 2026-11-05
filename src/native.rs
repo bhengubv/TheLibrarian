@@ -69,6 +69,24 @@ pub enum Policy {
     /// Derive only when it could hit. A unit never recorded before is compiled
     /// at once and its key is derived afterwards, off the critical path.
     Deferred,
+    /// Derive the key as a BY-PRODUCT of compiling, with our own compiler,
+    /// and never speculatively.
+    ///
+    /// The route [032](../experiments/032-key-from-our-own-parse/RESULT.md)
+    /// measured, wired into the build. Every other policy can spend a compiler
+    /// process to answer "has this unit changed" before deciding whether to
+    /// compile it. This one cannot, and that is deliberate: our own compiler's
+    /// PARSE is 93-109% of its own COMPILE - measured, because the back end is
+    /// a fraction of its cost - so a derivation whose only purpose is to decide
+    /// costs about what it was trying to avoid. 032's 1.2-4.1% is the cost of
+    /// the WALK over a tree the compile built anyway, which is a different
+    /// quantity, and conflating the two is how this route came to look
+    /// eighteen times cheaper than the bar.
+    ///
+    /// So: the cheap fingerprint recognises, or the unit is compiled and its
+    /// key falls out of the same parse. Identity wins exactly where the
+    /// fingerprint hits, and pays a walk everywhere else.
+    Published,
     /// Compile everything and remember nothing. The status quo, run through
     /// exactly this code so a baseline is not a different program.
     ///
@@ -86,6 +104,7 @@ impl Policy {
         match self {
             Policy::Eager => "eager",
             Policy::Deferred => "deferred",
+            Policy::Published => "published",
             Policy::Compile => "compile",
         }
     }
@@ -94,7 +113,41 @@ impl Policy {
         match s {
             "eager" => Some(Policy::Eager),
             "deferred" => Some(Policy::Deferred),
+            "published" => Some(Policy::Published),
             "compile" => Some(Policy::Compile),
+            _ => None,
+        }
+    }
+}
+
+/// Which parser answers "what does this unit use".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    /// Drive the toolchain's compiler and read the AST it writes out as JSON.
+    /// What every experiment before 032 measured, and what
+    /// [037](../experiments/037-the-replay-on-linux/RESULT.md) measured at
+    /// 387% of a compile.
+    AstJson,
+    /// Parse with our own compiler, in process.
+    /// [032](../experiments/032-key-from-our-own-parse/RESULT.md)'s route. No
+    /// second process and no JSON - but it is still a parse, and our parse is
+    /// 93-109% of our own compile, so what decides whether it pays is the
+    /// compile it is being weighed against.
+    OwnParse,
+}
+
+impl Route {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Route::AstJson => "ast-json",
+            Route::OwnParse => "own-parse",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Route> {
+        match s {
+            "ast-json" => Some(Route::AstJson),
+            "own-parse" => Some(Route::OwnParse),
             _ => None,
         }
     }
@@ -117,6 +170,16 @@ pub struct Outcome {
     pub wall_us: u128,
     /// Wall time of the bookkeeping that followed it. Reported, never folded in.
     pub deferred_us: u128,
+    /// Under `Published`, the time the walks inside the compiles took, summed.
+    /// The marginal cost of every key this build produced, measured from inside
+    /// the compiler rather than differenced from two wall times - 032 had to
+    /// make that change after a difference of two seconds reported a negative
+    /// cost.
+    pub walk_us: u128,
+    /// Units no key could be computed for, which are compiled every build and
+    /// never recognised. Reported, because a route that silently keys fewer
+    /// units than it was asked about would look cheap for the wrong reason.
+    pub unkeyable: Vec<(PathBuf, String)>,
     pub policy: Policy,
 }
 
@@ -190,6 +253,11 @@ fn object_of(source: &Path) -> String {
 /// work to do afterwards if any.
 struct Decided {
     outcome: UnitOutcome,
+    /// What the walk inside this unit's compile cost, when there was one.
+    walk_us: u128,
+    /// Why no key could be computed for this unit, when none could. A unit
+    /// with one of these is compiled every time and never recognised.
+    unkeyable: Option<String>,
     /// Set when the unit was compiled without a key, so the key and the
     /// manifest still have to be recorded. Carries the fingerprint the key will
     /// be filed under.
@@ -205,6 +273,8 @@ fn decide(
     machine: &Option<Identity>,
     catalogue: &Catalogue,
     policy: Policy,
+    sysinclude: &[PathBuf],
+    route: Route,
 ) -> io::Result<Decided> {
     let object = object_of(source);
 
@@ -219,6 +289,8 @@ fn decide(
                 derived_on_path: false,
             },
             to_record: None,
+            walk_us: 0,
+            unkeyable: None,
         });
     }
 
@@ -237,6 +309,94 @@ fn decide(
         closure.as_deref(),
     )?;
 
+    // The published route, which never spends a parse on a question.
+    if policy == Policy::Published {
+        if let Some(key) = catalogue.noted(FINGERPRINTS, &print) {
+            if let Recall::Recalled(manifest) = catalogue.recall(&key) {
+                catalogue.restore(&manifest, root)?;
+                return Ok(Decided {
+                    outcome: UnitOutcome {
+                        source: source.to_path_buf(),
+                        verdict: Verdict::Recognised,
+                        derived_on_path: false,
+                    },
+                    to_record: None,
+                    walk_us: 0,
+                    unkeyable: None,
+                });
+            }
+        }
+        // One parse, the object and the key. The object is produced by OUR
+        // compiler here, not by the toolchain named on the command line -
+        // which is the whole point and also a limit: this policy builds what
+        // `librarian cc` can build.
+        let op = match interface::own_parse(
+            source,
+            toolchain,
+            root,
+            machine,
+            sysinclude,
+            Some(&root.join(&object)),
+        ) {
+            Ok(op) => op,
+            Err(why) => {
+                // Our compiler could not build it, so the toolchain's does and
+                // the proven route keys it. Recording nothing would leave this
+                // unit compiled on every build, which is the defect that broke
+                // 020's subset gate the first time this route ran.
+                units::compile_cost(source, toolchain, &root.join(&object))?;
+                let keyed =
+                    interface::key(source, toolchain, root, headers, machine.clone(), None)?;
+                if let Some(reads) = keyed.closure() {
+                    catalogue.note_list(CLOSURES, &name, reads)?;
+                    let filed = interface::fingerprint(
+                        source,
+                        toolchain,
+                        headers,
+                        machine,
+                        Some(reads),
+                    )?;
+                    catalogue.remember(&keyed.identity, root, &[object], None)?;
+                    catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
+                    catalogue.note(SEEN, &name, &keyed.identity)?;
+                }
+                return Ok(Decided {
+                    outcome: UnitOutcome {
+                        source: source.to_path_buf(),
+                        verdict: Verdict::Compiled,
+                        derived_on_path: true,
+                    },
+                    to_record: None,
+                    walk_us: 0,
+                    unkeyable: Some(why.to_string()),
+                });
+            }
+        };
+        catalogue.remember(&op.identity, root, &[object], None)?;
+        catalogue.note_list(CLOSURES, &name, &op.reads)?;
+        // Filed under the fingerprint the NEXT build will compute, which is the
+        // narrow one over the closure this parse just reported - not under the
+        // `print` that missed, which was computed from the previous closure.
+        // Filing under that one is not wrong, it is dead: nobody would ask for
+        // it again.
+        let filed =
+            interface::fingerprint(source, toolchain, headers, machine, Some(&op.reads))?;
+        catalogue.note(FINGERPRINTS, &filed, &op.identity)?;
+        catalogue.note(SEEN, &name, &op.identity)?;
+        return Ok(Decided {
+            outcome: UnitOutcome {
+                source: source.to_path_buf(),
+                verdict: Verdict::Compiled,
+                // No compiler process was spent on a question. The walk was,
+                // and it is reported as itself rather than folded in here.
+                derived_on_path: false,
+            },
+            to_record: None,
+            walk_us: op.walk_us,
+            unkeyable: None,
+        });
+    }
+
     // The cheap path: a fingerprint we have seen names the key, and the key
     // names the manifest.
     if let Some(key) = catalogue.noted(FINGERPRINTS, &print) {
@@ -249,6 +409,8 @@ fn decide(
                     derived_on_path: false,
                 },
                 to_record: None,
+                walk_us: 0,
+                unkeyable: None,
             });
         }
     }
@@ -260,11 +422,65 @@ fn decide(
     let worth_deriving = match policy {
         Policy::Eager => true,
         Policy::Deferred => recorded_before,
-        Policy::Compile => unreachable!("handled above"),
+        // Both are handled above and return before this point: Compile at the
+        // top, Published at the fingerprint. `unreachable!` rather than a
+        // default arm, so a policy added later fails to compile here instead
+        // of quietly inheriting somebody else's rule.
+        Policy::Compile | Policy::Published => unreachable!("handled above"),
     };
 
+    let mut fell_back: Option<String> = None;
     if worth_deriving {
-        let keyed = interface::key(source, toolchain, root, headers, machine.clone(), None)?;
+        // One question, two parsers. The AST-JSON route spends a compiler
+        // process and reads back tens of megabytes; the own-parse route is a
+        // function call in this binary. Which one answers is the whole subject
+        // of 030, 031 and 032, so it is a parameter rather than a constant.
+        let keyed = match route {
+            Route::AstJson => {
+                interface::key(source, toolchain, root, headers, machine.clone(), None)?
+            }
+            // A KEY ORACLE THAT CANNOT DESCRIBE A UNIT IS NOT A FAILED BUILD.
+            // Our own compiler is a real compiler and a partial one: libuv
+            // reaches C11 atomics through clang's own stdatomic.h, which
+            // expands to `__c11_atomic_fetch_and` and friends, and those
+            // builtins are not implemented here. The honest answer for such a
+            // unit is to compile it and remember NOTHING, so it is compiled on
+            // every build and can never be recognised. Wasteful, and it cannot
+            // be wrong, which is the only direction this project may fail in.
+            Route::OwnParse => {
+                match interface::own_parse(source, toolchain, root, machine, sysinclude, None) {
+                    Ok(op) => interface::Keyed {
+                        identity: op.identity,
+                        remembered: false,
+                        micros: op.micros,
+                        view: None,
+                        reads: Some(op.reads),
+                    },
+                    // FALL BACK TO THE PROVEN ROUTE, and say so.
+                    //
+                    // The first version of this recorded nothing for such a
+                    // unit, on the grounds that a unit with no key can never
+                    // be wrongly recognised. True, and it broke the other
+                    // gate: with no fingerprint recorded, the unit is
+                    // compiled on EVERY build, including the commits where it
+                    // is not stale - so identity rebuilt 26 units the
+                    // timestamp rule would have left alone and 020's subset
+                    // gate failed. Being unable to answer cheaply is not a
+                    // licence to answer expensively every time.
+                    Err(why) => {
+                        fell_back = Some(why.to_string());
+                        interface::key(
+                            source,
+                            toolchain,
+                            root,
+                            headers,
+                            machine.clone(),
+                            None,
+                        )?
+                    }
+                }
+            }
+        };
         // The compiler has just said what this unit reads, which is both more
         // and newer than whatever we looked it up with. Two things follow, and
         // the second is easy to get wrong:
@@ -278,16 +494,10 @@ fn decide(
         //   under it is not incorrect, but the next build computes the narrow
         //   fingerprint and would never ask for it, so the note would be dead
         //   and every build after this one would derive again.
-        let filed = match keyed.view.as_ref() {
-            Some(view) => {
-                catalogue.note_list(CLOSURES, &name, &view.reads)?;
-                interface::fingerprint(
-                    source,
-                    toolchain,
-                    headers,
-                    machine,
-                    Some(&view.reads),
-                )?
+        let filed = match keyed.closure() {
+            Some(reads) => {
+                catalogue.note_list(CLOSURES, &name, reads)?;
+                interface::fingerprint(source, toolchain, headers, machine, Some(reads))?
             }
             None => print.clone(),
         };
@@ -301,6 +511,8 @@ fn decide(
                     derived_on_path: true,
                 },
                 to_record: None,
+                walk_us: 0,
+                unkeyable: fell_back,
             });
         }
         units::compile_cost(source, toolchain, &root.join(&object))?;
@@ -314,6 +526,8 @@ fn decide(
                 derived_on_path: true,
             },
             to_record: None,
+            walk_us: 0,
+            unkeyable: fell_back,
         });
     }
 
@@ -325,10 +539,13 @@ fn decide(
             derived_on_path: false,
         },
         to_record: Some(print),
+        walk_us: 0,
+        unkeyable: None,
     })
 }
 
 /// Build these units, recognising what is held.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     sources: &[PathBuf],
     toolchain: &Toolchain,
@@ -337,6 +554,11 @@ pub fn build(
     machine: Option<Identity>,
     jobs: usize,
     policy: Policy,
+    // The system include path for our own compiler, needed by
+    // `Policy::Published` and by `Route::OwnParse`. Declared rather than
+    // discovered, because it changes the key - see `src/cc/sysinclude.sh`.
+    sysinclude: &[PathBuf],
+    route: Route,
 ) -> io::Result<Outcome> {
     std::fs::create_dir_all(root.join("obj"))?;
     let headers = interface::headers_of(root)?;
@@ -346,12 +568,24 @@ pub fn build(
 
     // ------------------------------------------------- the build somebody waits for
     let wall_us = units::batch(sources, jobs, |source| {
-        let d = decide(source, toolchain, root, &headers, &machine, catalogue, policy)?;
+        let d = decide(
+            source, toolchain, root, &headers, &machine, catalogue, policy, sysinclude,
+            route,
+        )?;
         decided.lock().unwrap().push(d);
         Ok(())
     })?;
 
     let decided = decided.into_inner().unwrap();
+    let walk_us: u128 = decided.iter().map(|d| d.walk_us).sum();
+    let unkeyable: Vec<(PathBuf, String)> = decided
+        .iter()
+        .filter_map(|d| {
+            d.unkeyable
+                .as_ref()
+                .map(|w| (d.outcome.source.clone(), w.clone()))
+        })
+        .collect();
     let pending: Vec<(PathBuf, Identity)> = decided
         .iter()
         .filter_map(|d| d.to_record.clone().map(|p| (d.outcome.source.clone(), p)))
@@ -366,7 +600,36 @@ pub fn build(
         0
     } else {
         units::batch(&pending, jobs, |(source, _print)| {
-            let keyed = interface::key(source, toolchain, root, &headers, machine.clone(), None)?;
+            let keyed = match route {
+                Route::AstJson => {
+                    interface::key(source, toolchain, root, &headers, machine.clone(), None)?
+                }
+                Route::OwnParse => {
+                    match interface::own_parse(
+                        source, toolchain, root, &machine, sysinclude, None,
+                    ) {
+                        Ok(op) => interface::Keyed {
+                            identity: op.identity,
+                            remembered: false,
+                            micros: op.micros,
+                            view: None,
+                            reads: Some(op.reads),
+                        },
+                        // The proven route, off the critical path, so the
+                        // unit is recognisable next time. Declining here is
+                        // what left units unrecorded and compiled on every
+                        // build.
+                        Err(_) => interface::key(
+                            source,
+                            toolchain,
+                            root,
+                            &headers,
+                            machine.clone(),
+                            None,
+                        )?,
+                    }
+                }
+            };
             let name = unit_name(source, toolchain, &machine);
             catalogue.remember(&keyed.identity, root, &[object_of(source)], None)?;
             // The fingerprint this unit was looked up under was computed before
@@ -375,10 +638,10 @@ pub fn build(
             // computes a NARROW fingerprint and would never ask for it. So the
             // closure is recorded first and the note is filed under the
             // fingerprint the next build will actually compute.
-            if let Some(view) = keyed.view.as_ref() {
-                catalogue.note_list(CLOSURES, &name, &view.reads)?;
+            if let Some(reads) = keyed.closure() {
+                catalogue.note_list(CLOSURES, &name, reads)?;
                 let narrow =
-                    interface::fingerprint(source, toolchain, &headers, &machine, Some(&view.reads))?;
+                    interface::fingerprint(source, toolchain, &headers, &machine, Some(reads))?;
                 catalogue.note(FINGERPRINTS, &narrow, &keyed.identity)?;
             }
             catalogue.note(SEEN, &name, &keyed.identity)?;
@@ -392,6 +655,8 @@ pub fn build(
         units,
         wall_us,
         deferred_us,
+        walk_us,
+        unkeyable,
         policy,
     })
 }
@@ -406,7 +671,12 @@ mod tests {
 
     #[test]
     fn policy_names_round_trip() {
-        for p in [Policy::Eager, Policy::Deferred, Policy::Compile] {
+        for p in [
+            Policy::Eager,
+            Policy::Deferred,
+            Policy::Published,
+            Policy::Compile,
+        ] {
             assert_eq!(Policy::parse(p.name()), Some(p));
         }
         assert_eq!(Policy::parse("whenever"), None);
@@ -462,6 +732,8 @@ mod tests {
             ],
             wall_us: 1_000,
             deferred_us: 900,
+            walk_us: 0,
+            unkeyable: Vec::new(),
             policy: Policy::Deferred,
         };
         assert_eq!(o.recognised(), 1);

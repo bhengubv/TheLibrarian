@@ -75,6 +75,13 @@ JOBS = int(os.environ.get("JOBS", "4"))
 # here: 019 ran this gate over 24 commits and this run covers 100, so leaving
 # it off would extend the precision claim onto commits the gate never saw.
 VERIFY = os.environ.get("VERIFY_OBJECTS", "1") not in ("", "0", "no")
+# Which parser answers "what does this unit use". `ast-json` is what 020
+# published and what 037 measured at 387% of a compile; `own-parse` is 032's
+# route, wired into `build-c` and measured here for the first time. The default
+# is the published one, so this file still reproduces its own result.
+DERIVE = os.environ.get("DERIVE", "ast-json")
+if DERIVE not in ("ast-json", "own-parse"):
+    sys.exit("DERIVE must be ast-json or own-parse, not %r" % DERIVE)
 
 BUILDTOOLS = os.environ.get(
     "BUILDTOOLS",
@@ -236,6 +243,7 @@ class Processor:
 
 CPU = None      # filled in main
 ENV = None      # filled in main, so a missing toolchain fails once and loudly
+KEY_ISYSTEM = []  # filled in main, and only when DERIVE asks for it
 
 BURN = ("import time\n"
         "t = time.process_time()\n"
@@ -287,6 +295,37 @@ def processor_control():
 
 def fwd(p):
     return p.replace("\\", "/")
+
+
+def key_isystem():
+    """The system include path our own compiler needs, asked of the toolchain.
+
+    `src/cc/sysinclude.sh` says why this is not a guess: a distribution puts
+    the multiarch headers in /usr/include/x86_64-linux-gnu and the compiler's
+    own stddef.h inside its installation, which moves with every release. The
+    list is read from the driver standing next to us and passed as declared
+    facts, which is also how it gets into the key.
+    """
+    if DERIVE != "own-parse":
+        return []
+    r = subprocess.run([DRIVER, "-E", "-Wp,-v", "-xc", os.devnull],
+                       capture_output=True, text=True)
+    text = (r.stderr or "") + (r.stdout or "")
+    dirs, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("#include <...> search starts here"):
+            inside = True
+            continue
+        if line.startswith("End of search list"):
+            break
+        if inside and line.startswith(" "):
+            d = line.strip()
+            if os.path.isdir(d):
+                dirs.append(d)
+    if not dirs:
+        sys.exit("could not read the system include path out of %s, and our own "
+                 "compiler cannot parse anything without it" % DRIVER)
+    return dirs
 
 
 def toolchain_env():
@@ -596,7 +635,10 @@ def build_identity(units, flags):
     args = [LIBRARIAN, "build-c", *units,
             "--root", WORK, "--catalogue", CATALOGUE,
             "--policy", "deferred", "--jobs", str(JOBS), "--per-unit",
-            "--", DRIVER, *flags]
+            "--derive", DERIVE]
+    for d in KEY_ISYSTEM:
+        args += ["--key-isystem", d]
+    args += ["--", DRIVER, *flags]
     mark = CPU.mark()
     r = subprocess.run(args, capture_output=True, text=True, env=ENV,
                        cwd=SCRATCH)
@@ -833,6 +875,8 @@ def main():
         sys.exit(f"{what} is not at {tool}; build it or set the override")
     ENV = toolchain_env()
     CPU = Processor()
+    global KEY_ISYSTEM
+    KEY_ISYSTEM = key_isystem()
 
     os.makedirs(SCRATCH, exist_ok=True)
     if os.path.exists(LOCK):
@@ -859,7 +903,10 @@ def run():
     history.reverse()
     print(f"replaying {len(history)} first-parent commits of {LIBUV}, "
           f"oldest first, ending at {HEAD_REV}, --jobs {JOBS}")
-    print(f"platform {PLATFORM}, driver {DRIVER}")
+    print(f"platform {PLATFORM}, driver {DRIVER}, derive {DERIVE}")
+    if KEY_ISYSTEM:
+        print(f"our compiler's system include path: {len(KEY_ISYSTEM)} directories, "
+              f"read from {os.path.basename(DRIVER)}")
     print(f"catalogue {CATALOGUE} (fresh), baseline objects {BASE_OBJ} (fresh)")
     shutil.rmtree(CATALOGUE, ignore_errors=True)
     shutil.rmtree(BASE_OBJ, ignore_errors=True)

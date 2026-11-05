@@ -602,8 +602,29 @@ pub struct Keyed {
     /// True when the key came from the fingerprint index and no compiler ran.
     pub remembered: bool,
     pub micros: u128,
-    /// Absent on a remembered key: there was no AST to describe.
+    /// Absent on a remembered key: there was no AST to describe. Also absent
+    /// on a key from our own compiler, which reports the surface as one digest
+    /// rather than as a tree of declarations - so a caller that wants the
+    /// closure asks `closure()` rather than reaching through here.
     pub view: Option<UnitView>,
+    /// The project files this unit read, when they came from somewhere other
+    /// than a `UnitView`. Set by the own-parse route.
+    pub reads: Option<Vec<String>>,
+}
+
+impl Keyed {
+    /// What this unit read, whichever route answered.
+    ///
+    /// The fingerprint for the next build is computed over exactly this list,
+    /// so a route that cannot report it would file its key under a note the
+    /// next build never asks for - correct, and dead.
+    pub fn closure(&self) -> Option<&[String]> {
+        match (&self.view, &self.reads) {
+            (Some(v), _) => Some(&v.reads),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
 }
 
 /// A cheap fingerprint of everything the key is derived from.
@@ -905,6 +926,7 @@ pub fn key(
                 remembered: true,
                 micros: start.elapsed().as_micros(),
                 view: None,
+                reads: None,
             });
         }
         let view = view(source, toolchain, project_root, machine)?;
@@ -916,6 +938,7 @@ pub fn key(
             remembered: false,
             micros: start.elapsed().as_micros(),
             view: Some(view),
+            reads: None,
         });
     }
     let view = view(source, toolchain, project_root, machine)?;
@@ -924,12 +947,202 @@ pub fn key(
         remembered: false,
         micros: start.elapsed().as_micros(),
         view: Some(view),
+        reads: None,
     })
 }
 
 /// The index `note`/`noted` kind. Named so a future second index cannot
 /// collide with it by accident.
 const FINGERPRINTS: &str = "unit-fingerprints";
+
+/// The extraction rules of the own-parse route.
+///
+/// A different parser is a different answer to "what does this unit use", so
+/// the two routes must not share a key space. A key computed by one and read by
+/// the other would be a stale artifact served under a name nobody computed.
+const OWN_PARSE_RULES: &str = "own-parse-v1-publish-rows-macros-tested";
+
+/// What our own compiler said about one unit.
+#[derive(Clone, Debug)]
+pub struct OwnParse {
+    pub identity: Identity,
+    /// Every project file the preprocessor opened, relative to the project
+    /// root, sorted. The same quantity `UnitView::reads` carries, from `-H`
+    /// rather than from a depfile.
+    pub reads: Vec<String>,
+    /// How many published names this unit uses. Reporting only.
+    pub used: usize,
+    /// The whole call, and the walk inside it. The walk is what
+    /// [032](../experiments/032-key-from-our-own-parse/RESULT.md) measured at
+    /// 1.2-4.1% of a compile; `micros` is what the caller actually paid.
+    pub micros: u128,
+    pub walk_us: u128,
+}
+
+/// Flags that name an output or a dependency file. Dropped, because this call
+/// supplies its own and a stale `-MF` path would have us writing into somebody
+/// else's build directory.
+fn names_an_output(flag: &str) -> bool {
+    matches!(flag, "-o" | "-MF" | "-MT" | "-MQ")
+}
+
+/// A unit's key from **our own compiler's parse**, with the object produced in
+/// the same pass when one is asked for.
+///
+/// This is [032](../experiments/032-key-from-our-own-parse/RESULT.md)'s route,
+/// in process. [030](../experiments/030-publish-cost/RESULT.md) measured what a
+/// separate tool costs — a second parse of the same source is 78-94% of a whole
+/// compile — and the way out is not to parse twice. `librarian cc` is in this
+/// binary, so this is a function call: one preprocessing run, one parse, and
+/// both answers.
+///
+/// **The two situations this serves are not the same question, and the
+/// difference decides whether identity pays.** With `object` set, the key is
+/// the *marginal* cost of a walk over a tree the compile built anyway. With
+/// `object` unset it is a parse whose only purpose is to answer "has this
+/// changed", and our compiler's parse is nearly all of its compile — so that
+/// call costs about what it was trying to avoid.
+///
+/// A flag our compiler does not understand is an **error**, never a dropped
+/// flag: the key has to describe the compile that actually happened, and a
+/// silently ignored `-D` would make it describe a different one. The caller's
+/// recourse is to compile without identity, which is slow and cannot be wrong.
+pub fn own_parse(
+    source: &Path,
+    toolchain: &Toolchain,
+    project_root: &Path,
+    machine: &Option<Identity>,
+    sysinclude: &[PathBuf],
+    object: Option<&Path>,
+) -> io::Result<OwnParse> {
+    let start = Instant::now();
+    let mut args: Vec<String> = Vec::new();
+    // The system include path, declared on the command line rather than read
+    // from the environment — `src/cc/sysinclude.sh` says why, and it is
+    // identity.rs's rule: a toolchain path that affects the result is a fact in
+    // the key.
+    for dir in sysinclude {
+        args.push("-isystem".into());
+        args.push(dir.display().to_string());
+    }
+    let mut skip = false;
+    for flag in &toolchain.flags {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if names_an_output(flag) {
+            skip = true;
+            continue;
+        }
+        if matches!(flag.as_str(), "-c" | "-MD" | "-MMD" | "-MP" | "-M" | "-MM") {
+            continue;
+        }
+        if flag.starts_with("-o") && flag.len() > 2 {
+            continue;
+        }
+        args.push(flag.clone());
+    }
+    args.push("--publish-key".into());
+    match object {
+        Some(o) => {
+            args.push("-c".into());
+            args.push("-o".into());
+            args.push(o.display().to_string());
+        }
+        None => args.push("-fsyntax-only".into()),
+    }
+    args.push(source.display().to_string());
+
+    let produced = crate::cc::driver::run_capturing(&args).map_err(|e| {
+        io::Error::other(format!(
+            "our own compiler would not describe {}: {}",
+            source.display(),
+            e.lines().next().unwrap_or("no output")
+        ))
+    })?;
+    let Some(key) = produced.key.as_deref() else {
+        return Err(io::Error::other(
+            "the compiler produced no key, which means --publish-key did not run",
+        ));
+    };
+    let identity_of_surface = Identity::from_hex(key).ok_or_else(|| {
+        io::Error::other(format!("the compiler's key is not a digest: {key}"))
+    })?;
+
+    let project = resolve(project_root)?;
+    let mut reads: Vec<String> = produced
+        .opened
+        .iter()
+        .filter(|p| resolve(p).map(|r| r.starts_with(&project)).unwrap_or(false))
+        .map(|p| within(&project, p))
+        .collect();
+    reads.sort();
+    reads.dedup();
+    // An empty closure is a fingerprint covering no headers, and a fingerprint
+    // covering no headers recognises a unit whatever its headers say. The
+    // AST-JSON route refuses one for the same reason.
+    if reads.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} opened no file inside {}, so there is no closure to key it on",
+            source.display(),
+            project.display()
+        )));
+    }
+
+    let mut work = Work::new(format!("{} -c {}", toolchain.cc, rel(source)));
+    // THE SURFACE IS NOT THE UNIT, and conflating them is a missed change.
+    //
+    // `publish::compute_with` hashes the published declarations this unit USES
+    // and the macros it expanded. It deliberately does not hash the unit's own
+    // declarations — `used` skips every row with `is_unit` set — because its
+    // question is "what surface does this unit depend on". That is the right
+    // question for 032's gate, which mutates headers, and it is only half of a
+    // unit's identity: edit a function body in the .c file and the surface it
+    // uses has not moved at all.
+    //
+    // The first wiring of this route used the compiler's key as the whole
+    // identity and 020's byte gate caught it immediately: **49 units were
+    // served from the shelf whose objects would have differed**, on a range
+    // where the commits edit .c files. The AST-JSON route never had this hole
+    // because `UnitView::own` hashes the unit's own declarations separately.
+    //
+    // So the unit's own bytes go in. That is cruder than hashing its
+    // declarations — a comment added to a .c file moves this key where the
+    // AST-JSON route's would not — and it is sound, which comes first.
+    work.input(rel(source), hash_bytes(&std::fs::read(source)?));
+    work.input(
+        format!("{} (own-parse surface)", rel(source)),
+        identity_of_surface,
+    );
+    work.environment("unit.scheme", "own-parse");
+    work.environment("unit.rules", OWN_PARSE_RULES);
+    work.environment("cc", toolchain.cc.clone());
+    work.environment("cc.version", toolchain.version());
+    work.environment("cc.flags", toolchain.flags.join(" "));
+    // Which parser answered, and under which system headers. Both change the
+    // answer, so both are facts rather than ambient state.
+    work.environment("key.parser", "librarian cc, in process");
+    work.environment(
+        "key.sysinclude",
+        sysinclude
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
+    if let Some(m) = machine {
+        work.machine(m.clone());
+    }
+
+    Ok(OwnParse {
+        identity: work.identity(),
+        reads,
+        used: produced.used.len(),
+        micros: start.elapsed().as_micros(),
+        walk_us: produced.walk_us,
+    })
+}
 
 /// Check that a declaration's published identity is a property of the header
 /// and not of whoever read it.

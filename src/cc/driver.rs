@@ -45,6 +45,32 @@ pub struct Options {
     pub publish_whole: bool,
     /// Print how long deriving the key took, to stderr. Reporting only.
     pub publish_timing: bool,
+    /// Compute the key and hand it back, writing no file.
+    ///
+    /// `--publish` exists for a person reading the surface, and writes it. A
+    /// caller inside this crate wants the key itself, and a file round trip to
+    /// get it would be the kind of avoidable I/O 030 measured the cost of.
+    pub publish_key: bool,
+}
+
+/// What a run produced besides its object, for a caller inside this crate.
+///
+/// This is the whole reason `librarian cc` lives in the same binary as the
+/// build: `native::build` calls `run_capturing` in process, so one parse yields
+/// the object, the key and the file list with no second process and no file
+/// round trip.
+#[derive(Default, Clone, Debug)]
+pub struct Produced {
+    /// The key, when `--publish` or `--publish-key` asked for it.
+    pub key: Option<String>,
+    /// The published names this unit uses.
+    pub used: Vec<String>,
+    /// Every file the preprocessor opened, in the order it opened them. The
+    /// caller decides which of them are inside its project.
+    pub opened: Vec<PathBuf>,
+    /// How long the walk took, in microseconds. Reporting only, and zero when
+    /// no key was asked for.
+    pub walk_us: u128,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -65,6 +91,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         publish: None,
         publish_whole: false,
         publish_timing: false,
+        publish_key: false,
     };
     let mut i = 0;
     let mut input: Option<PathBuf> = None;
@@ -105,6 +132,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 i += 2;
                 continue;
             }
+            "--publish-key" => o.publish_key = true,
             "--publish-whole" => o.publish_whole = true,
             "--publish-timing" => o.publish_timing = true,
             "-E" => o.preprocess_only = true,
@@ -166,7 +194,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    run_capturing(args).map(|_| ())
+}
+
+/// The same run, handing back what it produced besides the object.
+pub fn run_capturing(args: &[String]) -> Result<Produced, String> {
     let o = parse_args(args)?;
+    let mut produced = Produced::default();
     let mut src = Sources::default();
     let mut pp = Pp::new();
     for d in &o.includes {
@@ -190,6 +224,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let toks = pp.run(&o.input, &mut src).map_err(|e| diag(&src, &e))?;
 
+    produced.opened = pp.opened.clone();
     if o.list_headers {
         for p in &pp.opened {
             println!("{}", p.display());
@@ -202,7 +237,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Some(p) => std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?,
             None => print!("{text}"),
         }
-        return Ok(());
+        return Ok(produced);
     }
 
     let ntoks = toks.len();
@@ -213,7 +248,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // THE KEY, FROM THE PARSE THAT JUST HAPPENED. No second parse, no plugin,
     // no separate process reading the same source again - the reason this
     // compiler is in this repository at all.
-    if let Some(path) = &o.publish {
+    if o.publish.is_some() || o.publish_key {
         // THE CLOCK, FOR REPORTING ONLY, and only when asked.
         //
         // `D` is the cost this whole experiment is about, and measuring it as
@@ -234,7 +269,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         };
         let text = super::publish::render(&p);
         let derived = started.elapsed();
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(path) = &o.publish {
+            std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        produced.key = Some(p.key.clone());
+        produced.used = p.used.clone();
+        produced.walk_us = derived.as_micros();
         if o.publish_timing {
             eprintln!(
                 "publish: {} us, {} rows, {} used, {} macros",
@@ -258,7 +298,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             unit.strings.len(),
             types.records.len() + types.enums.len()
         );
-        return Ok(());
+        return Ok(produced);
     }
 
     let asm = super::x86::generate(&unit, &types, &src)
@@ -273,7 +313,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if o.asm_only {
         let path = o.output.clone().unwrap_or_else(|| PathBuf::from(format!("{stem}.s")));
         std::fs::write(&path, &asm).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(());
+        return Ok(produced);
     }
 
     // The assembler and the linker stay separate programs, as they are for gcc
@@ -292,13 +332,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_file(&tmp_s);
 
     if o.compile_only {
-        return Ok(());
+        return Ok(produced);
     }
 
     let exe = o.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
     run_tool(&o.linker, &[path_arg(&obj), "-o".into(), path_arg(&exe)])?;
     let _ = std::fs::remove_file(&obj);
-    Ok(())
+    Ok(produced)
 }
 
 fn path_arg(p: &std::path::Path) -> String {

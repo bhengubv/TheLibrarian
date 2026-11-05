@@ -113,8 +113,17 @@ so that they could not be renegotiated afterwards. Three now have answers and
   belonged to somebody else; with a compiler of our own
   [032](experiments/032-key-from-our-own-parse/RESULT.md) measures a derivation
   at **1.2–4.1% of a compile** — 36x cheaper than break-even needs — because
-  there is no second parse and no JSON. Whether it still fires is a question
-  for a replay over real history, and that has not been run.
+  there is no second parse and no JSON. **That figure is now corrected by
+  wiring it in**: it is the marginal cost of a WALK over a tree a compile had
+  already built, and a derivation that decides whether to compile pays for a
+  parse — **93-109% of our own compile**, because our compiler has almost no
+  back end in cost terms, or 67-261% of clang's depending on unit size. The
+  route is in `src/` behind a warning, and it is not correct yet: the published
+  key covers the surface a unit uses and not the unit's own code, and a
+  `static inline` function in a header carries its body into every includer
+  while the key does not cover the body.
+  [038](experiments/038-wiring-the-own-parse-key/RESULT.md) is the wiring and
+  the three defects the gates caught.
   [Plan 4's verdict](docs/VERDICT-4.md) is the FAIL with the measurement
   attached.
   **A second replay has now run, on Linux, and it does not settle that
@@ -289,6 +298,7 @@ it does not show.
 | [034](experiments/034-cpp-front-end/RESULT.md) | C++'s dearness is **codegen** dearness, not front-end dearness: a parse is **7-13%** of a deep expression-template compile and **99.6%** of a metaprogramming one, so Plan 6's first kill criterion does not fire |
 | [035](experiments/035-where-the-time-is/RESULT.md) | Where a build's time actually sits: time-weighting beats file-weighting by 8-12 points, **73.1%** of an optimised build's time is in units that clear the bar and **19.7%** of a debug build's, and extraction per kilobyte falls 22-fold across the distribution |
 | [036](experiments/036-windows-denominator/RESULT.md) | 029 on Windows: the **median unit fails at every optimisation level**, 81-93%, because the compile is dominated by the same header parse a derivation pays for - the platform decides the denominator, not the language |
+| [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build, and what the gates caught: **032's 1.2-4.1% is a marginal walk, not a derivation** — our parse is 93-109% of our own compile — and the published key covers the surface a unit uses, not the unit, so 49 units were served stale and 4 more over a header of `static inline` functions |
 | [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary |
 
 ## Licence

@@ -30,7 +30,27 @@ derivation that is wired into `librarian build` cannot reach it.
 | --- | --- | --- |
 | the JSON route, **which is what `librarian build` uses** | **387%** | fails by **5.2x** |
 | libclang extraction, time-weighted over the whole tree ([035](../experiments/035-where-the-time-is/RESULT.md)) | **58.5%** | **clears** |
-| the key from our own compiler's parse ([032](../experiments/032-key-from-our-own-parse/RESULT.md)) | **1.2–4.1%** | **clears by 18x** |
+| the key from our own compiler's parse ([032](../experiments/032-key-from-our-own-parse/RESULT.md)) | **1.2–4.1%** | **see the correction below** |
+
+> **Corrected 2026-11-06, by wiring it in.**
+> [038](../experiments/038-wiring-the-own-parse-key/RESULT.md) put the
+> own-parse route into `build-c` and the claim below did not survive contact
+> with it, in two ways. **032's 1.2–4.1% is the marginal cost of a WALK over a
+> tree a compile had already built**, not the cost of deciding whether to
+> compile — and a deciding derivation pays for a parse, which on our own
+> compiler is **93–109% of its own compile**, because it has almost no back end
+> in cost terms. Against clang's `-O3` it is 67% on a 75 KB unit and 132–261%
+> on smaller ones. And the route is **not correct yet**: 020's byte gate caught
+> 49 units served stale because the published key covers the surface a unit
+> uses and not the unit's own code, and after fixing that it caught 4 more,
+> because a `static inline` function in a header carries its body into every
+> includer and the key does not cover the body. The route is in `src/` behind a
+> warning that names the defect.
+>
+> What stands: the JSON route costs 387% and loses; the bar is 74.8%; the
+> remaining work is in `publish.rs` rather than in another plan of
+> measurements. What does not: "clears by 18x", and "nothing about that step is
+> a question about the world".
 
 **Two routes clear this bar and neither is in `src/`.** That is the whole
 content of this verdict. Plan 5 ended with no route at all; Plan 6 ends with the
@@ -151,13 +171,24 @@ Three axes, each measured here for the first time:
 
 ## What is next, and it is not a plan of measurements
 
-**Wire [032](../experiments/032-key-from-our-own-parse/RESULT.md)'s key into
-`build-c` and run [037](../experiments/037-the-replay-on-linux/RESULT.md)
-again.** One compiler process produces the object and the key together, at
-1.2–4.1% of a compile, against a bar of 74.8%. The replay harness, the fixture,
-the platform, both gates and the baseline all now exist and are proven. Nothing
-about that step is a question about the world; it is a question about this
-repository.
+**Done, and it did not hold.**
+[038](../experiments/038-wiring-the-own-parse-key/RESULT.md) is that wiring.
+The code is in `src/` — `--derive own-parse`, `--policy published`,
+`cc --publish-key`, and `interface::own_parse` calling the compiler in process
+— and both of this item's assumptions failed under 020's gates, as set out in
+the correction at the top of this document.
+
+**What is next is compiler work with a gate of its own**: a declaration defined
+in a header needs its body in its rendering, and the mutation that proves it —
+editing an inline function's body — is one none of 032's seven performs. After
+that, the replay can be run for a number instead of for a defect.
+
+The configuration the economics actually favour is `--policy published`, where
+our compiler produces the object and the key from one parse and the walk is
+2–11%. It is untested on real history because 020's byte gate recompiles with
+the toolchain named on the command line, and under that policy the objects are
+ours — so measuring it needs a replay whose baseline arm uses our compiler too.
+That is a different harness and the honest next experiment.
 
 Two things stay out of it, unchanged from Plan 5's verdict and recorded so they
 are not quietly dropped:
