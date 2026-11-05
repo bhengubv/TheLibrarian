@@ -88,6 +88,9 @@ What is established, with the measurement attached:
 | What the key costs when the compiler is ours | **1.2–4.1% of a compile, against a bar of 77%.** One process, one parse, two outputs: `librarian cc -c -o x.o --publish x.rows`. 030 measured a standalone extractor at **95–123%** because a second parse of the same source is 78–94% of a compile, and 031 got a clang plugin to **8–13%** after a two-hour 941 MB build of LLVM. Owning the compiler removes the second parse rather than optimising it. `D` is 30–147 ms and tracks **how much published surface the unit touches**, not how big the unit is. It had to be measured from inside the compiler: differencing two whole-compile wall times gave **−9.2% and +23.4% for the same work**, because the tree being compiled is behind WSL's 9p layer and `C` is mostly that I/O. |
 | Does the key move when the object does | **Only after two harder mutations said no.** 032 mutates a header, recompiles every unit, and compares the object's sha256 against the key: a unit whose object moved and whose key did not would hand back an object built against a layout that no longer exists. Five plausible mutations — an unused declaration, a field added to `uv_buf_t`, an enum constant's value, a comment, a return type — reported **zero missed changes, and that was not evidence**. Two written to probe gaps visible in the code found **sixteen**: nine when a *called* function's parameter type changed, because the use set was seeded from each unit's own declarations and a call appears in no declaration; seven when a macro's body changed, because a macro is not a declaration at all. Both now report zero, with all sixteen in the correct column, 30 and 32 units still correctly left on the shelf, and **one extra wasted rebuild** as the entire price. |
 | Does C++ pay the denominator in the front end | **No - and the plan's own kill criterion treats one question as two.** Plan 6 placed this item where it could end the native cost pursuit early: if a dear C++ compile is dear for front-end reasons, a parse pays for the dearness too and identity has no instance. Measured across six units from no templates to pure metaprogramming, under clang and g++, it **does not fire**. Template instantiation is not one kind of work. Instantiation **with bodies to emit** - an expression template, a container - is paid for by codegen: a parse is **13%** of that compile and clang's own front end is **7.1%** of it, the best case this project has measured in any language. Instantiation with **nothing to emit** - recursion over type lists, `constexpr` evaluation - is paid for by the front end at **99.6%**, and a parse pays all of it. The deciding property is not the language and not how many templates a unit has: the metaprogramming unit has **five times** the specialisations of the expression-template one and the opposite answer. Two independent instruments - a wall clock outside the compiler and clang's own `-ftime-report` inside it - agree on every cell above this machine's resolution, and neither would have been worth reporting alone: the first run of the harness timed **the cost of printing an error message** as a 32 ms compile, because `clang++` refuses `-std=c11`, and two back-to-back runs of the same cells differed by **8x** on inherited heat. [034](experiments/034-cpp-front-end/RESULT.md) |
+| Where a build's compile time sits | **In a minority of its files, and it is worth 8 to 12 points - at optimisation only.** Every figure in Plans 4 and 5 is quoted on a median unit, which is not where a build's time is: half of libuv's optimised build time is in **10 of 35 units**. Weighted by time rather than by file the ratio goes **70.1% to 58.5%** on libuv and **76.3% to 68.3%** on a real C++ tree, both under the 77.1% bar - and **90.6% to 88.2%** on a debug build, which fails either way. The share of a build's time in units where a derivation is cheaper than the compile it avoids is **73.1% optimised and 19.7% debug**, so identity's case is the build a project ships and not the build a developer runs all day. What the favourable half rests on is also measured now rather than inferred from two units: extraction is nearly **constant per unit** - 40 to 57 ms whatever the size - so extraction per kilobyte falls **22-fold** from the smallest bucket to the largest. The ten dearest units in each tree are ordinary hand-written source, not one generated file. And C++ is genuinely dearer: **529 ms a unit against libuv's 74**, on units that are smaller. [035](experiments/035-where-the-time-is/RESULT.md) |
+| Is the denominator reachable on Windows | **Not on a typical unit, at any optimisation level.** 029's seven levels re-run against the Windows SDK: `src/fs-poll.c` costs **81-93%** of its own compile to parse and clears the bar at **none** of them, where the same unit on Linux is 74-77%. The cause is visible in the two columns beside it - the parse is flat at 337-354 ms **and so is the compile**, 373-428 ms, because on Windows the compile is mostly the same `windows.h` parse the derivation pays for, so there is no denominator to move. The 109 KB unit does clear, 40-59% from `-O1`, where the compile moves 2.3x and the parse 1.2x. So **the platform decides the denominator, not the language**: Plan 6 went looking for a tree with a bigger one and the largest change available was the operating system. One 029 claim is now bounded to Linux - `-O0 -g` is not the worst row here, because debug information makes the compile dearer without making the parse dearer. [036](experiments/036-windows-denominator/RESULT.md) |
+| What it costs on real C history, on Linux | **71.3% of rebuilds avoided, nothing missed, and 6.15x the wall time - worse than Windows.** The same 100 commits, the same harness parameterised by platform, the same two gates: identity rebuilt a subset of the timestamp rule's set on every commit and all **3361** units served from the shelf compiled to byte-identical objects. 362 rebuilds become **104** where **37** were needed, so the timestamp rule wastes 89.8% and identity 64.4%. And it is **dearer here than on Windows** - 6.15x wall and 7.33x processor against 4.53x and 4.89x - because the compile got **ten times cheaper** on this platform and the JSON round trip only three times cheaper. 027's finding in a third costume: anything that makes compiling cheaper makes this case worse. On the 11 commits that touch a shared header, **18 of 333** stale units actually moved an object - the timestamp rule wasting **94.6%** of them - and on **4 of the 11 no object moved at all**, so both rules worked for nothing. The bar on this platform is **74.8%** of a compile and the shipped route costs **387%**. [037](experiments/037-the-replay-on-linux/RESULT.md) |
 
 The [kill criteria](docs/CONCEPT.md#kill-criteria) were written before any code
 so that they could not be renegotiated afterwards. Three now have answers and
@@ -114,6 +117,17 @@ so that they could not be renegotiated afterwards. Three now have answers and
   for a replay over real history, and that has not been run.
   [Plan 4's verdict](docs/VERDICT-4.md) is the FAIL with the measurement
   attached.
+  **A second replay has now run, on Linux, and it does not settle that
+  question either** — because it measured the route the product ships rather
+  than the one above. [037](experiments/037-the-replay-on-linux/RESULT.md):
+  **71.3% avoided, both byte gates passing, 6.15x the wall time** — dearer than
+  Windows, because the compile got ten times cheaper on this platform and the
+  JSON round trip only three times cheaper, which is
+  [027](experiments/027-precompiled-header/RESULT.md)'s denominator in a third
+  costume. So the criterion stands exactly where 032 left it: **the route that
+  clears the bar is measured and is not in `src/`**, and until it is wired into
+  `build-c` no replay can answer this.
+  [Plan 6's verdict](docs/VERDICT-6.md) is where that is set out.
 
 **And one measurement bounds the small ones: this machine's own repeatability.**
 [025](experiments/025-machine-resolution/RESULT.md) ran a single unchanging
@@ -217,7 +231,17 @@ relicensing when it is ready.
   summary statistic. **Partly overtaken before it started:**
   [031](experiments/031-clang-plugin/RESULT.md) moved `D` after all, by building
   the toolchain Plan 5 recorded as unassumable, so the next measurement is a
-  replay rather than a fixture hunt.
+  replay rather than a fixture hunt. Complete.
+- [Plan 6's verdict](docs/VERDICT-6.md) — **the denominator is reachable and
+  the route in `src/` cannot reach it.** All seven items are measured: the
+  fixture is libuv **on Linux**, because the only C++ candidate on this machine
+  has one commit; `AnyPS5` was also the worse fixture. Three of the four
+  criteria do not fire and the fourth fires only for the debug build. The
+  replay avoids **71.3%** of rebuilds with both byte gates passing and costs
+  **6.15x** — worse than Windows' 4.53x, because the compile got ten times
+  cheaper here and the JSON round trip only three. Two routes clear the 74.8%
+  bar and **neither is in `src/`**, so what remains is an architecture decision
+  rather than a measurement.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
@@ -263,6 +287,9 @@ it does not show.
 | [032](experiments/032-key-from-our-own-parse/RESULT.md) | The key from the compiler's own parse: **1.2–4.1% of a compile** against a bar of 77%, and two mutations written to probe gaps found sixteen missed changes where five plausible ones found none |
 | [033](experiments/033-libuv-built-and-tested/RESULT.md) | The compiler builds libuv and libuv's own suite agrees with gcc's build — after three silent defects, one of them a glibc comment that is false |
 | [034](experiments/034-cpp-front-end/RESULT.md) | C++'s dearness is **codegen** dearness, not front-end dearness: a parse is **7-13%** of a deep expression-template compile and **99.6%** of a metaprogramming one, so Plan 6's first kill criterion does not fire |
+| [035](experiments/035-where-the-time-is/RESULT.md) | Where a build's time actually sits: time-weighting beats file-weighting by 8-12 points, **73.1%** of an optimised build's time is in units that clear the bar and **19.7%** of a debug build's, and extraction per kilobyte falls 22-fold across the distribution |
+| [036](experiments/036-windows-denominator/RESULT.md) | 029 on Windows: the **median unit fails at every optimisation level**, 81-93%, because the compile is dominated by the same header parse a derivation pays for - the platform decides the denominator, not the language |
+| [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary |
 
 ## Licence
 

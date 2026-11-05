@@ -130,11 +130,42 @@ What is still open is the half of it that decides whether that matters:
   construction. libuv's median unit is 8.7 KB and its largest is 111 KB. This
   is the cheapest measurement left in the project and the one most likely to
   change a published conclusion — [Plan 4](PLAN-4.md) item A.
-- **Which of those shared-header commits move object bytes?** A comment in a
-  shared header moves nothing
-  ([008](../experiments/008-c-determinism/RESULT.md)), so some share of them
-  cost identity the derivation and nothing else, and others move most objects
-  and identity wins. 016 counts commits and cannot tell the two apart.
+- **Which of those shared-header commits move object bytes?** **Answered.**
+  [037](../experiments/037-the-replay-on-linux/RESULT.md) hashed every object
+  across 99 commits of real history: of the **333** units the timestamp rule
+  rebuilds across the 11 commits that touch a shared header, **18 moved an
+  object** — so **94.6% of those rebuilds are unnecessary**, and on **4 of the
+  11 commits no object moved at all**. Three of those four are commits where
+  identity recognised *every* stale unit and was right about all of them, and
+  still paid six to eight seconds against the rule's one. 016 counted these
+  commits and said it could not tell a comment edit from a real change; this is
+  that distinction, measured against object bytes rather than reasoned about.
+
+**The first of those two is answered, and the answer is yes with a
+condition.** [Experiment 035](../experiments/035-where-the-time-is/RESULT.md)
+compiled every unit of two real trees under each tree's own cmake flags and
+weighted the ratio by the time each unit actually costs rather than counting
+each unit once. It moves: **70.1% to 58.5%** on libuv and **76.3% to 68.3%** on
+a C++ tree, both under the 77.1% bar. The mechanism the move depends on is also
+measured now rather than inferred from two units — extraction is nearly
+constant per unit, 40 to 57 ms whatever its size, so extraction per kilobyte
+falls **22-fold** across the distribution.
+
+The condition is the optimisation level, and it is not a detail. On a debug
+build the same arithmetic moves the figure **90.6% to 88.2%** and fails either
+way, and the share of a build's time spent in units where a derivation is
+cheaper than the compile it avoids is **73.1% optimised against 19.7% debug**.
+So compiling dominates parsing at real unit sizes *when the compiler is
+optimising*, which is the build a project ships and not the build a developer
+spends the day in.
+
+**And it is a Linux answer.** [036](../experiments/036-windows-denominator/RESULT.md)
+re-ran 029's seven levels against the Windows SDK: libuv's median unit costs
+**81-93%** of its own compile to parse there and clears at no level at all,
+because the compile is dominated by the same `windows.h` parse the derivation
+pays for — the parse is flat at 337-354 ms and so is the compile. Only the
+109 KB unit clears, 40-59%. So the question above has two answers depending on
+the platform, and the platform is the larger term.
 
 One thing cuts the other way and carries a condition: **67.4% of libuv's
 history touches nothing a Windows build reads.** Under a replay that checks out

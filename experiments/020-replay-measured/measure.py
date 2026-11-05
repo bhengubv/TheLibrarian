@@ -48,7 +48,21 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from ctypes import wintypes
+
+# PLATFORM selects the toolchain and the processor-time accounting, and
+# NOTHING else: every policy, every gate and every printed line below is
+# shared. 024 established this pattern - parameterise the harness rather
+# than copy it - because two copies drift and the first figure that
+# disagrees is then impossible to attribute to the platform rather than to
+# the divergence. The Windows defaults are the ones 020 published with.
+PLATFORM = os.environ.get("PLATFORM", "windows")
+if PLATFORM not in ("windows", "linux"):
+    sys.exit("PLATFORM must be windows or linux, not %r" % PLATFORM)
+LINUX = PLATFORM == "linux"
+if not LINUX:
+    from ctypes import wintypes
+else:
+    import resource
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -84,6 +98,32 @@ LLVM_LIB = os.path.join(LLVM, "llvm-lib.exe")
 LIBRARIAN = os.environ.get(
     "LIBRARIAN", os.path.join(ROOT, "target", "release", "librarian.exe"))
 
+# On Linux the same five tools, from wherever this machine keeps them. The
+# driver is a plain clang rather than clang-cl, the archiver is ar rather
+# than llvm-lib, and there is no resource compiler in the picture at all.
+if LINUX:
+    CMAKE = os.environ.get("CMAKE", "cmake")
+    NINJA = os.environ.get("NINJA", "ninja")
+    CLANG_CL = os.environ.get(
+        "CC_DRIVER",
+        "/home/geektrading/android/prebuilts/clang/host/linux-x86/"
+        "clang-r574158/bin/clang")
+    # Absolute, resolved here. cmake writes CMAKE_AR into the ninja file as
+    # given, and ninja runs it from the BUILD directory, so a bare "ar" became
+    # /tmp/librarian-020/ar and the archive step failed - which cost the
+    # no-op floor its measurement and nothing else, silently, because the
+    # floor is allowed to be unavailable.
+    LLVM_LIB = os.environ.get("AR") or shutil.which("ar") or "ar"
+    if not os.path.isabs(LLVM_LIB):
+        LLVM_LIB = shutil.which(LLVM_LIB) or LLVM_LIB
+    LIBRARIAN = os.environ.get(
+        "LIBRARIAN", os.path.join(ROOT, "target", "release", "librarian"))
+
+# The driver is the one name this harness uses for "the C compiler", so
+# that the platform appears in one place rather than at every call site.
+DRIVER = CLANG_CL
+ARCHIVER = LLVM_LIB
+
 SCRATCH = os.path.join(tempfile.gettempdir(), "librarian-020")
 WORK = os.path.join(SCRATCH, "libuv-work")
 BUILD = os.path.join(SCRATCH, "cmake")
@@ -95,10 +135,12 @@ CSV_PATH = os.path.join(SCRATCH, "commits.csv")
 LOGS = os.path.join(SCRATCH, "logs")
 
 BUILD_FILES = ("CMakeLists.txt", "cmake/")
+# An ar archive is .a and a lib is .lib. Only the filename differs.
+LIB_EXT = ".a" if LINUX else ".lib"
 
 # ---------------------------------------------------------------- processor time
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32 = None if LINUX else ctypes.WinDLL("kernel32", use_last_error=True)
 JobObjectBasicAccountingInformation = 1
 
 # Every signature declared. Left to ctypes' defaults a HANDLE is passed as a
@@ -106,19 +148,21 @@ JobObjectBasicAccountingInformation = 1
 # control for this failed with ERROR_INVALID_HANDLE for exactly that reason,
 # which in a less careful harness would have surfaced as a processor time of
 # zero rather than as an error.
-kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-kernel32.GetCurrentProcess.argtypes = []
-kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-kernel32.QueryInformationJobObject.argtypes = [
+if not LINUX:
+  kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+  kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+  kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+  kernel32.GetCurrentProcess.argtypes = []
+  kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+  kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+  kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+  kernel32.QueryInformationJobObject.argtypes = [
     wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
     ctypes.POINTER(wintypes.DWORD)]
 
 
-class ACCOUNTING(ctypes.Structure):
+if not LINUX:
+  class ACCOUNTING(ctypes.Structure):
     _fields_ = [
         ("TotalUserTime", ctypes.c_int64),
         ("TotalKernelTime", ctypes.c_int64),
@@ -143,6 +187,9 @@ class Processor:
     """
 
     def __init__(self):
+        if LINUX:
+            self.job = None
+            return
         self.job = kernel32.CreateJobObjectW(None, None)
         if not self.job:
             raise OSError(f"CreateJobObject failed: {ctypes.get_last_error()}")
@@ -152,6 +199,17 @@ class Processor:
                 f"AssignProcessToJobObject failed: {ctypes.get_last_error()}")
 
     def _job_us(self):
+        if LINUX:
+            # getrusage(RUSAGE_CHILDREN) is the same quantity a job object
+            # reports: user plus system time of every child this process
+            # has waited for, and of their children in turn, which is why
+            # ninja's and librarian's own children are counted. It is
+            # cumulative and monotonic, so the deltas below work
+            # unchanged. processor_control() proves all of that against a
+            # workload of known cost before anything else runs, and it is
+            # the same control the Windows arm passes.
+            r = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return int((r.ru_utime + r.ru_stime) * 1_000_000)
         info = ACCOUNTING()
         if not kernel32.QueryInformationJobObject(
                 self.job, JobObjectBasicAccountingInformation,
@@ -233,8 +291,14 @@ def fwd(p):
 
 def toolchain_env():
     """The declared toolchain, identical to 018's and 019's, so these builds
-    are the builds experiment 018 proved buildable."""
+    are the builds experiment 018 proved buildable.
+
+    On Linux the compiler finds its own headers and libraries, so there is
+    nothing to declare and nothing is invented.
+    """
     env = dict(os.environ)
+    if LINUX:
+        return env
     env["INCLUDE"] = ";".join([
         os.path.join(BUILDTOOLS, "VC", "Tools", "MSVC", MSVC, "include"),
         os.path.join(WINSDK, "Include", SDKVER, "ucrt"),
@@ -304,22 +368,30 @@ def configure():
     """Configure with cmake and return (units, flags) read from the project."""
     shutil.rmtree(BUILD, ignore_errors=True)
     log = os.path.join(LOGS, "configure.log")
-    with open(log, "w", encoding="utf-8", errors="replace") as f:
-        rc = subprocess.call([
-            CMAKE, "-G", "Ninja", "-S", fwd(WORK), "-B", fwd(BUILD),
-            "-DCMAKE_MAKE_PROGRAM=" + fwd(NINJA),
-            "-DCMAKE_C_COMPILER=" + fwd(CLANG_CL),
-            "-DCMAKE_CXX_COMPILER=" + fwd(CLANG_CL),
+    common = [
+        CMAKE, "-G", "Ninja", "-S", fwd(WORK), "-B", fwd(BUILD),
+        "-DCMAKE_MAKE_PROGRAM=" + fwd(NINJA),
+        "-DCMAKE_C_COMPILER=" + fwd(DRIVER),
+        "-DCMAKE_CXX_COMPILER=" + fwd(DRIVER),
+        "-DCMAKE_AR=" + fwd(ARCHIVER),
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        "-DBUILD_TESTING=OFF",
+        "-DENABLE_CLANG_TIDY=OFF",
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.10",
+    ]
+    # Windows needs its linker and its resource compiler named; Linux has
+    # neither in this picture, and naming a C++ compiler that is a C driver
+    # is harmless because libuv compiles no C++.
+    if not LINUX:
+        common += [
             "-DCMAKE_LINKER=" + fwd(os.path.join(LLVM, "lld-link.exe")),
-            "-DCMAKE_AR=" + fwd(LLVM_LIB),
             "-DCMAKE_RC_COMPILER=" + fwd(
                 os.path.join(WINSDK, "bin", SDKVER, "x64", "rc.exe")),
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            "-DBUILD_TESTING=OFF",
-            "-DENABLE_CLANG_TIDY=OFF",
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.10",
-        ], stdout=f, stderr=subprocess.STDOUT, env=ENV, cwd=SCRATCH)
+        ]
+    with open(log, "w", encoding="utf-8", errors="replace") as f:
+        rc = subprocess.call(common, stdout=f, stderr=subprocess.STDOUT,
+                             env=ENV, cwd=SCRATCH)
     if rc != 0:
         return None, None
     return read_compile_commands()
@@ -356,7 +428,13 @@ def read_compile_commands():
     # Without it there is no such thing as "the object this input produces",
     # so there is nothing for identity to be the identity OF - and 019's first
     # run left it out and reported 852 missed changes.
-    flags.append("-mno-incremental-linker-compatible")
+    #
+    # 023 measured the same gate on Linux and it passes with NO flag, so
+    # adding one there would be carrying a Windows workaround onto a
+    # platform that does not need it - and -mno-incremental-linker-compatible
+    # is about COFF, which ELF objects do not have.
+    if not LINUX:
+        flags.append("-mno-incremental-linker-compatible")
     return units, flags
 
 
@@ -373,6 +451,19 @@ def shared_flags(command):
         p = parts[i]
         low = p.lower()
         if low.startswith(("/fo", "-fo", "/fd", "-fd", "/fs", "-fs")):
+            i += 1
+            continue
+        # clang-cl names its output /Fo<path>, one token, which the line above
+        # drops. A plain driver names it `-o <path>`, two tokens, and cmake
+        # also asks it for a dependency file with `-MD -MT <t> -MF <f>`. Left
+        # in, every compile below would carry a second -o and write a .d file
+        # into the harness's working directory - and the per-unit object path
+        # would be part of what this function calls SHARED flags, which is
+        # exactly what it exists to strip.
+        if LINUX and p in ("-o", "-MT", "-MQ", "-MF"):
+            i += 2
+            continue
+        if LINUX and p in ("-MD", "-MMD", "-MP"):
             i += 1
             continue
         if p == "-c":
@@ -393,7 +484,12 @@ def closure(unit, flags):
     prints no rule at all, so every closure would come back empty and every
     unit would look untouched by every header change.
     """
-    r = subprocess.run([CLANG_CL, *flags, "/clang:-MM", unit],
+    # /clang:-MM for clang-cl, plain -MM for a plain clang driver. The
+    # docstring above is why this matters: the wrong one prints no rule at
+    # all, every closure comes back empty, and every unit looks untouched
+    # by every header change.
+    mm = "-MM" if LINUX else "/clang:-MM"
+    r = subprocess.run([DRIVER, *flags, mm, unit],
                        capture_output=True, text=True, env=ENV, cwd=SCRATCH)
     if r.returncode != 0 or not r.stdout.strip():
         return None
@@ -454,7 +550,7 @@ def compile_one(unit, flags, out_dir):
     o = os.path.join(out_dir, stem + ".o")
     if os.path.exists(o):
         os.remove(o)
-    r = subprocess.run([CLANG_CL, *flags, "-c", unit, "-o", o],
+    r = subprocess.run([DRIVER, *flags, "-c", unit, "-o", o],
                        capture_output=True, text=True, env=ENV, cwd=SCRATCH)
     if r.returncode != 0 or not os.path.exists(o):
         return unit, None, r.stderr.strip()[:200]
@@ -487,7 +583,8 @@ def build_timestamp(units, stale, flags):
 
     link_us = 0
     if order and not failures:
-        link_us, detail = archive(units, BASE_OBJ, "libuv_a-base.lib")
+        link_us, detail = archive(units, BASE_OBJ,
+                                  "libuv_a-base" + LIB_EXT)
         if link_us is None:
             failures.append((units[0], f"link: {detail}"))
             link_us = 0
@@ -499,7 +596,7 @@ def build_identity(units, flags):
     args = [LIBRARIAN, "build-c", *units,
             "--root", WORK, "--catalogue", CATALOGUE,
             "--policy", "deferred", "--jobs", str(JOBS), "--per-unit",
-            "--", CLANG_CL, *flags]
+            "--", DRIVER, *flags]
     mark = CPU.mark()
     r = subprocess.run(args, capture_output=True, text=True, env=ENV,
                        cwd=SCRATCH)
@@ -522,7 +619,7 @@ def build_identity(units, flags):
     link_us = 0
     if rebuilt:
         link_us, detail = archive(units, os.path.join(WORK, "obj"),
-                                  "libuv_a-identity.lib")
+                                  "libuv_a-identity" + LIB_EXT)
         if link_us is None:
             return None, f"link: {detail}"
     return verdicts, dict(wall_us=wall_us, deferred_us=deferred_us,
@@ -546,9 +643,15 @@ def archive(units, obj_dir, name):
     out = os.path.join(SCRATCH, name)
     if os.path.exists(out):
         os.remove(out)
+    # llvm-lib takes /OUT:, ar takes rcs and the archive first. Same
+    # archive, two command lines.
+    argv = ([ARCHIVER, "rcs", out, *objs] if LINUX
+            else [ARCHIVER, "/OUT:" + out, *objs])
+    if LINUX and os.path.exists(out):
+        os.remove(out)
     t0 = time.perf_counter()
-    r = subprocess.run([LLVM_LIB, "/OUT:" + out, *objs],
-                       capture_output=True, text=True, env=ENV, cwd=SCRATCH)
+    r = subprocess.run(argv, capture_output=True, text=True, env=ENV,
+                       cwd=SCRATCH)
     us = int((time.perf_counter() - t0) * 1_000_000)
     if r.returncode != 0:
         return None, r.stderr.strip()[:200]
@@ -567,7 +670,7 @@ def determinism_control(unit, flags):
     out = []
     for n in (1, 2):
         o = os.path.join(SCRATCH, f"control{n}.o")
-        r = subprocess.run([CLANG_CL, *flags, "-c", unit, "-o", o],
+        r = subprocess.run([DRIVER, *flags, "-c", unit, "-o", o],
                            capture_output=True, text=True, env=ENV,
                            cwd=SCRATCH)
         if r.returncode != 0:
@@ -583,8 +686,10 @@ def determinism_control(unit, flags):
         sys.exit(
             f"the toolchain is not deterministic: two compiles of "
             f"{relative(unit)} differ in {differ} byte(s), first at offset "
-            f"{first}. Offset 4 is the COFF header's TimeDateStamp. Nothing "
-            f"measured below this would mean anything, so the run stops here.")
+            f"{first}. On Windows offset 4 is the COFF header's TimeDateStamp; "
+            f"on Linux 023 passed this gate with no flag at all, so a failure "
+            f"here is new. Nothing measured below this would mean anything, "
+            f"so the run stops here.")
     print(f"control: two compiles of {relative(unit)} are byte-identical "
           f"({len(out[0])} bytes), so a served object can be checked against a "
           f"fresh one")
@@ -616,7 +721,7 @@ def derivation_probe(units, flags):
     for label, unit in picks:
         def step(args):
             mark = CPU.mark()
-            r = subprocess.run([CLANG_CL, *flags, *args], capture_output=True,
+            r = subprocess.run([DRIVER, *flags, *args], capture_output=True,
                                env=ENV, cwd=SCRATCH)
             cpu, _ = CPU.since(mark)
             return cpu, len(r.stdout)
@@ -624,7 +729,9 @@ def derivation_probe(units, flags):
         compile_us, _ = step(["-c", unit, "-o", os.path.join(SCRATCH,
                                                              "probe.o")])
         parse_us, _ = step(["-fsyntax-only", unit])
-        pre_us, pre_sz = step(["/EP", unit])
+        # /EP is clang-cl's "preprocess to stdout, no line markers"; -E -P
+        # is the same thing for a plain driver.
+        pre_us, pre_sz = step((["-E", "-P"] if LINUX else ["/EP"]) + [unit])
         ast_us, ast_sz = step(["-Xclang", "-ast-dump=json", "-fsyntax-only",
                                unit])
         kb = os.path.getsize(unit) // 1024
@@ -716,10 +823,14 @@ def verify_objects(recognised, flags):
 def main():
     global ENV, CPU
     for tool, what in ((CMAKE, "cmake"), (NINJA, "ninja"),
-                       (CLANG_CL, "clang-cl"), (LLVM_LIB, "llvm-lib"),
+                       (DRIVER, "the C driver"), (ARCHIVER, "the archiver"),
                        (LIBRARIAN, "librarian")):
-        if not os.path.exists(tool):
-            sys.exit(f"{what} is not at {tool}; build it or set the override")
+        # On Linux cmake, ninja and ar are ordinarily names on PATH rather
+        # than absolute paths, so a name that resolves is as good as a file
+        # that exists. A name that resolves to nothing still fails here.
+        if os.path.exists(tool) or (LINUX and shutil.which(tool)):
+            continue
+        sys.exit(f"{what} is not at {tool}; build it or set the override")
     ENV = toolchain_env()
     CPU = Processor()
 
@@ -748,6 +859,7 @@ def run():
     history.reverse()
     print(f"replaying {len(history)} first-parent commits of {LIBUV}, "
           f"oldest first, ending at {HEAD_REV}, --jobs {JOBS}")
+    print(f"platform {PLATFORM}, driver {DRIVER}")
     print(f"catalogue {CATALOGUE} (fresh), baseline objects {BASE_OBJ} (fresh)")
     shutil.rmtree(CATALOGUE, ignore_errors=True)
     shutil.rmtree(BASE_OBJ, ignore_errors=True)
@@ -755,7 +867,8 @@ def run():
 
     control_units, control_flags = configure()
     if control_units is None:
-        sys.exit(f"HEAD does not configure; see {LOGS}\\configure.log")
+        sys.exit("HEAD does not configure; see "
+                 + os.path.join(LOGS, "configure.log"))
     determinism_control(control_units[0], control_flags)
     probe = derivation_probe(control_units, control_flags)
     floor = no_op_floor()

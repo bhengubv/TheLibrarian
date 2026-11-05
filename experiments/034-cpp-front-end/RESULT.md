@@ -128,7 +128,7 @@ conclusion rests on are the tight ones: `r4` at 16–21% and 6–11%.
   unmeasured, and the bar moves with it.
 - **No link time.** `-flto` moves codegen into the link, which is 029's `-O2
   -flto` row and would push these ratios back up.
-- **Windows is untouched**, where [024](../024-linux-precision/RESULT.md)
+- **Windows is untouched**, where [017](../017-parse-against-compile/RESULT.md)
   measured `windows.h` as 88–94% of a parse. That is the platform most likely
   to change this shape, and it is Plan 6's item F.
 - **One machine, in a state 1.4x off the one 029 measured on.** Every absolute
