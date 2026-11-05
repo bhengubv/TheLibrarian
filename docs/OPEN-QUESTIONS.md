@@ -158,6 +158,24 @@ where "more of the implementation is interface" stops being a sentence. Modules
 change the question entirely, since `import` produces the interface artifact
 Swift and C# already hand over.
 
+**Half of that unknown now has a number, and it is the cost half.**
+[Experiment 034](../experiments/034-cpp-front-end/RESULT.md) put a header of
+expression templates on a density gradient and measured what a parse costs
+against what the compile costs: **13%**, with clang's own front end at
+**7.1%** of its own compile — the cheapest case this project has measured in
+any language, because an expression template's dearness is the optimiser
+collapsing the tree it built and a parse pays none of that. The same
+experiment found the opposite at the other extreme: a unit of pure
+metaprogramming is **99.6%** front end, so a parse pays all of it, and it has
+**five times** the template specialisations of the expression-template unit.
+Template count says nothing; whether an instantiation has a body to emit says
+everything.
+
+**The precision half is untouched.** 034 measured no keys and ran no replay, so
+whether an expression-template header's published surface is separable at all —
+the actual "more of the implementation is interface" question — is exactly as
+open as 015 left it.
+
 [Experiment 006](../experiments/006-propagation/RESULT.md) added a number to the
 other side of this question. Consuming a toolchain's own interface artifact works
 and it is imprecise: the .NET reference assembly keeps internal types, because
