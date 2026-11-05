@@ -273,6 +273,45 @@ impl Pp {
             ("__linux__", "1"),
             ("__unix__", "1"),
             ("__ELF__", "1"),
+            // `__GNUC__`, AND DELIBERATELY NOT `__GNUC_MINOR__`.
+            //
+            // An earlier version of this file said that claiming to be gcc
+            // would be a lie, and left both undefined. The cost of that was
+            // not a missing feature, it was a WRONG LAYOUT: glibc's
+            // `sys/cdefs.h` does
+            //
+            //   #if !(defined __GNUC__ || defined __clang__)
+            //   # define __attribute__(xyz)  /* Ignore */
+            //
+            // on the stated grounds that "all of the ways we use this do fine
+            // if they are omitted". They do not. `bits/epoll.h` packs
+            // `struct epoll_event` with it, so omitted, the struct became 16
+            // bytes with `data` at offset 8 while the kernel writes 12 with
+            // `data` at 4 - and libuv read every epoll event shifted by four
+            // bytes, which showed up as its own assertion failing on an `fd`
+            // taken from the next event along.
+            //
+            // So the guard is not asking "are you gcc", it is asking "do you
+            // understand `__attribute__` syntax", and since `parse` now does,
+            // the honest answer is yes. `__GNUC_MINOR__` stays undefined
+            // because glibc's own `__GNUC_PREREQ(maj, min)` is defined as 0
+            // unless BOTH exist: the attributes survive and not one
+            // version-gated gcc path opens. That is the smallest answer that
+            // is true, and every unit still has to compile with it - which is
+            // what the sweep measures.
+            ("__GNUC__", "4"),
+            // AND THE ONE `__GNUC__` MAKES NECESSARY. glibc builds the symbol
+            // name for a redirection out of it -
+            //
+            //   #define __ASMNAME(cname) __ASMNAME2 (__USER_LABEL_PREFIX__, cname)
+            //   #define __ASMNAME2(prefix, cname) __STRING (prefix) cname
+            //
+            // - so an undefined `__USER_LABEL_PREFIX__` is stringified as its
+            // own spelling and the object asked the linker for
+            // `__USER_LABEL_PREFIX__fstat64`. It is the prefix the target puts
+            // in front of every C symbol, and on ELF there is none, so the
+            // right value is nothing at all.
+            ("__USER_LABEL_PREFIX__", ""),
         ] {
             // LEXED, not wrapped in a single token.
             //

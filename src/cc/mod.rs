@@ -40,7 +40,9 @@
 
 //! WHAT IT READS AND WHAT IT EMITS, which are now the same number for a reason
 //! rather than by accident: **44 of libuv's 62 units parse, and all 44 compile
-//! to object files.** Sixteen of the rest open another platform's headers -
+//! to object files** - and the 35 of them that libuv's Linux build actually
+//! uses link into a working library, which is the claim that matters and is
+//! further down this page.** Sixteen of the rest open another platform's headers -
 //! `mach/mach.h`, `FindDirectory.h`, `kvm.h` - one reads a `uv_loop_s` member
 //! that exists only where the poll backend is used, and one calls
 //! `setproctitle`, which nothing on this machine declares. `cc` compiles that
@@ -76,10 +78,70 @@
 //! `extern int a[]` completed by `int a[4]`, `void g(int a[10])` against
 //! `void g(int *a)` - because rejecting correct C is worse than the gap was.
 //!
-//! One difference remains and is deliberate: this compiler drops type
-//! qualifiers, so `const char *` against `char *` is accepted where a real
-//! compiler rejects it. Qualifiers would have to be carried in the type system
-//! before that could be caught, and nothing else needs them yet.
+//! IT BUILDS LIBUV, AND LIBUV'S OWN TEST SUITE AGREES. Compiling every unit
+//! is not the same claim as producing a library that works, and the gap
+//! between the two was where the real defects were. All 35 units that libuv's
+//! cmake lists for Linux compile, link into a `libuv.a`, and that archive
+//! passes libuv's own suite: **426 passed, 57 failed, 1 timed out - the same
+//! three numbers gcc's build of the same 35 units gets on this machine, with
+//! no test failing under one and passing under the other.**
+//!
+//! The 57 are this machine's floor, not a result: the suite's test list
+//! declares every test on every platform, so the Windows and macOS ones fail
+//! identically under both libraries, and `tty` has no terminal to open in a
+//! non-interactive shell. The comparison is the measurement - a bare pass
+//! count would mean nothing - and it is why gcc's build is run first, every
+//! time, from the same test objects with only the library swapped. That also
+//! makes every call into the library a gcc caller against a librarian callee,
+//! which is the cross-ABI check of the `cross` cases at library scale.
+//!
+//! Getting there took three defects that 317 control cases had no reason to
+//! find, and each one was silent rather than a refusal:
+//!
+//!   - AN ARRAY SIZED BY ITS INITIALISER was never completed, so
+//!     `static const char fmt[] = "%u.%u.%u.%u"` emitted ONE byte and
+//!     `inet_ntop4` formatted through `"%"`. `uv_inet_ntop` returned ENOSPC
+//!     for every address and 191 of libuv's tests failed - everything that
+//!     formats, binds or connects. See `parse::complete_array`.
+//!   - `__attribute__((packed))` WAS INVISIBLE, because glibc's `cdefs.h`
+//!     deletes every attribute unless `__GNUC__` or `__clang__` is defined,
+//!     on the stated grounds that none of its own uses matter. One does:
+//!     `bits/epoll.h` packs `struct epoll_event`, which came out 16 bytes
+//!     with `data` at offset 8 where the kernel writes 12 with `data` at 4.
+//!     Every epoll event was read shifted by four bytes. See
+//!     `parse::attributes`, and `pp::define_builtins` for why `__GNUC__` is
+//!     now defined and `__GNUC_MINOR__` deliberately is not.
+//!   - THE ADDRESS OF AN EXTERNAL SYMBOL used a RIP-relative `lea`, which
+//!     cannot name something the dynamic linker owns: `uv_pipe_getsockname`
+//!     passes `getsockname` itself, and the link failed outright on a PIE.
+//!     That one was loud, and only because PIE is the default here.
+//!
+//! WHICH UNIT CARRIES A DEFECT IS A MEASUREMENT, NOT A DEDUCTION. The epoll
+//! layout was found by linking an archive of gcc's 35 objects with exactly
+//! ONE of librarian's swapped in, 35 times: `linux.o` failed and the other
+//! 34 passed, which named the unit before any theory about what the assertion
+//! meant. `experiments/033-libuv-built-and-tested/bisect.sh` is that script.
+//!
+//! THE DELIBERATE DIFFERENCES FROM `cc`, all of them silent-by-omission risks
+//! that are written down here rather than left to be rediscovered:
+//!
+//!   - TYPE QUALIFIERS ARE DROPPED, so `const char *` against `char *` is
+//!     accepted where a real compiler rejects it.
+//!   - `long double` IS `double` - 8 bytes where the ABI says 16. Nothing in
+//!     libuv uses one, but gcc's `max_align_t` is built out of
+//!     `__alignof__(long double)`, so it is 8-aligned here and 16 there.
+//!     A struct holding a `long double` has the wrong layout, and that is a
+//!     real ABI divergence rather than a missing feature.
+//!   - `__attribute__((mode))`, `vector_size`, `transparent_union`,
+//!     `may_alias` and `ext_vector_type` are REFUSED BY NAME. They change a
+//!     type, and dropping one silently is the defect that cost the epoll
+//!     layout - so the compiler stops instead. Everything else gcc accepts
+//!     there affects diagnostics or optimisation and is dropped.
+//!   - IMPLICIT FUNCTION DECLARATIONS are refused, which C99 removed and
+//!     `cc` still accepts with a warning. It is the only unit of libuv where
+//!     the two disagree about whether the program is valid.
+//!   - `va_arg` OF A STRUCT, and a struct as an inline-assembly operand, are
+//!     refused by name. Neither appears in libuv.
 
 pub mod ast;
 pub mod driver;

@@ -100,6 +100,12 @@ pub struct Gen<'a> {
     /// the end, deduplicated by their bytes so that a loop comparing against
     /// `0.0` does not grow the object by a word per iteration.
     fconsts: Vec<(String, Vec<u8>)>,
+    /// EVERY SYMBOL THIS UNIT DEFINES ITSELF - its functions and its globals
+    /// that have storage here. Taking the address of one of these is a
+    /// RIP-relative `lea`; taking the address of anything else has to go
+    /// through the GOT, because the address is not known until load time.
+    /// See `addr`.
+    defined: std::collections::HashSet<String>,
 }
 
 pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Error> {
@@ -112,6 +118,23 @@ pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Err
         breaks: Vec::new(),
         depth: 0,
         fconsts: Vec::new(),
+        defined: unit
+            .functions
+            .iter()
+            .map(|f| f.name.clone())
+            .chain(
+                unit.globals
+                    .iter()
+                    .filter(|g| !(g.is_extern && matches!(g.init, Init::None)))
+                    .map(|g| g.name.clone()),
+            )
+            // STRING LITERALS BELONG IN HERE TOO. The parser turns one into a
+            // `Global` naming a `.Lstr` label in this unit's own `.rodata`,
+            // which is as local as a symbol gets - and a local label has no
+            // GOT entry at all, so leaving them out would turn every string
+            // in the program into an assembler error.
+            .chain(unit.strings.iter().map(|(label, _)| label.clone()))
+            .collect(),
     };
     g.unit(unit)?;
     Ok(g.out)
@@ -335,6 +358,21 @@ impl<'a> Gen<'a> {
             }
             self.fconsts = pool;
         }
+
+        // EVERY OBJECT HAS TO SAY THAT IT DOES NOT NEED AN EXECUTABLE STACK.
+        //
+        // The note is empty and its absence is what matters: a linker that
+        // finds no `.note.GNU-stack` in an input object assumes the object was
+        // built by a toolchain too old to say, and marks the stack of the
+        // whole program executable. One object without it is enough. It
+        // announced itself as a warning while linking libuv -
+        //
+        //   missing .note.GNU-stack section implies executable stack
+        //
+        // - and a warning is all it would ever have been, while the program it
+        // produced ran with a weaker memory protection than every other object
+        // in the link asked for.
+        self.raw("  .section .note.GNU-stack,\"\",@progbits");
         Ok(())
     }
 
@@ -936,10 +974,36 @@ impl<'a> Gen<'a> {
                 Ok(())
             }
             ExprKind::Global(name) => {
-                // Through the GOT-less PIE-safe form: a RIP-relative lea works
-                // for anything in this object and for anything the linker can
-                // resolve directly.
-                let s = format!("lea {name}(%rip), %rax");
+                // A SYMBOL THIS UNIT DOES NOT DEFINE NEEDS THE GOT.
+                //
+                // The earlier form here was `lea name(%rip), %rax` for every
+                // global, with a comment claiming it "works for anything in
+                // this object and for anything the linker can resolve
+                // directly". The second half of that is false, and libuv is
+                // where it showed: `uv_pipe_getsockname` passes `getsockname`
+                // itself as an argument, and `getsockname` lives in libc.so,
+                // so its address is not known until the program is loaded.
+                // A RIP-relative lea asks the linker to write that unknown
+                // address into `.text`, and the link fails outright -
+                //
+                //   relocation R_X86_64_PC32 against symbol `getsockname'
+                //   can not be used when making a PIE object
+                //
+                // - which is the only reason this was caught rather than
+                // shipped: PIE is the default on this toolchain, and without
+                // it the link would have succeeded with a wrong address in a
+                // writable-at-load-time `.text`.
+                //
+                // The GOT is a table the loader fills, so the address is
+                // fetched rather than embedded. Through it, the address of
+                // anything is correct wherever it turns out to live; the lea
+                // stays for this unit's own symbols, where the offset really
+                // is a link-time constant and there is nothing to look up.
+                let s = if self.defined.contains(name) {
+                    format!("lea {name}(%rip), %rax")
+                } else {
+                    format!("mov {name}@GOTPCREL(%rip), %rax")
+                };
                 self.emit(&s);
                 Ok(())
             }

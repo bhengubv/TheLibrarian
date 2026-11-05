@@ -69,6 +69,15 @@ pub struct Field {
     /// `int x : 3` - width in bits, and the bit offset within the storage unit.
     pub bit_width: Option<u32>,
     pub bit_offset: u32,
+    /// WHAT AN `__attribute__` ON THIS MEMBER DID TO ITS ALIGNMENT: `Some(n)`
+    /// from `aligned(n)`, `Some(1)` from a `packed` written on the member
+    /// alone, `None` when the member takes its type's own alignment.
+    ///
+    /// A member-level attribute is not a rarity to leave for later: gcc's own
+    /// `stddef.h` builds `max_align_t` out of two of them, and dropping one
+    /// changes a layout without saying so - the same silent class of defect
+    /// as the struct-level `packed` that cost libuv every epoll event.
+    pub align: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

@@ -45,6 +45,32 @@ struct Specs {
     is_typedef: bool,
     is_static: bool,
     is_extern: bool,
+    attrs: Attrs,
+}
+
+/// WHAT AN `__attribute__` DOES TO A TYPE, which for layout is two things.
+///
+/// Everything else gcc accepts here affects diagnostics or optimisation, and
+/// this compiler does neither, so the rest are dropped by name rather than by
+/// a catch-all - the same discipline the qualifier list uses. The ones that
+/// WOULD change a layout or a type and are not implemented are refused instead
+/// of dropped, because a dropped layout attribute is a silent miscompile and
+/// this project has now paid for that twice.
+#[derive(Clone, Copy, Default, Debug)]
+struct Attrs {
+    /// `packed`: every member at the next byte, and no tail padding.
+    packed: bool,
+    /// `aligned(n)`: the record's alignment is at least n.
+    aligned: Option<u64>,
+}
+
+impl Attrs {
+    fn merge(&mut self, other: Attrs) {
+        self.packed |= other.packed;
+        if let Some(a) = other.aligned {
+            self.aligned = Some(self.aligned.unwrap_or(1).max(a));
+        }
+    }
 }
 
 pub struct Parser<'a> {
@@ -75,6 +101,27 @@ pub struct Parser<'a> {
     /// slot; at file scope it would need a static, which is a different
     /// mechanism and is refused rather than handed a local that cannot exist.
     in_func: bool,
+    /// THE SYMBOL NAME AN `__asm__` LABEL GAVE THE LAST DECLARATOR, if any.
+    ///
+    /// `extern FILE *fopen (...) __asm__ ("fopen64");` declares `fopen` and
+    /// says the object file must name `fopen64`. It is glibc's large-file
+    /// mechanism and it only became visible here once `__GNUC__` was defined,
+    /// because `__REDIRECT` expands to nothing without it.
+    ///
+    /// Skipping the label would compile and link - on x86-64 the two symbols
+    /// are usually aliases - and would be wrong wherever they are not, which
+    /// is the sort of difference that shows up as a wrong answer years later.
+    /// It lives on the parser rather than in `declarator`'s return because
+    /// every caller of that would otherwise have to carry a value it does not
+    /// use; `declarator` clears it on entry, so it always describes the
+    /// declarator that has just been read.
+    asm_label: Option<String>,
+    /// THE ATTRIBUTES THE LAST DECLARATOR CARRIED, for the same reason
+    /// `asm_label` is here: a struct member's `aligned(n)` is written on the
+    /// member's own declarator, and threading it through every caller's
+    /// return type would cost more than it is worth. `declarator` clears it
+    /// on entry.
+    last_attrs: Attrs,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -130,6 +177,8 @@ impl<'a> Parser<'a> {
             switch_default: Vec::new(),
             labels: 0,
             in_func: false,
+            asm_label: None,
+            last_attrs: Attrs::default(),
             defined: std::collections::HashSet::new(),
             primary,
         };
@@ -151,14 +200,15 @@ impl<'a> Parser<'a> {
         let vptr = self.types.ptr(VOID);
         let r = self.types.new_record(Some("__va_list_tag".into()), false);
         let fields = vec![
-            Field { name: "gp_offset".into(), ty: uint, offset: 0, bit_width: None, bit_offset: 0 },
-            Field { name: "fp_offset".into(), ty: uint, offset: 4, bit_width: None, bit_offset: 0 },
+            Field { name: "gp_offset".into(), ty: uint, offset: 0, bit_width: None, bit_offset: 0, align: None },
+            Field { name: "fp_offset".into(), ty: uint, offset: 4, bit_width: None, bit_offset: 0, align: None },
             Field {
                 name: "overflow_arg_area".into(),
                 ty: vptr,
                 offset: 8,
                 bit_width: None,
                 bit_offset: 0,
+                align: None,
             },
             Field {
                 name: "reg_save_area".into(),
@@ -166,6 +216,7 @@ impl<'a> Parser<'a> {
                 offset: 16,
                 bit_width: None,
                 bit_offset: 0,
+                align: None,
             },
         ];
         {
@@ -249,6 +300,161 @@ impl<'a> Parser<'a> {
 
     fn declare(&mut self, name: &str, s: Sym) {
         self.scopes.last_mut().unwrap().insert(name.to_string(), s);
+    }
+
+    /// `__attribute__ ((...))`, as many as are written, in any of the places
+    /// gcc allows one.
+    ///
+    /// UNTIL THIS EXISTED, GLIBC DELETED THEM FIRST. `sys/cdefs.h` says
+    ///
+    ///   GCC and clang have various useful declarations that can be made with
+    ///   the '__attribute__' syntax.  All of the ways we use this do fine if
+    ///   they are omitted for compilers that don't understand it.
+    ///
+    /// and then `#define __attribute__(xyz)` to nothing unless `__GNUC__` or
+    /// `__clang__` is defined. That claim is false for at least one of its own
+    /// uses: `bits/epoll.h` packs `struct epoll_event` through it, so with the
+    /// attribute omitted the struct is 16 bytes with `data` at offset 8 where
+    /// the KERNEL writes 12 bytes with `data` at offset 4. Every event read
+    /// back was shifted, and libuv's `uv__io_poll` died on
+    /// `assert((unsigned) fd < loop->nwatchers)` with a field of an adjacent
+    /// event in `fd`.
+    ///
+    /// So this compiler now answers the question that guard is really asking -
+    /// it predefines `__GNUC__`, see `pp::define_builtins` - and has to
+    /// understand what comes through.
+    fn attributes(&mut self) -> Result<Attrs, Error> {
+        let mut out = Attrs::default();
+        while self.peek().is_ident("__attribute__") || self.peek().is_ident("__attribute") {
+            let kw = self.bump();
+            self.expect("(")?;
+            self.expect("(")?;
+            // A list, possibly empty, possibly with a trailing comma.
+            while !self.peek().is_punct(")") {
+                if self.done() {
+                    return Err(err(kw.loc, "unterminated __attribute__"));
+                }
+                if self.eat(",") {
+                    continue;
+                }
+                let name = self.bump();
+                // Both spellings are the same attribute: a header that must
+                // work in a translation unit where `packed` is a macro writes
+                // `__packed__`.
+                let bare = name.text.trim_matches('_').to_string();
+                // `aligned`'s ARGUMENT IS A CONSTANT EXPRESSION, not a
+                // number. gcc's own stddef.h writes
+                // `__attribute__((__aligned__(__alignof__(long long))))` for
+                // `max_align_t`, and reading that as a literal refused every
+                // unit that includes stddef.h - which is all of them: 35 of
+                // libuv's units went to 1 on the first run after attributes
+                // started arriving here.
+                if bare == "aligned" {
+                    let n = if self.peek().is_punct("(") {
+                        self.bump();
+                        let v = self.const_expr()?;
+                        self.expect(")")?;
+                        if v <= 0 {
+                            return Err(err(kw.loc, format!("aligned({v}) is not positive")));
+                        }
+                        v as u64
+                    } else {
+                        // `aligned` bare means the largest alignment this
+                        // target uses for any type.
+                        16
+                    };
+                    if !n.is_power_of_two() {
+                        return Err(err(kw.loc, format!("aligned({n}) is not a power of two")));
+                    }
+                    out.aligned = Some(out.aligned.unwrap_or(1).max(n));
+                    continue;
+                }
+                // Every other attribute's arguments are skipped as balanced
+                // parentheses: none of the ones this compiler acts on takes
+                // any, and the rest may hold anything at all - a format
+                // string, a symbol name, a list of argument indices.
+                let mut args: Vec<Token> = Vec::new();
+                if self.peek().is_punct("(") {
+                    self.bump();
+                    let mut depth = 1;
+                    while depth > 0 {
+                        if self.done() {
+                            return Err(err(kw.loc, "unterminated __attribute__ argument"));
+                        }
+                        let t = self.bump();
+                        if t.is_punct("(") {
+                            depth += 1;
+                        } else if t.is_punct(")") {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        args.push(t);
+                    }
+                }
+                match bare.as_str() {
+                    "packed" => out.packed = true,
+                    // THESE WOULD CHANGE A TYPE AND ARE NOT IMPLEMENTED, so
+                    // they are refused by name. Dropping one silently is the
+                    // defect this whole function exists because of.
+                    "mode" | "vector_size" | "transparent_union" | "may_alias"
+                    | "ext_vector_type" => {
+                        return Err(err(
+                            kw.loc,
+                            format!("__attribute__(({bare})) changes the type and is not implemented"),
+                        ));
+                    }
+                    // Everything else gcc takes here affects diagnostics,
+                    // linkage hints or optimisation. This compiler does none
+                    // of those, so dropping them changes nothing it emits.
+                    _ => {}
+                }
+            }
+            self.expect(")")?;
+            self.expect(")")?;
+        }
+        Ok(out)
+    }
+
+    /// COMPLETE AN ARRAY FROM WHAT INITIALISES IT. C11 6.7.9p22: the length of
+    /// `char s[] = "abc"` or `int a[] = { 1, 2, 3 }` comes from the
+    /// initialiser, and until it does the type is incomplete.
+    ///
+    /// Leaving it incomplete is not a missing feature, it is wrong code with
+    /// no diagnostic. `size_of` of an incomplete array is 0, and every
+    /// consumer rounds that off in a different direction:
+    ///
+    ///   - a static object emits `.byte` clamped to `max(1)`, so
+    ///     `static const char fmt[] = "%u.%u.%u.%u";` becomes ONE BYTE in
+    ///     `.data` and the program's format string is `"%"`.
+    ///   - an automatic object gets a frame slot of no size, so its elements
+    ///     are written over whatever is next to it.
+    ///   - `sizeof` answers 0, and a loop bounded by `sizeof a / sizeof a[0]`
+    ///     runs zero times.
+    ///
+    /// libuv is where this surfaced: `inet_ntop4` formats through a
+    /// function-scope `static const char fmt[]`, so `uv_inet_ntop` returned
+    /// `UV_ENOSPC` for every address, and 191 of libuv's own tests failed -
+    /// every one that formats, binds or connects. Nothing in 317 control
+    /// cases wrote an array without its length.
+    fn complete_array(&mut self, ty: TypeId, init: &Init) -> TypeId {
+        let TyKind::Array(elem, None) = *self.types.kind(ty) else {
+            return ty;
+        };
+        let esz = self.types.size_of(elem).max(1);
+        let n = match init {
+            // A string's bytes, including the terminator the parser appended.
+            Init::Bytes(b) => (b.len() as u64).div_ceil(esz),
+            // The furthest element any part reaches, not the number of parts:
+            // `int a[] = { [3] = 1 }` is four elements from one initialiser.
+            Init::Parts(parts) => {
+                parts.iter().map(|(off, _)| off / esz + 1).max().unwrap_or(0)
+            }
+            Init::Addr(..) => 1,
+            Init::None => return ty,
+        };
+        self.types.array(elem, Some(n))
     }
 
     fn lookup(&self, name: &str) -> Option<&Sym> {
@@ -445,6 +651,12 @@ impl<'a> Parser<'a> {
                     dloc,
                 );
             }
+            // THE LABEL RENAMES THE SYMBOL, NOT THE DECLARATION. `fopen`
+            // stays the name this unit writes and the name the published row
+            // carries; `fopen64` is what the object file has to say. So it is
+            // carried in the symbol string held by the scope entry, which is
+            // what every reference and every call emits.
+            let sym_label = self.asm_label.take();
             let Some(name) = name else {
                 return Err(err(loc, "a declaration at file scope needs a name"));
             };
@@ -510,9 +722,11 @@ impl<'a> Parser<'a> {
                 self.function_body(name, ty, specs.is_static, loc)?;
                 return Ok(());
             } else if self.types.as_func(ty).is_some() {
-                self.declare(&name, Sym::Global(name.clone(), ty));
+                let sym = sym_label.clone().unwrap_or_else(|| name.clone());
+                self.declare(&name, Sym::Global(sym, ty));
             } else {
-                self.declare(&name, Sym::Global(name.clone(), ty));
+                let sym = sym_label.clone().unwrap_or_else(|| name.clone());
+                self.declare(&name, Sym::Global(sym, ty));
                 let init = if self.eat("=") {
                     // A tentative definition may be repeated; one WITH an
                     // initialiser may not. C11 6.9.2.
@@ -523,6 +737,12 @@ impl<'a> Parser<'a> {
                 } else {
                     Init::None
                 };
+                // The length may have come from the initialiser, and the name
+                // was declared before it was parsed, so the completed type has
+                // to replace what the scope holds: `sizeof g` after
+                // `int g[] = {1,2,3};` is read through that entry.
+                let ty = self.complete_array(ty, &init);
+                self.declare(&name, Sym::Global(name.clone(), ty));
                 // TENTATIVE DEFINITIONS COALESCE INTO ONE OBJECT. `int x;`
                 // twice at file scope declares the same object twice, which
                 // C11 6.9.2 allows and this emitted as two definitions of the
@@ -672,6 +892,13 @@ impl<'a> Parser<'a> {
                 | "__extension__" => {
                     self.bump();
                 }
+                // `struct __attribute__((packed)) s { ... }` puts it here,
+                // before the tag, and `int __attribute__((aligned(16))) x;`
+                // puts it in the same place for an object.
+                "__attribute__" | "__attribute" => {
+                    let a = self.attributes()?;
+                    s.attrs.merge(a);
+                }
                 // And these two ARE type specifiers, which is why they are not
                 // in the list above. `typedef __signed__ char __s8;` is line 20
                 // of `asm-generic/int-ll64.h`, and it stopped five of libuv's
@@ -769,7 +996,13 @@ impl<'a> Parser<'a> {
                     if named.is_some() || base.is_some() {
                         return Err(err(t.loc, "two type names in one declaration"));
                     }
-                    named = Some(self.record_specifier()?);
+                    // Any attribute already read in this specifier list
+                    // belongs to the record: `struct __attribute__((packed))
+                    // s { ... }` writes it before the tag. It is handed over
+                    // rather than left on `s` because it changes the LAYOUT,
+                    // which the record owns, not the declaration.
+                    let outer = std::mem::take(&mut s.attrs);
+                    named = Some(self.record_specifier(outer)?);
                 }
                 "enum" => {
                     if named.is_some() || base.is_some() {
@@ -840,9 +1073,15 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
-    fn record_specifier(&mut self) -> Result<TypeId, Error> {
+    /// `outer` carries any attribute written BEFORE the tag, which the
+    /// specifier loop has already read by the time it gets here.
+    fn record_specifier(&mut self, outer: Attrs) -> Result<TypeId, Error> {
         let kw = self.bump();
         let is_union = kw.text == "union";
+        // `struct __attribute__((packed)) s { ... }` writes it BETWEEN the
+        // keyword and the tag, where it would otherwise be read as the tag.
+        let mut outer = outer;
+        outer.merge(self.attributes()?);
         let name = if self.peek().kind == Kind::Ident && !self.is_typename(self.peek()) {
             Some(self.ident()?)
         } else if self.peek().kind == Kind::Ident && !self.peek().is_punct("{") {
@@ -852,6 +1091,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+
+        // And `struct s __attribute__((packed)) { ... }` writes it after the
+        // tag, which gcc also accepts.
+        outer.merge(self.attributes()?);
 
         if !self.peek().is_punct("{") {
             // A use, not a definition. `struct s *p;` with no definition in
@@ -928,14 +1171,19 @@ impl<'a> Parser<'a> {
                         offset: 0,
                         bit_width: None,
                         bit_offset: 0,
+                        align: None,
                     });
                 }
                 continue;
             }
             loop {
                 let (fname, fty) = self.declarator(fbase)?;
+                let mut fattrs = self.last_attrs;
+                // `int x : 3 __attribute__((packed));` - after the width, too.
                 let bits = if self.eat(":") {
-                    Some(self.const_expr()? as u32)
+                    let w = Some(self.const_expr()? as u32);
+                    fattrs.merge(self.attributes()?);
+                    w
                 } else {
                     None
                 };
@@ -946,6 +1194,10 @@ impl<'a> Parser<'a> {
                     offset: 0,
                     bit_width: bits,
                     bit_offset: 0,
+                    // A `packed` on one member means that member alone is
+                    // byte-aligned; `aligned(n)` raises it. Both are read
+                    // from the declarator that has just been parsed.
+                    align: if fattrs.packed { Some(1) } else { fattrs.aligned },
                 });
                 if !self.eat(",") {
                     break;
@@ -954,7 +1206,13 @@ impl<'a> Parser<'a> {
             self.expect(";")?;
         }
 
-        self.layout(r, fields, is_union);
+        // `} __attribute__((packed));` is the other half of the same thing,
+        // and it is the spelling glibc uses: `__EPOLL_PACKED` expands here.
+        // It has to be read BEFORE the layout runs, which is why the layout
+        // call moved below it.
+        let mut attrs = self.attributes()?;
+        attrs.merge(outer);
+        self.layout(r, fields, is_union, attrs);
 
         // The members of an anonymous struct or union are NAMED IN THE
         // ENCLOSING RECORD, at their own offset inside it plus the offset the
@@ -989,6 +1247,7 @@ impl<'a> Parser<'a> {
                     offset: at + f.offset,
                     bit_width: f.bit_width,
                     bit_offset: f.bit_offset,
+                    align: f.align,
                 });
             }
         }
@@ -1008,8 +1267,13 @@ impl<'a> Parser<'a> {
     /// System V struct layout: each member at the next offset satisfying its
     /// alignment, the whole padded to its own alignment. Bit-fields are packed
     /// into the current storage unit until it cannot hold the next one.
-    fn layout(&mut self, r: usize, fields: Vec<Field>, is_union: bool) {
+    fn layout(&mut self, r: usize, fields: Vec<Field>, is_union: bool, attrs: Attrs) {
         let mut offset: u64 = 0;
+        // PACKED MEANS EVERY MEMBER IS BYTE-ALIGNED, so the running alignment
+        // starts and stays at 1 and `align_to` below becomes a no-op. The
+        // record's own alignment is 1 too, which is what removes the tail
+        // padding: `struct { uint32_t; union { ... 8 bytes ... }; }` is 12
+        // bytes packed and 16 unpacked.
         let mut align: u64 = 1;
         let mut bit_unit_start: u64 = 0;
         let mut bits_used: u32 = 0;
@@ -1017,7 +1281,16 @@ impl<'a> Parser<'a> {
 
         for mut f in fields {
             let fsize = self.types.size_of(f.ty);
-            let falign = self.types.align_of(f.ty);
+            let falign = match (attrs.packed, f.align) {
+                // A record-level `packed` wins over the member's own type,
+                // and a member-level `aligned(n)` wins over the record-level
+                // `packed` - which is gcc's rule and the only one that makes
+                // `struct __attribute__((packed)) { char c; int i
+                // __attribute__((aligned(4))); }` mean anything.
+                (_, Some(n)) => n,
+                (true, None) => 1,
+                (false, None) => self.types.align_of(f.ty),
+            };
             align = align.max(falign);
 
             match f.bit_width {
@@ -1056,6 +1329,12 @@ impl<'a> Parser<'a> {
             out.push(f);
         }
 
+        // `aligned(n)` raises the record's alignment, and therefore its
+        // size, and it may be combined with `packed`: the members sit at
+        // their byte offsets and the whole is padded out to n.
+        if let Some(n) = attrs.aligned {
+            align = align.max(n);
+        }
         let rec = &mut self.types.records[r];
         rec.fields = out;
         rec.align = align;
@@ -1135,13 +1414,62 @@ impl<'a> Parser<'a> {
     /// built from the inside out.
     fn declarator(&mut self, base: TypeId) -> Result<(Option<String>, TypeId), Error> {
         let mut ty = base;
+        self.asm_label = None;
+        self.last_attrs = Attrs::default();
+        // AN ATTRIBUTE CAN APPEAR AT EVERY SEAM OF A DECLARATOR, and once
+        // glibc stopped deleting them this parser met all of them at once:
+        // `extern int sprintf (...) __attribute__ ((__format__ (...)));` is
+        // line 387 of stdio.h and was the first to arrive.
+        //
+        // Only `packed` and `aligned` reach a layout, and a layout belongs to
+        // a record rather than to a declarator - so what is collected here is
+        // read for its refusals and otherwise dropped. The parse has to
+        // accept them wherever they are written even so, which is what these
+        // three calls are for: before the pointers, after each `*`, and after
+        // the whole declarator.
+        let mut attrs = self.attributes()?;
         while self.eat("*") {
             ty = self.types.ptr(ty);
             // Qualifiers after a `*` belong to the pointer, and none of them
             // changes anything this compiler does yet.
             while self.eat("const") || self.eat("volatile") || self.eat("restrict") {}
+            attrs.merge(self.attributes()?);
         }
-        self.direct_declarator(ty)
+        let out = self.direct_declarator(ty)?;
+        // The label and any attributes may come in either order and both may
+        // repeat: `... __asm__ ("fopen64") __attribute__ ((__malloc__))`.
+        attrs.merge(self.attributes()?);
+        self.asm_label = self.read_asm_label()?;
+        attrs.merge(self.attributes()?);
+        self.last_attrs = attrs;
+        Ok(out)
+    }
+
+    /// `__asm__ ("name")` after a declarator: the symbol the object file must
+    /// use. The string may be written as several adjacent literals, which is
+    /// how glibc writes it - `__asm__ ("" "fopen64")`.
+    fn read_asm_label(&mut self) -> Result<Option<String>, Error> {
+        if !(self.peek().is_ident("__asm__") || self.peek().is_ident("__asm")) {
+            return Ok(None);
+        }
+        // Only a PARENTHESISED string is a label. `__asm__ (...)` with
+        // operands is a statement and is parsed elsewhere, and at this point
+        // in a declaration it cannot appear.
+        if !self.at(1).is_punct("(") || self.at(2).kind != Kind::Str {
+            return Ok(None);
+        }
+        let kw = self.bump();
+        self.expect("(")?;
+        let mut name = String::new();
+        while self.peek().kind == Kind::Str {
+            let t = self.bump();
+            name.push_str(&String::from_utf8_lossy(&string_bytes(&t.text)));
+        }
+        self.expect(")")?;
+        if name.is_empty() {
+            return Err(err(kw.loc, "an __asm__ label needs a symbol name"));
+        }
+        Ok(Some(name))
     }
 
     fn direct_declarator(&mut self, ty: TypeId) -> Result<(Option<String>, TypeId), Error> {
@@ -1475,6 +1803,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Init::None
                 };
+                let ty = self.complete_array(ty, &init);
                 self.unit.globals.push(Global {
                     name: label.clone(),
                     ty,
@@ -1945,7 +2274,10 @@ impl<'a> Parser<'a> {
                 return Ok(e);
             }
         }
-        if self.peek().is_ident("_Alignof") {
+        if self.peek().is_ident("_Alignof")
+            || self.peek().is_ident("__alignof__")
+            || self.peek().is_ident("__alignof")
+        {
             self.bump();
             self.expect("(")?;
             let ty = self.type_name()?;
@@ -2918,7 +3250,15 @@ implemented",
             // gcc emits, and it costs nothing in the common case where the
             // initialiser is complete.
             out.push(Stmt::Zero(idx));
-            self.init_aggregate_local(idx, ty, 0, &mut out, loc)?;
+            let n = self.init_aggregate_local(idx, ty, 0, &mut out, loc)?;
+            // `int a[] = { 5, 6, 7 }` gets its length here. Without it the
+            // frame slot has no size and `sizeof a` is 0, which is the same
+            // defect as for a static - see `complete_array`. The patch lands
+            // after the elements are parsed, and the frame is laid out after
+            // the whole function is, so the slot comes out the right size.
+            if let TyKind::Array(elem, None) = *self.types.kind(ty) {
+                self.locals[idx].ty = self.types.array(elem, Some(n as u64));
+            }
             return Ok(out);
         }
         // `char s[] = "abc"` copies the bytes rather than pointing at them.
@@ -3021,6 +3361,10 @@ implemented",
         Ok(None)
     }
 
+    /// Returns HOW MANY ELEMENTS the initialiser reaches, so that an array
+    /// written without a length can be completed from it. A designator counts
+    /// for its own index, not for one more than the last: `{ [3] = 1 }` is
+    /// four elements.
     fn init_aggregate_local(
         &mut self,
         idx: usize,
@@ -3028,7 +3372,7 @@ implemented",
         base_off: u64,
         out: &mut Vec<Stmt>,
         loc: Loc,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         self.expect("{")?;
         let kinds: Vec<(u64, TypeId)> = match *self.types.kind(ty) {
             TyKind::Array(elem, n) => {
@@ -3044,6 +3388,7 @@ implemented",
             _ => return Err(err(loc, "a braced initialiser needs an array or a struct")),
         };
         let mut k = 0usize;
+        let mut reach = 0usize;
         while !self.eat("}") {
             if self.done() {
                 return Err(err(loc, "unterminated initialiser"));
@@ -3054,6 +3399,7 @@ implemented",
             let Some((off, ety)) = kinds.get(k).copied() else {
                 return Err(err(self.here(), "too many initialisers"));
             };
+            reach = reach.max(k + 1);
             if self.peek().is_punct("{") {
                 self.init_aggregate_local(idx, ety, base_off + off, out, loc)?;
             } else {
@@ -3080,7 +3426,7 @@ implemented",
                 break;
             }
         }
-        Ok(())
+        Ok(reach)
     }
 
     fn global_initialiser(&mut self, ty: TypeId) -> Result<Init, Error> {

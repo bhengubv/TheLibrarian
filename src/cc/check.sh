@@ -634,6 +634,124 @@ cross abi_roundtrip \
   'struct p { int x; int y; }; struct p twice(struct p v) { struct p r; r.x = v.x * 2; r.y = v.y * 2; return r; }' \
   'struct p { int x; int y; }; struct p twice(struct p v); int main(void) { struct p a = { 3, 4 }; struct p b = twice(twice(a)); return b.x + b.y; }'
 
+# ------------------------------------- the address of a symbol somebody else owns
+#
+# WHY 317 CASES MISSED THIS. Every case above either calls an external function
+# directly or takes the address of one defined in the same unit, and both work
+# with a RIP-relative `lea`. Nothing took the ADDRESS of a function in libc -
+# and libuv does, in `uv_pipe_getsockname`, which hands `getsockname` itself to
+# a helper. That address is not known until the loader fills it in, so a
+# RIP-relative lea asks the linker for something it cannot write and the link
+# fails outright on a PIE, which is the default here.
+#
+# Linking is part of `check`, so these cases fail at the link if the form is
+# wrong rather than producing a wrong answer - which is the good kind of
+# failure, and exactly what was not being asked for.
+check extern_fn_address 'unsigned long strlen(const char *); int main(void) { unsigned long (*f)(const char *) = strlen; return (int)f("abcd"); }'
+check extern_fn_as_argument 'unsigned long strlen(const char *); static unsigned long call(unsigned long (*f)(const char *), const char *s) { return f(s); } int main(void) { return (int)call(strlen, "abcdefg"); }'
+check extern_fn_address_static_init 'unsigned long strlen(const char *); static unsigned long (*f)(const char *) = strlen; int main(void) { return (int)f("ab"); }'
+check extern_fn_address_compared 'unsigned long strlen(const char *); int main(void) { unsigned long (*f)(const char *) = strlen; return f == strlen ? 9 : 1; }'
+check extern_data_address 'extern char **environ; int main(void) { char ***p = &environ; return *p == environ ? 7 : 1; }'
+# The lea path has to keep working for this unit's own symbols, which have no
+# GOT entry to go through.
+check own_fn_address 'static int twice(int x) { return x * 2; } int main(void) { int (*f)(int) = twice; return f(10) + (f == twice); }'
+check own_data_address 'static int x = 5; int main(void) { int *p = &x; return *p + (p == &x); }'
+check own_string_address 'int main(void) { const char *s = "abc"; const char *t = s; return t[0] == 97 ? 6 : 1; }'
+
+# --------------------------------- an array whose length comes from its initialiser
+#
+# WHAT THIS MISSED FOR 317 CASES: every array above was written with its
+# length. C11 6.7.9p22 says `char s[] = "abc"` takes its length from the
+# initialiser, and until this compiler did that, the type stayed incomplete -
+# which is not a refusal but wrong code. `sizeof` answered 0, a static object
+# emitted ONE byte, and an automatic one got a frame slot of no size.
+#
+# libuv is where it showed: `inet_ntop4` formats through a function-scope
+# `static const char fmt[] = "%u.%u.%u.%u"`, which became the single byte `%`,
+# so `uv_inet_ntop` returned ENOSPC for every address and 191 of libuv's own
+# tests failed. Every case here prints `sizeof` as well as the contents,
+# because the contents alone passed for an automatic array while its size was
+# still 0.
+check array_string_file_scope 'char fmt[] = "%u.%u.%u.%u"; int main(void) { return printf("[%s] %d\n", fmt, (int)sizeof(fmt)); }' stdio
+check array_string_static_file_scope 'static const char fmt[] = "abcdef"; int main(void) { return printf("[%s] %d\n", fmt, (int)sizeof(fmt)); }' stdio
+check array_string_function_static 'int main(void) { static const char fmt[] = "%u.%u"; return printf("[%s] %d\n", fmt, (int)sizeof(fmt)); }' stdio
+check array_string_automatic 'int main(void) { char b[] = "abcdef"; return printf("[%s] %d\n", b, (int)sizeof(b)); }' stdio
+check array_string_as_format 'int main(void) { static const char fmt[] = "%d.%d"; char t[16]; int l = snprintf(t, sizeof(t), fmt, 7, 8); return printf("l=%d [%s]\n", l, t); }' stdio
+check array_braces_file_scope 'int g[] = { 11, 22, 33, 44 }; int main(void) { return printf("%d %d\n", (int)sizeof(g), g[0]+g[1]+g[2]+g[3]); }' stdio
+check array_braces_automatic 'int main(void) { int a[] = { 5, 6, 7 }; return printf("%d %d\n", (int)sizeof(a), a[0]+a[1]+a[2]); }' stdio
+check array_braces_designated 'int a[] = { [3] = 7 }; int main(void) { return printf("%d %d %d\n", (int)sizeof(a), a[0], a[3]); }' stdio
+check array_braces_short 'int a[] = { 1 }; int main(void) { return printf("%d %d\n", (int)sizeof(a), a[0]); }' stdio
+check array_of_pointers_no_length 'const char *v[] = { "aa", "bbb" }; int main(void) { return printf("%d %s %s\n", (int)sizeof(v), v[0], v[1]); }' stdio
+check array_of_arrays_no_length 'int m[][2] = { { 1, 2 }, { 3, 4 } }; int main(void) { return printf("%d %d\n", (int)sizeof(m), m[1][0]); }' stdio
+check array_of_structs_no_length 'struct p { int x; int y; }; struct p a[] = { { 1, 2 }, { 3, 4 }, { 5, 6 } }; int main(void) { return printf("%d %d\n", (int)sizeof(a), a[2].x); }' stdio
+check array_length_counts_elements 'char b[] = "ab"; int main(void) { return printf("%d %d\n", (int)(sizeof(b) / sizeof(b[0])), (int)sizeof(b)); }' stdio
+# The length written out has to keep working, and so does an array still
+# genuinely incomplete because nothing initialises it here.
+check array_string_explicit_length 'static const char fmt[16] = "%u.%u"; int main(void) { return printf("[%s] %d\n", fmt, (int)sizeof(fmt)); }' stdio
+check array_extern_completed_later 'extern int a[]; int a[4] = { 1, 2, 3, 4 }; int main(void) { return printf("%d %d\n", (int)sizeof(a), a[3]); }' stdio
+
+# ------------------------------------------------------ __attribute__ and layout
+#
+# WHY NONE OF THIS WAS TESTED BEFORE: glibc deleted every `__attribute__`
+# before the parser saw one. `sys/cdefs.h` does
+#
+#   #if !(defined __GNUC__ || defined __clang__)
+#   # define __attribute__(xyz)  /* Ignore */
+#
+# on the stated grounds that "all of the ways we use this do fine if they are
+# omitted". They do not: `bits/epoll.h` packs `struct epoll_event` with it, so
+# omitted, the struct was 16 bytes with `data` at offset 8 while the KERNEL
+# writes 12 with `data` at 4. libuv read every epoll event shifted by four
+# bytes and died inside `uv__io_poll` on an `fd` belonging to the next event.
+#
+# Every case prints sizeof AND an offset, because a wrong layout with the
+# right first member passes anything that only reads the first member.
+check packed_struct 'struct __attribute__((packed)) s { int a; long b; }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.b - (char *)&x)); }' stdio
+check packed_struct_trailing 'struct s { int a; long b; } __attribute__((packed)); int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.b - (char *)&x)); }' stdio
+check packed_underscored 'struct s { int a; long b; } __attribute__((__packed__)); int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.b - (char *)&x)); }' stdio
+check packed_tag_then_attr 'struct __attribute__((packed)) s; struct s { char c; int i; } __attribute__((packed)); int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.i - (char *)&x)); }' stdio
+check packed_union_member 'struct __attribute__((packed)) s { unsigned int e; union { void *p; int fd; } d; }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.d - (char *)&x)); }' stdio
+check packed_char_then_long 'struct __attribute__((packed)) s { char c; long l; short t; }; int main(void) { struct s x; return printf("%d %d %d\n", (int)sizeof(x), (int)((char *)&x.l - (char *)&x), (int)((char *)&x.t - (char *)&x)); }' stdio
+check packed_array_stride 'struct __attribute__((packed)) s { unsigned int a; long b; }; struct s v[3]; int main(void) { return printf("%d %d\n", (int)sizeof(v), (int)((char *)&v[1] - (char *)&v[0])); }' stdio
+check unpacked_is_unchanged 'struct s { int a; long b; }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.b - (char *)&x)); }' stdio
+check aligned_struct 'struct __attribute__((aligned(32))) s { int a; }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)_Alignof(struct s)); }' stdio
+check aligned_member 'struct s { char c; int i __attribute__((aligned(16))); }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.i - (char *)&x)); }' stdio
+check aligned_member_beats_packed 'struct __attribute__((packed)) s { char c; int i __attribute__((aligned(4))); }; int main(void) { struct s x; return printf("%d %d\n", (int)sizeof(x), (int)((char *)&x.i - (char *)&x)); }' stdio
+check aligned_expression_argument 'struct s { long long a __attribute__((aligned(__alignof__(long long)))); }; int main(void) { return printf("%d %d\n", (int)sizeof(struct s), (int)_Alignof(struct s)); }' stdio
+check alignof_spellings 'int main(void) { return printf("%d %d %d\n", (int)_Alignof(long), (int)__alignof__(long), (int)__alignof__(double)); }' stdio
+# The real thing, read from the real header, which is what actually broke.
+check epoll_event_layout 'int main(void) { struct epoll_event e; return (int)sizeof(e) * 16 + (int)((char *)&e.data - (char *)&e); }' sys/epoll
+# `max_align_t` IS NOT TESTED HERE EITHER, and for a reason that is older
+# than this section: `long double` is mapped to `double` in this compiler
+# (ast.rs says so), so `__alignof__(long double)` is 8 where the ABI says
+# 16, and gcc's `max_align_t` - which is built out of exactly that - comes
+# out 8-aligned here against 16 there. The attribute machinery is right;
+# the type underneath it is not, and scoring this case would report a
+# long-double gap as an attribute defect. It is named in the compiler's
+# documentation instead.
+# An attribute in every other place gcc allows one has to PARSE, even where
+# this compiler then drops it - these were all refused the moment glibc
+# stopped deleting them.
+check attribute_on_function 'static int f(void) __attribute__((unused)); static int f(void) { return 3; } int main(void) { return f(); }'
+check attribute_on_parameter 'static int f(int x __attribute__((unused))) { return 4; } int main(void) { return f(1); }'
+check attribute_on_object 'int x __attribute__((aligned(16))) = 5; int main(void) { return x; }'
+check attribute_with_arguments 'extern int p(const char *, ...) __attribute__((format(printf, 1, 2))); int main(void) { return 0; }'
+check attribute_several_in_one 'struct s { int a; } __attribute__((packed, aligned(8))); int main(void) { return printf("%d %d\n", (int)sizeof(struct s), (int)_Alignof(struct s)); }' stdio
+check attribute_empty_list 'int f(void) __attribute__(()); int f(void) { return 6; } int main(void) { return f(); }'
+check attribute_on_typedef 'typedef struct { int a; long b; } __attribute__((packed)) t; int main(void) { return printf("%d\n", (int)sizeof(t)); }' stdio
+# `mode` AND `vector_size` ARE NOT TESTED HERE, and the reason belongs on the
+# page rather than as a gap. They change a type, this compiler does not
+# implement them, and it refuses them BY NAME so that neither can ever be
+# dropped silently - but `cc` implements both, so `reject` finds nothing to
+# refuse and skips, and a skipped case measures nothing. It is a DELIBERATE
+# difference, like the implicit-declaration rule, and it is recorded in the
+# compiler's own documentation instead.
+# `__asm__` after a declarator RENAMES THE SYMBOL. glibc redirects its
+# large-file functions this way, and it only became visible once `__GNUC__`
+# was defined - a skipped label links to whatever happens to share the name.
+check asm_label_renames 'int real(void) { return 7; } int alias(void) __asm__("real"); int main(void) { return alias(); }'
+check asm_label_concatenated 'int real(void) { return 8; } int alias(void) __asm__("" "real"); int main(void) { return alias(); }'
+
 echo
 echo "######## $pass passed, $fail failed ########"
 if [ "$fail" -gt 0 ]; then
