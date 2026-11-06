@@ -42,6 +42,7 @@ import ctypes
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,35 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
 LIBUV = os.environ.get("LIBUV", r"C:\Development\repos\reference\libuv")
 HEAD_REV = os.environ.get("HEAD_REV", "33395d14")
+# THE FIXTURE, which until experiment 041 was libuv and nothing else.
+#
+# Every default below is libuv's, so a run that names no fixture
+# reproduces the figure 020 and 037 published, in the same scratch
+# directory, from the same code. 041 supplies a C++ tree instead, and the
+# only things it has to say are the tree, the revision, the cmake target
+# and whatever switch turns that project's tests off.
+#
+# LIBUV is still read, because three experiment scripts and two documents
+# name it, and a parameter nobody can spell is not a parameter.
+FIXTURE = os.environ.get("FIXTURE", "libuv")
+TREE = os.environ.get("TREE") or LIBUV
+LIBUV = TREE
+# The cmake target whose units are replayed. cmake emits every unit once
+# per library target with identical flags, so this is what picks one.
+TARGET = os.environ.get("TARGET", "uv_a")
+TARGET_DIR = os.environ.get("TARGET_DIR", TARGET + ".dir")
+# The two archives this harness writes itself, one per arm.
+LIB_PREFIX = os.environ.get("LIB_PREFIX", "lib" + TARGET + "-")
+# Whatever else this project needs told. libuv needs nothing; re2 needs
+# RE2_BUILD_TESTING=OFF, because BUILD_TESTING=OFF does not reach it.
+EXTRA_CMAKE = shlex.split(os.environ.get("EXTRA_CMAKE", ""))
+# The language the fixture is written in, which is asked of the driver
+# and not guessed: the system include path for C++ carries the standard
+# library's headers and the C one does not, so our own compiler would
+# fail on the first #include <string> of a C++ tree if this said c.
+LANG = os.environ.get("LANG_", "c")
+if LANG not in ("c", "c++"):
+    sys.exit("LANG_ must be c or c++, not %r" % LANG)
 COMMITS = int(os.environ.get("COMMITS", "100"))
 JOBS = int(os.environ.get("JOBS", "4"))
 # Compile every recognised unit anyway and compare the bytes. On by default
@@ -148,8 +178,12 @@ if LINUX:
 DRIVER = CLANG_CL
 ARCHIVER = LLVM_LIB
 
-SCRATCH = os.path.join(tempfile.gettempdir(), "librarian-020")
-WORK = os.path.join(SCRATCH, "libuv-work")
+# libuv keeps the directory it has always had, so 020's and 037's runs
+# land where their logs say they do; another fixture gets its own.
+SCRATCH = os.path.join(tempfile.gettempdir(),
+                       "librarian-020" if FIXTURE == "libuv"
+                       else "librarian-020-" + FIXTURE)
+WORK = os.path.join(SCRATCH, FIXTURE + "-work")
 BUILD = os.path.join(SCRATCH, "cmake")
 CATALOGUE = os.path.join(SCRATCH, "catalogue")
 BASE_OBJ = os.path.join(SCRATCH, "base-obj")
@@ -325,7 +359,7 @@ def key_isystem():
     """
     if DERIVE != "own-parse":
         return []
-    r = subprocess.run([DRIVER, "-E", "-Wp,-v", "-xc", os.devnull],
+    r = subprocess.run([DRIVER, "-E", "-Wp,-v", "-x" + LANG, os.devnull],
                        capture_output=True, text=True)
     text = (r.stderr or "") + (r.stdout or "")
     dirs, inside = [], False
@@ -435,10 +469,16 @@ def configure():
         "-DBUILD_TESTING=OFF",
         "-DENABLE_CLANG_TIDY=OFF",
         "-DCMAKE_POLICY_VERSION_MINIMUM=3.10",
-    ]
+    ] + EXTRA_CMAKE
     # Windows needs its linker and its resource compiler named; Linux has
-    # neither in this picture, and naming a C++ compiler that is a C driver
-    # is harmless because libuv compiles no C++.
+    # neither in this picture.
+    #
+    # The C++ compiler is the same driver as the C one, which was harmless
+    # while libuv was the only fixture because libuv compiles no C++. 041
+    # compiles nothing else, and it is still right: clang decides C++ from
+    # the input, and this clang built re2's 23 units and archived
+    # libre2.a in 3.65 seconds before this parameter was written. clang++
+    # differs in what it LINKS, and this harness links nothing.
     if not LINUX:
         common += [
             "-DCMAKE_LINKER=" + fwd(os.path.join(LLVM, "lld-link.exe")),
@@ -463,8 +503,8 @@ def read_compile_commands():
     if not os.path.exists(p):
         return None, None
     entries = [e for e in json.load(open(p, encoding="utf-8"))
-               if "uv_a.dir" in e.get("output", "").replace("\\", "/")
-               or "uv_a.dir" in e.get("command", "").replace("\\", "/")]
+               if TARGET_DIR in e.get("output", "").replace("\\", "/")
+               or TARGET_DIR in e.get("command", "").replace("\\", "/")]
     if not entries:
         return None, None
 
@@ -473,7 +513,7 @@ def read_compile_commands():
         units.append(os.path.normpath(e["file"]))
         flagsets.add(tuple(shared_flags(e["command"])))
     if len(flagsets) != 1:
-        sys.exit(f"the {len(entries)} units of uv_a disagree about their flags "
+        sys.exit(f"the {len(entries)} units of {TARGET} disagree about their flags "
                  f"in {len(flagsets)} ways; this harness assumes one target "
                  f"means one flag list")
     units.sort()
@@ -651,7 +691,7 @@ def build_timestamp(units, stale, flags):
     link_us = 0
     if order and not failures:
         link_us, detail = archive(units, BASE_OBJ,
-                                  "libuv_a-base" + LIB_EXT)
+                                  LIB_PREFIX + "base" + LIB_EXT)
         if link_us is None:
             failures.append((units[0], f"link: {detail}"))
             link_us = 0
@@ -691,7 +731,7 @@ def build_identity(units, flags):
     link_us = 0
     if rebuilt:
         link_us, detail = archive(units, os.path.join(WORK, "obj"),
-                                  "libuv_a-identity" + LIB_EXT)
+                                  LIB_PREFIX + "identity" + LIB_EXT)
         if link_us is None:
             return None, f"link: {detail}"
     return verdicts, dict(wall_us=wall_us, deferred_us=deferred_us,
@@ -837,17 +877,17 @@ def no_op_floor():
     """
     log = os.path.join(LOGS, "ninja.log")
     with open(log, "w", encoding="utf-8", errors="replace") as f:
-        rc = subprocess.call([NINJA, "-C", fwd(BUILD), "uv_a"], stdout=f,
+        rc = subprocess.call([NINJA, "-C", fwd(BUILD), TARGET], stdout=f,
                              stderr=subprocess.STDOUT, env=ENV, cwd=SCRATCH)
     if rc != 0:
-        print(f"  no-op floor: ninja would not build uv_a, so the floor is "
+        print(f"  no-op floor: ninja would not build {TARGET}, so the floor is "
               f"not measured; see {log}")
         return None
     taken = []
     for _ in range(2):
         mark = CPU.mark()
         with open(log, "a", encoding="utf-8", errors="replace") as f:
-            subprocess.call([NINJA, "-C", fwd(BUILD), "uv_a"], stdout=f,
+            subprocess.call([NINJA, "-C", fwd(BUILD), TARGET], stdout=f,
                             stderr=subprocess.STDOUT, env=ENV, cwd=SCRATCH)
         cpu, wall = CPU.since(mark)
         taken.append((wall, cpu))
@@ -927,13 +967,13 @@ def run():
 
     if not os.path.isdir(os.path.join(WORK, ".git")):
         print("cloning the fixture into the scratch directory")
-        subprocess.check_call(["git", "clone", "--quiet", LIBUV, WORK])
+        subprocess.check_call(["git", "clone", "--quiet", TREE, WORK])
     checkout(git("rev-parse", HEAD_REV))
 
     history = git("rev-list", "--first-parent", f"-n{COMMITS}",
                   HEAD_REV).splitlines()
     history.reverse()
-    print(f"replaying {len(history)} first-parent commits of {LIBUV}, "
+    print(f"replaying {len(history)} first-parent commits of {TREE}, "
           f"oldest first, ending at {HEAD_REV}, --jobs {JOBS}")
     print(f"platform {PLATFORM}, driver {DRIVER}, derive {DERIVE}, "
           f"policy {POLICY}, share-headers {SHARE_HEADERS}")

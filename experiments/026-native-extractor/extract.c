@@ -27,6 +27,32 @@
 #include <string.h>
 #include <time.h>
 
+/* The one thing in this control that is not portable: a monotonic clock.
+ * POSIX spells it clock_gettime(CLOCK_MONOTONIC); Windows has no such
+ * function and spells the same thing QueryPerformanceCounter, whose
+ * frequency is fixed for the life of the process. Both are nanoseconds
+ * off an arbitrary origin, which is all this file subtracts.
+ */
+#ifdef _WIN32
+#include <windows.h>
+static long long now_ns(void)
+{
+    static LARGE_INTEGER hz;
+    if (!hz.QuadPart)
+        QueryPerformanceFrequency(&hz);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (long long)((double)t.QuadPart * 1e9 / (double)hz.QuadPart);
+}
+#else
+static long long now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+#endif
+
 struct tally {
     const char *root;
     size_t root_len;
@@ -69,8 +95,7 @@ int main(int argc, char **argv)
     const char *root = argv[1];
     const char *unit = argv[2];
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long long t0 = now_ns();
 
     CXIndex idx = clang_createIndex(0, 0);
     if (!idx) {
@@ -116,10 +141,9 @@ int main(int argc, char **argv)
 
     clang_disposeTranslationUnit(tu);
     clang_disposeIndex(idx);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long long t1 = now_ns();
 
-    double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
-                (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    double ms = (double)(t1 - t0) / 1e6;
     printf("librarian-extract: %u top-level declarations, %u inside %s, "
            "%u with no file, %.0f ms in process\n",
            t.total, t.ours, root, t.nofile, ms);

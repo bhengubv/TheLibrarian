@@ -46,9 +46,99 @@
 #define _GNU_SOURCE
 #include <clang-c/Index.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* WHAT PORTING THIS TO WINDOWS ACTUALLY COST, measured in experiment
+ * 042: two POSIX functions in this file, and four of libclang's own
+ * headers missing from the Windows toolchain. Not a libclang port.
+ *
+ * `strdup` is POSIX; MSVC's ucrt spells the same function `_strdup` and
+ * deprecates the POSIX name.
+ */
+#ifdef _WIN32
+#define strdup _strdup
+#endif
+
+/* `open_memstream` is POSIX and has no Windows equivalent at all - there
+ * is no fmemopen, no funopen and no way to hand stdio a buffer. It was
+ * used for one thing, a FILE* the renderer writes a declaration into, so
+ * it is replaced by the buffer it was standing in for. The renderer does
+ * three things to that stream - a character, a string, a format - so
+ * three functions replace stdio here, and the same code now runs on both
+ * platforms rather than one of them going through a file.
+ *
+ * 042 re-runs 026's consistency and precision gates on Linux after this
+ * change, because a renderer that emits one byte differently is a
+ * different key.
+ */
+struct mbuf {
+    char *p;
+    size_t n;
+    size_t cap;
+};
+
+/* Always NUL-terminated and never NULL once initialised, because the
+ * caller strdup()s it and open_memstream never handed back NULL either. */
+static int mroom(struct mbuf *b, size_t extra)
+{
+    size_t need = b->n + extra + 1;
+    if (need <= b->cap)
+        return 1;
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < need)
+        cap *= 2;
+    char *q = realloc(b->p, cap);
+    if (!q)
+        return 0;
+    b->p = q;
+    b->cap = cap;
+    b->p[b->n] = 0;
+    return 1;
+}
+
+static void mputc(struct mbuf *b, char c)
+{
+    if (!mroom(b, 1))
+        return;
+    b->p[b->n++] = c;
+    b->p[b->n] = 0;
+}
+
+static void mputs(struct mbuf *b, const char *s)
+{
+    size_t len = strlen(s);
+    if (!mroom(b, len))
+        return;
+    memcpy(b->p + b->n, s, len + 1);
+    b->n += len;
+}
+
+static void mprintf(struct mbuf *b, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[256];
+    int k = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (k < 0)
+        return;
+    if ((size_t)k < sizeof tmp) {
+        mputs(b, tmp);
+        return;
+    }
+    /* A string literal longer than the scratch buffer. Render it rather
+     * than truncate it: a truncated key is a key that cannot tell two
+     * declarations apart. */
+    if (!mroom(b, (size_t)k))
+        return;
+    va_start(ap, fmt);
+    vsnprintf(b->p + b->n, (size_t)k + 1, fmt, ap);
+    va_end(ap);
+    b->n += (size_t)k;
+}
 
 /* ------------------------------------------------------------------ string set */
 
@@ -239,12 +329,85 @@ static void add_words(struct strset *s, const char *text)
 /* ------------------------------------------------------------------ rendering */
 
 struct render_ctx {
-    FILE *f;
+    struct mbuf *f;
     struct strset *mentions;
     int depth;
 };
 
 static void render_subtree(CXCursor cur, struct render_ctx *rc);
+
+/* The literal as the source spells it, used where libclang will not say.
+ *
+ * This is not a position: a token's SPELLING is text, and two identical
+ * literals in different files spell the same. Inside a macro expansion
+ * the extent spells the macro's name rather than its value, so a wide
+ * string macro whose value changes reaches a unit the way interface.rs
+ * already makes every macro reach one - through the name in the mentions
+ * set and the macro's own published row, not through this literal.
+ */
+/* Does this expression contain a string literal that is not one byte per
+ * character?
+ *
+ * Asked before clang_Cursor_Evaluate and not after, because 042 measured
+ * where the abort is: `clang_Cursor_Evaluate` itself, on the implicit
+ * cast around L"ab", in a four-line translation unit. The probe is a
+ * bounded walk of one expression rather than a parse, and expressions in
+ * declarations are small.
+ */
+static int wide_literal(CXCursor c)
+{
+    if (clang_getCursorKind(c) != CXCursor_StringLiteral)
+        return 0;
+    CXType et = clang_getArrayElementType(
+        clang_getCanonicalType(clang_getCursorType(c)));
+    /* A negative size is libclang refusing to answer, and a literal whose
+     * width cannot be established is exactly the one not to evaluate. */
+    return clang_Type_getSizeOf(et) != 1;
+}
+
+static enum CXChildVisitResult wide_probe(CXCursor c, CXCursor p,
+                                          CXClientData data)
+{
+    (void)p;
+    int *found = (int *)data;
+    if (wide_literal(c)) {
+        *found = 1;
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Recurse;
+}
+
+static int has_wide_literal(CXCursor cur)
+{
+    int found = wide_literal(cur);
+    if (!found)
+        clang_visitChildren(cur, wide_probe, &found);
+    return found;
+}
+
+static void put_tokens(struct mbuf *f, struct strset *m, CXCursor cur)
+{
+    CXTranslationUnit tu = clang_Cursor_getTranslationUnit(cur);
+    if (!tu)
+        return;
+    CXToken *toks = NULL;
+    unsigned n = 0;
+    clang_tokenize(tu, clang_getCursorExtent(cur), &toks, &n);
+    if (!toks)
+        return;
+    for (unsigned i = 0; i < n; i++) {
+        CXString ts = clang_getTokenSpelling(tu, toks[i]);
+        const char *c = clang_getCString(ts);
+        if (c) {
+            if (f)
+                mputs(f, c);
+            if (m)
+                add_words(m, c);
+        }
+        clang_disposeString(ts);
+    }
+    clang_disposeTokens(tu, toks, n);
+}
 
 static enum CXChildVisitResult render_kid(CXCursor cur, CXCursor parent,
                                           CXClientData data)
@@ -256,11 +419,11 @@ static enum CXChildVisitResult render_kid(CXCursor cur, CXCursor parent,
     return CXChildVisit_Continue;
 }
 
-static void put_str(FILE *f, struct strset *m, CXString s)
+static void put_str(struct mbuf *f, struct strset *m, CXString s)
 {
     const char *c = clang_getCString(s);
     if (f)
-        fputs(c ? c : "?", f);
+        mputs(f, c ? c : "?");
     if (m)
         add_words(m, c);
     clang_disposeString(s);
@@ -285,18 +448,18 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
 {
     if (rc->depth > 64)          /* a cycle would hang rather than be wrong */
         return;
-    FILE *f = rc->f;
+    struct mbuf *f = rc->f;
     enum CXCursorKind k = clang_getCursorKind(cur);
 
     if (f)
-        fputc('(', f);
+        mputc(f, '(');
     put_str(f, NULL, clang_getCursorKindSpelling(k));
     put_str(f, rc->mentions, clang_getCursorSpelling(cur));
 
     CXType t = clang_getCanonicalType(clang_getCursorType(cur));
     if (t.kind != CXType_Invalid) {
         if (f)
-            fputc(':', f);
+            mputc(f, ':');
         /* Through the scrubber: an anonymous type's spelling carries its own
          * source position, and a key must not. */
         CXString ts = clang_getTypeSpelling(t);
@@ -305,7 +468,7 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
         if (copy) {
             scrub_positions(copy);
             if (f)
-                fputs(copy, f);
+                mputs(f, copy);
             if (rc->mentions)
                 add_words(rc->mentions, copy);
             free(copy);
@@ -313,18 +476,54 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
         clang_disposeString(ts);
     }
 
-    if (clang_isExpression(k)) {
+    if (clang_isExpression(k) && has_wide_literal(cur)) {
+        /* The value, from the source, because libclang will not say. */
+        if (f) {
+            mputc(f, '=');
+            put_tokens(f, rc->mentions, cur);
+        }
+    } else if (clang_isExpression(k)) {
         CXEvalResult ev = clang_Cursor_Evaluate(cur);
         if (ev) {
             CXEvalResultKind ek = clang_EvalResult_getKind(ev);
             if (f && ek == CXEval_Int)
-                fprintf(f, "=%lld", clang_EvalResult_getAsLongLong(ev));
+                mprintf(f, "=%lld", clang_EvalResult_getAsLongLong(ev));
             else if (f && ek == CXEval_Float)
-                fprintf(f, "=%.17g", clang_EvalResult_getAsDouble(ev));
+                mprintf(f, "=%.17g", clang_EvalResult_getAsDouble(ev));
             else if (f && ek == CXEval_StrLiteral) {
-                const char *str = clang_EvalResult_getAsStr(ev);
-                if (str)
-                    fprintf(f, "=\"%s\"", str);
+                /* NOT clang_EvalResult_getAsStr unconditionally.
+                 *
+                 * That function assumes one byte per character, and says
+                 * so in an assertion inside libclang itself:
+                 *
+                 *   (isUnevaluated() || getCharByteWidth() == 1) &&
+                 *   "This function is used in places that assume strings
+                 *    use char"
+                 *
+                 * Experiment 042 found it the first time this extractor
+                 * was pointed at a Windows translation unit: windows.h
+                 * is full of L"..." literals, the assertion fires, and an
+                 * asserts-enabled libclang aborts the process. A release
+                 * build does not abort - it reads a UTF-16 buffer as
+                 * bytes, which is worse, because a key would be built out
+                 * of it. Linux never reached this because libuv's
+                 * POSIX headers have no wide literals.
+                 *
+                 * So the width is asked before the question: one byte per
+                 * character and libclang answers; anything else and the
+                 * literal is rendered from its own tokens.
+                 */
+                CXType et = clang_getArrayElementType(
+                    clang_getCursorType(cur));
+                long long w = clang_Type_getSizeOf(et);
+                mputc(f, '=');
+                if (w == 1) {
+                    const char *str = clang_EvalResult_getAsStr(ev);
+                    if (str)
+                        mprintf(f, "\"%s\"", str);
+                } else {
+                    put_tokens(f, rc->mentions, cur);
+                }
             }
             clang_EvalResult_dispose(ev);
         }
@@ -335,13 +534,13 @@ static void render_subtree(CXCursor cur, struct render_ctx *rc)
     CXCursor ref = clang_getCursorReferenced(cur);
     if (!clang_Cursor_isNull(ref) && !clang_equalCursors(ref, cur)) {
         if (f)
-            fputs("->", f);
+            mputs(f, "->");
         put_str(f, rc->mentions, clang_getCursorSpelling(ref));
     }
 
     clang_visitChildren(cur, render_kid, rc);
     if (f)
-        fputc(')', f);
+        mputc(f, ')');
 }
 
 /* ------------------------------------------------------------------ owners */
@@ -660,17 +859,15 @@ static enum CXChildVisitResult top(CXCursor cur, CXCursor parent,
      * every constant of a flag enum gets the whole enum. Imprecise in the
      * direction that costs a rebuild - touch one constant and every constant
      * moves - which is the trade the use-set already makes. */
-    char *buf = NULL;
-    size_t len = 0;
-    FILE *mem = open_memstream(&buf, &len);
-    if (!mem) {
+    struct mbuf mem = {0};
+    if (!mroom(&mem, 0)) {
         sfree(&names);
         return CXChildVisit_Break;
     }
     struct strset mentions = {0};
-    struct render_ctx rc = {mem, &mentions, 0};
+    struct render_ctx rc = {&mem, &mentions, 0};
     render_subtree(cur, &rc);
-    fclose(mem);
+    char *buf = mem.p;
 
     for (size_t k = 0; k < names.n; k++) {
         const char *nm = names.v[k];

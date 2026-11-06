@@ -23,10 +23,12 @@ mod citations;
 mod identity;
 mod interface;
 mod json;
+mod libclang;
 mod marginalia;
 mod native;
 mod normalise;
 mod report;
+mod schedule;
 mod units;
 
 use identity::hash_file;
@@ -95,7 +97,7 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
 
 librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
                   [--policy eager|deferred|published|compile] [--per-unit]
-                  [--derive ast-json|own-parse] [--key-isystem <dir>]...
+                  [--derive ast-json|own-parse|libclang] [--jobs auto|<n>] [--key-isystem <dir>]...
                   [--share-headers] -- <cc> [flags...]
 
   Build C translation units, recognising whatever is already held. Reports the
@@ -1879,7 +1881,15 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--jobs" => {
-                jobs = need(i)?.parse().map_err(|_| "--jobs needs a number")?;
+                let v = need(i)?;
+                // `auto` asks the machine. Anything else is a number and
+                // is obeyed: schedule.rs never overrides what a person
+                // said, it only says what it would have chosen.
+                if v == "auto" {
+                    jobs = 0;
+                } else {
+                    jobs = v.parse().map_err(|_| "--jobs needs a number or auto")?;
+                }
                 i += 2;
             }
             "--policy" => {
@@ -1936,6 +1946,20 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     }
     if share_headers {
         cc::pp::share_headers(0);
+    }
+    // `--jobs auto` left this at 0, which means "ask the machine". The
+    // plan is printed whether or not it decided, because a number chosen
+    // for a person is worth nothing if they cannot see what it was chosen
+    // from - and because the filesystem proposal is the largest saving
+    // this program can point at.
+    if jobs == 0 {
+        let described = assessments::assess_for(&[root.clone()]);
+        let plan = schedule::plan(&described, sources.len(), None);
+        println!("{}", plan.line());
+        for p in &plan.proposals {
+            println!("propose  {p}");
+        }
+        jobs = plan.jobs;
     }
     let outcome = native::build(
         &sources,

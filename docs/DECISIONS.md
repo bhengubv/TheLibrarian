@@ -2532,3 +2532,245 @@ So no route is to be quoted as "cheap" without saying which of the two
 questions it answers. That conflation is what
 [038](../experiments/038-wiring-the-own-parse-key/RESULT.md) found in 032's
 headline, and this is the same error seen from the other end.
+
+## 2026-11-06 - A C++ fixture is pinned before its dependency, not after
+
+Plan 6 item 8 named re2 as the C++ tree with real history. re2 took on Abseil
+on 2023-05-17: `49d776b` put `absl/` includes into `re2/` and `util/`, and
+`552c2b8` added `find_package(absl REQUIRED)` two days later. From there on,
+building re2 means building Abseil first.
+
+The window therefore **ends at `b76a3ea`**, the last commit whose library needs
+nothing but a C++ compiler, and runs back 100 first-parent commits to
+2021-05-21. Two years of real history, 23 C++ units, zero extra downloads.
+
+The alternative was a second tree: clone Abseil, build it, and make every arm
+of the measurement depend on it. That was refused for two reasons, and the
+second is the one that matters. A 70 MB download and an Abseil build per arm is
+a cost; **putting a second project's headers into every number is a different
+measurement.** 041 is about re2.
+
+A fixture is pinned by what it needs, not by what its HEAD happens to be, and
+020's harness already had `HEAD_REV` as a parameter for exactly this.
+
+## 2026-11-06 - The libclang scheme ships BESIDE the JSON one, and invalidates nothing
+
+Plan 6 and [VERDICT-5](VERDICT-5.md) both deferred this with the same reason:
+the libclang scheme "bumps `EXTRACTION_RULES` and invalidates every catalogue
+entry, which is an architecture decision and not a measurement".
+
+**That reason no longer holds, and the code is where it was checked.** When it
+was written there was one global `EXTRACTION_RULES`. The own-parse route then
+established the pattern that settles this: a route puts its own rules string
+and its own scheme name into every `Work`
+(`own-parse-v2-publish-rows-macros-tested-bodies`), so two routes cannot share
+a key space by accident. A third route costs one constant and one match arm.
+
+So `--derive libclang` ships beside `ast-json` and `own-parse`, with:
+
+- `unit.scheme = libclang` and
+  `unit.rules = libclang-v1-cursor-subtree-typedef-tags-enum-constants` in
+  every key, and
+- its own fingerprint index kind, `unit-fingerprints-libclang`. The rules
+  string keeps the KEYS apart; the index kind keeps the INDEX apart, because a
+  note says "the bytes this key came from have not moved" and does not say
+  which route computed the key.
+
+It does not replace the JSON route, for two reasons that are properties of the
+route rather than of its precision:
+
+- **It needs a shared library the JSON route does not.** 96 MB on Windows, 125
+  MB on Linux. The JSON route needs only a clang driver, which a C build has by
+  definition.
+- **It is the only unsafe code in this program.** A dynamically loaded C API
+  cannot be anything else. Confined to `src/libclang.rs`, with a safe surface
+  above it.
+
+Precision was never the argument either way: 026 measured the two at parity,
+31 of 34 patterns against 30, with the same 0 missed.
+
+## 2026-11-06 - Four headers, not 610 MB
+
+Plan 6 item 9 was "a complete libclang for Windows", costed as the LLVM 23.1.5
+win64 installer at 610 MB. It was not needed. The Swift toolchain this project
+already uses for `clang-cl`, `llvm-lib` and `lld-link` ships `libclang.dll`
+(96 MB), `libclang.lib` and clang 21.1.6.
+
+What it does not ship is four of libclang's thirteen public headers -
+`ExternC.h`, `CXDiagnostic.h`, `CXFile.h`, `CXSourceLocation.h`, **27 KB** -
+and `Index.h` includes all four, so nothing using the C API compiles. That is a
+packaging gap in one toolchain, not a missing libclang.
+
+The rule this is an instance of: **look on the disk before costing a download.**
+The 610 MB figure was arrived at by reasoning about what a complete toolchain
+contains, having searched for neither the DLL nor the headers.
+
+## 2026-11-06 - clang_Cursor_Evaluate aborts on a wide string literal
+
+[042](../experiments/042-the-libclang-scheme-on-windows/RESULT.md). Pointing
+026's extractor at a Windows translation unit aborted the process inside
+libclang:
+
+```
+Assertion failed: (isUnevaluated() || getCharByteWidth() == 1) &&
+  "This function is used in places that assume strings use char",
+  clang/AST/Expr.h, line 1900
+```
+
+`windows.h` is full of `L"..."` literals; POSIX headers have none, which is why
+Linux never reached it.
+
+Two things about the fix are worth keeping:
+
+- **Where the abort is was measured, not assumed.** The first fix guarded
+  `clang_EvalResult_getAsStr`, which is the function whose name appears in the
+  assertion text. It aborted again. A four-line reproducer and a probe printing
+  before and after each call put it in `clang_Cursor_Evaluate` itself, on the
+  implicit cast around the literal. The guard has to come before the Evaluate
+  call, which means asking whether the expression CONTAINS a wide literal
+  rather than whether it is one.
+- **A release libclang would not have aborted, and that is worse.** It does
+  not assert; it reads a UTF-16 buffer as bytes. A key would have been built
+  out of it, on Windows only, and nothing would have said so. The
+  asserts-enabled toolchain turned a silent wrong answer into a crash.
+
+Where the literal cannot be evaluated it is rendered from its own tokens. A
+token's spelling is text and not a position. Inside a macro expansion the
+extent spells the macro's NAME rather than its value, so a wide string macro
+reaches a unit the way every macro already does - through the mentions set and
+the macro's own published row.
+
+## 2026-11-06 - What version 1 is: the cost is printed, not claimed away
+
+[VERSION-1.md](VERSION-1.md). Version 1 is the catalogue, the C and C# routes,
+and **the cost printed on every build**. It does not claim to be faster for C,
+because on real C history it is not: 4.53x the wall time on Windows, 6.15x on
+Linux, 2.18x by the own-parse route, against a bar of 74.8%.
+
+What it does claim is measured: 13,353 units served from the shelf across four
+100-commit replays, all byte-identical, zero missed changes; a rebuild set that
+is a subset of the timestamp rule's on every commit of every replay; 54.7-73.1%
+of rebuilds avoided; and a machine description that says what is being withheld
+and lifts nothing.
+
+The alternative was to call version 1 "the C# product, with C experimental".
+That was refused because it is the same facts arranged to avoid saying the
+uncomfortable one. A version that prints 4.53x on every build cannot be
+misread; a version that calls C experimental can be.
+
+Version 2 is one thing: the inequality cleared for C on a real tree with both
+gates passing.
+
+## 2026-11-06 - The scheduler decides one number, and only now that there is something to decide from
+
+Deferred in every plan from 1 to 6 with the correct reason - **scheduling
+cannot change a ratio** - and that is still true. `src/schedule.rs` moves
+neither side of `D < C(1 - R/S)` and computes no key.
+
+What changed is that [040](../experiments/040-the-machine-measured/RESULT.md)
+gave it something to read. It decides how many compilers to run, from
+`cpu.physical` and the unit count, and it starts from physical cores rather
+than logical ones because 040 measured why: `cache.l1.data 48K shared by cpu
+0-1`, 8 logical against 4 physical, SMT on. A second compiler on an SMT sibling
+gets no second cache, and compilation is memory bound.
+
+Two refusals are in the code and in its tests:
+
+- **It never overrides a number a person gave.** `--jobs 8` is 8. The plan says
+  what it would have chosen and then does as it is told.
+- **It never moves work.** When the project sits on a filesystem 040 classified
+  `IMPOSED` - 391 microseconds for a stat against 1 - it says so and proposes
+  moving the tree, which 039 measured at 9x. It does not reduce the job count
+  for it, because no number of jobs fixes a translation layer, and it does not
+  move anything, because `assessments.rs` lifts nothing and neither does this.
+
+It also does not reduce jobs to fit the last level cache. It reports
+`l3_kib_per_job` and stops there: this project has not measured a per-compile
+working set, and a limit derived from a figure nobody measured is the guess
+that `assessments.rs` exists to refuse.
+
+## 2026-11-06 - A comment and an implicit declaration are not declarations
+
+[041](../experiments/041-a-cpp-tree-replayed/RESULT.md). Pointed at a C++ tree
+with real history, the JSON route could not key a single unit of it, twice, for
+two different reasons:
+
+| | |
+| --- | --- |
+| run 1, all 100 commits | `an unnamed FullComment in re2/re2.h` |
+| run 2, all 100 commits | `an unnamed UsingShadowDecl in re2/re2.h` |
+
+Neither is a change, a cost or a precision problem. Both are **shapes** the
+walk had never been shown, because C does not produce them at a file's top
+level and libuv was the only real tree this route had ever seen.
+
+`EXTRACTION_RULES` is now
+`declarations-v6-...-comments-and-implicit-skipped`, and an existing catalogue
+is invalidated, which is the correct consequence of a different walk.
+
+Two things are worth more than the rules themselves.
+
+**The second rule was already in the file.** `is_synthesised` has said since
+015 that it is "applied at every depth rather than only under a class, because
+the flag means the same thing wherever it appears". It was applied at every
+depth inside a rendered subtree and nowhere in the walk's own top-level loop.
+The rule the file states and the rule the file applies had come apart, and only
+a second language could show it. A stated rule that one code path does not ask
+is not a rule.
+
+**Both are matched by shape, not by a table.** A kind ending in `Comment`; a
+node flagged `isImplicit`. Clang has a dozen comment kinds and C++ has more
+implicit declarations than anybody has listed, so a table of the ones seen so
+far is exactly how this gap was made.
+
+## 2026-11-06 - Enumerate the shapes before re-running the measurement
+
+Run 2 of 041 cost a full 100-commit replay to discover one node kind, because
+the walk refuses on the first unnameable declaration and a replay only ever
+shows the first one. Two runs, two kinds, and no reason to believe the third
+would be the last.
+
+So before run 3, a sixty-line script did what the walk does - descend the
+transparent scopes, ask each top-level node for a citable name - over all 23
+units at once, and printed every kind that had none:
+
+| | |
+| --- | --- |
+| before the two rules | `UsingShadowDecl`, 22 occurrences, all in `re2/re2.h` |
+| after them | none - every unit would key |
+
+The rule: **when a measurement is gated by a class of defect, enumerate the
+class before re-running the measurement.** A harness that reports the first
+failure is a debugger, not a survey, and iterating against it costs one run per
+instance. This is the same mistake as 032's five plausible mutations finding
+nothing: the instrument decided what could be found.
+
+## 2026-11-06 - A fixture chosen for history is not a fixture chosen for dearness
+
+[041](../experiments/041-a-cpp-tree-replayed/RESULT.md) measured the C++ replay
+Plan 6 asked for, and it came out **worse than C on both counts**: 37.1% of
+rebuilds avoided at **7.29x** the wall time, against 71.3% at 6.15x on libuv.
+
+The reasoning that sent the plan looking for C++ was sound as far as it went: a
+C++ unit parses more header than a C unit, so a derivation that must parse pays
+more, and the compile it avoids should cost more too. **The second half did not
+happen.** re2's median unit compiles in **11 ms** - against the 529 ms a unit
+[035](../experiments/035-where-the-time-is/RESULT.md) measured on a real C++
+tree - and 50 of 99 commits have nothing stale at all.
+
+So the derivation is relatively CHEAPER here than on libuv, **227% of a compile
+against 387%**, and the replay is dearer anyway. That is 027's trap for the
+sixth time, and this time it was walked into by the fixture rather than by an
+optimisation.
+
+The decision to record is about choosing fixtures. **A replay needs history, a
+denominator needs dearness, and this project has no tree with both.** 035's C++
+tree has one commit, so it cannot be replayed at any price; re2 has 1165
+commits and 11 ms compiles. Item C of Plan 6 chose re2 on the history axis
+without checking the other, and the result is a sound measurement of a
+situation nobody is in.
+
+What follows from it: **a future fixture is qualified on both axes before a
+replay is run** - commits on the first-parent path, and a median compile in the
+hundreds of milliseconds rather than tens. The cost of getting that wrong is a
+whole replay, and 041 spent three.

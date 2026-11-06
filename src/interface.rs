@@ -374,6 +374,37 @@ pub fn view(
 /// property of the language rather than of this walk.
 const TRANSPARENT: [&str; 2] = ["NamespaceDecl", "LinkageSpecDecl"];
 
+/// Is this node a comment rather than a declaration?
+///
+/// **A comment is not a declaration, and C++ is where that stopped being
+/// a pedantic distinction.** Clang writes a documentation comment into the
+/// dump as a `FullComment` tree. Most of them hang off the declaration they
+/// document; one that documents nothing a declaration follows - a file
+/// header comment, a note before a closing brace - is a top-level node of
+/// its own, and the walk met it as a declaration with no name and refused
+/// the whole unit. [041](../experiments/041-a-cpp-tree-replayed/RESULT.md)
+/// found this the hard way: `re2/re2.h` opens with a 60-line usage comment,
+/// so **every one of 100 commits skipped** with
+///
+/// ```text
+/// an unnamed FullComment in re2/re2.h publishes no name a unit could cite
+/// ```
+///
+/// Skipping it is a precision gain in the safe direction rather than a
+/// shortcut: a comment cannot change an object, so a comment that moves no
+/// key can never be a missed change. It is matched by SHAPE rather than by
+/// a table, because clang has a dozen comment kinds
+/// (`ParagraphComment`, `BlockCommandComment`, `ParamCommandComment`, ...)
+/// and a table of them would be a list of what has been seen so far.
+///
+/// This is a change to what the walk produces, so `EXTRACTION_RULES` moved
+/// with it. An existing catalogue is invalidated, which is the correct
+/// consequence: a different walk is a different answer to the same
+/// question.
+fn is_comment(kind: &str) -> bool {
+    kind.ends_with("Comment")
+}
+
 /// The walk over one AST dump: which declarations belong to the unit, which to
 /// a project header, and which to the toolchain.
 ///
@@ -420,6 +451,43 @@ impl Scope {
             // unit's own file, where a `.cpp` reopening `namespace shape` has
             // its contents attributed to the unit one declaration at a time
             // rather than as one lump.
+            // A comment is not a declaration: not published, not hashed,
+            // and not a refusal. See [`is_comment`].
+            if is_comment(decl.str_at("kind").unwrap_or("")) {
+                continue;
+            }
+
+            // NEITHER IS SOMETHING THE COMPILER WROTE, AND THIS RULE WAS
+            // ALREADY HERE - it was just never asked at the top level.
+            //
+            // [`is_synthesised`] says it plainly: "applied at every depth
+            // rather than only under a class, because the flag means the
+            // same thing wherever it appears". It was applied at every
+            // depth *inside* a rendered subtree and nowhere in this loop,
+            // because C is where it was written and C puts no implicit
+            // declaration at a file's top level.
+            //
+            // C++ does. `using re2::LazyRE2;` is an explicit `UsingDecl`
+            // named `re2::LazyRE2` followed by one implicit
+            // `UsingShadowDecl` per entity the name reaches, and a shadow
+            // has no `name` of its own - only `"isImplicit": true` and a
+            // `target`. So the walk met 22 of them in `re2/re2.h` and
+            // refused every unit of re2
+            // ([041](../experiments/041-a-cpp-tree-replayed/RESULT.md)).
+            //
+            // Dropping them is sound for the reason `is_synthesised`
+            // already gives: a synthesised declaration is derived from the
+            // author's own, which is in this dump and is hashed. The
+            // `UsingDecl` beside the shadows is explicit and named, and
+            // because published names are the bare ones, a change to what
+            // the name reaches moves the row for that name anyway.
+            //
+            // Asked here as a RULE and not as a list of kinds, which is
+            // the whole point of the flag.
+            if is_synthesised(decl) {
+                continue;
+            }
+
             if TRANSPARENT.contains(&decl.str_at("kind").unwrap_or("")) {
                 if let Some(inner) = decl.get("inner").and_then(|v| v.as_array()) {
                     self.walk(inner)?;
@@ -783,8 +851,14 @@ fn read_closure(depfile: &Path, project: &Path) -> io::Result<Vec<String>> {
 /// and the bump was a judgment rather than a failing test. The behaviour tests
 /// named after [`publish_names`] are the durable guard; this constant is what
 /// stops an existing catalogue answering for them.
+/// v6 skips two kinds of top-level node that are not declarations an
+/// author wrote, both of which C++ made unavoidable and C never produced:
+/// a comment that documents nothing ([`is_comment`]) and anything the
+/// compiler synthesised ([`is_synthesised`], which was already the rule
+/// everywhere except in this loop). Each one on its own refused every unit
+/// of re2.
 const EXTRACTION_RULES: &str =
-    "declarations-v5-typedef-tags-enum-constants-anonymous-positions-macro-locations";
+    "declarations-v6-typedef-tags-enum-constants-anonymous-positions-macro-locations-comments-and-implicit-skipped";
 
 /// A cheap stand-in for "have the bytes this unit's key was computed from
 /// moved?".
@@ -2193,9 +2267,13 @@ mod tests {
             stream.push_str(k);
             stream.push('\n');
         }
+        // Matched by shape rather than by a table, so the rule itself is
+        // what goes in. Changing the suffix changes the digest.
+        stream.push_str("skip kinds ending in Comment\n");
+        stream.push_str("skip isImplicit at the top level\n");
         assert_eq!(
             hash_bytes(stream.as_bytes()).short(),
-            "46c63f7c7cad",
+            "6285ee863299",
             "the omission or scope tables changed; bump EXTRACTION_RULES and this digest"
         );
     }

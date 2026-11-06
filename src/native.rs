@@ -134,6 +134,14 @@ pub enum Route {
     /// 93-109% of our own compile, so what decides whether it pays is the
     /// compile it is being weighed against.
     OwnParse,
+    /// Parse with libclang, in process, and walk the AST where it is
+    /// rather than writing it out.
+    /// [026](../experiments/026-native-extractor/RESULT.md)'s route, in
+    /// `src/` since
+    /// [042](../experiments/042-the-libclang-scheme-on-windows/RESULT.md).
+    /// Needs a libclang shared library, which is why it is a route and
+    /// not the route.
+    Libclang,
 }
 
 impl Route {
@@ -141,6 +149,7 @@ impl Route {
         match self {
             Route::AstJson => "ast-json",
             Route::OwnParse => "own-parse",
+            Route::Libclang => "libclang",
         }
     }
 
@@ -148,6 +157,7 @@ impl Route {
         match s {
             "ast-json" => Some(Route::AstJson),
             "own-parse" => Some(Route::OwnParse),
+            "libclang" => Some(Route::Libclang),
             _ => None,
         }
     }
@@ -439,6 +449,18 @@ fn decide(
             Route::AstJson => {
                 interface::key(source, toolchain, root, headers, machine.clone(), None)?
             }
+            // THE SAME QUESTION, ASKED OF A LIBRARY RATHER THAN A
+            // PROCESS. No fallback: a missing libclang is a sentence
+            // naming what was tried, not a quiet switch to another route
+            // whose keys live in another key space.
+            Route::Libclang => crate::libclang::key(
+                source,
+                toolchain,
+                root,
+                headers,
+                machine.clone(),
+                None,
+            )?,
             // A KEY ORACLE THAT CANNOT DESCRIBE A UNIT IS NOT A FAILED BUILD.
             // Our own compiler is a real compiler and a partial one: libuv
             // reaches C11 atomics through clang's own stdatomic.h, which
@@ -604,6 +626,14 @@ pub fn build(
                 Route::AstJson => {
                     interface::key(source, toolchain, root, &headers, machine.clone(), None)?
                 }
+                Route::Libclang => crate::libclang::key(
+                    source,
+                    toolchain,
+                    root,
+                    &headers,
+                    machine.clone(),
+                    None,
+                )?,
                 Route::OwnParse => {
                     match interface::own_parse(
                         source, toolchain, root, &machine, sysinclude, None,
