@@ -206,6 +206,39 @@ is **8–13%** (031) — after a two-hour, 941 MB build of LLVM with
 `LLVM_EXPORT_SYMBOLS_FOR_PLUGINS=ON`. This is better than the plugin's number
 without the plugin, because the walk and the code generator read the same tree.
 
+## An eighth mutation, and two corrections — 2026-11-06
+
+**M8: an inline function's body.** Every mutation above changes a declaration,
+a macro or a layout. None changes a **body**, so the published rendering could
+omit bodies entirely and this gate would pass — and it did, with the seven
+clean rows above, until
+[038](../038-wiring-the-own-parse-key/RESULT.md) wired the route into a build
+and real history served four units from the shelf with stale objects.
+
+| mutation | object+key | neither | **missed** | wasted |
+| --- | --- | --- | --- | --- |
+| **M8 `uv__queue_empty`'s body** | **11** | **33** | **0** | **0** |
+
+It took three fixes to make that row clean, and the third was not in the key:
+a body digest in the rendering, the body's identifiers in the closure, and
+**dead-code elimination in the compiler** — because this compiler emitted
+every `static` function in every header it read, so every object depended on
+the text of every inline function whether the unit called it or not. No key
+over *what a unit uses* can be more precise than that. `libuv.a` lost
+**110,320 bytes** of code it never needed when that was fixed.
+
+**This harness measured a debug binary.** `L` defaulted to
+`/tmp/librarian-target/debug/librarian`, where a compile of `idna.c` takes
+810–2465 ms against **151 ms** in a release build. The walk is nearly the same
+in both, so the cost table above is a real measurement of the wrong
+denominator: **2.3% to 11.5%** of a release compile, not 1.2% to 4.1%. The
+default is the release binary now and the harness says which build it measured.
+
+**And the figure answers a narrower question than it was quoted for.** It is
+the marginal cost of a walk over a tree a compile had already built. A
+derivation that decides *whether* to compile pays for a parse, and our parse is
+93–109% of our own compile. 038 has that decomposition.
+
 ## What this does not say
 
 - **It is not a replay.** `D < C(1 − R/S)` is measured here against synthetic

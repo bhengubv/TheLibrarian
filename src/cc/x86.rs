@@ -108,6 +108,68 @@ pub struct Gen<'a> {
     defined: std::collections::HashSet<String>,
 }
 
+/// Which definitions this object has to contain.
+///
+/// See the comment at the call site. The answer is deliberately too large
+/// wherever it is unsure: an extra function in an object is bytes, and a
+/// missing one is a link failure.
+fn reachable(unit: &Unit) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+    let mut want: Vec<String> = Vec::new();
+    // Anything the unit's own source writes.
+    want.extend(unit.mentions.iter().cloned());
+    // Anything a global's initialiser points at, and the globals themselves.
+    for g in &unit.globals {
+        want.push(g.name.clone());
+        collect_init(&g.init, &mut want);
+    }
+    // File-scope assembly can name anything, and we cannot parse it, so every
+    // identifier-like word in it counts.
+    for text in &unit.file_asm {
+        let mut word = String::new();
+        for c in text.chars() {
+            if c == '_' || c.is_ascii_alphanumeric() {
+                word.push(c);
+            } else if !word.is_empty() {
+                want.push(std::mem::take(&mut word));
+            }
+        }
+        if !word.is_empty() {
+            want.push(word);
+        }
+    }
+    let mut out: HashSet<String> = HashSet::new();
+    // External linkage is always emitted: this object's job is to provide it.
+    for f in &unit.functions {
+        if !f.is_static {
+            out.insert(f.name.clone());
+            want.extend(f.mentions.iter().cloned());
+        }
+    }
+    let mut queue: Vec<String> = want;
+    while let Some(name) = queue.pop() {
+        if !out.insert(name.clone()) {
+            continue;
+        }
+        if let Some(f) = unit.functions.iter().find(|f| f.name == name) {
+            queue.extend(f.mentions.iter().cloned());
+        }
+    }
+    out
+}
+
+fn collect_init(init: &super::ast::Init, out: &mut Vec<String>) {
+    match init {
+        super::ast::Init::Addr(label, _) => out.push(label.clone()),
+        super::ast::Init::Parts(parts) => {
+            for (_, p) in parts {
+                collect_init(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Error> {
     let mut g = Gen {
         out: String::with_capacity(64 * 1024),
@@ -336,7 +398,25 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // ONLY WHAT IS REACHABLE. A `static` function defined in a header
+        // and referred to by nothing is dead code, and a real compiler drops
+        // it. This one used to emit all of them, which made every object
+        // depend on the text of every inline function in every header it
+        // read - so editing one body moved 40 of 44 objects in 032's M8,
+        // including units that never call it. No key can be more precise than
+        // the compiler's dead-code elimination.
+        //
+        // Conservative in every direction that matters: external linkage is
+        // always emitted, because another unit may call it; the roots include
+        // every identifier the unit's own file writes, every label a global's
+        // initialiser points at, and every word of file-scope assembly; and
+        // the closure runs to a fixed point over what each emitted body
+        // mentions.
+        let emit = reachable(unit);
         for f in &unit.functions {
+            if !emit.contains(&f.name) {
+                continue;
+            }
             self.function(f)?;
         }
 

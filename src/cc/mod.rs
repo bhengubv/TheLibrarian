@@ -142,6 +142,26 @@
 //!     the two disagree about whether the program is valid.
 //!   - `va_arg` OF A STRUCT, and a struct as an inline-assembly operand, are
 //!     refused by name. Neither appears in libuv.
+//!   - THE C11 ATOMIC FENCES - `__c11_atomic_thread_fence` and
+//!     `__c11_atomic_signal_fence` - are refused rather than dropped. The
+//!     read-modify-write builtins in both gcc's and clang's spellings are
+//!     implemented; a fence has no lowering here, and a fence silently
+//!     dropped is a wrong answer on a weakly ordered machine.
+//!
+//! UNUSED STATIC DEFINITIONS ARE NO LONGER EMITTED, which was a defect and was
+//! also what stopped a key from being precise. Every `static` function defined
+//! in every header a unit read went into its object, used or not, so editing
+//! any inline function's body in any header changed every object that included
+//! it - and no identity over *what a unit uses* can be more precise than the
+//! compiler's dead-code elimination.
+//! `x86::reachable` emits a definition only when something reachable refers to
+//! it: external linkage always, plus everything the unit's own file writes,
+//! plus every label a global's initialiser points at, plus every
+//! identifier-like word of file-scope assembly, closed to a fixed point over
+//! what each emitted body mentions. `libuv.a` went from **681,410 to 571,090
+//! bytes** - 110,320 bytes of code nothing called - against gcc's 495,290,
+//! with libuv's suite unchanged at 426/57/1 on both sides. See
+//! [038](../../experiments/038-wiring-the-own-parse-key/RESULT.md).
 
 pub mod ast;
 pub mod driver;

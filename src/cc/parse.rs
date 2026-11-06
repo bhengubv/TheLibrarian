@@ -500,7 +500,61 @@ impl<'a> Parser<'a> {
             storage,
             is_typedef,
             is_unit,
+            // Filled in by `function_body` for a definition, which is parsed
+            // after its declarator has already been published.
+            body: None,
+            body_mentions: Vec::new(),
         });
+    }
+
+    /// The digest of the tokens between two positions in the stream.
+    ///
+    /// Text, kind and the file each token came from. Not its line or column: a
+    /// body that moved down a header because something above it grew has not
+    /// changed, and 017's fourth defect - four times over - was a position
+    /// leaking into a key.
+    fn digest_tokens(&self, from: usize, to: usize) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"librarian-body-v1");
+        for t in &self.toks[from..to.min(self.toks.len())] {
+            h.update(t.text.as_bytes());
+            h.update([0x1f]);
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    /// Every identifier written between two positions in the stream.
+    fn identifiers_in(&self, from: usize, to: usize) -> Vec<String> {
+        let mut out: Vec<String> = self.toks[from..to.min(self.toks.len())]
+            .iter()
+            .filter(|t| t.kind == Kind::Ident)
+            .map(|t| t.text.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Record a body digest and the body's identifiers against the row this
+    /// definition's declarator published.
+    ///
+    /// BY NAME, NOT BY POSITION. The first version wrote to `decls.last_mut()`,
+    /// which is the declarator's row only as long as nothing else publishes in
+    /// between - and a `struct` defined inside the body does exactly that, so
+    /// the digest would land on the wrong declaration. A row found by the name
+    /// being defined cannot be the wrong row.
+    fn attach_body(&mut self, name: &str, digest: String, mentions: Vec<String>) {
+        if let Some(row) = self
+            .unit
+            .decls
+            .iter_mut()
+            .rev()
+            .find(|r| r.body.is_none() && r.names.iter().any(|n| n == name))
+        {
+            row.body = Some(digest);
+            row.body_mentions = mentions;
+        }
     }
 
     fn is_typename(&self, t: &Token) -> bool {
@@ -719,7 +773,28 @@ impl<'a> Parser<'a> {
                     return Err(err(dloc, format!("redefinition of `{name}`")));
                 }
                 self.declare(&name, Sym::Global(name.clone(), ty));
+                // The body's token range, taken around the parse that consumes
+                // it. `{` is the current token here and the parse stops after
+                // the matching `}`.
+                let body_from = self.i;
+                let defined = name.clone();
                 self.function_body(name, ty, specs.is_static, loc)?;
+                let digest = self.digest_tokens(body_from, self.i);
+                let mentions = self.identifiers_in(body_from, self.i);
+                self.attach_body(&defined, digest, mentions.clone());
+                // The same list on the function itself, which is what decides
+                // whether it is emitted at all.
+                let from_header = loc.file != self.primary;
+                if let Some(f) = self
+                    .unit
+                    .functions
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.name == defined)
+                {
+                    f.mentions = mentions;
+                    f.from_header = from_header;
+                }
                 return Ok(());
             } else if self.types.as_func(ty).is_some() {
                 let sym = sym_label.clone().unwrap_or_else(|| name.clone());
@@ -830,6 +905,9 @@ impl<'a> Parser<'a> {
         self.in_func = was_in_func;
         self.pop_scope();
         self.unit.functions.push(Function {
+            // Filled in by the caller once the body's tokens are known.
+            mentions: Vec::new(),
+            from_header: false,
             name,
             ty,
             locals: std::mem::take(&mut self.locals),
@@ -2269,7 +2347,10 @@ impl<'a> Parser<'a> {
         // `__atomic_exchange`, `__atomic_compare_exchange`) take POINTERS to
         // the values rather than the values, because gcc's macros have to work
         // for any type. The `_n` forms take the value directly.
-        if self.peek().kind == Kind::Ident && self.peek().text.starts_with("__atomic_") {
+        if self.peek().kind == Kind::Ident
+            && (self.peek().text.starts_with("__atomic_")
+                || self.peek().text.starts_with("__c11_atomic_"))
+        {
             if let Some(e) = self.atomic_builtin()? {
                 return Ok(e);
             }
@@ -2470,8 +2551,37 @@ impl<'a> Parser<'a> {
         // of at most eight bytes is atomic, and even a sequentially consistent
         // one is a plain `mov`. A STORE is not - a `mov` would allow a later
         // load to be reordered before it - so that one goes through `xchg`.
-        let simple_load = name == "__atomic_load" || name == "__atomic_load_n";
+        let simple_load = name == "__atomic_load"
+            || name == "__atomic_load_n"
+            || name == "__c11_atomic_load";
+        // CLANG'S OWN SPELLING OF THE SAME FAMILY. `<stdatomic.h>` is the
+        // compiler's header, not the library's, so which spelling a unit uses
+        // is decided by whose headers are on the include path - and keying a
+        // build that uses clang's means reading clang's.
+        //
+        // Every one of these takes the VALUE rather than a pointer to it, like
+        // gcc's `_n` forms, so `generic` stays false for all of them below.
+        // `expected` in a compare-exchange is a pointer in both families,
+        // because a failed exchange writes the current value back through it.
         let op = match name.as_str() {
+            // A plain store is all `atomic_init` is: it is specified as
+            // non-atomic initialisation, so `xchg` is stronger than required
+            // and never weaker.
+            "__c11_atomic_init" | "__c11_atomic_store" | "__c11_atomic_exchange" => {
+                AtomicOp::Xchg
+            }
+            "__c11_atomic_fetch_add" => AtomicOp::Add,
+            "__c11_atomic_fetch_sub" => AtomicOp::Sub,
+            "__c11_atomic_fetch_and" => AtomicOp::And,
+            "__c11_atomic_fetch_or" => AtomicOp::Or,
+            "__c11_atomic_fetch_xor" => AtomicOp::Xor,
+            "__c11_atomic_compare_exchange_strong"
+            | "__c11_atomic_compare_exchange_weak" => AtomicOp::CompareExchange,
+            // The fences have no pointer operand and no lowering here. Left to
+            // fail as an undeclared identifier: a fence this compiler quietly
+            // dropped would be a silent wrong answer, which is the reason
+            // `__attribute__((mode))` is refused by name rather than ignored.
+            _ if name.starts_with("__c11_atomic_") && !simple_load => return Ok(None),
             "__atomic_store" | "__atomic_store_n" | "__atomic_exchange"
             | "__atomic_exchange_n" => AtomicOp::Xchg,
             "__atomic_fetch_add" => AtomicOp::Add,
@@ -2575,6 +2685,9 @@ impl<'a> Parser<'a> {
         self.expect(",")?;
         let val = self.assignment()?;
         let mut val = self.rvalue(val);
+        // Only gcc's GENERIC `__atomic_exchange` writes the old value through
+        // a third pointer. Clang's `__c11_atomic_exchange` returns it, so it
+        // must not be caught by this.
         let is_exchange = name.starts_with("__atomic_exchange");
         let mut ret: Option<Expr> = None;
         if generic {

@@ -30,13 +30,24 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-L=${L:-/tmp/librarian-target/debug/librarian}
+# RELEASE, not debug. This harness used the debug binary, and its cost table
+# was measured against it: a compile of `idna.c` took 2465 ms there against
+# 151 ms for the same work in a release build, so every D/C figure it
+# published had a denominator inflated by an order of magnitude. 038 found
+# that by measuring both. The walk itself is nearly the same in either build,
+# so the ratio moved from 1.2-4.1% to 2.3-11.5% when the denominator stopped
+# being a debug artefact.
+L=${L:-/tmp/librarian-target/release/librarian}
 TREE=${TREE:-/mnt/c/Development/repos/reference/libuv}
 W=${W:-/tmp/librarian-032}
 ROUNDS=${ROUNDS:-7}
 
 die() { echo "ABORTED: $*" >&2; exit 1; }
 [ -x "$L" ] || die "no librarian at $L"
+echo "binary: $L"
+case "$L" in
+  */debug/*) echo "WARNING: this is a DEBUG build. Every cost figure below has a denominator an order of magnitude larger than a release build's, which is how this harness came to publish 1.2-4.1% for a walk that is 2.3-11.5% of a real compile. The correctness columns are unaffected.";;
+esac
 [ -d "$TREE" ] || die "no tree at $TREE"
 command -v cc >/dev/null 2>&1 || die "no cc, which the timing helper needs"
 
@@ -54,10 +65,12 @@ mkdir -p "$W/pristine"
 cp "$T/include/uv.h" "$W/pristine/uv.h"
 cp "$T/include/uv/unix.h" "$W/pristine/unix.h"
 cp "$T/src/uv-common.h" "$W/pristine/uv-common.h"
+cp "$T/src/queue.h" "$W/pristine/queue.h"
 restore() {
   cp "$W/pristine/uv.h" "$T/include/uv.h"
   cp "$W/pristine/unix.h" "$T/include/uv/unix.h"
   cp "$W/pristine/uv-common.h" "$T/src/uv-common.h"
+  cp "$W/pristine/queue.h" "$T/src/queue.h"
 }
 
 mapfile -t SYS < <(bash "$ROOT/src/cc/sysinclude.sh")
@@ -219,6 +232,37 @@ sed -i 's|(((h)->flags \& (UV_HANDLE_CLOSING \| UV_HANDLE_CLOSED)) != 0)|(((h)->
 grep -q "UV_HANDLE_CLOSING)) != 0)" "$T/src/uv-common.h" || die "M7's pattern changed nothing"
 mutate_and_compare "M7 a macro's body" m7
 cp "$W/pristine/uv-common.h" "$T/src/uv-common.h"
+
+# ---- M8: an inline function's body, in a header -------------------------
+# THE MUTATION NONE OF THE SEVEN ABOVE PERFORMS, and the one that was missing.
+#
+# A function DEFINED in a header is compiled into every unit that includes it,
+# so its body is part of what that header publishes. Every mutation above
+# changes a declaration, a macro or a layout; none changes a body. So the
+# published rendering could omit bodies entirely and this gate would pass,
+# which it did - seven clean rows, and
+# [038](../038-wiring-the-own-parse-key/RESULT.md) then found 4 units served
+# from the shelf with stale objects the moment the route met real history. The
+# commit was `9bfe869b`, and it edits `src/queue.h`: ten `static inline`
+# functions.
+#
+# `uv__queue_empty` returns whether a queue is empty. Making it compare
+# against `prev` instead of `next` is the same signature, the same storage
+# class, the same types - and different code in every unit that calls it.
+sed -i 's|return q == q->next;|return q == q->prev;|'   "$T/src/queue.h"
+grep -q "return q == q->prev;" "$T/src/queue.h" || die "M8's pattern changed nothing"
+mutate_and_compare "M8 an inline function's body" m8
+cp "$W/pristine/queue.h" "$T/src/queue.h"
+
+# M8 is a positive control of its own, and it is reported as one. If no object
+# moves here then libuv's units do not call `uv__queue_empty` in this
+# configuration and the row below says nothing about bodies either way - the
+# same trap M5 fell into, named rather than averaged away.
+m8_both=$(cut -d' ' -f1 "$W/m8/summary" 2>/dev/null || echo 0)
+if [ "${m8_both:-0}" = 0 ]; then
+  echo "    M8 moved no object: this configuration does not call"
+  echo "    uv__queue_empty, so M8 proves nothing about bodies here."
+fi
 
 echo
 if [ -s "$W/missed.txt" ]; then

@@ -1763,12 +1763,13 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         // nothing else. A route with a known missed change is not a route
         // anybody should reach for without being told.
         eprintln!(
-            "WARNING: --derive own-parse has a KNOWN MISSED CHANGE. A function \
-defined in a header carries its body into every unit that includes it, and the \
-published key does not cover that body, so editing an inline function's body \
-moves the object and not the key. Measured on libuv: 4 units served stale over \
-`src/queue.h`. See experiments/038-wiring-the-own-parse-key/RESULT.md. Use \
---derive ast-json for anything whose answer has to be right."
+            "NOTE: --derive own-parse keys a unit with our own compiler. Both of \
+020's gates pass over 8 commits of libuv - 233 units served from the shelf, all \
+byte-identical, nothing rebuilt that the timestamp rule would have skipped - \
+and that is 8 commits, not the 100 the ast-json route is measured over. A unit \
+our compiler cannot describe is keyed by the ast-json route instead and \
+reported as `fellback`; libuv needs that for 3 of its 35. See \
+experiments/038-wiring-the-own-parse-key/RESULT.md."
         );
     }
     println!(

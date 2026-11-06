@@ -119,11 +119,17 @@ so that they could not be renegotiated afterwards. Three now have answers and
   parse — **93-109% of our own compile**, because our compiler has almost no
   back end in cost terms, or 67-261% of clang's depending on unit size. The
   route is in `src/` behind a warning, and it is not correct yet: the published
-  key covers the surface a unit uses and not the unit's own code, and a
-  `static inline` function in a header carries its body into every includer
-  while the key does not cover the body.
-  [038](experiments/038-wiring-the-own-parse-key/RESULT.md) is the wiring and
-  the three defects the gates caught.
+  key covered the surface a unit uses and not the unit's own code, and a
+  `static inline` function in a header carries its body into every includer.
+  **All three are fixed and both gates pass** — 233 units served from the shelf
+  byte-identical over 8 commits — and the third fix was in the compiler rather
+  than the key: it emitted every unused `static` in every header, so no
+  identity over *what a unit uses* could be precise enough. That was
+  **110,320 bytes** of dead code in `libuv.a`, and libuv's suite is unchanged
+  at 426/57/1 on both sides without it.
+  [038](experiments/038-wiring-the-own-parse-key/RESULT.md) is the wiring, the
+  three defects, and what is left: **81-105% of a derivation is headers every
+  other unit in the same build has already parsed.**
   [Plan 4's verdict](docs/VERDICT-4.md) is the FAIL with the measurement
   attached.
   **A second replay has now run, on Linux, and it does not settle that
@@ -298,7 +304,7 @@ it does not show.
 | [034](experiments/034-cpp-front-end/RESULT.md) | C++'s dearness is **codegen** dearness, not front-end dearness: a parse is **7-13%** of a deep expression-template compile and **99.6%** of a metaprogramming one, so Plan 6's first kill criterion does not fire |
 | [035](experiments/035-where-the-time-is/RESULT.md) | Where a build's time actually sits: time-weighting beats file-weighting by 8-12 points, **73.1%** of an optimised build's time is in units that clear the bar and **19.7%** of a debug build's, and extraction per kilobyte falls 22-fold across the distribution |
 | [036](experiments/036-windows-denominator/RESULT.md) | 029 on Windows: the **median unit fails at every optimisation level**, 81-93%, because the compile is dominated by the same header parse a derivation pays for - the platform decides the denominator, not the language |
-| [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build, and what the gates caught: **032's 1.2-4.1% is a marginal walk, not a derivation** — our parse is 93-109% of our own compile — and the published key covers the surface a unit uses, not the unit, so 49 units were served stale and 4 more over a header of `static inline` functions |
+| [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build. Three defects, and the third was not in the key: **the key cannot be more precise than the compiler's dead-code elimination**, and ours emitted every unused `static` in every header — 110,320 bytes of it. Both gates pass now, and **032's 1.2-4.1% is a marginal walk measured on a debug binary**: 2.3-11.5% of a release compile, where a deciding derivation is 93-109% of one |
 | [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary |
 
 ## Licence

@@ -725,6 +725,14 @@ pub struct Function {
     pub is_static: bool,
     pub stack_size: u64,
     pub loc: Loc,
+    /// Every identifier this function's body writes, and whether it was
+    /// defined in a header rather than in the unit.
+    ///
+    /// Both exist for one reason: to decide whether this definition has to be
+    /// EMITTED. A `static` function nothing refers to is dead, and a header
+    /// full of `static inline` helpers hands every unit dozens of them.
+    pub mentions: Vec<String>,
+    pub from_header: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -791,6 +799,28 @@ pub struct DeclRow {
     pub is_typedef: bool,
     /// Declared in the unit being compiled rather than in a header.
     pub is_unit: bool,
+    /// The digest of this definition's body tokens, when it has a body.
+    ///
+    /// A DEFINITION IN A HEADER CARRIES ITS BODY INTO EVERY UNIT THAT INCLUDES
+    /// IT. `src/queue.h` is ten `static inline` functions, and
+    /// [038](../../experiments/038-wiring-the-own-parse-key/RESULT.md) measured
+    /// what leaving this out costs: editing one of those bodies moved ten
+    /// objects and not one key, because a rendering of storage class and type
+    /// is identical whatever the body says. Four units were served from the
+    /// shelf with objects built against code that no longer existed.
+    ///
+    /// The TOKENS and not the text: a comment inside a body is not a token, so
+    /// it does not move this, and neither does reindenting. A changed constant
+    /// does.
+    pub body: Option<String>,
+    /// Every identifier this definition's body writes.
+    ///
+    /// Used to CLOSE the use set and never rendered into the key. A unit that
+    /// calls `uv__queue_head`, whose body calls `uv__queue_empty`, depends on
+    /// `uv__queue_empty` - and the digest above cannot carry that, because a
+    /// hex digest contains no identifiers. With the digest alone, M8 moved 40
+    /// objects and 11 keys.
+    pub body_mentions: Vec<String>,
 }
 
 #[derive(Default)]

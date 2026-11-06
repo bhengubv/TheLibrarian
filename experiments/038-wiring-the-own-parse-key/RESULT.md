@@ -108,7 +108,7 @@ expands to `__c11_atomic_fetch_and`, `__c11_atomic_compare_exchange_strong`
 and `__c11_atomic_compare_exchange_weak`. Those are clang builtins and this
 compiler does not implement them.
 
-## What still fails, and it is the finding
+## What failed first, and it is still the finding
 
 | the 8-commit replay | timestamp rule | identity, own-parse |
 | --- | --- | --- |
@@ -151,10 +151,124 @@ preprocessor's project-file list agrees with clang's `-MM` **exactly** on
 `core.c`, `stream.c`, `fs-poll.c` and `process.c`. The fingerprint is covering
 the right files; the key is describing the wrong thing.
 
-**So no cost figure is reported here.** A ratio for a route with a known missed
-change would be a false PASS, and this repository has a rule about those. The
-replay was run over 8 commits to find the defect and stopped there rather than
-over 100 to produce a number.
+**No cost figure was reported from that run.** A ratio for a route with a
+known missed change would be a false PASS, and this repository has a rule
+about those. The replay ran over 8 commits to find the defect and stopped
+there rather than over 100 to produce a number. The next section is what
+fixing it took.
+
+## Resolved, and the fix was in the compiler rather than in the key
+
+**Both gates now pass.** The 8-commit replay: 57 stale, identity rebuilt 12,
+10 objects moved, **233 units served from the shelf and every one of them
+byte-identical**, nothing rebuilt that the timestamp rule would have skipped.
+
+Three changes, in the order the evidence demanded them.
+
+### The body is in the key, and so is what the body calls
+
+`render_row` now carries a digest of the definition's body tokens — tokens, so
+a comment inside a body does not move it and reindenting does not either. That
+alone took M8 from 40 objects moved and 0 keys to 40 and 11, and left **29
+missed**.
+
+The remaining 29 were a second mechanism: the closure is seeded from the WORDS
+IN A RENDERING, and a hex digest contains no identifiers, so a unit that
+reaches `uv__queue_empty` through `uv__queue_move` cited neither. The body's
+own identifiers now travel with the row and seed the closure — in the closure
+only, never in the rendering, because in the rendering they would move a key
+when a body was reformatted.
+
+### And the real cause: the key cannot be more precise than the compiler's dead-code elimination
+
+Even with both of those, M8 still missed 29 — and the unit that proved why was
+`pipe.c`, which **never reaches `uv__queue_empty` at all**: not directly, not
+through `uv__queue_move`, not through a macro. Its object moved anyway.
+
+**Because this compiler emitted every `static` function defined in every header
+it read, used or not.** A real compiler discards them. So any edit to any
+inline body in any header changed every object that included it, and no key
+over *what a unit uses* could ever track that — the objects did not depend on
+what the unit used.
+
+`x86::generate` now emits a definition only when something reachable refers to
+it: external linkage always, plus everything the unit's own file writes, plus
+every label a global's initialiser points at, plus every identifier-like word
+in file-scope assembly, closed to a fixed point over what each emitted body
+mentions. Conservative in the only direction that matters — an extra function
+in an object is bytes, a missing one is a link failure.
+
+| | |
+| --- | --- |
+| `libuv.a` before | **681,410 bytes** |
+| `libuv.a` after | **571,090 bytes** |
+| dead code that was being emitted | **110,320 bytes, 16%** |
+
+gcc's build of the same 35 units is 495,290 bytes, so this moved us from 1.38x
+its size to 1.15x. **The dead code was a defect in its own right**, and it was
+invisible until a key tried to be more precise than it.
+
+### M8, the mutation that was missing
+
+[032](../032-key-from-our-own-parse/RESULT.md)'s gate has an eighth mutation
+now: edit `uv__queue_empty`'s body in `src/queue.h` so it compares against
+`prev` instead of `next` — the same signature, the same storage class, the
+same types, different code in every unit that calls it.
+
+| mutation | object+key | neither | **missed** | wasted |
+| --- | --- | --- | --- | --- |
+| M1 an unused declaration added | 0 | 44 | **0** | 0 |
+| M2 a field added to `uv_buf_t` | 5 | 31 | **0** | 7 |
+| M3 an enum constant's value | 1 | 43 | **0** | 0 |
+| M4 a comment added | 0 | 44 | **0** | 0 |
+| M5 `uv_run`'s return type | 0 | 43 | **0** | 0 |
+| M6 a called function's parameter | 13 | 30 | **0** | 0 |
+| M7 a macro's body | 10 | 34 | **0** | 0 |
+| **M8 an inline function's body** | **11** | **33** | **0** | **0** |
+
+Eleven units use `uv__queue_empty` and their keys moved with their objects;
+thirty-three do not and nothing moved, because their objects no longer contain
+code they never call.
+
+**032's cost table was also measured against a debug binary.** Its harness
+defaulted to `/tmp/librarian-target/debug/librarian`, where a compile of
+`idna.c` takes 810–2465 ms against **151 ms** for the same work in a release
+build. The walk is nearly the same in either, so the published 1.2–4.1%
+becomes **2.3–11.5%** once the denominator is a real compile. The harness
+defaults to the release binary now and prints a warning if it is handed a
+debug one.
+
+### Clang's spelling of the atomics
+
+The three units that fell back — `async.c`, `tty.c`, `uv-common.c` — reach C11
+atomics through **clang's own** `<stdatomic.h>`, which is written in
+`__c11_atomic_fetch_and` and `__c11_atomic_compare_exchange_strong` where
+gcc's is written in `__atomic_fetch_and`. The codegen behind them already
+existed: `lock xadd`, `lock cmpxchg`, `xchg`. Only the spellings were missing,
+and they map onto gcc's `_n` forms, which take values rather than pointers.
+
+All five of the units checked now key, and **all 35 of libuv's Linux units
+key**. The fences are deliberately **not** implemented and still fail as
+undeclared identifiers: a fence this compiler silently dropped would be a
+wrong answer on a weakly ordered machine, which is the rule
+`__attribute__((mode))` is already refused under.
+
+### The gate for all three
+
+| | |
+| --- | --- |
+| unit tests | **218 pass** |
+| libuv's Linux units | **35 of 35 compile** |
+| libuv's own suite, our library | **426 passed, 57 failed, 1 timed out** |
+| the same suite, gcc's library | **426 passed, 57 failed, 1 timed out** |
+| tests failing under one library and not the other | **none** |
+
+Those are [033](../033-libuv-built-and-tested/RESULT.md)'s published figures,
+unchanged, after a change to dead-code elimination and a change to the
+atomics. One run of four flagged `spawn_exercise_sigchld_issue` as failing only
+under our library and the other three did not, and gcc's own arm varied by one
+test across runs too — it is a SIGCHLD timing test, and four runs is not enough
+to call it either way, which is why it is written down rather than dropped.
 
 ## What this changes
 
@@ -174,6 +288,36 @@ over 100 to produce a number.
   toolchain named on the command line and under that policy the objects are
   **ours**. Measuring it needs a replay where both arms use our compiler, which
   is a different harness and a different experiment.
+
+## The lever that is left, and it is sized
+
+Our parse is 93–109% of our own compile, and now it is clear where that goes:
+
+| unit | KB | preprocess | parse | **the shared headers' share** |
+| --- | --- | --- | --- | --- |
+| `idna.c` | 13 | 118 ms | 129 ms | **102%** |
+| `timer.c` | 5 | 115 ms | 126 ms | **105%** |
+| `fs-poll.c` | 8 | 123 ms | 134 ms | **99%** |
+| `unix/core.c` | 52 | 142 ms | 151 ms | **87%** |
+| `unix/linux.c` | 75 | 145 ms | 162 ms | **81%** |
+
+The floor — `uv.h`, `uv-common.h` and `unix/internal.h` and nothing else — is
+**132 ms**, against whole units of 126–162 ms. **81% to 105% of every
+derivation is work every other unit in the same build has already done**, and
+preprocessing is roughly 90% of the parse; the parser proper is 10–15 ms.
+
+This is [017](../017-parse-against-compile/RESULT.md)'s finding reproduced on
+our own compiler against glibc: 88–94% there was `windows.h`, 81–105% here is
+libuv's and glibc's headers together. 017's conclusion was that unit size
+cannot amortise a cost that does not scale with the unit. The other half of
+that sentence is the opportunity: **a cost every unit repeats can be amortised
+across the units of one build**, and `build-c` already runs them in one
+process.
+
+Lexing is context-free — a file's preprocessing tokens depend only on its
+bytes — so a cache from path to token stream is sound in a way a cache of
+expanded output would not be. That is the shape, it is not built, and the size
+of the win is a projection until it is.
 
 ## What this does not show
 

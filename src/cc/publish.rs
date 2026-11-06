@@ -72,7 +72,7 @@ fn words(s: &str, out: &mut Vec<String>) {
 /// One row's rendering, built at the end of the parse so that every type it
 /// names is as complete as it is ever going to be.
 fn render_row(types: &Types, r: &super::ast::DeclRow) -> String {
-    match r.kind {
+    let head = match r.kind {
         RowKind::Layout => {
             if r.is_typedef {
                 format!("typedef {}", types.render_layout(r.ty))
@@ -81,6 +81,20 @@ fn render_row(types: &Types, r: &super::ast::DeclRow) -> String {
             }
         }
         RowKind::Object => format!("{}{}", r.storage, types.render_for_key(r.ty)),
+    };
+    // THE BODY, WHEN THERE IS ONE. A definition in a header is compiled into
+    // every unit that includes it, so its body is part of what that header
+    // publishes - and 038 measured the cost of pretending otherwise: ten
+    // objects moved over `src/queue.h` and no key did.
+    //
+    // Only the first 16 characters of the digest go in. It is a dependency
+    // marker inside a stream that is itself hashed, not a security boundary,
+    // and a full digest on every row makes the rendering unreadable when
+    // somebody has to diff two of them - which 031's second gate is the
+    // reason to care about.
+    match &r.body {
+        Some(d) => format!("{head} {{{}}}", &d[..16]),
+        None => head,
     }
 }
 
@@ -114,6 +128,13 @@ pub fn compute_with(
         }
         words(&rendered[i], &mut w);
         seed.extend(w);
+        // The unit's own bodies too. `unit.mentions` already covers the whole
+        // token stream, so this is belt and braces rather than new reach - and
+        // it costs nothing, where leaving it out depends on a second mechanism
+        // staying correct.
+        for m in &r.body_mentions {
+            seed.insert(m.clone());
+        }
     }
 
     // Closed transitively: a cited declaration may name another, and a change
@@ -134,6 +155,15 @@ pub fn compute_with(
             words(&rendered[i], &mut w);
             for x in w {
                 seed.insert(x);
+            }
+            // AND WHAT ITS BODY WRITES, when it has one. A definition in a
+            // header is compiled into every includer, so what its body calls
+            // is something this unit depends on too - and the rendering
+            // carries a digest of that body rather than its text, which no
+            // amount of word-splitting can recover. M8 measured the gap: 40
+            // objects moved and 11 keys, until this line existed.
+            for m in &r.body_mentions {
+                seed.insert(m.clone());
             }
             added = true;
         }

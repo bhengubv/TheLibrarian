@@ -960,7 +960,7 @@ const FINGERPRINTS: &str = "unit-fingerprints";
 /// A different parser is a different answer to "what does this unit use", so
 /// the two routes must not share a key space. A key computed by one and read by
 /// the other would be a stale artifact served under a name nobody computed.
-const OWN_PARSE_RULES: &str = "own-parse-v1-publish-rows-macros-tested";
+const OWN_PARSE_RULES: &str = "own-parse-v2-publish-rows-macros-tested-bodies";
 
 /// What our own compiler said about one unit.
 #[derive(Clone, Debug)]
