@@ -92,10 +92,34 @@ echo
 [ "${#UNITS[@]}" -gt 0 ] || die "no unit compiles, so there is nothing to measure"
 
 # snapshot <dir> - the object hash and the key of every unit.
+# SHARE=1 TAKES EVERY SNAPSHOT IN ONE PROCESS WITH THE SHELF ON, which puts
+# experiment 039's cache of preprocessed includes under this gate rather than
+# only under its own. 039 proves the shelf produces identical objects and keys
+# on an unmutated tree; this proves the keys still MOVE correctly when a header
+# changes under it, which is the property a cache of preprocessed output is most
+# likely to break.
+SHARE=${SHARE:-0}
 snapshot() {
   local into=$1
   mkdir -p "$into"
   local f b
+  if [ "$SHARE" = 1 ]; then
+    if "$L" cc-batch --obj "$into" --rows "$into" --share-headers \
+         --flags "${FLAGS[@]}" --sources "${UNITS[@]}" >"$into/batch" 2>&1; then
+      for f in "${UNITS[@]}"; do
+        b=$(basename "$f" .c)
+        printf '%s\t%s\t%s\n' "$b" \
+          "$(sha256sum "$into/$b.o" | cut -d' ' -f1)" \
+          "$(grep '^KEY' "$into/$b.rows" | cut -f2)" >> "$into/state"
+      done
+      return
+    fi
+    # Not fatal and not hidden: the batch stops at the first unit it cannot
+    # compile, so a mutation that breaks one unit falls back to the per-unit
+    # path, which records that unit as FAILED and keeps the rest.
+    echo "NOTE: the shared-header batch failed for $(basename "$into"); falling back to one process per unit" >&2
+    sed -n '1,3p' "$into/batch" >&2
+  fi
   for f in "${UNITS[@]}"; do
     b=$(basename "$f" .c)
     if ! timeout 60 "$L" cc -c -o "$into/$b.o" --publish "$into/$b.rows" \

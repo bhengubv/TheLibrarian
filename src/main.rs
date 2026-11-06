@@ -94,7 +94,9 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
           at --jobs 1, never a sum of per-unit figures.
 
 librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
-                  [--policy eager|deferred] [--per-unit] -- <cc> [flags...]
+                  [--policy eager|deferred|published|compile] [--per-unit]
+                  [--derive ast-json|own-parse] [--key-isystem <dir>]...
+                  [--share-headers] -- <cc> [flags...]
 
   Build C translation units, recognising whatever is already held. Reports the
   wall time to the last object separately from the bookkeeping that follows it,
@@ -113,6 +115,25 @@ librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
     compile   compile everything and remember nothing: the status quo, run
               through this same code so that a baseline is not a different
               program with a different process model.
+    published OUR compiler makes the object and the key out of one parse, and
+              never spends a parse on a question. Needs --key-isystem.
+
+  --share-headers  keep every include our compiler preprocesses and replay it
+          for the next unit whose macro state matches. Experiment 039 measured
+          2.5-3.1x on a build of libuv with every object byte-identical. Only
+          our own compiler can use it, so it does nothing under a policy that
+          leaves the compiling to the toolchain. Off by default, deliberately:
+          a cache of preprocessed output is the kind of thing that is wrong in
+          a way nobody notices, and the gate for it lives in 039.
+
+librarian cc-batch --obj <dir> [--rows <dir>] [--share-headers] [--budget N]
+                   [--stage-timing] --flags <cc flags...> --sources <file.c>...
+
+  Compile a list of units in ONE process. --share-headers keeps every include
+  this compiler preprocesses and replays it for the next unit whose macro state
+  matches, which is the saving experiment 039 measured: 98.5% of the bytes a
+  build reads are read again by another unit. Off by default, and the gate for
+  it is that every object and every key is identical either way.
 
 librarian cc [-E|-S|-c|-fsyntax-only] [-I dir] [-isystem dir]
              [-D name[=value]] [-U name] [-H] [-o out] <source.c>
@@ -134,11 +155,23 @@ librarian cc [-E|-S|-c|-fsyntax-only] [-I dir] [-isystem dir]
       programs, as they are for gcc: emitting assembly is where a compiler's
       own work ends, and `as` is not a second parse of the same source.
 
-librarian assess [--catalogue <dir>]
+librarian assess [--catalogue <dir>] [--path <dir>]...
 
   Inventory this machine's resources and classify each limit as physical or
   imposed, and save the Description beside the catalogue. Measures and
   reports; never lifts anything.
+
+  --path  measure a directory the work actually happens in: what a stat and a
+          64 KB read cost there. The filesystem is part of the machine - the
+          same tree on a translation layer and on a local disk builds nine
+          times apart (experiment 039) - and a stat is what an include search
+          pays, once per directory per include. Defaults to here and the
+          temporary directory.
+
+  Measured readings are reported and deliberately NOT part of the machine
+  identity: an identity is over what can change an output, and a bandwidth or a
+  stat latency changes only the cost. One that moved with them would miss on
+  every unit as soon as the machine got busy.
 
   Until this has been run, builds record the machine as unmeasured - which is
   a different identity, deliberately.
@@ -204,6 +237,13 @@ fn main() {
             }
             return;
         }
+        "cc-batch" => {
+            if let Err(e) = cmd_cc_batch(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         "unit" => {
             if let Err(e) = cmd_unit(&args[1..]) {
                 eprintln!("error: {e}");
@@ -229,7 +269,31 @@ fn main() {
                 },
                 None => build::default_catalogue(),
             };
-            let description = assessments::assess();
+            // WHICH DIRECTORIES THE WORK HAPPENS IN, because the filesystem is
+            // part of the machine and the same tree on two of them builds nine
+            // times apart - experiment 039. Defaults to here and the temporary
+            // directory.
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--path" {
+                    match args.get(i + 1) {
+                        Some(v) => paths.push(PathBuf::from(v)),
+                        None => {
+                            eprintln!("error: --path needs a value");
+                            std::process::exit(2);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            let description = if paths.is_empty() {
+                assessments::assess()
+            } else {
+                assessments::assess_for(&paths)
+            };
             print!("{}", description.report());
             match description.save(&catalogue) {
                 Ok(p) => println!("saved        {}", p.display()),
@@ -1651,6 +1715,128 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Compile a list of units in ONE process, which is what makes header sharing
+/// measurable and checkable.
+///
+/// `librarian cc` is one unit per process, and a shelf of preprocessed includes
+/// can never hit there: include guards mean each header is read once per unit
+/// anyway. The saving is across units, so measuring it needs a batch - and so
+/// does checking it, because the gate is that every object and every key comes
+/// out identical whether the shelf was on or off.
+///
+/// `--rows` writes each unit's published surface, so the gate can compare keys
+/// and not only object bytes.
+fn cmd_cc_batch(args: &[String]) -> Result<(), String> {
+    let mut obj: Option<PathBuf> = None;
+    let mut rows: Option<PathBuf> = None;
+    let mut share = false;
+    let mut budget = 0usize;
+    let mut stage = false;
+    let mut flags: Vec<String> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    // Two lists, each introduced by its own flag, because the toolchain's flags
+    // and the sources cannot be told apart by shape: `-D_GNU_SOURCE` and
+    // `idna.c` are both just words.
+    let mut list = 0u8;
+    let mut i = 0;
+    while i < args.len() {
+        let need = |i: usize| -> Result<&String, String> {
+            args.get(i + 1).ok_or_else(|| format!("{} needs a value", args[i]))
+        };
+        match args[i].as_str() {
+            "--obj" => {
+                obj = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--rows" => {
+                rows = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--budget" => {
+                budget = need(i)?.parse().map_err(|_| "--budget needs a number")?;
+                i += 2;
+            }
+            "--share-headers" => {
+                share = true;
+                i += 1;
+            }
+            "--stage-timing" => {
+                stage = true;
+                i += 1;
+            }
+            "--flags" => {
+                list = 1;
+                i += 1;
+            }
+            "--sources" => {
+                list = 2;
+                i += 1;
+            }
+            other => {
+                match list {
+                    1 => flags.push(other.to_string()),
+                    2 => sources.push(other.to_string()),
+                    _ => {
+                        return Err(format!(
+                            "{other}: say --flags or --sources before a list of either"
+                        ))
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("cc-batch needs --sources <file.c>...".into());
+    }
+    let obj = obj.ok_or("cc-batch needs --obj <dir> to write the objects into")?;
+    std::fs::create_dir_all(&obj).map_err(|e| format!("{}: {e}", obj.display()))?;
+    if let Some(r) = &rows {
+        std::fs::create_dir_all(r).map_err(|e| format!("{}: {e}", r.display()))?;
+    }
+    if share {
+        cc::pp::share_headers(budget);
+    }
+
+    let started = std::time::Instant::now();
+    for s in &sources {
+        let stem = Path::new(s)
+            .file_stem()
+            .map(|x| x.to_string_lossy().to_string())
+            .ok_or_else(|| format!("{s}: no file name"))?;
+        let mut a = flags.clone();
+        if stage {
+            a.push("--stage-timing".into());
+        }
+        a.push("-c".into());
+        a.push("-o".into());
+        a.push(obj.join(format!("{stem}.o")).display().to_string());
+        if let Some(r) = &rows {
+            a.push("--publish".into());
+            a.push(r.join(format!("{stem}.rows")).display().to_string());
+        }
+        a.push(s.clone());
+        cc::driver::run(&a).map_err(|e| format!("{s}: {e}"))?;
+    }
+    let wall = started.elapsed();
+
+    println!(
+        "batch\t{}\tunits\t{}\tms\tshare={}",
+        sources.len(),
+        wall.as_millis(),
+        share
+    );
+    if let Some(r) = cc::pp::shelf_report() {
+        // Reported, not assumed. A shelf that held nothing and a shelf that hit
+        // on everything both finish the build; only these numbers say which.
+        println!(
+            "shelf\thits={}\tmisses={}\tentries={}\tkept={}\trefused={}\ttokens_held={}",
+            r.hits, r.misses, r.entries, r.kept, r.refused, r.held_tokens
+        );
+    }
+    Ok(())
+}
+
 /// Build C translation units, reporting what the build cost and what followed
 /// it as two numbers that are never added together for the reader.
 fn cmd_build_c(args: &[String]) -> Result<(), String> {
@@ -1677,6 +1863,7 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     // to us rather than guessing /usr/include.
     let mut sysinclude: Vec<PathBuf> = Vec::new();
     let mut route = native::Route::AstJson;
+    let mut share_headers = false;
     let mut i = 0;
     while i < mine.len() {
         let need = |i: usize| -> Result<&String, String> {
@@ -1720,6 +1907,13 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| format!("unknown derivation route: {v}"))?;
                 i += 2;
             }
+            // Only our own compiler can use it, so it is only worth anything
+            // under `--derive own-parse`. Harmless otherwise: the shelf stays
+            // empty because nothing asks it anything.
+            "--share-headers" => {
+                share_headers = true;
+                i += 1;
+            }
             other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
             other => {
                 sources.push(PathBuf::from(other));
@@ -1740,6 +1934,9 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         return Err("--policy published derives the key with our own compiler, which needs the system include path: pass --key-isystem <dir> for each directory `src/cc/sysinclude.sh` prints. Guessing it would put a wrong fact in every key."
             .into());
     }
+    if share_headers {
+        cc::pp::share_headers(0);
+    }
     let outcome = native::build(
         &sources,
         &toolchain,
@@ -1754,6 +1951,12 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     println!("route     {}", route.name());
+    if let Some(r) = cc::pp::shelf_report() {
+        println!(
+            "shelf     hits={} misses={} entries={} kept={} refused={} tokens_held={}",
+            r.hits, r.misses, r.entries, r.kept, r.refused, r.held_tokens
+        );
+    }
     if route == native::Route::OwnParse {
         // Loud, specific, and in front of every result this route produces.
         // 038 measured 4 units served from the shelf whose objects had moved,

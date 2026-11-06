@@ -144,22 +144,127 @@ checkouts** of a 483-file tree, against 256 the diffs name.
   it avoids — 035 measured 73.1% of an optimised build's time sitting in such
   units. What fails is the **route that is wired into the product**: the JSON
   round trip, at 387% of a compile on the median unit.
-- **Two routes that clear this bar are already measured and are not in `src/`.**
+- **One route that clears this bar is measured and is not in `src/`.**
   [035](../035-where-the-time-is/RESULT.md) put libclang extraction at
-  **58.5%** time-weighted on this tree, under the 74.8% bar; and
-  [032](../032-key-from-our-own-parse/RESULT.md) put the key from our own
-  compiler's parse at **1.2–4.1%** of a compile. The second clears by a factor
-  of eighteen.
+  **58.5%** time-weighted on this tree, under the 74.8% bar.
+- ~~and 032's key from our own compiler's parse at 1.2–4.1% of a compile, which
+  clears by a factor of eighteen~~ — **withdrawn.**
+  [038](../038-wiring-the-own-parse-key/RESULT.md) found that figure to be the
+  marginal cost of a WALK over a tree a compile had already built, measured
+  against a **debug** binary: 2.3–11.5% of a real compile, and not the quantity
+  this bar is about. A derivation that must decide *whether* to compile pays for
+  a parse, and our parse is 93–109% of our own compile. The own-parse section
+  below is what it actually costs over this range.
 - **So the remaining work is an architecture decision, not a measurement.**
   That is a different place to be than Plan 5's verdict, which had no route at
   all.
 
-## What this does not show
+## The own-parse route over the same 100 commits — 2026-11-06
 
-- **It does not measure either cheap route.** `librarian build-c` derives keys
-  the way the product does today, which is the JSON scheme. Nothing here is
-  evidence about what the replay would cost with 032's compiler behind it, and
-  the only honest way to get that figure is to wire it in and run this again.
+The paragraph below used to say the cheap route was unmeasured and that the only
+honest way to get the figure was to wire it in and run this again. It is wired
+in ([038](../038-wiring-the-own-parse-key/RESULT.md)) and this is that run:
+`DERIVE=own-parse COMMITS=100`, everything else identical.
+
+| over 99 commits | timestamp rule | **own-parse** | ast-json | what was needed |
+| --- | --- | --- | --- | --- |
+| unit rebuilds | 362 | **164** | 104 | **37** |
+| of those, wasted | 325 — 89.8% | **127 — 77.4%** | 67 — 64.4% | — |
+| rebuilds avoided | — | **54.7%** | 71.3% | — |
+| wall | **25.8 s** | **56.3 s** | 120.2 s | — |
+| processor | **80.1 s** | **181.4 s** | 449.1 s | — |
+| **ratio, wall** | 1x | **2.18x dearer** | 6.15x dearer | — |
+
+**Both gates pass over the full range.** Identity rebuilt a subset of the
+timestamp rule's set on every one of the 99 commits, and all **3301** units
+served from the shelf compiled to byte-identical objects when compiled anyway.
+No missed change, over 100 commits rather than 038's 8.
+
+**It is 2.8x cheaper than the shipped route and it rebuilds 58 more units**, and
+both halves of that have the same cause. The own-parse identity hashes **the
+unit's own bytes** alongside the surface it uses, because
+[038](../038-wiring-the-own-parse-key/RESULT.md) found that the published
+surface deliberately excludes the unit's own declarations — so a comment added
+to a `.c` file moves this key where the AST-JSON route's would not. Cruder, and
+sound, which comes first. The cheapness is the other side of the same decision:
+no second process, no JSON, and the key falls out of the parse that made the
+object.
+
+**And it is still dearer than the timestamp rule, by 2.18x.** 027's trap again:
+what identity buys is 198 compiles not done, and what it costs is a derivation
+on every commit where the fingerprint misses.
+
+| where the time goes | timestamp rule | own-parse |
+| --- | --- | --- |
+| 11 commits touching a shared header | 19.8 s | **41.8 s** (2.11x) |
+| 60 commits with nothing stale | 0.2 s (ninja's measured no-op floor) | **0.7 s** |
+| of the 11 shared-header commits, moved no object at all | — | **4** |
+
+On the quiet commits identity **loses by 492 ms over the range** — 12 ms per
+commit to ask against ninja's 3.6 ms to decide the same thing. That is
+[016](../016-libuv-fan-in/RESULT.md)'s 67.4% of history, and it is a wash rather
+than the large win 016 counted on, for the reason this harness measured rather
+than assumed: **git rewrote 254 files over 99 checkouts against the 256 the
+diffs name, in a tree of ~483 files**, so a checkout between adjacent commits
+does not move every modification time.
+
+## When our compiler makes the objects as well as the keys — and avoids nothing
+
+The configuration this project has been building toward, run over the same 100
+commits: `POLICY=published DERIVE=own-parse SHARE_HEADERS=1`. Our compiler makes
+the object and the key out of one parse, with
+[039](../039-sharing-the-headers/RESULT.md)'s shelf on. It is the only
+arrangement where a key costs nothing but a walk.
+
+| over 99 commits | timestamp rule | **published** | deferred + own-parse |
+| --- | --- | --- | --- |
+| unit rebuilds | 362 | **362** | 164 |
+| objects that moved | 37 | 37 | 37 |
+| **rebuilds avoided** | — | **0 — none** | 198 |
+| units served and byte-compared | — | **3103, all identical** | 3301 |
+
+**Zero. It avoids nothing, and that is structural rather than a defect.**
+
+`Published` never spends a parse on a question — that is its whole definition,
+and the reason its key is cheap. So a unit is recognised only when the cheap
+fingerprint hits, and the fingerprint is computed over the unit and the headers
+it reads. **The fingerprint misses exactly when a header moved, which is exactly
+when the timestamp rule rebuilds.** The two rules then agree on every unit:
+333 stale units on the 11 shared-header commits, 333 rebuilt, 18 objects
+actually moved. Identity's recognition set and the timestamp rule's skip set are
+the same 3103 units.
+
+So the cheap route and the deciding route are not two options on one axis:
+
+| | what the key costs | what it can avoid |
+| --- | --- | --- |
+| a walk, as a by-product of compiling (`published`) | 2.3–11.5% of a compile | **nothing the timestamp rule would not also skip** |
+| a derivation that decides (`deferred`) | 93–109% of a compile | 54.7% of the rebuilds |
+
+**That is the whole Plan 6 question answered from the other side.** 038 showed
+the cheap figure was the marginal walk rather than a derivation. This shows what
+follows: the policy that makes the walk free is the policy that never asks, and
+a build that never asks cannot beat the rule it was trying to beat. The saving
+and the cheapness are the same resource spent twice.
+
+**Both gates pass.** Identity rebuilt a subset on every commit — trivially here,
+since the sets are equal — and all **3103** units served from the shelf compiled
+to byte-identical objects *with our own compiler*, which is the arm the gate had
+to be taught: recompiling our objects with clang and comparing bytes would fail
+on every unit and prove nothing.
+
+**The wall times in this arm are not a comparison and should not be quoted.**
+0.98x wall and 0.89x processor against ninja driving clang, and the reason is
+that our compiler has almost no optimiser: codegen is **0.4%** of its compile
+time ([039](../039-sharing-the-headers/RESULT.md)). It is cheaper because it
+does less, not because identity saved anything — the row above says identity
+saved nothing. The run was also sharing the machine with a `cargo test` and a
+release build for part of its range, which is visible in its per-unit figures
+(a median compile of 242 ms against 53 ms in the arm above). The arms alternate
+per commit so the contamination is shared, and the deciding result here is a
+count rather than a time.
+
+## What this does not show
 - **Two runs of this same replay gave 6.15x and 5.81x.** The counts were
   identical both times — they are deterministic — but the wall ratio moved 6%,
   so the cost figure is "about six times", not 6.15.

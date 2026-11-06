@@ -45,6 +45,12 @@ pub struct Options {
     pub publish_whole: bool,
     /// Print how long deriving the key took, to stderr. Reporting only.
     pub publish_timing: bool,
+    /// Print where this compile's time went - read, intern, lex, the rest of
+    /// preprocessing, the parse, the walk, codegen - to stderr, as one line of
+    /// `key=value`. Reporting only, and the numbers come from counters the
+    /// preprocessor keeps in itself rather than from a profiler, so they can be
+    /// read on a machine with no profiler on it.
+    pub stage_timing: bool,
     /// Compute the key and hand it back, writing no file.
     ///
     /// `--publish` exists for a person reading the surface, and writes it. A
@@ -92,6 +98,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         publish_whole: false,
         publish_timing: false,
         publish_key: false,
+        stage_timing: false,
     };
     let mut i = 0;
     let mut input: Option<PathBuf> = None;
@@ -135,6 +142,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--publish-key" => o.publish_key = true,
             "--publish-whole" => o.publish_whole = true,
             "--publish-timing" => o.publish_timing = true,
+            "--stage-timing" => o.stage_timing = true,
             "-E" => o.preprocess_only = true,
             "-fsyntax-only" => o.syntax_only = true,
             "-S" => o.asm_only = true,
@@ -222,7 +230,12 @@ pub fn run_capturing(args: &[String]) -> Result<Produced, String> {
     if !o.input.is_file() {
         return Err(format!("{}: not a file", o.input.display()));
     }
+    if o.stage_timing {
+        super::pp::stats::reset();
+    }
+    let t_pp = std::time::Instant::now();
     let toks = pp.run(&o.input, &mut src).map_err(|e| diag(&src, &e))?;
+    let pp_us = t_pp.elapsed().as_micros();
 
     produced.opened = pp.opened.clone();
     if o.list_headers {
@@ -242,8 +255,35 @@ pub fn run_capturing(args: &[String]) -> Result<Produced, String> {
 
     let ntoks = toks.len();
     let primary = pp.primary.unwrap_or(super::lex::FileId(0));
+    let t_parse = std::time::Instant::now();
     let (unit, types) =
         super::parse::parse(toks, &src, primary).map_err(|e| diag(&src, &e))?;
+    let parse_us = t_parse.elapsed().as_micros();
+    if o.stage_timing {
+        let s = super::pp::stats::snapshot();
+        eprintln!(
+            "stage {} pp_us={} read_us={} intern_us={} lex_us={} find_us={} finds={} \
+expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
+            o.input.display(),
+            pp_us,
+            s.read_ns / 1000,
+            s.intern_ns / 1000,
+            s.lex_ns / 1000,
+            s.find_ns / 1000,
+            s.finds,
+            // What is left of preprocessing once the steps that are I/O or
+            // lexing are taken out: conditionals and macro expansion.
+            pp_us.saturating_sub(
+                ((s.read_ns + s.intern_ns + s.lex_ns + s.find_ns) / 1000) as u128
+            ),
+            parse_us,
+            s.files,
+            s.bytes / 1024,
+            s.tokens,
+            s.hits,
+            s.hit_ns / 1000,
+        );
+    }
 
     // THE KEY, FROM THE PARSE THAT JUST HAPPENED. No second parse, no plugin,
     // no separate process reading the same source again - the reason this
@@ -301,8 +341,12 @@ pub fn run_capturing(args: &[String]) -> Result<Produced, String> {
         return Ok(produced);
     }
 
+    let t_gen = std::time::Instant::now();
     let asm = super::x86::generate(&unit, &types, &src)
         .map_err(|e| super::x86::diag(&src, &e))?;
+    if o.stage_timing {
+        eprintln!("stage {} codegen_us={}", o.input.display(), t_gen.elapsed().as_micros());
+    }
 
     let stem = o
         .input

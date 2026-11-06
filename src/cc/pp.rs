@@ -34,6 +34,88 @@ use super::lex::{self, FileId, Kind, Loc, Sources, Token};
 
 pub type Error = lex::Error;
 
+/// WHERE THE PREPROCESSOR'S TIME GOES, counted in the preprocessor itself.
+///
+/// 038 measured that 81-105% of a derivation is headers every other unit in the
+/// same build has already read, and named a path-to-tokens cache as the lever -
+/// on the grounds that lexing is context-free. That reasoning is sound and says
+/// nothing about SIZE: if lexing is a tenth of preprocessing, a perfect token
+/// cache removes a tenth. So this counts the three things a cache could remove
+/// (the read, the intern, the lex) separately from the one it cannot (expansion
+/// and conditionals), before anything is built on top of them.
+///
+/// Process-global and additive, which is right for a build that compiles its
+/// units one after another in one process, and is reset between measurements.
+/// Nothing decides anything from these numbers - principle 3.
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    pub static READ_NS: AtomicU64 = AtomicU64::new(0);
+    pub static INTERN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LEX_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FILES: AtomicU64 = AtomicU64::new(0);
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static TOKENS: AtomicU64 = AtomicU64::new(0);
+    pub static HITS: AtomicU64 = AtomicU64::new(0);
+    pub static HIT_NS: AtomicU64 = AtomicU64::new(0);
+    /// SEARCHING the include path, which is `is_file` once per directory per
+    /// `#include` and has nothing to do with macro expansion. It was inside the
+    /// expansion bucket until a control measured the same unit on two
+    /// filesystems: 893 ms on a 9p mount against 100 ms on the local disk, with
+    /// the difference sitting in a bucket labelled "conditionals and macros".
+    /// A measurement that attributes a thousand stat calls to the macro
+    /// expander is 017's defect again.
+    pub static FIND_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FINDS: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Snapshot {
+        pub read_ns: u64,
+        pub intern_ns: u64,
+        pub lex_ns: u64,
+        pub files: u64,
+        pub bytes: u64,
+        pub tokens: u64,
+        pub hits: u64,
+        pub hit_ns: u64,
+        pub find_ns: u64,
+        pub finds: u64,
+    }
+
+    pub fn reset() {
+        for c in [
+            &READ_NS, &INTERN_NS, &LEX_NS, &FILES, &BYTES, &TOKENS, &HITS, &HIT_NS, &FIND_NS,
+            &FINDS,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot() -> Snapshot {
+        Snapshot {
+            read_ns: READ_NS.load(Ordering::Relaxed),
+            intern_ns: INTERN_NS.load(Ordering::Relaxed),
+            lex_ns: LEX_NS.load(Ordering::Relaxed),
+            files: FILES.load(Ordering::Relaxed),
+            bytes: BYTES.load(Ordering::Relaxed),
+            tokens: TOKENS.load(Ordering::Relaxed),
+            hits: HITS.load(Ordering::Relaxed),
+            hit_ns: HIT_NS.load(Ordering::Relaxed),
+            find_ns: FIND_NS.load(Ordering::Relaxed),
+            finds: FINDS.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn add(c: &AtomicU64, d: Duration) {
+        c.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn bump(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 fn err(loc: Loc, message: impl Into<String>) -> Error {
     Error { loc, message: message.into() }
 }
@@ -49,6 +131,68 @@ pub struct Macro {
     /// Built in rather than defined in a file. `#undef` of one is allowed and
     /// `__FILE__`-style ones are expanded specially.
     pub builtin: bool,
+    /// A digest of everything about this definition that can change what a file
+    /// using it preprocesses to. Computed once, at definition.
+    ///
+    /// The shelf compares macro states a few thousand names at a time, once per
+    /// cached include, and comparing two definitions by rendering them to
+    /// strings would allocate on every comparison. `space_before` is in it
+    /// because `#` stringisation reproduces the body's spacing, so two bodies
+    /// that differ only in a space are two different macros.
+    pub sig: u64,
+}
+
+impl Macro {
+    pub fn new(
+        name: String,
+        params: Option<Vec<String>>,
+        variadic: bool,
+        body: Vec<Token>,
+        builtin: bool,
+    ) -> Macro {
+        let sig = signature(&name, &params, variadic, &body, builtin);
+        Macro { name, params, variadic, body, builtin, sig }
+    }
+}
+
+/// FNV-1a over a definition. Not a cryptographic digest and does not need to be:
+/// a collision here would mean two different definitions of the SAME macro name
+/// hashing alike, and the published key - which is a sha256 over the rendered
+/// definition - is what identity rests on.
+fn signature(
+    name: &str,
+    params: &Option<Vec<String>>,
+    variadic: bool,
+    body: &[Token],
+    builtin: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    eat(name.as_bytes());
+    eat(&[0x1f]);
+    match params {
+        None => eat(b"object"),
+        Some(ps) => {
+            eat(b"function");
+            for p in ps {
+                eat(p.as_bytes());
+                eat(&[0x1e]);
+            }
+        }
+    }
+    eat(if variadic { b"variadic" } else { b"fixed" });
+    eat(if builtin { b"builtin" } else { b"defined" });
+    for t in body {
+        eat(if t.space_before { b" " } else { b"" });
+        eat(t.text.as_bytes());
+        eat(&[0x1f]);
+    }
+    h
 }
 
 pub struct Pp {
@@ -99,6 +243,10 @@ pub struct Pp {
     pub tested_macros: Vec<(String, bool)>,
     seen_tests: HashSet<String>,
     depth: usize,
+    /// The includes being processed right now, innermost last, each recording
+    /// what it read and what it did so that it can be replayed in another unit.
+    /// Empty unless this process has a shelf - see [`Shelf`].
+    frames: Vec<Frame>,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 200;
@@ -117,6 +265,7 @@ impl Pp {
             tested_macros: Vec::new(),
             seen_tests: HashSet::new(),
             depth: 0,
+            frames: Vec::new(),
         };
         pp.define_builtins();
         pp
@@ -144,21 +293,62 @@ impl Pp {
         };
         let file = src.add(format!("<command line: -D{name}>"), value.to_string());
         let body = strip_ends(lex::tokenise(file, value)?);
-        self.macros.insert(
+        self.define(
             name.to_string(),
-            Macro {
-                name: name.to_string(),
-                params: None,
-                variadic: false,
-                body,
-                builtin: false,
-            },
+            Macro::new(name.to_string(), None, false, body, false),
         );
         Ok(())
     }
 
     pub fn undefine(&mut self, name: &str) {
+        self.undef_name(name);
+    }
+
+    /// EVERY definition goes through here and every removal through
+    /// `undef_name`, so that an open frame can record the macro table's delta.
+    /// A `#define` that bypassed this would be invisible to a replay, and the
+    /// replay would then serve a file preprocessed against a table that never
+    /// existed.
+    fn define(&mut self, name: String, m: Macro) {
+        if !self.frames.is_empty() {
+            let f = self.frames.last_mut().unwrap();
+            f.local.insert(name.clone());
+            f.facts.mutations.push((name.clone(), Some(m.clone())));
+        }
+        self.macros.insert(name, m);
+    }
+
+    fn undef_name(&mut self, name: &str) {
+        if !self.frames.is_empty() {
+            let f = self.frames.last_mut().unwrap();
+            f.local.insert(name.to_string());
+            f.facts.mutations.push((name.to_string(), None));
+        }
         self.macros.remove(name);
+    }
+
+    /// Note that the macro table was READ under this name, which is what makes
+    /// a cached include replayable at all.
+    ///
+    /// The state a file preprocesses against is every macro it consulted, and
+    /// "consulted" includes **a name that turned out not to be a macro**: an
+    /// identifier that expands to itself today expands to something else in a
+    /// unit where it is defined. So the dependency is the name and its
+    /// signature-or-absence, recorded on first consultation, and skipped for
+    /// anything this include defined itself - a file that defines `X` and then
+    /// uses it does not depend on `X`'s value at entry.
+    fn consult(&mut self, name: &str) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let sig = self.macros.get(name).map(|m| m.sig);
+        let f = self.frames.last_mut().unwrap();
+        if f.local.contains(name) {
+            return;
+        }
+        if f.seen_dep.insert(name.to_string()) {
+            f.facts.deps.push((name.to_string(), sig));
+        }
     }
 
     fn define_builtins(&mut self) {
@@ -328,25 +518,13 @@ impl Pp {
             };
             self.macros.insert(
                 name.to_string(),
-                Macro {
-                    name: name.to_string(),
-                    params: None,
-                    variadic: false,
-                    body,
-                    builtin: true,
-                },
+                Macro::new(name.to_string(), None, false, body, true),
             );
         }
         for name in ["__FILE__", "__LINE__"] {
             self.macros.insert(
                 name.to_string(),
-                Macro {
-                    name: name.to_string(),
-                    params: None,
-                    variadic: false,
-                    body: Vec::new(),
-                    builtin: true,
-                },
+                Macro::new(name.to_string(), None, false, Vec::new(), true),
             );
         }
     }
@@ -365,9 +543,13 @@ impl Pp {
         found_in: Option<usize>,
         src: &mut Sources,
     ) -> Result<Vec<Token>, Error> {
+        let t_read = std::time::Instant::now();
         let text = std::fs::read_to_string(path)
             .map_err(|e| err(Loc::new(FileId(0), 0, 0), format!("{}: {e}", path.display())))?;
+        stats::add(&stats::READ_NS, t_read.elapsed());
+        let t_intern = std::time::Instant::now();
         let file = src.add(path.display().to_string(), text.clone());
+        stats::add(&stats::INTERN_NS, t_intern.elapsed());
         if self.primary.is_none() {
             // The first file opened is the unit itself; everything after it is
             // a header. That distinction is what splits the published surface
@@ -375,7 +557,12 @@ impl Pp {
             self.primary = Some(file);
         }
         self.opened.push(path.to_path_buf());
+        let t_lex = std::time::Instant::now();
         let toks = lex::tokenise(file, &text)?;
+        stats::add(&stats::LEX_NS, t_lex.elapsed());
+        stats::bump(&stats::FILES, 1);
+        stats::bump(&stats::BYTES, text.len() as u64);
+        stats::bump(&stats::TOKENS, toks.len() as u64);
         let saved = self.cur_dir;
         self.cur_dir = found_in;
         let r = self.run_tokens(toks, path, src);
@@ -492,7 +679,8 @@ impl Pp {
                 let Some(n) = line.get(1) else {
                     return Err(err(name.loc, "#undef needs a name"));
                 };
-                self.macros.remove(&n.text);
+                let n = n.text.clone();
+                self.undef_name(&n);
                 Ok(())
             }
             "include" => self.do_include(name, &line[1..], dir, out, src, false),
@@ -508,7 +696,11 @@ impl Pp {
             "pragma" => {
                 if line.get(1).map(|t| t.text.as_str()) == Some("once") {
                     if let Some(p) = self.opened.last().cloned() {
-                        self.pragma_once.insert(canon(&p));
+                        let c = canon(&p);
+                        if let Some(f) = self.frames.last_mut() {
+                            f.facts.once_added.push(c.clone());
+                        }
+                        self.pragma_once.insert(c);
                     }
                 }
                 Ok(())
@@ -533,15 +725,9 @@ impl Pp {
             matches!(rest.first(), Some(t) if t.is_punct("(") && !t.space_before);
 
         if !function_like {
-            self.macros.insert(
+            self.define(
                 name.text.clone(),
-                Macro {
-                    name: name.text.clone(),
-                    params: None,
-                    variadic: false,
-                    body: trim_space(rest.to_vec()),
-                    builtin: false,
-                },
+                Macro::new(name.text.clone(), None, false, trim_space(rest.to_vec()), false),
             );
             return Ok(());
         }
@@ -586,15 +772,15 @@ impl Pp {
             return Err(err(t.loc, format!("unexpected {t} in a macro parameter list")));
         }
 
-        self.macros.insert(
+        self.define(
             name.text.clone(),
-            Macro {
-                name: name.text.clone(),
-                params: Some(params),
+            Macro::new(
+                name.text.clone(),
+                Some(params),
                 variadic,
-                body: trim_space(rest[i..].to_vec()),
-                builtin: false,
-            },
+                trim_space(rest[i..].to_vec()),
+                false,
+            ),
         );
         Ok(())
     }
@@ -635,13 +821,40 @@ impl Pp {
                 format!("{want}: no such file on the include path"),
             ));
         };
-        if self.pragma_once.contains(&canon(&found)) {
+        let found_canon = canon(&found);
+        if self.pragma_once.contains(&found_canon) {
+            // A SKIP IS A DEPENDENCY. The file we are inside is only replayable
+            // somewhere this header has already been seen: in a unit where it
+            // had not, the replay would be missing its tokens entirely. Not a
+            // dependency when this subtree is what put it there, which is the
+            // ordinary case of one header including another twice.
+            if let Some(f) = self.frames.last_mut() {
+                if !f.facts.once_added.contains(&found_canon) {
+                    f.facts.once_required.push(found_canon);
+                }
+            }
+            return Ok(());
+        }
+        // THE SHELF: has this file, found in this directory, already been
+        // preprocessed against a macro state that matches the one we are in?
+        if sharing() && self.replay(&found_canon, found_in, out, src) {
             return Ok(());
         }
         self.depth += 1;
+        let framed = sharing();
+        if framed {
+            self.frames.push(Frame::new(found_canon, found_in, self.opened.len()));
+        }
         let toks = self.run_found(&found, found_in, src);
+        // Popped before the `?`, so a file that failed leaves no frame behind
+        // and is not recorded. A failed include is not a result to cache.
+        let frame = if framed { self.frames.pop() } else { None };
         self.depth -= 1;
-        out.extend(toks?);
+        let toks = toks?;
+        if let Some(f) = frame {
+            self.keep(f, &toks, src);
+        }
+        out.extend(toks);
         Ok(())
     }
 
@@ -682,7 +895,25 @@ impl Pp {
 
     /// Returns the file and the index in `dirs` it was found under, which is
     /// `None` when it was found relative to the including file or absolutely.
+    ///
+    /// Timed separately from everything else: this is one `is_file` per
+    /// directory per `#include`, and on a filesystem where a stat is expensive
+    /// it is most of what a preprocessor does.
     fn find_header(
+        &self,
+        want: &str,
+        angled: bool,
+        dir: &Path,
+        from: usize,
+    ) -> Option<(PathBuf, Option<usize>)> {
+        let t = std::time::Instant::now();
+        let r = self.find_header_inner(want, angled, dir, from);
+        stats::add(&stats::FIND_NS, t.elapsed());
+        stats::bump(&stats::FINDS, 1);
+        r
+    }
+
+    fn find_header_inner(
         &self,
         want: &str,
         angled: bool,
@@ -798,18 +1029,29 @@ impl Pp {
     }
 
     /// Note that a conditional asked about a macro, and what the answer was.
+    ///
+    /// Recorded into the open frame as well, deduplicated separately, for the
+    /// reason `expand_one` gives: a frame that recorded only what was globally
+    /// new would replay into another unit with part of its key missing.
     fn note_test(&mut self, name: &str, yes: bool) {
+        if let Some(f) = self.frames.last_mut() {
+            if f.tested_seen.insert(name.to_string()) {
+                f.facts.tested.push((name.to_string(), yes));
+            }
+        }
         if !self.seen_tests.insert(name.to_string()) {
             return;
         }
         self.tested_macros.push((name.to_string(), yes));
     }
 
-    fn defined(&self, t: Option<&Token>, at: &Token) -> Result<bool, Error> {
+    fn defined(&mut self, t: Option<&Token>, at: &Token) -> Result<bool, Error> {
         let Some(t) = t else {
             return Err(err(at.loc, format!("#{} needs a name", at.text)));
         };
-        Ok(self.macros.contains_key(&t.text))
+        let name = t.text.clone();
+        self.consult(&name);
+        Ok(self.macros.contains_key(&name))
     }
 
     /// Evaluate an `#if` condition. `defined X` is resolved before expansion,
@@ -838,7 +1080,9 @@ impl Pp {
                     let n = line.get(i + 1).ok_or_else(|| err(t.loc, "defined needs a name"))?;
                     (n, i + 2)
                 };
-                let yes = self.macros.contains_key(&name.text);
+                let probe = name.text.clone();
+                self.consult(&probe);
+                let yes = self.macros.contains_key(&probe);
                 // `#if defined(FOO)` is the form glibc actually uses - far
                 // more than `#ifdef` - so recording only `#ifdef` would leave
                 // most of this dimension out. A unit that took the other
@@ -879,6 +1123,10 @@ impl Pp {
             // already says the identifier is 0; the argument list is what is
             // left behind to fail parsing. Checking the macro table first is
             // what keeps a real function-like macro call from being swallowed.
+            if t.kind == Kind::Ident {
+                let probe = t.text.clone();
+                self.consult(&probe);
+            }
             if t.kind == Kind::Ident && !self.macros.contains_key(&t.text) {
                 let has_args = line.get(i + 1).map(|n| n.is_punct("(")) == Some(true);
                 if has_args {
@@ -946,31 +1194,46 @@ impl Pp {
             out.push(t);
             return Ok(());
         }
-        if let Some(m) = self.macros.get(&t.text) {
-            // Recorded on first expansion, with the definition rendered
-            // canonically: the parameter list, then the body's tokens. A
-            // builtin is left out - `__LINE__` is a property of the compiler,
-            // not of any header, and recording it would put a line number in
-            // the key, which is the defect this repository has found four
-            // times.
-            if !m.builtin && !self.seen_macros.contains(&t.text) {
-                let mut render = String::from("#define ");
-                render.push_str(&m.name);
-                if let Some(ps) = &m.params {
-                    render.push('(');
-                    render.push_str(&ps.join(","));
-                    if m.variadic {
-                        if !ps.is_empty() {
-                            render.push(',');
-                        }
-                        render.push_str("...");
-                    }
-                    render.push(')');
+        // THE MACRO TABLE IS BEING READ, whether or not this name is in it.
+        // An identifier that is not a macro here is a macro in a unit that
+        // defined it, so the absence is as much a dependency as a definition -
+        // see `consult`.
+        self.consult(&t.text);
+        // Recorded on first expansion, with the definition rendered
+        // canonically: the parameter list, then the body's tokens. A builtin is
+        // left out - `__LINE__` is a property of the compiler, not of any
+        // header, and recording it would put a line number in the key, which is
+        // the defect this repository has found four times.
+        //
+        // RECORDED TWICE WHEN A FRAME IS OPEN, once for this compilation and
+        // once for the include being recorded, and the two are deduplicated
+        // separately. A frame that recorded only what was globally new would
+        // omit every macro some earlier file in THIS unit had already expanded,
+        // and the replay of that frame in another unit would leave those macros
+        // out of its key - a missed change, which is the one outcome that
+        // matters.
+        let note = match self.macros.get(&t.text) {
+            Some(m) if !m.builtin => {
+                let globally_new = !self.seen_macros.contains(&t.text);
+                let frame_new = match self.frames.last() {
+                    Some(f) => !f.used_seen.contains(&t.text),
+                    None => false,
+                };
+                if globally_new || frame_new {
+                    Some((render_definition(m), globally_new, frame_new))
+                } else {
+                    None
                 }
-                for b in &m.body {
-                    render.push(' ');
-                    render.push_str(&b.text);
-                }
+            }
+            _ => None,
+        };
+        if let Some((render, globally_new, frame_new)) = note {
+            if frame_new {
+                let f = self.frames.last_mut().unwrap();
+                f.used_seen.insert(t.text.clone());
+                f.facts.used.push((t.text.clone(), render.clone()));
+            }
+            if globally_new {
                 self.seen_macros.insert(t.text.clone());
                 self.used_macros.push((t.text.clone(), render));
             }
@@ -1242,10 +1505,458 @@ impl Pp {
     }
 }
 
+impl Pp {
+    /// Serve this include from the shelf if some unit has already preprocessed
+    /// it against a macro state that matches ours. True when it was served.
+    fn replay(
+        &mut self,
+        found: &Path,
+        found_in: Option<usize>,
+        out: &mut Vec<Token>,
+        src: &mut Sources,
+    ) -> bool {
+        let key = Key { path: found.to_path_buf(), cur_dir: found_in };
+        let started = std::time::Instant::now();
+        // `with_shelf` is `None` when there is no shelf and the probe is `None`
+        // when it missed; both mean the same thing here.
+        let entry = with_shelf(|s| s.probe(&key, &self.macros, &self.pragma_once)).flatten();
+        let Some(e) = entry else {
+            return false;
+        };
+
+        // The tokens, with their file ids pointed at this compilation's
+        // `Sources`. An entry's token locations are indices into its OWN list
+        // of files, because a FileId is only meaningful inside the compilation
+        // that interned it.
+        let mut map: Vec<FileId> = Vec::with_capacity(e.files.len());
+        for (name, text) in &e.files {
+            map.push(src.add(name.clone(), text.clone()));
+        }
+        let base = out.len();
+        out.extend(e.toks.iter().cloned());
+        for t in out[base..].iter_mut() {
+            t.loc.file = map[t.loc.file.0 as usize];
+        }
+
+        // The macro table's delta, in the order it happened. These are absolute
+        // assignments - a definition or a removal - so applying them to a
+        // matching entry state reproduces the exit state exactly.
+        for (name, to) in &e.facts.mutations {
+            match to {
+                Some(m) => {
+                    self.macros.insert(name.clone(), m.clone());
+                }
+                None => {
+                    self.macros.remove(name);
+                }
+            }
+        }
+        for p in &e.facts.once_added {
+            self.pragma_once.insert(p.clone());
+        }
+        self.opened.extend(e.opened.iter().cloned());
+        for (n, r) in &e.facts.used {
+            if self.seen_macros.insert(n.clone()) {
+                self.used_macros.push((n.clone(), r.clone()));
+            }
+        }
+        for (n, y) in &e.facts.tested {
+            if self.seen_tests.insert(n.clone()) {
+                self.tested_macros.push((n.clone(), *y));
+            }
+        }
+        // The including file inherits everything this one read and did, or it
+        // could be cached as though it had read nothing.
+        if let Some(f) = self.frames.last_mut() {
+            f.absorb(&e.facts);
+        }
+        stats::bump(&stats::HITS, 1);
+        stats::add(&stats::HIT_NS, started.elapsed());
+        true
+    }
+
+    /// Close a frame: hand what it read and did to the including file, and put
+    /// it on the shelf if it is big enough to be worth the memory.
+    fn keep(&mut self, f: Frame, toks: &[Token], src: &Sources) {
+        if let Some(p) = self.frames.last_mut() {
+            p.absorb(&f.facts);
+        }
+        let min = with_shelf(|s| s.min_tokens).unwrap_or(usize::MAX);
+        if toks.len() < min {
+            return;
+        }
+        let opened: Vec<PathBuf> = self.opened[f.opened_from..].to_vec();
+        let entry = Entry::record(&f, toks, src, opened);
+        let key = Key { path: f.path.clone(), cur_dir: f.cur_dir };
+        with_shelf(|s| s.insert(key, entry));
+    }
+}
+
 impl Default for Pp {
     fn default() -> Self {
         Pp::new()
     }
+}
+
+/// `#define NAME(a,b) body`, canonically, for the published key.
+fn render_definition(m: &Macro) -> String {
+    let mut render = String::from("#define ");
+    render.push_str(&m.name);
+    if let Some(ps) = &m.params {
+        render.push('(');
+        render.push_str(&ps.join(","));
+        if m.variadic {
+            if !ps.is_empty() {
+                render.push(',');
+            }
+            render.push_str("...");
+        }
+        render.push(')');
+    }
+    for b in &m.body {
+        render.push(' ');
+        render.push_str(&b.text);
+    }
+    render
+}
+
+// ---------------------------------------------------------------- the shelf
+//
+// SHARING ONE INCLUDE'S WORK ACROSS THE UNITS OF ONE BUILD.
+//
+// [039](../../experiments/039-sharing-the-headers/RESULT.md) measured a whole
+// build of libuv on a local disk: of a compile, lexing is 26%, conditionals
+// and macro expansion are 58%, the parse is 12% - and 98.5% of the bytes read
+// are read again by another unit. [038](../../experiments/038-wiring-the-own-parse-key/RESULT.md)
+// named a path-to-tokens cache as the lever, on the sound grounds that lexing
+// is context-free. 039 priced that cache at 27% and this one at 86%, which is
+// why this is the one that got built.
+//
+// WHAT MAKES IT SOUND. A file's preprocessed output is a function of its bytes
+// and of the state it was entered with. The bytes are the key's path. The state
+// is every macro the file CONSULTED - defined or not, since an identifier that
+// is not a macro here is one in a unit that defined it - plus which files had
+// already been seen under `#pragma once`. Both are recorded while the file is
+// being processed, by `consult` and by `do_include`, and a replay happens only
+// when every one of them still holds.
+//
+// WHAT IT ASSUMES, STATED RATHER THAN HOPED. Within one build the include path
+// does not change underneath us: a `__has_include` answered yes stays yes, and
+// a header's bytes stay put. A build that rewrote its own headers while running
+// would need the file hashed as well, which is a read and a hash per include
+// and would spend most of what this saves.
+//
+// WHAT IT DOES NOT DO. `#warning` inside a replayed include does not print a
+// second time, because the replay does not re-run directives. That is a
+// diagnostic, not a result.
+
+/// Everything an include read and did, which is what has to be checked before
+/// a replay and applied afterwards.
+#[derive(Default, Clone)]
+struct Facts {
+    /// A macro name and its signature at the time this subtree first consulted
+    /// it, or `None` for "not defined then". The replay condition.
+    deps: Vec<(String, Option<u64>)>,
+    /// The macro table delta, in order. `None` is a `#undef`.
+    mutations: Vec<(String, Option<Macro>)>,
+    /// Files this subtree skipped because `#pragma once` had already seen them,
+    /// and which must therefore have been seen before a replay too.
+    once_required: Vec<PathBuf>,
+    /// Files this subtree marked `#pragma once`.
+    once_added: Vec<PathBuf>,
+    /// The macros this subtree expanded, and their definitions, in order.
+    used: Vec<(String, String)>,
+    /// The macros its conditionals asked about, and the answers.
+    tested: Vec<(String, bool)>,
+}
+
+struct Frame {
+    path: PathBuf,
+    cur_dir: Option<usize>,
+    /// Where this subtree's entries start in `Pp::opened`.
+    opened_from: usize,
+    facts: Facts,
+    seen_dep: HashSet<String>,
+    /// Names this subtree defined or undefined itself, which are therefore not
+    /// dependencies on the state it was entered with.
+    local: HashSet<String>,
+    used_seen: HashSet<String>,
+    tested_seen: HashSet<String>,
+}
+
+impl Frame {
+    fn new(path: PathBuf, cur_dir: Option<usize>, opened_from: usize) -> Frame {
+        Frame {
+            path,
+            cur_dir,
+            opened_from,
+            facts: Facts::default(),
+            seen_dep: HashSet::new(),
+            local: HashSet::new(),
+            used_seen: HashSet::new(),
+            tested_seen: HashSet::new(),
+        }
+    }
+
+    /// Take on what an inner include read and did. Without this, a file that
+    /// includes another would be recorded as depending on nothing the inner one
+    /// depended on - and would then be replayed where the inner one's
+    /// conditions do not hold.
+    fn absorb(&mut self, c: &Facts) {
+        for (n, sig) in &c.deps {
+            if self.local.contains(n) {
+                continue;
+            }
+            if self.seen_dep.insert(n.clone()) {
+                self.facts.deps.push((n.clone(), *sig));
+            }
+        }
+        for (n, m) in &c.mutations {
+            self.local.insert(n.clone());
+            self.facts.mutations.push((n.clone(), m.clone()));
+        }
+        for p in &c.once_required {
+            if !self.facts.once_added.contains(p) {
+                self.facts.once_required.push(p.clone());
+            }
+        }
+        for p in &c.once_added {
+            self.facts.once_added.push(p.clone());
+        }
+        for (n, r) in &c.used {
+            if self.used_seen.insert(n.clone()) {
+                self.facts.used.push((n.clone(), r.clone()));
+            }
+        }
+        for (n, y) in &c.tested {
+            if self.tested_seen.insert(n.clone()) {
+                self.facts.tested.push((n.clone(), *y));
+            }
+        }
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
+struct Key {
+    path: PathBuf,
+    /// Where the file was found on the include path, because `#include_next`
+    /// from inside it searches from after that point - so the same file found
+    /// under a different `-I` can preprocess to something else.
+    cur_dir: Option<usize>,
+}
+
+struct Entry {
+    facts: Facts,
+    /// Every file this subtree opened, in order, for `Pp::opened`.
+    opened: Vec<PathBuf>,
+    /// The same list canonicalised and deduplicated, for the `#pragma once`
+    /// check. Canonicalising at record time rather than at probe time, because
+    /// a probe happens once per unit per include and `canonicalize` is a
+    /// syscall.
+    opened_canon: Vec<PathBuf>,
+    /// The files this entry's token locations point at, in local id order.
+    files: Vec<(String, String)>,
+    toks: Vec<Token>,
+}
+
+impl Entry {
+    fn record(f: &Frame, toks: &[Token], src: &Sources, opened: Vec<PathBuf>) -> Entry {
+        // Token locations are rewritten to indices into this entry's own file
+        // list, so that a replay can re-point them at whatever ids the next
+        // compilation hands out.
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut kept: Vec<Token> = Vec::with_capacity(toks.len());
+        for t in toks {
+            let local = match map.get(&t.loc.file.0) {
+                Some(i) => *i,
+                None => {
+                    let i = files.len() as u32;
+                    files.push((
+                        src.name(t.loc.file).to_string(),
+                        src.text(t.loc.file).to_string(),
+                    ));
+                    map.insert(t.loc.file.0, i);
+                    i
+                }
+            };
+            let mut t = t.clone();
+            t.loc.file = FileId(local);
+            kept.push(t);
+        }
+        let mut opened_canon: Vec<PathBuf> = opened.iter().map(|p| canon(p)).collect();
+        opened_canon.sort();
+        opened_canon.dedup();
+        Entry {
+            facts: f.facts.clone(),
+            opened,
+            opened_canon,
+            files,
+            toks: kept,
+        }
+    }
+
+    /// Does this entry describe what would happen if the file were preprocessed
+    /// here, now?
+    fn matches(&self, macros: &HashMap<String, Macro>, once: &HashSet<PathBuf>) -> bool {
+        for (name, sig) in &self.facts.deps {
+            if macros.get(name).map(|m| m.sig) != *sig {
+                return false;
+            }
+        }
+        for p in &self.facts.once_required {
+            if !once.contains(p) {
+                return false;
+            }
+        }
+        // The other direction, and it is just as fatal: a file this subtree
+        // READ which has since been marked `#pragma once` would be skipped by a
+        // fresh run, so replaying its tokens would include a header twice.
+        for p in &self.opened_canon {
+            if once.contains(p) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// An include smaller than this is not worth an entry. The thousands of tiny
+/// headers in a glibc tree are most of the FILES and little of the time, and
+/// caching every one of them would hold the whole include tree in memory
+/// several times over - once per level, since an entry holds its subtree's
+/// output.
+const MIN_TOKENS: usize = 4096;
+
+/// How many tokens the shelf may hold. About 16 bytes of `Token` plus its text,
+/// so this is a few hundred megabytes at worst and is reported rather than
+/// assumed - `Shelf::report` says what was actually held.
+const DEFAULT_BUDGET: usize = 4_000_000;
+
+pub struct Shelf {
+    entries: HashMap<Key, Vec<std::sync::Arc<Entry>>>,
+    held_tokens: usize,
+    budget: usize,
+    /// The smallest include worth an entry. Tunable so that a test can shelve a
+    /// four-line header, which is the only way to check the refusal path on
+    /// something a person can read.
+    min_tokens: usize,
+    hits: usize,
+    misses: usize,
+    kept: usize,
+    refused: usize,
+}
+
+/// What the shelf did, for the build to print. Reporting only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Report {
+    pub hits: usize,
+    pub misses: usize,
+    pub entries: usize,
+    pub kept: usize,
+    pub refused: usize,
+    pub held_tokens: usize,
+}
+
+impl Shelf {
+    pub fn new(budget: usize) -> Shelf {
+        Shelf {
+            entries: HashMap::new(),
+            held_tokens: 0,
+            budget,
+            min_tokens: MIN_TOKENS,
+            hits: 0,
+            misses: 0,
+            kept: 0,
+            refused: 0,
+        }
+    }
+
+    fn probe(
+        &mut self,
+        key: &Key,
+        macros: &HashMap<String, Macro>,
+        once: &HashSet<PathBuf>,
+    ) -> Option<std::sync::Arc<Entry>> {
+        let found = self
+            .entries
+            .get(key)
+            .and_then(|v| v.iter().find(|e| e.matches(macros, once)).cloned());
+        match &found {
+            Some(_) => self.hits += 1,
+            None => self.misses += 1,
+        }
+        found
+    }
+
+    fn insert(&mut self, key: Key, entry: Entry) {
+        if self.held_tokens + entry.toks.len() > self.budget {
+            self.refused += 1;
+            return;
+        }
+        self.held_tokens += entry.toks.len();
+        self.kept += 1;
+        self.entries.entry(key).or_default().push(std::sync::Arc::new(entry));
+    }
+
+    pub fn report(&self) -> Report {
+        Report {
+            hits: self.hits,
+            misses: self.misses,
+            entries: self.entries.values().map(|v| v.len()).sum(),
+            kept: self.kept,
+            refused: self.refused,
+            held_tokens: self.held_tokens,
+        }
+    }
+}
+
+/// THE SHELF IS PROCESS-WIDE, and that is the honest shape for what it is.
+///
+/// A build compiles its units one after another in this process, and the whole
+/// point is that unit 2 reuses what unit 1 read. Threading it through
+/// `driver::Options`, `interface::own_parse` and `native::build` as a parameter
+/// would be four signatures changed to express the same thing. It is off unless
+/// a caller turns it on, so a single `librarian cc` behaves exactly as it did.
+static SHELF: std::sync::Mutex<Option<Shelf>> = std::sync::Mutex::new(None);
+static SHARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sharing() -> bool {
+    SHARING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn with_shelf<T>(f: impl FnOnce(&mut Shelf) -> T) -> Option<T> {
+    let mut guard = SHELF.lock().ok()?;
+    guard.as_mut().map(f)
+}
+
+/// Turn header sharing on for this process, discarding anything already held.
+pub fn share_headers(budget_tokens: usize) {
+    share_headers_tuned(budget_tokens, MIN_TOKENS)
+}
+
+/// The same, with the smallest shelvable include stated. For tests.
+pub fn share_headers_tuned(budget_tokens: usize, min_tokens: usize) {
+    let budget = if budget_tokens == 0 { DEFAULT_BUDGET } else { budget_tokens };
+    if let Ok(mut g) = SHELF.lock() {
+        let mut s = Shelf::new(budget);
+        s.min_tokens = min_tokens;
+        *g = Some(s);
+    }
+    SHARING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turn it off and free what it held. A build that wants the two arms measured
+/// against each other runs one of them through here.
+pub fn stop_sharing() {
+    SHARING.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = SHELF.lock() {
+        *g = None;
+    }
+}
+
+pub fn shelf_report() -> Option<Report> {
+    with_shelf(|s| s.report())
 }
 
 struct Cond {
@@ -1974,5 +2685,118 @@ F(V)"), "[3]");
     #[test]
     fn stringise_does_not_expand_its_argument() {
         assert_eq!(pp("#define X 9\n#define S(a) #a\nS(X)"), "\"X\"");
+    }
+
+    // ------------------------------------------------------------- the shelf
+    //
+    // THE SHELF IS PROCESS-WIDE, so these tests take a lock. Two of them
+    // running at once would share one shelf and each would see the other's
+    // entries, which is a harness inventing a result.
+    static SHELF_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pp_file(path: &Path) -> String {
+        let mut src = Sources::default();
+        let mut p = Pp::new();
+        let toks = p.run(path, &mut src).expect("should preprocess");
+        join(&toks)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("librarian-pp-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("a scratch directory");
+        d
+    }
+
+    #[test]
+    fn a_replay_is_refused_when_a_macro_the_include_tested_has_moved() {
+        // THE ONE THAT MATTERS. A cached include replayed into a unit that
+        // defines one of the macros its conditionals asked about would compile
+        // the wrong branch, and the object would look perfectly healthy.
+        let _lock = SHELF_TESTS.lock().unwrap();
+        let d = scratch("refused");
+        std::fs::write(
+            d.join("h.h"),
+            "#ifdef FLAVOUR\nint flavoured;\n#else\nint plain;\n#endif\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.c"), "#include \"h.h\"\n").unwrap();
+        std::fs::write(d.join("b.c"), "#define FLAVOUR 1\n#include \"h.h\"\n").unwrap();
+
+        share_headers_tuned(0, 0);
+        let a = pp_file(&d.join("a.c"));
+        let b = pp_file(&d.join("b.c"));
+        let r = shelf_report().unwrap();
+        stop_sharing();
+
+        assert_eq!(a.trim(), "int plain;", "the plain branch");
+        assert_eq!(b.trim(), "int flavoured;", "the shelf served the wrong branch");
+        assert!(r.kept >= 1, "the header should have been shelved: {r:?}");
+        assert_eq!(r.hits, 0, "a different macro state must not hit: {r:?}");
+    }
+
+    #[test]
+    fn a_replay_of_a_matching_state_produces_the_same_tokens() {
+        let _lock = SHELF_TESTS.lock().unwrap();
+        let d = scratch("same");
+        std::fs::write(
+            d.join("h.h"),
+            "#ifndef H\n#define H\n#define TWICE(x) ((x)+(x))\nint shared;\n#endif\n",
+        )
+        .unwrap();
+        for u in ["a.c", "b.c"] {
+            std::fs::write(d.join(u), "#include \"h.h\"\nint v = TWICE(2);\n").unwrap();
+        }
+
+        // Without the shelf first, so there is something to compare against.
+        stop_sharing();
+        let cold_a = pp_file(&d.join("a.c"));
+        let cold_b = pp_file(&d.join("b.c"));
+        share_headers_tuned(0, 0);
+        let warm_a = pp_file(&d.join("a.c"));
+        let warm_b = pp_file(&d.join("b.c"));
+        let r = shelf_report().unwrap();
+        stop_sharing();
+
+        assert_eq!(cold_a, warm_a);
+        assert_eq!(cold_b, warm_b, "the second unit is the one that was replayed");
+        assert_eq!(r.hits, 1, "the second unit should have hit: {r:?}");
+    }
+
+    #[test]
+    fn a_macro_the_include_expanded_is_still_in_the_key_after_a_replay() {
+        // A replay that did not report the macros the include expanded would
+        // leave them out of the published key, and a change to one of them
+        // would then move no key at all - a missed change, which is the only
+        // fatal outcome of the four.
+        let _lock = SHELF_TESTS.lock().unwrap();
+        let d = scratch("macros");
+        std::fs::write(
+            d.join("h.h"),
+            "#ifndef H\n#define H\n#define SIZE 4\nint a[SIZE];\n#endif\n",
+        )
+        .unwrap();
+        for u in ["a.c", "b.c"] {
+            std::fs::write(d.join(u), "#include \"h.h\"\n").unwrap();
+        }
+
+        share_headers_tuned(0, 0);
+        let mut src = Sources::default();
+        let mut first = Pp::new();
+        first.run(&d.join("a.c"), &mut src).unwrap();
+        let mut src2 = Sources::default();
+        let mut second = Pp::new();
+        second.run(&d.join("b.c"), &mut src2).unwrap();
+        let r = shelf_report().unwrap();
+        stop_sharing();
+
+        assert_eq!(r.hits, 1, "the second unit should have hit: {r:?}");
+        let used: Vec<&str> = second.used_macros.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(used.contains(&"SIZE"), "a replay must report what it expanded: {used:?}");
+        let tested: Vec<&str> =
+            second.tested_macros.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(tested.contains(&"H"), "and what its conditionals asked: {tested:?}");
+        assert_eq!(second.opened.len(), first.opened.len(), "and what it opened");
     }
 }

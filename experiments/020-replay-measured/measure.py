@@ -82,6 +82,23 @@ VERIFY = os.environ.get("VERIFY_OBJECTS", "1") not in ("", "0", "no")
 DERIVE = os.environ.get("DERIVE", "ast-json")
 if DERIVE not in ("ast-json", "own-parse"):
     sys.exit("DERIVE must be ast-json or own-parse, not %r" % DERIVE)
+# WHICH COMPILER MAKES THE OBJECTS, which is a different question from which
+# parser answers "what does this unit use".
+#
+#   deferred   the toolchain named on the command line compiles; our compiler
+#              is only asked for a key. Every figure 020, 027 and 037 publish.
+#   published  OUR compiler makes the object and the key out of one parse. The
+#              route native.rs calls Published, and the only one where identity
+#              costs nothing but a walk - but it builds what our own compiler
+#              can build and compares against a baseline compiled by clang, so the
+#              RATIO it produces is two compilers deep and the gates are what it
+#              is for.
+POLICY = os.environ.get("POLICY", "deferred")
+if POLICY not in ("deferred", "eager", "published"):
+    sys.exit("POLICY must be deferred, eager or published, not %r" % POLICY)
+# Share preprocessed includes across the units of one build - experiment 039.
+# Our compiler only, so it does nothing unless POLICY or DERIVE reaches it.
+SHARE_HEADERS = os.environ.get("SHARE_HEADERS", "0") not in ("", "0", "no")
 
 BUILDTOOLS = os.environ.get(
     "BUILDTOOLS",
@@ -584,13 +601,24 @@ def stems_collide(units):
 
 # ---------------------------------------------------------------- the two arms
 
-def compile_one(unit, flags, out_dir):
+def compile_one(unit, flags, out_dir, with_ours=False):
     stem = os.path.splitext(os.path.basename(unit))[0]
     o = os.path.join(out_dir, stem + ".o")
     if os.path.exists(o):
         os.remove(o)
-    r = subprocess.run([DRIVER, *flags, "-c", unit, "-o", o],
-                       capture_output=True, text=True, env=ENV, cwd=SCRATCH)
+    # THE GATE HAS TO USE THE COMPILER THAT MADE WHAT IT IS CHECKING. Under
+    # POLICY=published the objects on the shelf came from our compiler, so
+    # recompiling them with clang and comparing bytes would fail on every unit
+    # and prove nothing about identity.
+    if with_ours:
+        ours = [LIBRARIAN, "cc"]
+        for d in KEY_ISYSTEM:
+            ours += ["-isystem", d]
+        cmd = ours + [*flags, "-c", unit, "-o", o]
+    else:
+        cmd = [DRIVER, *flags, "-c", unit, "-o", o]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=ENV,
+                       cwd=SCRATCH)
     if r.returncode != 0 or not os.path.exists(o):
         return unit, None, r.stderr.strip()[:200]
     return unit, o, None
@@ -634,8 +662,10 @@ def build_identity(units, flags):
     """The identity arm: the real `librarian build-c`, not a model of it."""
     args = [LIBRARIAN, "build-c", *units,
             "--root", WORK, "--catalogue", CATALOGUE,
-            "--policy", "deferred", "--jobs", str(JOBS), "--per-unit",
+            "--policy", POLICY, "--jobs", str(JOBS), "--per-unit",
             "--derive", DERIVE]
+    if SHARE_HEADERS:
+        args.append("--share-headers")
     for d in KEY_ISYSTEM:
         args += ["--key-isystem", d]
     args += ["--", DRIVER, *flags]
@@ -844,7 +874,9 @@ def verify_objects(recognised, flags):
     wrong = []
     with ThreadPoolExecutor(max_workers=JOBS) as pool:
         results = list(pool.map(
-            lambda u: compile_one(u, flags, VERIFY_OBJ), sorted(recognised)))
+            lambda u: compile_one(u, flags, VERIFY_OBJ,
+                                  with_ours=(POLICY == "published")),
+            sorted(recognised)))
     for u, fresh, why in results:
         stem = os.path.splitext(os.path.basename(u))[0]
         served = os.path.join(WORK, "obj", stem + ".o")
@@ -903,7 +935,8 @@ def run():
     history.reverse()
     print(f"replaying {len(history)} first-parent commits of {LIBUV}, "
           f"oldest first, ending at {HEAD_REV}, --jobs {JOBS}")
-    print(f"platform {PLATFORM}, driver {DRIVER}, derive {DERIVE}")
+    print(f"platform {PLATFORM}, driver {DRIVER}, derive {DERIVE}, "
+          f"policy {POLICY}, share-headers {SHARE_HEADERS}")
     if KEY_ISYSTEM:
         print(f"our compiler's system include path: {len(KEY_ISYSTEM)} directories, "
               f"read from {os.path.basename(DRIVER)}")

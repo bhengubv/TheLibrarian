@@ -2445,3 +2445,90 @@ afterwards and it is the row that changed the conclusion. And this is the first
 prediction in the sequence that was written down before the run and then held -
 which is only worth something because the four before it were written down and
 did not.
+
+---
+
+## 2026-11-06 - Measure where the time is before building the cache that saves it
+
+[038](../experiments/038-wiring-the-own-parse-key/RESULT.md) ended with a lever
+and an argument: 81-105% of a derivation is headers every other unit in the same
+build has already parsed, lexing is context-free, so a cache from path to token
+stream is sound where a cache of expanded output would not be.
+
+The argument was correct and it would have been the wrong build.
+[039](../experiments/039-sharing-the-headers/RESULT.md) made the preprocessor
+count its own time first: **lexing is 26% of a compile and conditionals and
+macro expansion are 58%**. A perfect path-to-tokens cache was bounded at 27%; a
+cache of a whole include's expansion, keyed on the macro state it was entered
+with, was bounded at 86%. The second one was built and removed 66-68%.
+
+The rule this settles, and it is the third time this repository has paid for it:
+**a sound argument about a mechanism says nothing about its size.** 017 and 032
+both published a real figure for work that was not the work they meant. An
+instrument that counts the stages goes in before the optimisation that claims
+one of them.
+
+## 2026-11-06 - A cost reading never goes into a work identity
+
+`assessments.rs` now measures the machine rather than only listing it: the cache
+hierarchy, memory copy bandwidth, and what a stat and a 64 KB read cost in a
+named directory. The first version put those readings into the Description's
+canonical form as coarse buckets, on the reasoning that a bucket is stable where
+a reading is not.
+
+**It is not stable either.** Under the load of the rest of the test suite a
+bandwidth reading crossed a bucket edge and the machine identity moved - which
+in a real catalogue means every unit misses because the machine got busy. The
+stability test caught it, which is what that test is for.
+
+The deeper reason is the one to keep: **an identity is over what can change an
+output, not over what can change a cost.** 039 compiled the same tree on a 9p
+mount and on a local disk - nine times apart in wall time, **byte-identical
+objects**. So a filesystem's speed must not move a key. Readings are reported,
+and belong to a scheduler; the identity gets facts.
+
+## 2026-11-06 - Nothing is measured on /mnt/c again
+
+039's first run compiled libuv where it lives, on the Windows mount, and
+measured 893 ms for a unit that takes 100 ms on the local disk. Four fifths of
+the difference was `is_file` calls searching the include path, and the harness
+nearly published a 9p mount as a property of a compiler.
+
+Every experiment that times compilation copies the tree to the local disk first
+and says so. Where the mount itself is the subject, it is a named control beside
+the real measurement rather than the measurement.
+
+## 2026-11-06 - The shared-header shelf is off by default
+
+`--share-headers` on `cc-batch` and on `build-c`, and nowhere on by default.
+
+The gate is strong - every object byte-identical, every key unchanged, 032's
+eight mutations clean, and both replay gates passing over 100 commits with it
+on - and a cache of preprocessed output is still the kind of thing that is wrong
+in a way nobody notices. Turning it on for every build is a decision to take
+deliberately, with a reason of its own, rather than as a side effect of the
+experiment that measured it.
+
+## 2026-11-06 - The cheap key and the saving are the same resource spent twice
+
+`native.rs`'s `Published` policy is the only arrangement where a key costs
+nothing but a walk: our compiler makes the object and the key out of one parse
+and never spends a parse on a question. Over 100 commits of libuv it avoids
+**nothing** - 362 rebuilds against the timestamp rule's 362
+([037](../experiments/037-the-replay-on-linux/RESULT.md)).
+
+That is structural, not a defect to fix. Never asking is what makes the key
+cheap. A unit is then recognised only when the cheap fingerprint hits, and the
+fingerprint misses exactly when a header moved - which is exactly when the
+timestamp rule rebuilds. So the two rules agree on every unit and identity's
+recognition set is the timestamp rule's skip set.
+
+| | the key costs | it can avoid |
+| --- | --- | --- |
+| a walk, as a by-product of compiling | 2.3-11.5% of a compile | nothing |
+| a derivation that decides | 93-109% of a compile | 54.7% of the rebuilds |
+
+So no route is to be quoted as "cheap" without saying which of the two
+questions it answers. That conflation is what
+[038](../experiments/038-wiring-the-own-parse-key/RESULT.md) found in 032's
+headline, and this is the same error seen from the other end.
