@@ -28,7 +28,9 @@ mod marginalia;
 mod native;
 mod normalise;
 mod report;
+mod scan;
 mod schedule;
+mod surface;
 mod units;
 
 use identity::hash_file;
@@ -178,6 +180,38 @@ librarian assess [--catalogue <dir>] [--path <dir>]...
   Until this has been run, builds record the machine as unmeasured - which is
   a different identity, deliberately.
 
+librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
+               [--refusals N]
+
+  Point it at a tree, in any of the ten languages. Nothing is compiled and no
+  toolchain is needed.
+
+  It reads every file in the range, asks what each one publishes, and keys each
+  one on its own bytes plus the published surface of the in-project files it
+  imports. Run it again after an edit and it reports which files publish the
+  same surface as before - the files whose dependents do not need rebuilding.
+
+  Per language it prints how many files it could key and how many it REFUSED.
+  A refused file is rebuilt every time: the scanner is shown a set of top-level
+  shapes and refuses anything else, because a declaration no dependent can name
+  cannot be excluded from anybody's key either. The refusal count is the honest
+  measure of how far along a language's route is.
+
+  It also counts files with an UNRESOLVED import - something that looks
+  in-project and was not found in the tree. A change there would reach them
+  without this seeing it, so those files are excluded from every claim.
+
+  --language  one of: c, c++, c#, java, kotlin, rust, swift, go, python, arkts
+  --per-file  one line per file with its two digests and its state
+
+  This reports what would not need rebuilding. It never reports what that
+  saved, because it compiles nothing and so cannot know what a compile costs.
+
+librarian surface <file>...
+
+  One file, every declaration it publishes, and the reason for any refusal.
+  For when a file is rebuilt every time and the question is which line did it.
+
 librarian replay --repo <path> --project <path-to-csproj> [--commits N] [--work <dir>]
                  [--graph] [--catalogue <dir>]
 
@@ -303,6 +337,20 @@ fn main() {
                     eprintln!("error: could not save the description: {e}");
                     std::process::exit(1);
                 }
+            }
+            return;
+        }
+        "scan" => {
+            if let Err(e) = scan::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "surface" => {
+            if let Err(e) = scan::surface_cmd(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
             }
             return;
         }

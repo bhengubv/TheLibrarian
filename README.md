@@ -30,6 +30,60 @@ marginalia attached to the work.
 
 A translator only converts. A librarian *knows*.
 
+## Try it, on your own tree, in any of the ten languages
+
+```bash
+cargo run -- scan <a directory>
+```
+
+No toolchain, nothing compiled. It reads every file in the range, works out what
+each one publishes and which in-project files it imports, and writes down what
+it found. Run it again after an edit and it says which files publish the same
+surface as before - the files whose dependents do not need rebuilding.
+
+```bash
+cargo run -- surface <a file>
+```
+
+One file, every declaration it publishes, and the reason for any refusal.
+
+On this repository, with one **comment** added to `src/identity.rs` between the
+two runs:
+
+```
+  same key              25  nothing this file reads has moved
+  same surface          26  dependents of these need no rebuild
+  moved surface          0  these reach their dependents
+```
+
+And with `hash_bytes` given an extra **parameter** instead:
+
+```
+  same key              16  nothing this file reads has moved
+  same surface          25  dependents of these need no rebuild
+  moved surface          1  these reach their dependents
+```
+
+One file's surface moved and it reached nine dependents, which is the half that
+must never be lost.
+
+**Nine of the ten languages have been run against real trees**: C (libuv, 365
+of 369 files), C++ (re2), C# (circle-concierge, 624 of 626), Java and Kotlin
+(circleone), Swift (xtool), Rust and Python (this repository), ArkTS. Go has a
+route and no real-code evidence yet.
+
+Two things it is honest about, in the output rather than in a footnote. A
+**refused** file is rebuilt every time, and the count is printed per language. A
+**folded** percentage is how much of a tree the scanner could not give a name
+to and had to treat as one lump - sound, and worth little, because a file whose
+remainder is most of it reports nearly every edit as public.
+
+This is the rough outline and not a measured route. It is a scanner over text,
+not a parser; where a real route exists for a language - `--derive libclang` for
+C - that one is far more precise and this is not consulted. And it reports what
+would *not* need rebuilding, never what that saved, because it compiles nothing
+and so cannot know what a compile costs.
+
 ## Modules
 
 | Module | What it does |

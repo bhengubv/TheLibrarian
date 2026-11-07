@@ -1,0 +1,1760 @@
+//! A rough published surface, for every language in the range.
+//!
+//! This module exists because of an order-of-work correction. Six plans went
+//! depth-first on C: three derivation routes, a compiler of our own, and a
+//! measured verdict — while eight of the ten languages had no code at all. A
+//! perfectly finished half of a spanner, split lengthwise, turns no bolt. The
+//! outline has to be complete before any part of it is worth polishing.
+//!
+//! So this is the thinnest honest thing that can be said about a unit of work
+//! in any of the ten: **what does this file publish, and what does it mention?**
+//! It is not a parser and it does not pretend to be one. It is a scanner over
+//! text with the comments and string bodies blanked out, which recognises the
+//! shapes it has been shown and **refuses the file when it meets one it has
+//! not**.
+//!
+//! ## Why a scanner is allowed to be this crude
+//!
+//! Principle 7 decides it. A property recovered by inference, where certainty
+//! is not available, must answer "changed". That makes roughness cheap in
+//! exactly one direction:
+//!
+//! - A declaration the scanner fails to recognise is a **refusal**. The file
+//!   does not key, so it is rebuilt every time. Wasteful, never wrong.
+//! - A declaration it recognises but renders too coarsely moves its published
+//!   digest more often than it needs to. Dependents rebuild when they need not.
+//!   Wasteful, never wrong.
+//!
+//! The one direction that would be wrong — a change that moves no digest — is
+//! held off by two decisions rather than by hope:
+//!
+//! 1. **The unit's own bytes are always an input to its own identity**, so no
+//!    edit to a file can leave that file's own key where it was. This is the
+//!    same correction experiment 038 had to make to the own-parse route after
+//!    its byte gate caught 49 units served stale: the published surface
+//!    deliberately excludes the unit's own code, so it cannot double as a unit
+//!    key.
+//! 2. **A declaration's digest covers its whole extent**, body included, not
+//!    its signature. Rendering a signature and calling it the published surface
+//!    is what let an edit to a `static inline` body in a header move every
+//!    includer's object and no includer's key. For a scanner that cannot tell
+//!    which bodies are inlined into dependents, the only sound answer is to
+//!    include every body — which costs precision and keeps the gate.
+//!
+//! What that buys per language varies enormously, and that is the point of
+//! running ten. Rust states visibility, so its surface is nearly exact. Python
+//! can replace anything at runtime, so its answer is a convention about
+//! underscores and is recorded as the floor it is.
+//!
+//! ## What this is not
+//!
+//! Not interface extraction. [`crate::interface`] asks the compiler's own AST
+//! what a header publishes, per declaration, and measures 2 wasted rebuilds in
+//! 290 against this kind of scheme's 160. Where a real route exists for a
+//! language, it wins and this one is not consulted. This is the floor under the
+//! eight languages that have no route, so that the outline is complete and the
+//! shape of the thing is visible — including the parts that will need tearing
+//! out.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+
+use crate::identity::{hash_bytes, Identity};
+
+/// The scheme name, in every digest this module produces.
+const SURFACE_SCHEME: &str = "librarian-surface-v1";
+
+/// The fingerprint index kind for this route.
+///
+/// Its own, separate from `unit-fingerprints` and
+/// `unit-fingerprints-libclang`, because two indexes sharing a fingerprint
+/// space answer each other's questions — which is a wrong answer rather than a
+/// slow one.
+pub const FINGERPRINTS: &str = "unit-fingerprints-surface";
+
+/// One of the ten. Chosen for diversity of compilation model, which is why a
+/// single scanner has to stretch from textual inclusion to an interpreted
+/// module with no link step at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub enum Language {
+    C,
+    Cpp,
+    CSharp,
+    Java,
+    Kotlin,
+    Rust,
+    Swift,
+    Go,
+    Python,
+    ArkTs,
+}
+
+pub const ALL: [Language; 10] = [
+    Language::C,
+    Language::Cpp,
+    Language::CSharp,
+    Language::Java,
+    Language::Kotlin,
+    Language::Rust,
+    Language::Swift,
+    Language::Go,
+    Language::Python,
+    Language::ArkTs,
+];
+
+impl Language {
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::C => "c",
+            Language::Cpp => "c++",
+            Language::CSharp => "c#",
+            Language::Java => "java",
+            Language::Kotlin => "kotlin",
+            Language::Rust => "rust",
+            Language::Swift => "swift",
+            Language::Go => "go",
+            Language::Python => "python",
+            Language::ArkTs => "arkts",
+        }
+    }
+
+    /// The unit of compilation, as [LANGUAGES.md](../docs/LANGUAGES.md) names
+    /// it. Recorded in the output because a key over the wrong unit is a key
+    /// over nothing, and this scanner's unit is always the file.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Language::C | Language::Cpp => "translation unit",
+            Language::CSharp => "assembly",
+            Language::Java => "class",
+            Language::Kotlin => "file set",
+            Language::Rust => "crate",
+            Language::Swift => "module",
+            Language::Go => "package",
+            Language::Python => "module",
+            Language::ArkTs => "module",
+        }
+    }
+
+    /// Whether this scanner's unit is the language's own unit of compilation.
+    ///
+    /// For C it is. For Rust the unit is a crate and this scans a file, so a
+    /// file's surface is a part of a crate's surface and not a substitute for
+    /// it. Stated rather than glossed, because every figure this route ever
+    /// produces for Rust, Swift, Go, C# or Kotlin is a figure about files.
+    pub fn file_is_the_unit(self) -> bool {
+        matches!(
+            self,
+            Language::C | Language::Cpp | Language::Java | Language::Python
+        )
+    }
+
+    /// The rules that derived a digest, in the digest.
+    ///
+    /// Experiment 015 caught the absence of this: a key is only a function of
+    /// the bytes for a given version of the walk, so changing the walk without
+    /// changing this string serves keys the old walk computed and reports them
+    /// as hits.
+    pub fn rules(self) -> String {
+        format!(
+            "surface-v2-{}-declarations-bodies-and-folded-remainder",
+            self.name()
+        )
+    }
+
+    /// Whether a declaration can begin with an identifier this scanner has
+    /// never seen.
+    ///
+    /// True for C and C++, where a type name is just a name: `uv_loop_t *loop;`
+    /// is a declaration and no keyword in it says so. A table of type keywords
+    /// refused 298 of libuv's 369 files for exactly this reason. So for these
+    /// two the question is not "which keyword is this" but "which identifier is
+    /// being declared", which is the declarator.
+    fn bare_declarations(self) -> bool {
+        matches!(self, Language::C | Language::Cpp)
+    }
+
+    /// The directive that publishes a name without declaring anything.
+    ///
+    /// A `#define` in a header is as public as a function in it, and folding
+    /// macros into the remainder would make every macro edit rebuild every
+    /// dependent. Named, so one macro moving moves one row.
+    fn macro_directive(self) -> Option<&'static str> {
+        match self {
+            Language::C | Language::Cpp => Some("#define"),
+            _ => None,
+        }
+    }
+
+    pub fn of_path(path: &Path) -> Option<Language> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "c" => Language::C,
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
+            "h" => Language::C,
+            "cs" => Language::CSharp,
+            "java" => Language::Java,
+            "kt" | "kts" => Language::Kotlin,
+            "rs" => Language::Rust,
+            "swift" => Language::Swift,
+            "go" => Language::Go,
+            "py" | "pyi" => Language::Python,
+            "ets" | "ts" => Language::ArkTs,
+            _ => return None,
+        })
+    }
+
+    fn syntax(self) -> Syntax {
+        // Shared shapes, named once so a change reaches every language that
+        // has them rather than one at a time.
+        const SLASH: &[&str] = &["//"];
+        const HASH: &[&str] = &["#"];
+        const C_BLOCK: Option<(&str, &str)> = Some(("/*", "*/"));
+
+        // `char_literal` on the single quote is not a nicety. In Rust `'a` is a
+        // lifetime, and reading `<'a>` as an unterminated character literal
+        // blanks the rest of the file — which is exactly how a struct's fields
+        // came to be scanned as top-level declarations and 114 lines of one
+        // tree went unaccounted for. Where `'` delimits a string rather than a
+        // character, as in Python and ArkTS, it is false.
+        const QUOTES: &[Delim] = &[
+            Delim { open: "\"", close: "\"", escaped: true, char_literal: false },
+            Delim { open: "'", close: "'", escaped: true, char_literal: true },
+        ];
+        const QUOTES_AND_BACKTICK: &[Delim] = &[
+            Delim { open: "\"", close: "\"", escaped: true, char_literal: false },
+            Delim { open: "'", close: "'", escaped: true, char_literal: false },
+            Delim { open: "`", close: "`", escaped: true, char_literal: false },
+        ];
+        const PY_QUOTES: &[Delim] = &[
+            // Longest first: a triple quote met by the single-quote rule would
+            // close immediately and leave the docstring's text scanned as code.
+            Delim { open: "\"\"\"", close: "\"\"\"", escaped: false, char_literal: false },
+            Delim { open: "'''", close: "'''", escaped: false, char_literal: false },
+            Delim { open: "\"", close: "\"", escaped: true, char_literal: false },
+            Delim { open: "'", close: "'", escaped: true, char_literal: false },
+        ];
+
+        match self {
+            Language::C => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["#include"],
+                declarations: &[
+                    "struct", "union", "enum", "typedef", "static", "extern", "inline",
+                    "const", "void", "char", "short", "int", "long", "float", "double",
+                    "signed", "unsigned", "_Bool", "_Atomic",
+                ],
+                modifiers: &["static", "extern", "inline", "const", "volatile", "_Noreturn"],
+                publish: Publish::UnlessModifier(&["static"]),
+                layout: Layout::Braces,
+                annotation_starts: &["#"],
+            },
+            Language::Cpp => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["#include", "import"],
+                declarations: &[
+                    "class", "struct", "union", "enum", "typedef", "using", "namespace",
+                    "template", "static", "extern", "inline", "constexpr", "consteval",
+                    "const", "void", "char", "short", "int", "long", "float", "double",
+                    "signed", "unsigned", "bool", "auto", "concept",
+                ],
+                modifiers: &[
+                    "static", "extern", "inline", "constexpr", "consteval", "const",
+                    "volatile", "virtual", "explicit", "friend", "mutable", "thread_local",
+                ],
+                publish: Publish::UnlessModifier(&["static"]),
+                layout: Layout::Braces,
+                annotation_starts: &["#", "[["],
+            },
+            Language::CSharp => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["using", "global"],
+                declarations: &[
+                    "class", "struct", "interface", "enum", "record", "delegate",
+                    "namespace", "event",
+                ],
+                modifiers: &[
+                    "public", "private", "protected", "internal", "static", "sealed",
+                    "abstract", "partial", "readonly", "async", "virtual", "override",
+                    "unsafe", "ref", "file", "new", "extern", "volatile", "required",
+                ],
+                publish: Publish::UnlessModifier(&["private", "file"]),
+                layout: Layout::Braces,
+                annotation_starts: &["[", "#"],
+            },
+            Language::Java => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["import", "package"],
+                declarations: &["class", "interface", "enum", "record"],
+                modifiers: &[
+                    "public", "private", "protected", "static", "final", "abstract",
+                    "sealed", "non-sealed", "strictfp", "default", "synchronized",
+                    "native", "transient", "volatile",
+                ],
+                publish: Publish::UnlessModifier(&["private"]),
+                layout: Layout::Braces,
+                annotation_starts: &["@"],
+            },
+            Language::Kotlin => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["import", "package"],
+                declarations: &[
+                    "class", "interface", "object", "fun", "val", "var", "typealias",
+                    "enum", "data", "sealed", "annotation",
+                ],
+                modifiers: &[
+                    "public", "private", "protected", "internal", "open", "abstract",
+                    "final", "override", "data", "sealed", "inline", "suspend", "lateinit",
+                    "const", "operator", "infix", "tailrec", "external", "expect",
+                    "actual", "annotation", "enum", "companion", "inner", "value",
+                ],
+                publish: Publish::UnlessModifier(&["private", "internal"]),
+                layout: Layout::Braces,
+                annotation_starts: &["@"],
+            },
+            Language::Rust => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["use", "extern"],
+                declarations: &[
+                    "fn", "struct", "enum", "trait", "impl", "mod", "type", "const",
+                    "static", "union", "macro_rules",
+                ],
+                modifiers: &["pub", "unsafe", "async", "const", "extern", "default", "crate"],
+                publish: Publish::OnlyWithModifier(&["pub"]),
+                layout: Layout::Braces,
+                annotation_starts: &["#"],
+            },
+            Language::Swift => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES,
+                imports: &["import", "@_exported"],
+                declarations: &[
+                    "class", "struct", "enum", "protocol", "extension", "func", "var",
+                    "let", "typealias", "actor", "subscript", "init", "operator",
+                    "precedencegroup", "macro",
+                ],
+                modifiers: &[
+                    "public", "private", "fileprivate", "internal", "package", "open",
+                    "final", "static", "class", "override", "mutating", "nonmutating",
+                    "convenience", "required", "lazy", "weak", "unowned", "indirect",
+                    "dynamic", "optional", "nonisolated", "distributed",
+                ],
+                publish: Publish::UnlessModifier(&["private", "fileprivate"]),
+                layout: Layout::Braces,
+                annotation_starts: &["@"],
+            },
+            Language::Go => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: &[
+                    Delim { open: "\"", close: "\"", escaped: true, char_literal: false },
+                    Delim { open: "`", close: "`", escaped: false, char_literal: false },
+                    Delim { open: "'", close: "'", escaped: true, char_literal: true },
+                ],
+                imports: &["import", "package"],
+                declarations: &["func", "type", "var", "const"],
+                modifiers: &[],
+                // Go states visibility in the identifier itself, which is the
+                // only language in the range that does.
+                publish: Publish::ByCapital,
+                layout: Layout::Braces,
+                annotation_starts: &[],
+            },
+            Language::Python => Syntax {
+                line_comments: HASH,
+                block_comment: None,
+                strings: PY_QUOTES,
+                imports: &["import", "from"],
+                declarations: &["def", "class", "async"],
+                modifiers: &["async"],
+                // The honest floor. Anything can be replaced at runtime, so
+                // what dependents can see is not fully answerable even in
+                // principle. A leading underscore is a convention, recorded as
+                // a measured limit rather than as an answer.
+                publish: Publish::UnlessLeadingUnderscore,
+                layout: Layout::Indentation,
+                annotation_starts: &["@"],
+            },
+            Language::ArkTs => Syntax {
+                line_comments: SLASH,
+                block_comment: C_BLOCK,
+                strings: QUOTES_AND_BACKTICK,
+                imports: &["import", "export"],
+                declarations: &[
+                    "class", "interface", "enum", "function", "const", "let", "var",
+                    "type", "namespace", "declare", "struct", "abstract", "async",
+                ],
+                modifiers: &[
+                    "export", "default", "declare", "abstract", "async", "static",
+                    "readonly", "public", "private", "protected", "override",
+                ],
+                publish: Publish::OnlyWithModifier(&["export"]),
+                layout: Layout::Braces,
+                annotation_starts: &["@"],
+            },
+        }
+    }
+}
+
+struct Delim {
+    open: &'static str,
+    close: &'static str,
+    /// Whether a backslash escapes the closing delimiter.
+    escaped: bool,
+    /// Whether this delimiter opens a *character* literal, which must be
+    /// checked to be one before it is believed. See [`looks_like_char`].
+    char_literal: bool,
+}
+
+/// Whether a quote at `i` opens a character literal rather than something else
+/// spelled with the same mark.
+///
+/// `'x'`, `'\n'` and `'\u{1f600}'` are characters. `'a` in `Parser<'a>` is a
+/// lifetime, and believing it would blank the rest of the file.
+fn looks_like_char(b: &[u8], i: usize) -> bool {
+    b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'')
+}
+
+enum Publish {
+    /// Published unless one of these modifiers restricts it. The default for
+    /// languages whose unstated visibility is at least module-wide.
+    UnlessModifier(&'static [&'static str]),
+    /// Published only when one of these says so.
+    OnlyWithModifier(&'static [&'static str]),
+    /// Go: an exported identifier begins with an upper-case letter.
+    ByCapital,
+    /// Python: a leading underscore asks not to be used. A convention, not a
+    /// rule the runtime enforces.
+    UnlessLeadingUnderscore,
+}
+
+enum Layout {
+    Braces,
+    Indentation,
+}
+
+struct Syntax {
+    line_comments: &'static [&'static str],
+    block_comment: Option<(&'static str, &'static str)>,
+    strings: &'static [Delim],
+    imports: &'static [&'static str],
+    declarations: &'static [&'static str],
+    modifiers: &'static [&'static str],
+    publish: Publish,
+    layout: Layout,
+    /// Prefixes of a top-level line that decorates the declaration below it
+    /// rather than being one: an attribute, an annotation, a preprocessor
+    /// directive. Not a refusal, and not part of a name.
+    annotation_starts: &'static [&'static str],
+}
+
+/// One declaration the scanner could name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub name: String,
+    pub kind: String,
+    /// Over the declaration's whole extent, comments removed and whitespace
+    /// collapsed. The body is in here deliberately — see the module note.
+    pub digest: Identity,
+    pub published: bool,
+    /// The identifiers this declaration mentions. Seeds the use-closure, and
+    /// is never part of a digest: in a digest they would move a key when a body
+    /// was reformatted.
+    pub mentions: Vec<String>,
+    pub line: usize,
+}
+
+/// Why a file cannot be keyed. Each one costs a rebuild and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub line: usize,
+    pub why: String,
+    pub text: String,
+}
+
+/// What one file says about itself.
+#[derive(Clone, Debug)]
+pub struct Surface {
+    pub language: Language,
+    pub rows: Vec<Row>,
+    /// What this file names as a dependency, verbatim, in the order found.
+    pub imports: Vec<String>,
+    /// Every identifier the file mentions, comments and string bodies excluded.
+    pub mentions: BTreeSet<String>,
+    pub refusals: Vec<Refusal>,
+    /// The file's own bytes. Always an input to its own identity.
+    pub own: Identity,
+    pub lines: usize,
+    /// Everything at the top level that could not be given a name: a
+    /// conditional directive, an attribute, a module-level statement, a
+    /// declarator shape the scanner cannot read. One digest over the lot,
+    /// published, so a change to any of it reaches every dependent.
+    ///
+    /// This is where a language's roughness shows up as a number. A file whose
+    /// remainder is most of it has a surface that moves on nearly every edit —
+    /// never wrong, and not yet worth much.
+    pub folded: Option<Identity>,
+    pub folded_lines: usize,
+}
+
+impl Surface {
+    /// Whether this file can be keyed at all.
+    ///
+    /// One refusal is enough. A declaration no dependent can name cannot be
+    /// excluded from anybody's key, so a surface with a hole in it is not a
+    /// smaller surface — it is an unsound one.
+    pub fn keyable(&self) -> bool {
+        self.refusals.is_empty()
+    }
+
+    /// The digest of what dependents can see.
+    ///
+    /// Sorted and labelled, for the reason the identity stream is: an
+    /// unlabelled field can be mistaken for another one, and this is read
+    /// exactly when something has been recognised that should not have been.
+    pub fn published(&self) -> Identity {
+        let mut rows: Vec<(&str, &str, &str)> = self
+            .rows
+            .iter()
+            .filter(|r| r.published)
+            .map(|r| (r.name.as_str(), r.kind.as_str(), r.digest.full()))
+            .collect();
+        rows.sort();
+        let mut s = String::with_capacity(128 + rows.len() * 96);
+        s.push_str(SURFACE_SCHEME);
+        s.push('\n');
+        s.push_str("rules\t");
+        s.push_str(&self.language.rules());
+        s.push('\n');
+        for (name, kind, digest) in rows {
+            s.push_str("publishes\t");
+            s.push_str(kind);
+            s.push('\t');
+            s.push_str(name);
+            s.push('\t');
+            s.push_str(digest);
+            s.push('\n');
+        }
+        // The remainder is part of the surface, not a note beside it. Leaving
+        // it out would be the silent failure: a conditional directive or a
+        // module-level statement that moved no digest.
+        match &self.folded {
+            Some(f) => {
+                s.push_str("remainder\t");
+                s.push_str(f.full());
+                s.push('\n');
+            }
+            None => s.push_str("remainder\tnone\n"),
+        }
+        hash_bytes(s.as_bytes())
+    }
+
+    /// The names this file publishes. What a dependent can cite it by.
+    pub fn published_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| r.published)
+            .map(|r| r.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// Read one file and say what it publishes.
+pub fn read(path: &Path) -> io::Result<Surface> {
+    let language = Language::of_path(path).ok_or_else(|| {
+        io::Error::other(format!(
+            "{}: no route for this extension. A language the scanner has not \
+             been shown is a refusal, not a guess",
+            path.display()
+        ))
+    })?;
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut surface = of_source(language, &text);
+    // The file's own bytes as they are on disk, not the lossy copy: a key over
+    // a repaired copy of a file is a key over something that is not there.
+    surface.own = hash_bytes(&bytes);
+    Ok(surface)
+}
+
+/// The scanner. Separate from [`read`] so every test is a string rather than a
+/// temporary directory.
+pub fn of_source(language: Language, src: &str) -> Surface {
+    let syn = language.syntax();
+    let (no_comments, code) = scrub(src, &syn);
+    let lines: Vec<&str> = src.lines().collect();
+    let code_lines: Vec<&str> = code.lines().collect();
+    let plain_lines: Vec<&str> = no_comments.lines().collect();
+
+    let mut rows = Vec::new();
+    let mut imports = Vec::new();
+    let mut refusals = Vec::new();
+    let mut mentions = BTreeSet::new();
+
+    for word in identifiers(&code) {
+        mentions.insert(word);
+    }
+
+    let depths = depth_at_line_start(&code_lines, &syn);
+
+    // THE INVARIANT, and the reason folding is allowed to be crude.
+    //
+    // Every non-blank line has to be accounted for by exactly one of three
+    // things: a named declaration's extent, an import, or the folded
+    // remainder. A line nobody claims is a line this scanner lost track of —
+    // and a lost line is how a change goes missing, which is the one failure
+    // principle 7 does not tolerate. So an unaccounted line is a refusal, and
+    // the whole file is rebuilt.
+    //
+    // With that invariant checked, anything the scanner cannot name can be
+    // folded into one published lump instead of refused: the text is still
+    // inside the published digest, so a change to it still reaches every
+    // dependent. It costs precision — one edit anywhere in the remainder moves
+    // the whole file's surface — and it cannot miss.
+    let mut covered = vec![false; code_lines.len()];
+    let mut folded: Vec<usize> = Vec::new();
+
+    let mut i = 0;
+    while i < code_lines.len() {
+        let raw = code_lines[i];
+        let trimmed = raw.trim();
+        let at_top = match syn.layout {
+            Layout::Braces => depths[i] == 0,
+            Layout::Indentation => !raw.starts_with([' ', '\t']),
+        };
+        if trimmed.is_empty() {
+            covered[i] = true;
+            i += 1;
+            continue;
+        }
+        if !at_top {
+            // Inside something. It is covered by whichever declaration claimed
+            // it, and the sweep at the end catches it if nothing did.
+            i += 1;
+            continue;
+        }
+
+        // A macro publishes a name and declares nothing. `#define` in a header
+        // is as public as a function in it, so it gets a row of its own rather
+        // than going into the remainder, where every macro edit would move
+        // every dependent.
+        if let Some(directive) = language.macro_directive() {
+            if trimmed.starts_with(directive) {
+                let end = continued_to(&code_lines, i);
+                match words(trimmed).into_iter().nth(1) {
+                    Some(name) => {
+                        rows.push(span_row(
+                            name,
+                            "macro".to_string(),
+                            true,
+                            &plain_lines,
+                            &code_lines,
+                            i,
+                            end,
+                        ));
+                    }
+                    // `#define` with nothing after it. Folded rather than
+                    // guessed at.
+                    None => folded.push(i),
+                }
+                mark(&mut covered, i, end);
+                i = end + 1;
+                continue;
+            }
+        }
+
+        if let Some(found) = starts_with_word(trimmed, syn.imports) {
+            imports.push(plain_lines.get(i).unwrap_or(&"").trim().to_string());
+            // `export` in ArkTS is both an import keyword and a modifier, so a
+            // line that also declares something must not stop here.
+            let also_declares = (found == "export" || found == "using" || found == "import")
+                && has_declaration(trimmed, &syn);
+            if !also_declares {
+                covered[i] = true;
+                i += 1;
+                continue;
+            }
+        }
+
+        if is_punctuation_only(trimmed) {
+            // Closes something already claimed, or is stray punctuation. Either
+            // way it carries no name and no code.
+            covered[i] = true;
+            i += 1;
+            continue;
+        }
+
+        if starts_with_any(trimmed, syn.annotation_starts) {
+            // An attribute, an annotation or a conditional directive. It
+            // changes what follows it — `#if`, `@Override`, `#[repr(C)]` — so
+            // it goes into the remainder rather than being dropped.
+            folded.push(i);
+            covered[i] = true;
+            i += 1;
+            continue;
+        }
+
+        match declaration_at(&code_lines, &plain_lines, &depths, i, &syn, language) {
+            Ok((row, next)) => {
+                mark(&mut covered, i, next.saturating_sub(1));
+                rows.push(row);
+                i = next;
+            }
+            Err((_why, end)) => {
+                // Folded, not refused, in every language — and the invariant is
+                // what makes that safe rather than convenient. The text goes
+                // into the published digest either way, so the change still
+                // reaches every dependent; what is lost is the ability to say
+                // WHICH declaration moved.
+                //
+                // Every top level in the range has shapes that are not named
+                // declarations: C and C++ because a declarator can take any
+                // form the grammar allows, Python and ArkTS because statements
+                // there run on import, C# because a file can be a program, and
+                // all of them because of macros, conditionals and generated
+                // code. Refusing each of those would rebuild whole files for
+                // shapes we can account for exactly.
+                //
+                // So the only refusal left is the sweep below: a line the
+                // scanner's own bookkeeping lost. That one cannot be folded,
+                // because folding it would mean knowing it was there.
+                let end = end.min(code_lines.len().saturating_sub(1));
+                for k in i..=end {
+                    if !code_lines[k].trim().is_empty() {
+                        folded.push(k);
+                    }
+                }
+                mark(&mut covered, i, end);
+                i = end + 1;
+            }
+        }
+    }
+
+    // The sweep. Anything still unclaimed means the scanner's own bookkeeping
+    // did not add up on this file, which is the only kind of refusal that
+    // cannot be reasoned away.
+    for (n, line) in code_lines.iter().enumerate() {
+        if !covered[n] && !line.trim().is_empty() {
+            refusals.push(Refusal {
+                line: n + 1,
+                why: "a line no declaration, import or remainder accounts for".to_string(),
+                text: lines.get(n).unwrap_or(&"").trim().chars().take(96).collect(),
+            });
+        }
+    }
+
+    folded.sort_unstable();
+    folded.dedup();
+    let folded_digest = if folded.is_empty() {
+        None
+    } else {
+        let text: Vec<&str> = folded
+            .iter()
+            .map(|n| plain_lines.get(*n).copied().unwrap_or(""))
+            .collect();
+        Some(hash_bytes(collapse(&text.join("\n")).as_bytes()))
+    };
+
+    Surface {
+        language,
+        rows,
+        imports,
+        mentions,
+        refusals,
+        own: hash_bytes(src.as_bytes()),
+        lines: lines.len(),
+        folded: folded_digest,
+        folded_lines: folded.len(),
+    }
+}
+
+fn mark(covered: &mut [bool], from: usize, to: usize) {
+    let last = to.min(covered.len().saturating_sub(1));
+    for c in covered.iter_mut().take(last + 1).skip(from) {
+        *c = true;
+    }
+}
+
+/// Where a backslash-continued line ends. A multi-line macro is one line of
+/// source as far as the preprocessor is concerned, and as far as its digest is.
+fn continued_to(code: &[&str], start: usize) -> usize {
+    let mut i = start;
+    while i < code.len() && code[i].trim_end().ends_with('\\') {
+        i += 1;
+    }
+    i.min(code.len().saturating_sub(1))
+}
+
+/// A row over a span of lines, with its mentions gathered from the same span.
+fn span_row(
+    name: String,
+    kind: String,
+    published: bool,
+    plain_lines: &[&str],
+    code_lines: &[&str],
+    from: usize,
+    to: usize,
+) -> Row {
+    let last_plain = to.min(plain_lines.len().saturating_sub(1));
+    let last_code = to.min(code_lines.len().saturating_sub(1));
+    let body = plain_lines[from..=last_plain].join("\n");
+    let mut mentions = identifiers(&code_lines[from..=last_code].join("\n"));
+    mentions.sort();
+    mentions.dedup();
+    Row {
+        name,
+        kind,
+        digest: hash_bytes(collapse(&body).as_bytes()),
+        published,
+        mentions,
+        line: from + 1,
+    }
+}
+
+/// Blank out what is not code.
+///
+/// Two copies, both byte-for-byte the same length as the source so an offset in
+/// either indexes the other:
+///
+/// - `no_comments` keeps string bodies. Digests are taken over this, because a
+///   comment must not move a key and a string literal must.
+/// - `code` blanks string bodies too. Scanning and identifier collection use
+///   this, so a keyword inside a string is not a declaration.
+fn scrub(src: &str, syn: &Syntax) -> (String, String) {
+    let b = src.as_bytes();
+    let mut plain = b.to_vec();
+    let mut code = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\n' {
+            i += 1;
+            continue;
+        }
+        // A line comment.
+        if let Some(open) = syn.line_comments.iter().find(|m| at(b, i, m)) {
+            let _ = open;
+            while i < b.len() && b[i] != b'\n' {
+                plain[i] = b' ';
+                code[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        // A block comment. Unterminated is not an error here: the refusal for
+        // it comes from the unbalanced braces it leaves behind.
+        if let Some((open, close)) = syn.block_comment {
+            if at(b, i, open) {
+                let mut j = i;
+                while j < b.len() && !at(b, j, close) {
+                    if b[j] != b'\n' {
+                        plain[j] = b' ';
+                        code[j] = b' ';
+                    }
+                    j += 1;
+                }
+                let end = (j + close.len()).min(b.len());
+                for k in j..end {
+                    if b[k] != b'\n' {
+                        plain[k] = b' ';
+                        code[k] = b' ';
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        // A string. The delimiter list is longest-first per language.
+        if let Some(d) = syn
+            .strings
+            .iter()
+            .find(|d| at(b, i, d.open) && (!d.char_literal || looks_like_char(b, i)))
+        {
+            let start = i;
+            let mut j = i + d.open.len();
+            while j < b.len() {
+                if d.escaped && b[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if at(b, j, d.close) {
+                    j += d.close.len();
+                    break;
+                }
+                j += 1;
+            }
+            let end = j.min(b.len());
+            for k in start..end {
+                if b[k] != b'\n' {
+                    code[k] = b' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    (
+        String::from_utf8(plain).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        String::from_utf8(code).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+fn at(b: &[u8], i: usize, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    i + n.len() <= b.len() && &b[i..i + n.len()] == n
+}
+
+/// Brace depth at the start of each line, counted over the scrubbed copy.
+fn depth_at_line_start(lines: &[&str], syn: &Syntax) -> Vec<i32> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut depth = 0i32;
+    for line in lines {
+        out.push(depth);
+        if matches!(syn.layout, Layout::Braces) {
+            for ch in line.chars() {
+                match ch {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth < 0 {
+                depth = 0;
+            }
+        }
+    }
+    out
+}
+
+fn starts_with_word<'a>(line: &str, words: &[&'a str]) -> Option<&'a str> {
+    let first = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '#' || c == '@'))
+        .next()
+        .unwrap_or("");
+    words.iter().copied().find(|w| *w == first)
+}
+
+fn starts_with_any(line: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| line.starts_with(p))
+}
+
+fn is_punctuation_only(line: &str) -> bool {
+    !line.is_empty() && line.chars().all(|c| !c.is_alphanumeric() && c != '_')
+}
+
+fn has_declaration(line: &str, syn: &Syntax) -> bool {
+    words(line).iter().any(|w| syn.declarations.contains(&w.as_str()))
+}
+
+/// Every identifier-shaped word in a line, in order.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in line.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Every identifier in a whole scrubbed source, deduplicated by the caller.
+/// A leading digit makes it a number rather than a name.
+fn identifiers(code: &str) -> Vec<String> {
+    words(code)
+        .into_iter()
+        .filter(|w| !w.starts_with(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// Read one top-level declaration starting at `start`.
+///
+/// Returns the row and the line to continue from, or why the file cannot be
+/// keyed. Erring here is the whole safety of the module: a declaration that
+/// cannot be named is refused rather than skipped, because a name nobody can
+/// cite cannot be excluded from anybody's key either.
+/// The error carries the extent as well as the reason, so a caller that folds
+/// rather than refuses knows how much to fold. Advancing one line instead
+/// would scan the inside of a statement as though it were the top level.
+type NotADeclaration = (String, usize);
+
+fn declaration_at(
+    code: &[&str],
+    plain: &[&str],
+    depths: &[i32],
+    start: usize,
+    syn: &Syntax,
+    language: Language,
+) -> Result<(Row, usize), NotADeclaration> {
+    let end = extent(code, depths, start, syn);
+    let head = code[start];
+
+    let line_words = words(head);
+    if line_words.is_empty() {
+        return Err(("a top-level line with no identifier in it".to_string(), end));
+    }
+
+    let keyword = line_words
+        .iter()
+        .find(|w| syn.declarations.contains(&w.as_str()))
+        .cloned();
+
+    // In C and C++ a declaration need not contain a keyword at all, because a
+    // type name is just a name. `uv_loop_t *loop;` declares something and says
+    // so with nothing but identifiers, and a table of type keywords refused
+    // 298 of libuv's 369 files on exactly this.
+    let kind = match (&keyword, language.bare_declarations()) {
+        (Some(k), _) => k.clone(),
+        (None, true) => "declaration".to_string(),
+        (None, false) => {
+            return Err((
+                format!(
+                    "no declaration keyword the {} scanner knows",
+                    language.name()
+                ),
+                end,
+            ))
+        }
+    };
+
+    // Which end of the line the name is on depends on the language. C puts the
+    // declarator after the type; everything else puts the name after the
+    // keyword. And a `typedef struct { … } name;` puts it on the LAST line of
+    // the extent, which is why the fallback looks there.
+    let name = if language.bare_declarations() {
+        declarator_name(head, syn)
+            .or_else(|| declarator_name(code.get(end).copied().unwrap_or(""), syn))
+            .or_else(|| name_after(&line_words, &kind, syn))
+    } else {
+        name_after(&line_words, &kind, syn)
+            .or_else(|| declarator_name(code.get(end).copied().unwrap_or(""), syn))
+    };
+    let name = match name {
+        Some(n) => n,
+        None => {
+            return Err((
+                format!("a `{kind}` with no name a dependent could cite it by"),
+                end,
+            ))
+        }
+    };
+
+    let published = publishes(&line_words, &name, syn);
+    Ok((
+        span_row(name, kind, published, plain, code, start, end),
+        end + 1,
+    ))
+}
+
+/// The identifier being declared, where the type is itself just a name.
+///
+/// The last identifier before whichever of `(`, `=`, `[`, `;` or `{` comes
+/// first, skipping keywords and modifiers:
+///
+/// ```text
+///   uv_loop_t *loop;                        -> loop
+///   int add(int a, int b) {                 -> add
+///   static uv_once_t once = UV_ONCE_INIT;   -> once
+///   typedef struct uv_loop_s uv_loop_t;     -> uv_loop_t
+///   } uv_buf_t;                             -> uv_buf_t
+/// ```
+///
+/// It gets function-pointer declarators wrong, and that costs precision rather
+/// than soundness: the row's digest covers the declaration's whole extent
+/// whatever the row is called, and two rows that end up sharing a name both
+/// appear in the published stream with their own digests.
+fn declarator_name(line: &str, syn: &Syntax) -> Option<String> {
+    let cut = line.find(['(', '=', '[', ';', '{']).unwrap_or(line.len());
+    words(&line[..cut])
+        .into_iter()
+        .filter(|w| {
+            !syn.modifiers.contains(&w.as_str())
+                && !syn.declarations.contains(&w.as_str())
+                && !w.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+        .next_back()
+}
+
+/// Where a declaration ends.
+///
+/// For a brace language: the line where depth returns to where it started,
+/// having risen; or, if it never rises, the first line that ends a statement.
+/// For an indentation language: the line before the next line at column zero.
+fn extent(code: &[&str], depths: &[i32], start: usize, syn: &Syntax) -> usize {
+    match syn.layout {
+        Layout::Indentation => {
+            let mut i = start + 1;
+            while i < code.len() {
+                let line = code[i];
+                if !line.trim().is_empty() && !line.starts_with([' ', '\t']) {
+                    return i - 1;
+                }
+                i += 1;
+            }
+            code.len() - 1
+        }
+        Layout::Braces => {
+            // The first line that leaves us back at the depth we started from
+            // ends the declaration — whether it closed a block it opened, or
+            // never opened one at all.
+            //
+            // The second half of that is not a detail. An earlier version
+            // required the depth to have risen first, so `pub fn ok() {}` —
+            // which opens and closes on its own line — had an extent running
+            // to the end of the file, and every top-level line after it was
+            // swallowed and never examined. A line the scanner never looks at
+            // cannot refuse, so an unnameable declaration below a one-line one
+            // would have been silently excluded from every dependent's key.
+            // That is the 041 defect, reached through the extent rather than
+            // through the walk.
+            let base = depths[start];
+            let mut i = start;
+            while i < code.len() {
+                if depths.get(i + 1).copied().unwrap_or(base) <= base {
+                    // The brace that opens this declaration's body may be on a
+                    // line of its own. Without looking ahead for it, a C#
+                    // class's extent is its own header line, every member
+                    // below it sits at a depth no declaration claimed, and the
+                    // sweep refuses the file: 602 of circle-concierge's 626.
+                    let mut j = i + 1;
+                    while j < code.len() && code[j].trim().is_empty() {
+                        j += 1;
+                    }
+                    if j < code.len()
+                        && code[j].trim_start().starts_with('{')
+                        && depths.get(j + 1).copied().unwrap_or(base) > base
+                    {
+                        i = j;
+                        continue;
+                    }
+                    return i;
+                }
+                i += 1;
+            }
+            code.len() - 1
+        }
+    }
+}
+
+/// The name a dependent would cite this declaration by.
+///
+/// The first identifier after the declaration keyword that is not itself a
+/// keyword or a modifier. Deliberately the bare name: a change to what a name
+/// reaches moves the row for that name anyway, because the row's digest covers
+/// the declaration's whole extent.
+fn name_after(line_words: &[String], kind: &str, syn: &Syntax) -> Option<String> {
+    let mut seen_kind = false;
+    for w in line_words {
+        if !seen_kind {
+            if w == kind {
+                seen_kind = true;
+            }
+            continue;
+        }
+        if syn.modifiers.contains(&w.as_str()) || syn.declarations.contains(&w.as_str()) {
+            continue;
+        }
+        if w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        return Some(w.clone());
+    }
+    // A declaration whose name precedes its keyword: `uv_handle_t` in a
+    // `typedef`, a Go `func (r Receiver) Name()`. The last identifier on the
+    // line is the better guess, and a guess here is still a name a dependent
+    // can cite — a wrong one costs precision, not soundness, because the
+    // digest covers the whole extent either way.
+    line_words
+        .iter()
+        .rev()
+        .find(|w| {
+            !syn.modifiers.contains(&w.as_str())
+                && !syn.declarations.contains(&w.as_str())
+                && !w.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+        .cloned()
+}
+
+fn publishes(line_words: &[String], name: &str, syn: &Syntax) -> bool {
+    match syn.publish {
+        Publish::UnlessModifier(restricting) => !line_words
+            .iter()
+            .any(|w| restricting.contains(&w.as_str())),
+        Publish::OnlyWithModifier(allowing) => {
+            line_words.iter().any(|w| allowing.contains(&w.as_str()))
+        }
+        Publish::ByCapital => name.chars().next().is_some_and(|c| c.is_uppercase()),
+        Publish::UnlessLeadingUnderscore => !name.starts_with('_'),
+    }
+}
+
+/// Collapse runs of whitespace to one space and trim.
+///
+/// So reindenting a declaration does not move its digest. Not a tokeniser:
+/// `a +b` and `a + b` collapse to the same thing and `a+b` does not, which
+/// costs a false rebuild on a reformat and never a missed change.
+fn collapse(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surface(language: Language, src: &str) -> Surface {
+        of_source(language, src)
+    }
+
+    #[test]
+    fn every_language_in_the_range_has_a_route() {
+        // The whole point of this module. Ten, not two.
+        assert_eq!(ALL.len(), 10);
+        for l in ALL {
+            assert!(!l.rules().is_empty(), "{} has no rules string", l.name());
+            assert!(!l.unit().is_empty());
+        }
+    }
+
+    #[test]
+    fn rules_differ_per_language() {
+        // Two languages sharing a rules string would let one answer for the
+        // other out of one catalogue.
+        let mut seen = BTreeSet::new();
+        for l in ALL {
+            assert!(seen.insert(l.rules()), "{} shares a rules string", l.name());
+        }
+    }
+
+    #[test]
+    fn extensions_resolve() {
+        for (path, want) in [
+            ("a.c", Language::C),
+            ("a.h", Language::C),
+            ("a.cc", Language::Cpp),
+            ("a.cs", Language::CSharp),
+            ("A.java", Language::Java),
+            ("a.kt", Language::Kotlin),
+            ("a.rs", Language::Rust),
+            ("a.swift", Language::Swift),
+            ("a.go", Language::Go),
+            ("a.py", Language::Python),
+            ("a.ets", Language::ArkTs),
+        ] {
+            assert_eq!(Language::of_path(Path::new(path)), Some(want), "{path}");
+        }
+        assert_eq!(Language::of_path(Path::new("a.txt")), None);
+    }
+
+    // ---- the one test that matters, ten times --------------------------------
+    //
+    // A comment edit must not move the published surface. A signature change
+    // must. The first is what the whole scheme is for; the second is principle
+    // 7, and it is the one that must never fail.
+
+    struct Case {
+        language: Language,
+        before: &'static str,
+        commented: &'static str,
+        body_changed: &'static str,
+        signature_changed: &'static str,
+        published: &'static str,
+        private: &'static str,
+    }
+
+    fn cases() -> Vec<Case> {
+        vec![
+            Case {
+                language: Language::C,
+                before: "int add(int a, int b) {\n  return a + b;\n}\nstatic int hidden(void) {\n  return 1;\n}\n",
+                commented: "/* a comment */\nint add(int a, int b) {\n  return a + b;\n}\nstatic int hidden(void) {\n  return 1;\n}\n",
+                body_changed: "int add(int a, int b) {\n  return b + a;\n}\nstatic int hidden(void) {\n  return 1;\n}\n",
+                signature_changed: "long add(int a, int b) {\n  return a + b;\n}\nstatic int hidden(void) {\n  return 1;\n}\n",
+                published: "add",
+                private: "hidden",
+            },
+            Case {
+                language: Language::Cpp,
+                before: "class Shape {\npublic:\n  int area() { return 1; }\n};\nstatic int helper() { return 2; }\n",
+                commented: "// what a shape is\nclass Shape {\npublic:\n  int area() { return 1; }\n};\nstatic int helper() { return 2; }\n",
+                body_changed: "class Shape {\npublic:\n  int area() { return 7; }\n};\nstatic int helper() { return 2; }\n",
+                signature_changed: "class Shape {\npublic:\n  long area() { return 1; }\n};\nstatic int helper() { return 2; }\n",
+                published: "Shape",
+                private: "helper",
+            },
+            Case {
+                language: Language::CSharp,
+                before: "public class Door {\n  public void Open() { }\n}\nprivate class Hinge {\n  void Turn() { }\n}\n",
+                commented: "// a door\npublic class Door {\n  public void Open() { }\n}\nprivate class Hinge {\n  void Turn() { }\n}\n",
+                body_changed: "public class Door {\n  public void Open() { Log(); }\n}\nprivate class Hinge {\n  void Turn() { }\n}\n",
+                signature_changed: "public class Door {\n  public void Open(bool wide) { }\n}\nprivate class Hinge {\n  void Turn() { }\n}\n",
+                published: "Door",
+                private: "Hinge",
+            },
+            Case {
+                language: Language::Java,
+                before: "public class Door {\n  void open() { }\n}\nprivate class Hinge {\n  void turn() { }\n}\n",
+                commented: "// a door\npublic class Door {\n  void open() { }\n}\nprivate class Hinge {\n  void turn() { }\n}\n",
+                body_changed: "public class Door {\n  void open() { log(); }\n}\nprivate class Hinge {\n  void turn() { }\n}\n",
+                signature_changed: "public class Door {\n  void open(boolean wide) { }\n}\nprivate class Hinge {\n  void turn() { }\n}\n",
+                published: "Door",
+                private: "Hinge",
+            },
+            Case {
+                language: Language::Kotlin,
+                before: "class Door {\n  fun open() { }\n}\nprivate class Hinge {\n  fun turn() { }\n}\n",
+                commented: "// a door\nclass Door {\n  fun open() { }\n}\nprivate class Hinge {\n  fun turn() { }\n}\n",
+                body_changed: "class Door {\n  fun open() { log() }\n}\nprivate class Hinge {\n  fun turn() { }\n}\n",
+                signature_changed: "class Door {\n  fun open(wide: Boolean) { }\n}\nprivate class Hinge {\n  fun turn() { }\n}\n",
+                published: "Door",
+                private: "Hinge",
+            },
+            Case {
+                language: Language::Rust,
+                before: "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\nfn hidden() -> i32 {\n    1\n}\n",
+                commented: "/// adds\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\nfn hidden() -> i32 {\n    1\n}\n",
+                body_changed: "pub fn add(a: i32, b: i32) -> i32 {\n    b + a\n}\nfn hidden() -> i32 {\n    1\n}\n",
+                signature_changed: "pub fn add(a: i64, b: i32) -> i32 {\n    a + b\n}\nfn hidden() -> i32 {\n    1\n}\n",
+                published: "add",
+                private: "hidden",
+            },
+            Case {
+                language: Language::Swift,
+                before: "public func add(a: Int, b: Int) -> Int {\n    return a + b\n}\nprivate func hidden() -> Int {\n    return 1\n}\n",
+                commented: "// adds\npublic func add(a: Int, b: Int) -> Int {\n    return a + b\n}\nprivate func hidden() -> Int {\n    return 1\n}\n",
+                body_changed: "public func add(a: Int, b: Int) -> Int {\n    return b + a\n}\nprivate func hidden() -> Int {\n    return 1\n}\n",
+                signature_changed: "public func add(a: Int, b: Int, c: Int) -> Int {\n    return a + b\n}\nprivate func hidden() -> Int {\n    return 1\n}\n",
+                published: "add",
+                private: "hidden",
+            },
+            Case {
+                language: Language::Go,
+                before: "func Add(a int, b int) int {\n\treturn a + b\n}\nfunc hidden() int {\n\treturn 1\n}\n",
+                commented: "// Add adds.\nfunc Add(a int, b int) int {\n\treturn a + b\n}\nfunc hidden() int {\n\treturn 1\n}\n",
+                body_changed: "func Add(a int, b int) int {\n\treturn b + a\n}\nfunc hidden() int {\n\treturn 1\n}\n",
+                signature_changed: "func Add(a int64, b int) int {\n\treturn a + b\n}\nfunc hidden() int {\n\treturn 1\n}\n",
+                published: "Add",
+                private: "hidden",
+            },
+            Case {
+                language: Language::Python,
+                before: "def add(a, b):\n    return a + b\n\ndef _hidden():\n    return 1\n",
+                commented: "# adds\ndef add(a, b):\n    return a + b\n\ndef _hidden():\n    return 1\n",
+                body_changed: "def add(a, b):\n    return b + a\n\ndef _hidden():\n    return 1\n",
+                signature_changed: "def add(a, b, c):\n    return a + b\n\ndef _hidden():\n    return 1\n",
+                published: "add",
+                private: "_hidden",
+            },
+            Case {
+                language: Language::ArkTs,
+                before: "export function add(a: number, b: number): number {\n  return a + b;\n}\nfunction hidden(): number {\n  return 1;\n}\n",
+                commented: "// adds\nexport function add(a: number, b: number): number {\n  return a + b;\n}\nfunction hidden(): number {\n  return 1;\n}\n",
+                body_changed: "export function add(a: number, b: number): number {\n  return b + a;\n}\nfunction hidden(): number {\n  return 1;\n}\n",
+                signature_changed: "export function add(a: number, b: number, c: number): number {\n  return a + b;\n}\nfunction hidden(): number {\n  return 1;\n}\n",
+                published: "add",
+                private: "hidden",
+            },
+        ]
+    }
+
+    #[test]
+    fn every_language_keys_its_own_fixture() {
+        for c in cases() {
+            let s = surface(c.language, c.before);
+            assert!(
+                s.keyable(),
+                "{} refused its own fixture: {:?}",
+                c.language.name(),
+                s.refusals
+            );
+            assert!(
+                !s.rows.is_empty(),
+                "{} found no declarations at all",
+                c.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_does_not_move_the_published_surface() {
+        // The whole reason the scheme exists. If this fails the language's
+        // route is worth nothing, because a comment is the commonest edit
+        // there is.
+        for c in cases() {
+            let before = surface(c.language, c.before);
+            let after = surface(c.language, c.commented);
+            assert!(after.keyable(), "{}: {:?}", c.language.name(), after.refusals);
+            assert_eq!(
+                before.published(),
+                after.published(),
+                "{}: a comment moved the published surface",
+                c.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_does_move_the_units_own_identity() {
+        // And it must, while the unit's own bytes are what stands in for its
+        // own code. Crude, and the reason no file can be served stale.
+        for c in cases() {
+            let before = surface(c.language, c.before);
+            let after = surface(c.language, c.commented);
+            assert_ne!(
+                before.own, after.own,
+                "{}: the unit's own identity must cover its own bytes",
+                c.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_signature_change_reaches_dependents() {
+        // Principle 7. A missed change here is the silent failure the whole
+        // project is built to avoid.
+        for c in cases() {
+            let before = surface(c.language, c.before);
+            let after = surface(c.language, c.signature_changed);
+            assert_ne!(
+                before.published(),
+                after.published(),
+                "{}: a signature change did not reach dependents",
+                c.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_change_reaches_dependents_too_and_that_is_the_cost() {
+        // Not a defect: a scanner cannot tell which bodies are inlined into
+        // dependents, and a declaration defined in a header carries its body
+        // into every includer. 038's byte gate caught exactly this, four units
+        // served stale, when the key covered a signature and not a body. So
+        // every body is in, and this test records what that costs rather than
+        // leaving it to be discovered as a surprise.
+        for c in cases() {
+            let before = surface(c.language, c.before);
+            let after = surface(c.language, c.body_changed);
+            assert_ne!(
+                before.published(),
+                after.published(),
+                "{}: a body change should move the surface under this scheme",
+                c.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_is_read_per_language() {
+        for c in cases() {
+            let s = surface(c.language, c.before);
+            let names = s.published_names();
+            assert!(
+                names.iter().any(|n| n == c.published),
+                "{}: {:?} is published and was not found in {:?}",
+                c.language.name(),
+                c.published,
+                names
+            );
+            assert!(
+                !names.iter().any(|n| n == c.private),
+                "{}: {:?} is not published and was reported as published",
+                c.language.name(),
+                c.private
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_declarations_body_does_not_reach_dependents() {
+        // The saving, stated as a test. Editing what dependents cannot see must
+        // leave the published surface where it was.
+        let before = surface(
+            Language::Rust,
+            "pub fn add(a: i32) -> i32 {\n    a\n}\nfn hidden() -> i32 {\n    1\n}\n",
+        );
+        let after = surface(
+            Language::Rust,
+            "pub fn add(a: i32) -> i32 {\n    a\n}\nfn hidden() -> i32 {\n    2\n}\n",
+        );
+        assert_eq!(
+            before.published(),
+            after.published(),
+            "a private function's body must not reach dependents"
+        );
+        assert_ne!(before.own, after.own, "but the file's own key must move");
+    }
+
+    // ---- refusing rather than guessing --------------------------------------
+
+    #[test]
+    fn an_unnameable_top_level_shape_still_reaches_dependents() {
+        // The defect experiment 041 found twice, fixed in the one place it can
+        // be fixed once. The scanner cannot name this line, so it goes into the
+        // published remainder — never dropped. Dropping it would exclude it
+        // from every dependent's key, which is the silent wrong answer.
+        //
+        // An earlier version refused the file instead. Folding is better and
+        // not weaker: the line is still inside the published digest, so the
+        // change still propagates, and the file can still be recognised when
+        // nothing moved.
+        let before = surface(Language::Rust, "pub fn ok() {}\nthis is not rust at all\n");
+        let after = surface(Language::Rust, "pub fn ok() {}\nthis is not rust either\n");
+        assert!(before.keyable(), "{:?}", before.refusals);
+        assert_eq!(before.folded_lines, 1, "the line must be in the remainder");
+        assert_ne!(
+            before.published(),
+            after.published(),
+            "a change to a line the scanner cannot name must still reach dependents"
+        );
+    }
+
+    #[test]
+    fn a_conditional_directive_reaches_dependents() {
+        // `#if` decides which declarations exist. A scanner that dropped it
+        // would report the same surface for two files that declare different
+        // things.
+        let before = surface(
+            Language::C,
+            "#if defined(ONE)\nint go(void) { return 1; }\n#endif\n",
+        );
+        let after = surface(
+            Language::C,
+            "#if defined(TWO)\nint go(void) { return 1; }\n#endif\n",
+        );
+        assert!(before.keyable(), "{:?}", before.refusals);
+        assert_ne!(before.published(), after.published());
+    }
+
+    #[test]
+    fn a_macro_is_published_by_name() {
+        // A `#define` in a header is as public as a function in it, and it has
+        // its own row so that one macro moving moves one row.
+        let s = surface(Language::C, "#define UV_VERSION_MINOR 48\nint go(void);\n");
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert!(
+            s.published_names().iter().any(|n| n == "UV_VERSION_MINOR"),
+            "{:?}",
+            s.published_names()
+        );
+    }
+
+    #[test]
+    fn a_lifetime_is_not_a_character_literal() {
+        // The bug that made a struct's fields look like top-level declarations:
+        // `'a` read as an unterminated character literal blanks the rest of the
+        // file, and everything after it is scanned at the wrong depth.
+        let s = surface(
+            Language::Rust,
+            "pub struct Parser<'a> {\n    src: &'a str,\n    n: usize,\n}\npub fn go() {}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        let names = s.published_names();
+        assert!(names.iter().any(|n| n == "Parser"), "{names:?}");
+        assert!(names.iter().any(|n| n == "go"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n == "src"),
+            "a struct field is not a top-level declaration: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_real_character_literal_is_still_a_literal() {
+        let s = surface(
+            Language::Rust,
+            "pub fn sep() -> char {\n    '\\n'\n}\npub fn q() -> char {\n    '}'\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names().len(), 2, "{:?}", s.published_names());
+    }
+
+    #[test]
+    fn c_declarations_need_no_keyword() {
+        // In C a type name is just a name, so this declares something and no
+        // keyword in it says so. A table of type keywords refused 298 of
+        // libuv's 369 files on exactly this shape.
+        let s = surface(
+            Language::C,
+            "uv_loop_t *loop;\nstatic uv_once_t once = UV_ONCE_INIT;\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        let names = s.published_names();
+        assert!(names.iter().any(|n| n == "loop"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n == "once"),
+            "a static is not published: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_typedef_names_itself_on_its_last_line() {
+        let s = surface(
+            Language::C,
+            "typedef struct {\n  char *base;\n  size_t len;\n} uv_buf_t;\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert!(
+            s.published_names().iter().any(|n| n == "uv_buf_t"),
+            "{:?}",
+            s.published_names()
+        );
+    }
+
+    #[test]
+    fn an_unknown_extension_is_refused_rather_than_guessed() {
+        let dir = std::env::temp_dir().join("librarian-surface-ext");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("thing.zig");
+        std::fs::write(&p, "pub fn main() void {}").unwrap();
+        assert!(read(&p).is_err(), "a language we have not been shown is a refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_keyword_inside_a_string_is_not_a_declaration() {
+        let s = surface(
+            Language::Rust,
+            "pub fn describe() -> &'static str {\n    \"pub fn not_real() {}\"\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["describe".to_string()]);
+    }
+
+    #[test]
+    fn a_keyword_inside_a_comment_is_not_a_declaration() {
+        let s = surface(
+            Language::Go,
+            "// func Fake() {}\nfunc Real() int {\n\treturn 1\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["Real".to_string()]);
+    }
+
+    #[test]
+    fn a_python_docstring_is_not_scanned_as_code() {
+        // A triple-quoted string met by the single-quote rule would close at
+        // once and leave its text scanned as declarations.
+        let s = surface(
+            Language::Python,
+            "def real(a):\n    \"\"\"def fake(): pass\"\"\"\n    return a\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["real".to_string()]);
+    }
+
+    #[test]
+    fn imports_are_recorded_verbatim() {
+        let s = surface(
+            Language::Python,
+            "import os\nfrom pathlib import Path\n\ndef go():\n    return os\n",
+        );
+        assert_eq!(s.imports, vec!["import os", "from pathlib import Path"]);
+    }
+
+    #[test]
+    fn c_includes_are_imports() {
+        let s = surface(
+            Language::C,
+            "#include <stdio.h>\n#include \"local.h\"\nint go(void) {\n  return 0;\n}\n",
+        );
+        assert_eq!(s.imports.len(), 2, "{:?}", s.imports);
+        assert!(s.keyable(), "{:?}", s.refusals);
+    }
+
+    #[test]
+    fn an_export_that_also_declares_is_both() {
+        // ArkTS writes `export` as a modifier on a declaration and as a
+        // statement of its own. A scanner that stopped at the keyword would
+        // find no declarations in a module that exports everything.
+        let s = surface(
+            Language::ArkTs,
+            "export function one(): number {\n  return 1;\n}\nexport { one };\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["one".to_string()]);
+    }
+
+    #[test]
+    fn mentions_seed_the_closure_and_are_not_in_the_digest() {
+        // Reformatting a body must not move a digest, so identifiers travel
+        // beside the row rather than inside it. 038's second mechanism: a
+        // closure seeded from a rendering that holds only a hex digest cites
+        // nothing.
+        let s = surface(
+            Language::Rust,
+            "pub fn caller() {\n    helper();\n}\nfn helper() {}\n",
+        );
+        let row = s.rows.iter().find(|r| r.name == "caller").unwrap();
+        assert!(
+            row.mentions.iter().any(|m| m == "helper"),
+            "a body's identifiers must travel with the row: {:?}",
+            row.mentions
+        );
+    }
+
+    #[test]
+    fn whitespace_only_changes_do_not_move_a_digest() {
+        let before = surface(Language::Rust, "pub fn add(a: i32) -> i32 {\n    a\n}\n");
+        let after = surface(
+            Language::Rust,
+            "pub fn add(a: i32) -> i32 {\n\n        a\n\n}\n",
+        );
+        assert_eq!(
+            before.published(),
+            after.published(),
+            "reindenting must not move a key"
+        );
+    }
+
+    #[test]
+    fn the_published_digest_names_its_own_rules() {
+        // Two languages, the same declaration text, must not produce the same
+        // published digest: the rules string is in it.
+        let rust = surface(Language::Rust, "pub fn add() {}\n");
+        let swift = surface(Language::Swift, "public func add() {}\n");
+        assert_ne!(rust.published(), swift.published());
+    }
+
+    #[test]
+    fn an_empty_file_publishes_nothing_and_still_keys() {
+        for l in ALL {
+            let s = of_source(l, "");
+            assert!(s.keyable(), "{} refused an empty file", l.name());
+            assert!(s.rows.is_empty());
+        }
+    }
+}
