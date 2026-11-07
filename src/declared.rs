@@ -61,6 +61,26 @@ pub enum Artifact {
     PerSource(&'static str),
 }
 
+/// A second stage, for a toolchain whose compiler emits no text interface of
+/// its own but ships a tool that will print one.
+///
+/// Java is the instance. `javac` writes class files, which hold the bodies, so
+/// hashing them would move the surface on every body change. `javap -public`
+/// prints the public signatures and nothing else — the same artifact Swift and
+/// TypeScript write directly, one tool later.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refine {
+    /// Run the refiner over the class files the compiler produced and capture
+    /// its standard output as the artifact.
+    ClassesToStdout {
+        flags: &'static [&'static str],
+        /// How the refiner is told where the classes are.
+        classpath_flag: &'static str,
+        /// The extension the captured output is given.
+        ext: &'static str,
+    },
+}
+
 /// A language whose toolchain publishes its own interface.
 pub struct Route {
     pub name: &'static str,
@@ -82,6 +102,13 @@ pub struct Route {
     pub module_flag: Option<&'static str>,
     /// Whether the output directory is passed, and how.
     pub out_flag: Option<&'static str>,
+    /// A flag naming the compiler's own primary output and the extension it
+    /// takes. Swift's `-o Demo.swiftmodule`, beside which the interface lands.
+    pub primary_out: Option<(&'static str, &'static str)>,
+    /// A second tool that turns the compiler's output into the text interface.
+    /// When this is set, a second toolchain must be declared after a second
+    /// `--`, because the refiner is a fact in the key like the compiler is.
+    pub refine: Option<Refine>,
     pub artifact: Artifact,
 }
 
@@ -101,7 +128,34 @@ pub const SWIFT: Route = Route {
     ],
     module_flag: Some("-module-name"),
     out_flag: None,
+    primary_out: Some(("-o", "swiftmodule")),
+    refine: None,
     artifact: Artifact::PerModule("swiftinterface"),
+};
+
+/// Java, through `javac` and then `javap -public`.
+///
+/// The only language in the range whose unit — a class — is a file, so the
+/// scanner's unit and this route's unit agree. `-g:none` is the flag
+/// [043](../experiments/043-determinism-six-languages/RESULT.md) already
+/// established for its determinism gate, and it does a second job here: it
+/// drops the SourceFile attribute, so `javap` does not print
+/// `Compiled from "Catalogue.java"` and there is no provenance to lift.
+pub const JAVA: Route = Route {
+    name: "java",
+    rules: "java-public-signatures-v1-via-javap",
+    fingerprints: "unit-fingerprints-java",
+    unit: "class",
+    emit_flags: &["-g:none"],
+    module_flag: None,
+    out_flag: Some("-d"),
+    primary_out: None,
+    refine: Some(Refine::ClassesToStdout {
+        flags: &["-public"],
+        classpath_flag: "-classpath",
+        ext: "japi",
+    }),
+    artifact: Artifact::PerModule("japi"),
 };
 
 /// ArkTS, through `tsc`.
@@ -127,10 +181,12 @@ pub const ARKTS: Route = Route {
     ],
     module_flag: None,
     out_flag: Some("--outDir"),
+    primary_out: None,
+    refine: None,
     artifact: Artifact::PerSource("d.ts"),
 };
 
-pub const ALL: [&Route; 2] = [&SWIFT, &ARKTS];
+pub const ALL: [&Route; 3] = [&SWIFT, &ARKTS, &JAVA];
 
 pub fn by_name(name: &str) -> Option<&'static Route> {
     ALL.iter()
@@ -167,6 +223,7 @@ pub fn emit(
     module: &str,
     sources: &[PathBuf],
     toolchain: &[String],
+    refiner: &[String],
     out: &Path,
 ) -> io::Result<Published> {
     if sources.is_empty() {
@@ -175,6 +232,14 @@ pub fn emit(
     let (program, extra) = toolchain
         .split_first()
         .ok_or_else(|| io::Error::other("no compiler declared after `--`"))?;
+    if route.refine.is_some() && refiner.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} needs a second tool to print its interface. Declare it after a \
+             second `--`, e.g. `-- javac -- javap`. It is a fact in the key \
+             like the compiler is",
+            route.name
+        )));
+    }
 
     // A stale artifact from an earlier run is the exact trap experiment 003
     // fell into: its harness looked for an interface file afterwards without
@@ -194,9 +259,9 @@ pub fn emit(
     for s in sources {
         cmd.arg(s);
     }
-    if let Artifact::PerModule(ext) = route.artifact {
-        // Swift names its output and derives the interface's path from it.
-        cmd.arg("-o").arg(out.join(format!("{module}.{}", swift_module_ext(ext))));
+    if let Some((flag, ext)) = route.primary_out {
+        // Swift names its own output and the interface lands beside it.
+        cmd.arg(flag).arg(out.join(format!("{module}.{ext}")));
     }
 
     let started = Instant::now();
@@ -218,6 +283,47 @@ pub fn emit(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".into()),
         )));
+    }
+
+    // The second stage, where the compiler writes no text interface itself.
+    if let Some(Refine::ClassesToStdout {
+        flags,
+        classpath_flag,
+        ext,
+    }) = route.refine
+    {
+        let (rprog, rextra) = refiner.split_first().ok_or_else(|| {
+            io::Error::other("no refiner declared after the second `--`")
+        })?;
+        let classes = class_names(out);
+        if classes.is_empty() {
+            return Err(io::Error::other(format!(
+                "{program} succeeded but produced no class files under {}",
+                out.display()
+            )));
+        }
+        let mut r = Command::new(rprog);
+        r.args(rextra)
+            .args(flags)
+            .arg(classpath_flag)
+            .arg(out)
+            .args(&classes);
+        let printed = r.output()?;
+        if !printed.status.success() {
+            let err = String::from_utf8_lossy(&printed.stderr);
+            return Err(io::Error::other(format!(
+                "{rprog} failed: {}",
+                err.lines().next().unwrap_or("no output")
+            )));
+        }
+        if printed.stdout.is_empty() {
+            return Err(io::Error::other(format!(
+                "{rprog} printed nothing for {}. An empty interface is not an \
+                 interface",
+                classes.join(", ")
+            )));
+        }
+        std::fs::write(out.join(format!("{module}.{ext}")), &printed.stdout)?;
     }
 
     let artifacts = collect(route, module, out)?;
@@ -267,11 +373,30 @@ pub fn emit(
     })
 }
 
-/// Swift's `-o` takes the module, not the interface, and the interface lands
-/// beside it.
-fn swift_module_ext(interface_ext: &str) -> &'static str {
-    let _ = interface_ext;
-    "swiftmodule"
+/// Every class the compiler left in `out`, named as the refiner expects them.
+///
+/// A path relative to the output root with the separators turned into dots and
+/// the extension dropped, which is how a class is addressed on a classpath.
+/// Nested classes keep their `$`, because that is their name.
+fn class_names(out: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![out.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("class") {
+                let rel = p.strip_prefix(out).unwrap_or(&p).with_extension("");
+                names.push(rel.to_string_lossy().replace(['\\', '/'], "."));
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> {
@@ -411,11 +536,21 @@ pub fn declaration_names(interface: &str) -> Vec<String> {
                 if t.starts_with("private ") || t.starts_with("private;") {
                     continue;
                 }
-                if !t.contains('(') && !t.contains(':') {
+                let cut = t.find(['(', ':', '=', ';']).unwrap_or(t.len());
+                if cut == t.len() {
                     continue;
                 }
-                if let Some(name) = words.iter().find(|w| !SKIP.contains(w)) {
-                    out.push((*name).to_string());
+                // The LAST identifier before the bracket, not the first word.
+                // Java and javap put the return type in front of the name —
+                // `public java.lang.String describe();` — so taking the first
+                // non-modifier word read `java` as the declaration. The same
+                // rule the C scanner needs, for the same reason.
+                let name = t[..cut]
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty() && !SKIP.contains(w))
+                    .next_back();
+                if let Some(name) = name {
+                    out.push(name.to_string());
                 }
             }
         }
@@ -504,6 +639,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     a fact in the key"
             .to_string());
     }
+    // A second `--` separates the compiler from the tool that prints its
+    // interface: `-- javac -- javap`. Both are facts in the key.
+    let mut stages = toolchain.split(|a| a == "--");
+    let compile: Vec<String> = stages.next().unwrap_or_default().to_vec();
+    let refiner: Vec<String> = stages.next().unwrap_or_default().to_vec();
     let out = out.unwrap_or_else(|| std::env::temp_dir().join(format!("librarian-{}", route.name)));
     let root = root.unwrap_or_else(|| PathBuf::from("."));
     let catalogue = catalogue.unwrap_or_else(crate::build::default_catalogue);
@@ -529,7 +669,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let p = emit(route, &module, &sources, &toolchain, &out).map_err(|e| e.to_string())?;
+    let p = emit(route, &module, &sources, &compile, &refiner, &out)
+        .map_err(|e| e.to_string())?;
     let k = key(&p, route, &root, None).map_err(|e| e.to_string())?;
 
     println!("surface     {}  what dependents can see", p.surface.short());
@@ -688,7 +829,7 @@ export declare class Catalogue {
 
     #[test]
     fn no_sources_is_a_refusal() {
-        let e = emit(&SWIFT, "Demo", &[], &["swiftc".into()], Path::new(".")).unwrap_err();
+        let e = emit(&SWIFT, "Demo", &[], &["swiftc".into()], &[], Path::new(".")).unwrap_err();
         assert!(e.to_string().contains("no sources"), "{e}");
     }
 
@@ -696,8 +837,62 @@ export declare class Catalogue {
     fn no_declared_compiler_is_a_refusal() {
         // Never read out of the environment: the toolchain is a fact in the
         // key, so a missing one is an error rather than a default.
-        let e = emit(&SWIFT, "Demo", &[PathBuf::from("a.swift")], &[], Path::new("."))
+        let e = emit(&SWIFT, "Demo", &[PathBuf::from("a.swift")], &[], &[], Path::new("."))
             .unwrap_err();
         assert!(e.to_string().contains("no compiler declared"), "{e}");
+    }
+
+    const JAVAP: &str = "\
+public class Catalogue {
+  public Catalogue();
+  public int count();
+  public void add(java.lang.String, java.lang.String);
+  public java.lang.String describe();
+}
+";
+
+    #[test]
+    fn a_two_stage_route_refuses_without_its_second_tool() {
+        // The refiner is a fact in the key like the compiler is, so it is
+        // declared rather than found next to javac on disk.
+        let e = emit(
+            &JAVA,
+            "Demo",
+            &[PathBuf::from("Catalogue.java")],
+            &["javac".into()],
+            &[],
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("second `--`"), "{e}");
+    }
+
+    #[test]
+    fn java_signatures_are_read_off_javap() {
+        let names = declaration_names(JAVAP);
+        for want in ["Catalogue", "count", "add", "describe"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+        }
+    }
+
+    #[test]
+    fn java_is_the_one_language_whose_unit_is_a_file() {
+        // Everywhere else the scanner keys a file and the language builds
+        // something larger, so a per-file figure describes something the
+        // compiler does not produce. A Java class is a file.
+        assert_eq!(JAVA.unit, "class");
+        assert!(crate::surface::Language::Java.file_is_the_unit());
+        assert!(!crate::surface::Language::Swift.file_is_the_unit());
+    }
+
+    #[test]
+    fn no_route_shares_a_rules_string_with_the_scanner() {
+        // Three declared routes and ten scanner routes in one catalogue. A
+        // collision would let one answer for another.
+        for r in ALL {
+            for l in crate::surface::ALL {
+                assert_ne!(r.rules, l.rules(), "{} collides with {}", r.name, l.name());
+            }
+        }
     }
 }

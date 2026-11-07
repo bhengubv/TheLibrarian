@@ -26,18 +26,30 @@ and puts the scanner's answer in the same table.
 | v3-private | `77a2a2ef7bed` | **CHANGED** | `f9441a59459f` | **CHANGED** |
 | v4-newpublic | `428688541526` | **CHANGED** | `07060a04979c` | **CHANGED** |
 
+## java
+
+| variant | interface | | scanner | |
+| --- | --- | --- | --- | --- |
+| v0-baseline | `aefe78532e9d` | baseline | `9f49e42879e4` | baseline |
+| v1-comment | `aefe78532e9d` | same | `9f49e42879e4` | same |
+| v2-body | `aefe78532e9d` | same | `30312d0e3cde` | **CHANGED** |
+| v3-private | `aefe78532e9d` | same | `1828f6934335` | **CHANGED** |
+| v4-newpublic | `69ab367f7bb4` | **CHANGED** | `f0ff36c42d21` | **CHANGED** |
+
 Four decisions per language — three changes that a dependent cannot see, and
 one it can:
 
 | | wasted rebuilds, interface | wasted, scanner |
 | --- | --- | --- |
 | **swift** | **0 of 4** | 2 of 4 |
+| **java** | **0 of 4** | 2 of 4 |
 | **arkts** | **1 of 4** | 2 of 4 |
 
 ```
 asking twice about an unchanged unit:
   swift    RECOGNISED
   arkts    RECOGNISED
+  java     RECOGNISED
 ```
 
 **That is rung 5 earned rather than asserted.** "A route better than the
@@ -77,6 +89,38 @@ This is now the third toolchain with the same shape of ceiling:
 Swift is the only one of the four that is both safe and exact, which is what
 made it the language this project studied first.
 
+## Java needs two tools, and that is a second kind of route
+
+`javac` writes class files, which hold the bodies — hashing those would move
+the surface on every body change. `javap -public` prints the signatures and
+nothing else, which is the same artifact Swift and TypeScript write directly,
+one tool later.
+
+So the route grew a second stage, and the second tool is **declared** rather
+than found next to `javac` on disk:
+
+```
+librarian interface Catalogue.java --language java --module-name Demo \
+    -- javac -- javap
+```
+
+A second `--`. The refiner is a fact in the key exactly as the compiler is, and
+a `java` route with only one tool declared refuses and says which flag it
+wants.
+
+One flag does two jobs. `-g:none` is what
+[043](../043-determinism-six-languages/RESULT.md) already established for
+Java's determinism gate, and it also drops the `SourceFile` attribute — so
+`javap` does not print `Compiled from "Catalogue.java"` and there is no
+provenance to lift at all. Java is the only one of the three whose artifact
+carries none.
+
+**Java is also the only language in the range whose unit is a file.** A class
+is a file, so the scanner and the route describe the same thing. Everywhere
+else the scanner keys a file while the language builds a module, a crate, a
+package, an assembly or a source set, and a per-file figure is a figure about
+something the compiler does not produce.
+
 ## One route, not one module per language
 
 024's rule, applied to `src/` rather than to a harness. `src/swift.rs` is gone;
@@ -84,14 +128,16 @@ made it the language this project studied first.
 per language — the flags, where the artifact lands, and what the language calls
 its unit:
 
-| | Swift | ArkTS |
-| --- | --- | --- |
-| artifact | one `.swiftinterface` per module | one `.d.ts` **per source** |
-| provenance to lift | **three** header lines | none |
-| unit | module | module |
+| | Swift | ArkTS | Java |
+| --- | --- | --- | --- |
+| artifact | one `.swiftinterface` per module | one `.d.ts` **per source** | one `.japi` per module |
+| stages | one | one | **two** — `javac`, then `javap` |
+| provenance to lift | **three** header lines | none | none |
+| unit | module | module | **class, which is a file** |
 
-`Artifact::PerModule` against `Artifact::PerSource` is the only structural
-difference, and the surface for the second is a digest over the sorted set.
+`Artifact::PerModule` against `Artifact::PerSource`, and one stage against two,
+are the only structural differences. The surface for a per-source artifact is a
+digest over the sorted set.
 
 The command changed with it: `librarian swift-module` is now
 `librarian interface --language swift|arkts`. 044's harness was updated to
@@ -114,6 +160,13 @@ eat backslashes, which is written down in this project's own notes and was
 ignored twice in one hour. Both attempts produced a Python `SyntaxError` and
 cost a run each.
 
+**The name reader took the return type.** `public java.lang.String describe();`
+was read as declaring `java`, because the fallback for a line with no keyword
+took the first word that was not a modifier. Java and `javap` put the type in
+front of the name, so the rule is the LAST identifier before the bracket —
+which is exactly what the C scanner already needed, for the same reason, and
+was not reused.
+
 ## Run it
 
 ```bash
@@ -133,6 +186,10 @@ The Swift arm needs the MSVC environment, loaded by 044's
   recently earned rungs rest on a stand-in and the ladder says so.
 - **No replay.** Rung 7 is untouched for both. Nothing here says what a real
   Swift or ArkTS history would avoid, or what it would cost.
+- **Java's fixture has no package and one class.** `javap` is handed the class
+  names found in the output directory, so a real tree with nested classes,
+  anonymous classes and a package hierarchy would exercise far more of that
+  step than this does.
 - **Five variants, one class.** They reach a comment, a body, a private member
   and a new public method. They do not reach generics, a doc comment — which a
   `.d.ts` **does** carry and a `.swiftinterface` does not, so the two would

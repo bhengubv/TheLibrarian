@@ -79,14 +79,14 @@ a sentence per language saying what the next rung actually is.
 | ArkTS | `++++++-` | **6 of 7** | module | CircleAI, 1017 of 1021 |
 | C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
+| Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `++++++-` | **6 of 7** | module | CircleAI, 577 of 578 |
-| Java | `++++-+-` | 5 of 7 | class | circleone, 42 of 42 |
 | Go | `+++--+-` | 4 of 7 | package | CircleAI, 539 of 539 |
 | Kotlin | `+++--+-` | 4 of 7 | file set | CircleAI, 580 of 581 |
 | Python | `++-+-+-` | 4 of 7 | module | CircleAI, 977 of 981 |
 | Rust | `+++--+-` | 4 of 7 | crate | CircleAI, 496 of 496 |
 
-**52 of 70 rungs. The outline is complete; the polish is not.**
+**53 of 70 rungs. The outline is complete; the polish is not.**
 
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
@@ -94,12 +94,14 @@ The rungs, in the order they have to be climbed: **1** a route in `src/` -
 than the scanner - **6** the determinism gate passes - **7** replayed over real
 history.
 
-**Swift and ArkTS reach 6 of 7** through the route that asks the toolchain
+**Swift, ArkTS and Java reach 6 of 7** through the route that asks the toolchain
 for the interface it already publishes —
 [045](experiments/045-declared-interfaces/RESULT.md) measures what that buys
 over the text scanner, and it is the first time rung 5's word *better* has had a
-number behind it: **0 wasted rebuilds of 4 for Swift and 1 for ArkTS, against 2
-for the scanner in both**. ArkTS's one over-report is TypeScript emitting
+number behind it: **0 wasted rebuilds of 4 for Swift and Java, 1 for ArkTS,
+against 2 for the scanner in all three**. Java needs two declared tools rather
+than one — `javac` writes class files that hold the bodies, and `javap -public`
+prints the signatures — so the route grew a second stage and a second `--`. ArkTS's one over-report is TypeScript emitting
 `private entries;`, because a private member decides class assignability — the
 language's rule, and the third toolchain with that shape of ceiling after C#'s
 internal types and C++'s whole classes.

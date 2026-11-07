@@ -228,14 +228,15 @@ impl Language {
                 real_code: Some("circleone, 42 of 42"),
                 complete: true,
                 own_unit: true,
-                real_route: None,
+                real_route: Some("045, javap -public"),
                 determinism: Some("043, nothing turned off"),
                 replayed: None,
-                missing: "42 files is thin evidence - the 230 it used to show \
-                          were a build-time copy of another project. It needs \
-                          a real Java tree, and then a replay over its \
-                          history. Furthest along of the six that had no gate \
-                          this morning",
+                missing: "a replay, and a bigger tree - 42 files is thin \
+                          evidence, since the 230 it used to show were a \
+                          build-time copy of another project. It is the ONLY \
+                          language in the range whose unit is a file, so the \
+                          scanner and the route agree about what they are \
+                          describing",
             },
             Language::Kotlin => Ladder {
                 scanner: true,

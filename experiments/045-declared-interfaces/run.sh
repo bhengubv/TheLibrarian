@@ -22,6 +22,9 @@ MSVC="$ROOT/experiments/044-swift-interface-in-the-product/with-msvc.cmd"
 # application (os error 193)" is what five ArkTS refusals looked like, and it
 # was the harness rather than the route.
 TSC_JS="/c/Development/toolchains/typescript/node_modules/typescript/lib/tsc.js"
+# The JDK is not on PATH - it is inside Android Studio. Declared by path,
+# like every other toolchain here.
+JBR="/c/Program Files/Android/Android Studio/jbr/bin"
 WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-045"}
 
 [ -x "$BIN" ] || { echo "build it first: cargo build"; exit 1; }
@@ -64,6 +67,13 @@ declared() {
         --language swift --module-name Demo --out "$(cygpath -w "$d/out")" \
         --root "$(cygpath -w "$d/src")" --catalogue "$(cygpath -w "$CAT")" \
         --fresh -- swiftc >"$d/log" 2>&1
+  elif [ "$lang" = java ]; then
+    # Two stages, two declared tools: javac writes class files, which hold
+    # the bodies, and javap -public prints the signatures and nothing else.
+    "$BIN" interface "$d/src/Catalogue.$kext" \
+        --language java --module-name Demo --out "$d/out" \
+        --root "$d/src" --catalogue "$CAT" --fresh \
+        -- "$JBR/javac.exe" -- "$JBR/javap.exe" >"$d/log" 2>&1
   else
     "$BIN" interface "$d/src/Catalogue.$kext" \
         --language arkts --module-name Demo --out "$d/out" \
@@ -95,7 +105,7 @@ echo
 echo "Experiment 045 — the declared interface, against the scanner"
 echo
 
-for pair in "swift swift swift" "arkts ets ts"; do
+for pair in "swift swift swift" "arkts ets ts" "java java java"; do
   set -- $pair
   lang=$1; ext=$2; kext=$3
   echo "$lang"
@@ -119,7 +129,7 @@ done
 
 # ---------------------------------------------------- the cheap question -----
 echo "asking twice about an unchanged unit:"
-for pair in "swift swift swift" "arkts ets ts"; do
+for pair in "swift swift swift" "arkts ets ts" "java java java"; do
   set -- $pair
   lang=$1; ext=$2; kext=$3
   d="$WORK/$lang/v0-baseline"
@@ -129,6 +139,10 @@ for pair in "swift swift swift" "arkts ets ts"; do
         --module-name Demo --out "$(cygpath -w "$d/out")" \
         --root "$(cygpath -w "$d/src")" --catalogue "$(cygpath -w "$CAT")" \
         -- swiftc 2>&1)
+  elif [ "$lang" = java ]; then
+    out=$("$BIN" interface "$d/src/Catalogue.$kext" --language java \
+        --module-name Demo --out "$d/out" --root "$d/src" --catalogue "$CAT" \
+        -- "$JBR/javac.exe" -- "$JBR/javap.exe" 2>&1)
   else
     out=$("$BIN" interface "$d/src/Catalogue.$kext" --language arkts \
         --module-name Demo --out "$d/out" --root "$d/src" --catalogue "$CAT" \
