@@ -76,23 +76,36 @@ a sentence per language saying what the next rung actually is.
 | language | 1234567 | reached | unit | evidence |
 | --- | --- | --- | --- | --- |
 | C# | `+++++++` | **7 of 7** | assembly | CircleAI, 1764 of 1783 |
+| ArkTS | `++++++-` | **6 of 7** | module | CircleAI, 1017 of 1021 |
 | C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Swift | `++++++-` | **6 of 7** | module | CircleAI, 577 of 578 |
 | Java | `++++-+-` | 5 of 7 | class | circleone, 42 of 42 |
-| ArkTS | `+++--+-` | 4 of 7 | module | CircleAI, 1017 of 1021 |
 | Go | `+++--+-` | 4 of 7 | package | CircleAI, 539 of 539 |
 | Kotlin | `+++--+-` | 4 of 7 | file set | CircleAI, 580 of 581 |
 | Python | `++-+-+-` | 4 of 7 | module | CircleAI, 977 of 981 |
 | Rust | `+++--+-` | 4 of 7 | crate | CircleAI, 496 of 496 |
 
-**50 of 70 rungs. The outline is complete; the polish is not.**
+**52 of 70 rungs. The outline is complete; the polish is not.**
 
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
 **4** the **best route's** unit is the language's unit - **5** a route better
 than the scanner - **6** the determinism gate passes - **7** replayed over real
 history.
+
+**Swift and ArkTS reach 6 of 7** through the route that asks the toolchain
+for the interface it already publishes —
+[045](experiments/045-declared-interfaces/RESULT.md) measures what that buys
+over the text scanner, and it is the first time rung 5's word *better* has had a
+number behind it: **0 wasted rebuilds of 4 for Swift and 1 for ArkTS, against 2
+for the scanner in both**. ArkTS's one over-report is TypeScript emitting
+`private entries;`, because a private member decides class assignability — the
+language's rule, and the third toolchain with that shape of ceiling after C#'s
+internal types and C++'s whole classes.
+
+Both of ArkTS's new rungs rest on **TypeScript standing in for it**: no ArkTS
+compiler is installed and the real one is a 3.4 GB OpenHarmony SDK.
 
 **Swift reaches 6 of 7** in
 [044](experiments/044-swift-interface-in-the-product/RESULT.md): it already
@@ -458,6 +471,7 @@ it does not show.
 | [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build. Three defects, and the third was not in the key: **the key cannot be more precise than the compiler's dead-code elimination**, and ours emitted every unused `static` in every header — 110,320 bytes of it. Both gates pass now, and **032's 1.2-4.1% is a marginal walk measured on a debug binary**: 2.3-11.5% of a release compile, where a deciding derivation is 93-109% of one |
 | [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary. **The own-parse route over the same 100 commits: 54.7% avoided at 2.18x, both gates passing, 3301 units byte-identical** |
 | [041](experiments/041-a-cpp-tree-replayed/RESULT.md) | The replay over a C++ tree with real history - 99 commits of re2, pinned before its Abseil dependency. **37.1% avoided at 7.29x the wall time**, both gates passing over 2037 served units, and **worse than C on both counts** because re2's median unit compiles in 11 ms. It also found two shapes that refused every unit of C++ - an unattached comment and an implicit using-shadow - and the method lesson: **enumerate the class of defect before re-running the measurement**, which turned one run per shape into one survey |
+| [045](experiments/045-declared-interfaces/RESULT.md) | The declared-interface route generalised — one `Route` per language rather than one module per language — plus ArkTS through its `.d.ts`, and the scanner's answer in the same table. **0 wasted of 4 for Swift, 1 for ArkTS, 2 for the scanner in both**, which is rung 5's word *better* measured rather than asserted. Three harness defects were mine: a `.bin` shim that cannot be exec'd, `tsc` refusing ArkTS's own extension, and a patch script with a backslash in a heredoc — twice, against this project's own written note |
 | [044](experiments/044-swift-interface-in-the-product/RESULT.md) | Rung 5 for Swift: the module interface its own compiler emits, consumed by `src/` rather than by a shell script. Reproduces 003's table through the product, adds the exit-status check 003 lacked, and lifts a third header line that was putting the compiler's version back into the content |
 | [043](experiments/043-determinism-six-languages/RESULT.md) | Gate 1 for the six languages that had no gate: Java, Kotlin, Rust, Python, Go and ArkTS. **Ten of ten pass now.** One harness rather than six, which is 024's rule, and each language's condition is named rather than left in the experiment that found it. ArkTS was measured through **TypeScript as a stand-in**, because no ArkTS toolchain exists on this machine - the rung is held up by a different compiler than the one named, and says so |
 | [042](experiments/042-the-libclang-scheme-on-windows/RESULT.md) | The libclang extraction route on Windows and in `src/`. **No download: the toolchain already had a 96 MB `libclang.dll` and was missing 27 KB of headers.** It found `clang_Cursor_Evaluate` aborting on a wide string literal - a crash on an asserts build, a UTF-16 buffer read as bytes on a release one - and 026's own precision and consistency gates re-run unchanged over the ported renderer: **31 caught, 3 wasted, 0 missed, 963 of 963 names consistent** |

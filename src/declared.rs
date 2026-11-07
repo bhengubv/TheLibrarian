@@ -1,0 +1,703 @@
+//! The route for languages whose toolchain already publishes an interface.
+//!
+//! For C there is no such artifact, so [`crate::interface`] had to reconstruct
+//! one from clang's AST — the piece CONCEPT.md says does not exist anywhere.
+//! For most of the range there is [`crate::surface`], a scanner over text that
+//! refuses what it cannot name.
+//!
+//! But some toolchains will simply tell you. Swift writes a
+//! `.swiftinterface`; TypeScript writes a `.d.ts`. Both are the public surface,
+//! in text, with the bodies stripped — and asking the compiler is always better
+//! than guessing from the source, because the compiler is the thing whose
+//! opinion decides.
+//!
+//! ## One route, not one per language
+//!
+//! 024's rule. [005](../experiments/005-swift-determinism/RESULT.md),
+//! [008](../experiments/008-c-determinism/RESULT.md),
+//! [015](../experiments/015-cpp/RESULT.md) and
+//! [023](../experiments/023-linux-determinism/RESULT.md) each wrote their own
+//! determinism harness and two of them ended up measuring slightly different
+//! things. The mechanism here is identical for every such language:
+//!
+//! 1. fingerprint the sources, and if the answer is already recorded, **do not
+//!    run the compiler at all**;
+//! 2. run it, and refuse on a non-zero exit or a missing artifact;
+//! 3. lift the provenance out of the artifact — [`crate::normalise`];
+//! 4. hash what is left; that is what dependents cite.
+//!
+//! What varies is a [`Route`]: the flags, where the artifact lands, and what
+//! the language calls its unit.
+//!
+//! ## What the two routes measure differently, and why
+//!
+//! Swift does not emit what a module does not expose. TypeScript emits
+//! `private entries;` — the name, with the type elided — because in TypeScript
+//! a private member affects whether two classes are assignable, so it really is
+//! observable to a dependent. The over-report is the language's rule rather
+//! than a defect, and it is the same shape as C# keeping internal types in a
+//! reference assembly because `InternalsVisibleTo` cannot be ruled out, and as
+//! C++ publishing a class whole ([015](../experiments/015-cpp/RESULT.md)).
+//!
+//! Both fail in the safe direction. Neither under-reports.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use crate::identity::{hash_bytes, Identity, Work};
+use crate::normalise;
+
+/// Where a language's interface artifact lands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Artifact {
+    /// One file for the whole module, named after it: Swift's
+    /// `<module>.swiftinterface`.
+    PerModule(&'static str),
+    /// One file per source, collected by extension: TypeScript's `.d.ts`.
+    /// The surface is the set, which is why this hashes a sorted list of
+    /// (path, content) rather than a single file.
+    PerSource(&'static str),
+}
+
+/// A language whose toolchain publishes its own interface.
+pub struct Route {
+    pub name: &'static str,
+    /// The rules that produced a digest, in the digest. Experiment 015 caught
+    /// the absence of this: a key is only a function of the input for a given
+    /// version of the derivation.
+    pub rules: &'static str,
+    /// This route's own fingerprint index. Two indexes sharing a fingerprint
+    /// space answer each other's questions, which is a wrong answer rather
+    /// than a slow one.
+    pub fingerprints: &'static str,
+    /// What the language calls one unit of compilation.
+    pub unit: &'static str,
+    /// The flags that make an interface exist at all. Supplied by the route
+    /// rather than by the caller, because they are what the route IS — and
+    /// recorded in the key, so they are a declared fact and not ambient state.
+    pub emit_flags: &'static [&'static str],
+    /// Whether the module's name is passed to the compiler, and how.
+    pub module_flag: Option<&'static str>,
+    /// Whether the output directory is passed, and how.
+    pub out_flag: Option<&'static str>,
+    pub artifact: Artifact,
+}
+
+/// Swift. `-language-mode` is not optional: `-emit-module-interface` refuses
+/// without an explicit one, which experiment 003 found the hard way.
+pub const SWIFT: Route = Route {
+    name: "swift",
+    rules: "swift-module-interface-v1-provenance-lifted",
+    fingerprints: "unit-fingerprints-swift",
+    unit: "module",
+    emit_flags: &[
+        "-emit-module",
+        "-emit-module-interface",
+        "-enable-library-evolution",
+        "-language-mode",
+        "5",
+    ],
+    module_flag: Some("-module-name"),
+    out_flag: None,
+    artifact: Artifact::PerModule("swiftinterface"),
+};
+
+/// ArkTS, through `tsc`.
+///
+/// **The compiler is TypeScript's, not ArkTS's.** No ArkTS toolchain exists on
+/// this machine — the real one is a 3.4 GB OpenHarmony SDK — and ArkTS is
+/// extended TypeScript. Every figure this route produces for ArkTS is a
+/// TypeScript figure wearing an ArkTS name, and the results say so rather than
+/// quietly implying otherwise.
+pub const ARKTS: Route = Route {
+    name: "arkts",
+    rules: "arkts-declaration-file-v1-via-tsc",
+    fingerprints: "unit-fingerprints-arkts",
+    unit: "module",
+    emit_flags: &[
+        "--declaration",
+        "--emitDeclarationOnly",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--strict",
+    ],
+    module_flag: None,
+    out_flag: Some("--outDir"),
+    artifact: Artifact::PerSource("d.ts"),
+};
+
+pub const ALL: [&Route; 2] = [&SWIFT, &ARKTS];
+
+pub fn by_name(name: &str) -> Option<&'static Route> {
+    ALL.iter()
+        .copied()
+        .find(|r| r.name == name.to_ascii_lowercase())
+}
+
+/// What one unit publishes.
+#[derive(Debug)]
+pub struct Published {
+    pub route: &'static str,
+    pub module: String,
+    pub sources: Vec<PathBuf>,
+    /// The artifact files the compiler produced, in sorted order. Kept so a
+    /// surprising propagation can be read rather than disassembled — the whole
+    /// argument for a text artifact.
+    pub artifacts: Vec<PathBuf>,
+    /// The digest of those artifacts with provenance lifted out. What a
+    /// dependent cites.
+    pub surface: Identity,
+    /// Facts taken out of the bytes and declared instead.
+    pub provenance: Vec<(String, String)>,
+    pub declarations: usize,
+    pub emit_us: u128,
+}
+
+/// Emit a unit's interface and describe it.
+///
+/// `toolchain` is the compiler and any flags it needs, declared by the caller
+/// after `--` and never read out of the environment, so the toolchain is a fact
+/// in the key.
+pub fn emit(
+    route: &'static Route,
+    module: &str,
+    sources: &[PathBuf],
+    toolchain: &[String],
+    out: &Path,
+) -> io::Result<Published> {
+    if sources.is_empty() {
+        return Err(io::Error::other("no sources given"));
+    }
+    let (program, extra) = toolchain
+        .split_first()
+        .ok_or_else(|| io::Error::other("no compiler declared after `--`"))?;
+
+    // A stale artifact from an earlier run is the exact trap experiment 003
+    // fell into: its harness looked for an interface file afterwards without
+    // asking whether the compiler had succeeded, and read the previous
+    // variant's.
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out)?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(extra).args(route.emit_flags);
+    if let Some(flag) = route.module_flag {
+        cmd.arg(flag).arg(module);
+    }
+    if let Some(flag) = route.out_flag {
+        cmd.arg(flag).arg(out);
+    }
+    for s in sources {
+        cmd.arg(s);
+    }
+    if let Artifact::PerModule(ext) = route.artifact {
+        // Swift names its output and derives the interface's path from it.
+        cmd.arg("-o").arg(out.join(format!("{module}.{}", swift_module_ext(ext))));
+    }
+
+    let started = Instant::now();
+    let done = cmd.output()?;
+    let emit_us = started.elapsed().as_micros();
+
+    if !done.status.success() {
+        let err = String::from_utf8_lossy(&done.stderr);
+        let outp = String::from_utf8_lossy(&done.stdout);
+        let first = err
+            .lines()
+            .chain(outp.lines())
+            .find(|l| l.to_lowercase().contains("error"))
+            .unwrap_or_else(|| err.lines().next().unwrap_or("no output"));
+        return Err(io::Error::other(format!(
+            "{program} failed ({}): {first}",
+            done.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into()),
+        )));
+    }
+
+    let artifacts = collect(route, module, out)?;
+    if artifacts.is_empty() {
+        return Err(io::Error::other(format!(
+            "{program} succeeded but emitted no interface under {}. A unit \
+             whose surface we cannot read is one we cannot describe",
+            out.display()
+        )));
+    }
+
+    // Sorted and labelled, for the reason the identity stream is: an
+    // unlabelled field can be mistaken for another one, and this is read
+    // exactly when something has been recognised that should not have been.
+    let mut stream = String::from(route.rules);
+    stream.push('\n');
+    let mut provenance: Vec<(String, String)> = Vec::new();
+    let mut declarations = 0usize;
+    for a in &artifacts {
+        let rel = a
+            .strip_prefix(out)
+            .unwrap_or(a)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let n = normalise::normalise(a, std::fs::read(a)?);
+        let text = String::from_utf8_lossy(&n.content).into_owned();
+        declarations += declaration_names(&text).len();
+        provenance.extend(n.provenance);
+        stream.push_str("artifact\t");
+        stream.push_str(&rel);
+        stream.push('\t');
+        stream.push_str(hash_bytes(&n.content).full());
+        stream.push('\n');
+    }
+    provenance.sort();
+    provenance.dedup();
+
+    Ok(Published {
+        route: route.name,
+        module: module.to_string(),
+        sources: sources.to_vec(),
+        artifacts,
+        surface: hash_bytes(stream.as_bytes()),
+        provenance,
+        declarations,
+        emit_us,
+    })
+}
+
+/// Swift's `-o` takes the module, not the interface, and the interface lands
+/// beside it.
+fn swift_module_ext(interface_ext: &str) -> &'static str {
+    let _ = interface_ext;
+    "swiftmodule"
+}
+
+fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    match route.artifact {
+        Artifact::PerModule(ext) => {
+            let p = out.join(format!("{module}.{ext}"));
+            if p.exists() {
+                found.push(p);
+            }
+        }
+        Artifact::PerSource(ext) => {
+            let suffix = format!(".{ext}");
+            let mut stack = vec![out.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.to_string_lossy().ends_with(&suffix) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The identity of the work that produced this unit.
+///
+/// Its sources by content, the flags that produced it, the provenance lifted
+/// out of the artifact, and the machine. The surface is deliberately NOT an
+/// input: it is the output, and a key over its own output is a key over
+/// nothing.
+pub fn key(p: &Published, route: &Route, root: &Path, machine: Option<Identity>) -> io::Result<Identity> {
+    let mut w = Work::new(format!("{}-interface", route.name));
+    for s in &p.sources {
+        let rel = s
+            .strip_prefix(root)
+            .unwrap_or(s)
+            .to_string_lossy()
+            .replace('\\', "/");
+        w.input(rel, hash_bytes(&std::fs::read(s)?));
+    }
+    w.environment("rules", route.rules);
+    w.environment("unit", route.unit);
+    w.environment("module", &p.module);
+    w.environment("emit-flags", route.emit_flags.join(" "));
+    for (k, v) in &p.provenance {
+        w.environment(k.clone(), v.clone());
+    }
+    if let Some(m) = machine {
+        w.machine(m);
+    }
+    Ok(w.identity())
+}
+
+/// A cheap digest over the sources and the rules.
+///
+/// Whether a unit's surface has moved is a deterministic function of these
+/// bytes, so the same question can be asked cheaply and the compiler run only
+/// when the answer could have changed. Experiment 011 measured that at 0.2% of
+/// a compile on the C side; here what is avoided is a whole compiler process.
+pub fn fingerprint(route: &Route, module: &str, sources: &[PathBuf]) -> io::Result<Identity> {
+    let mut stream = String::from(route.rules);
+    stream.push('\n');
+    stream.push_str(module);
+    stream.push('\n');
+    let mut rows: Vec<String> = Vec::new();
+    for s in sources {
+        rows.push(format!(
+            "{}\t{}",
+            s.to_string_lossy().replace('\\', "/"),
+            hash_bytes(&std::fs::read(s)?)
+        ));
+    }
+    rows.sort();
+    for r in rows {
+        stream.push_str(&r);
+        stream.push('\n');
+    }
+    Ok(hash_bytes(stream.as_bytes()))
+}
+
+/// The public names an interface artifact declares.
+///
+/// Deliberately shallow: these artifacts hold declarations and no bodies, so
+/// the name after the keyword is the whole of it. A count and a list for the
+/// report — the digest is over the text, so a change this misses still moves
+/// the surface.
+pub fn declaration_names(interface: &str) -> Vec<String> {
+    const INTRODUCES: [&str; 16] = [
+        "struct", "class", "enum", "protocol", "extension", "func", "var", "let",
+        "typealias", "actor", "init", "function", "const", "interface", "type",
+        "namespace",
+    ];
+    /// Modifiers, never a name. `get count(): number` declares `count`.
+    const SKIP: [&str; 13] = [
+        "import", "export", "declare", "public", "private", "protected", "get",
+        "set", "static", "readonly", "abstract", "async", "override",
+    ];
+    let mut out = Vec::new();
+    for line in interface.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+            continue;
+        }
+        if t.starts_with("import ") {
+            continue;
+        }
+        let words: Vec<&str> = t
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        match words.iter().position(|w| INTRODUCES.contains(w)) {
+            Some(at) => {
+                if let Some(name) = words.get(at + 1) {
+                    if !INTRODUCES.contains(name) && !SKIP.contains(name) {
+                        out.push((*name).to_string());
+                    }
+                }
+            }
+            // A member of a class in a declaration file carries no keyword at
+            // all: `add(key: string, value: string): void;`. Reading only
+            // keyword-introduced declarations found the class and none of its
+            // members, which is most of what a dependent actually cites.
+            None => {
+                // A private member is in the digest and is not a published
+                // name. It appears in the artifact because TypeScript cannot
+                // leave it out — see the module note — not because anybody can
+                // call it.
+                if t.starts_with("private ") || t.starts_with("private;") {
+                    continue;
+                }
+                if !t.contains('(') && !t.contains(':') {
+                    continue;
+                }
+                if let Some(name) = words.iter().find(|w| !SKIP.contains(w)) {
+                    out.push((*name).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `librarian interface` — key a unit on the interface its own compiler emits.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut language: Option<&'static Route> = None;
+    let mut module: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut catalogue: Option<PathBuf> = None;
+    let mut fresh = false;
+    let mut explain = false;
+    let mut toolchain: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    let mut after = false;
+    while i < args.len() {
+        if after {
+            toolchain.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let need = |i: usize| -> Result<&String, String> {
+            args.get(i + 1)
+                .ok_or_else(|| format!("{} needs a value", args[i]))
+        };
+        match args[i].as_str() {
+            "--" => {
+                after = true;
+                i += 1;
+            }
+            "--language" => {
+                let want = need(i)?;
+                language = Some(by_name(want).ok_or_else(|| {
+                    format!(
+                        "no declared-interface route for {want:?}. There are: {}",
+                        ALL.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
+                    )
+                })?);
+                i += 2;
+            }
+            "--module-name" => {
+                module = Some(need(i)?.clone());
+                i += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--root" => {
+                root = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--catalogue" => {
+                catalogue = Some(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            "--fresh" => {
+                fresh = true;
+                i += 1;
+            }
+            "--explain" => {
+                explain = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}"))
+            }
+            other => {
+                sources.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+
+    let route = language.ok_or("--language is required (swift, arkts)")?;
+    let module = module.ok_or("--module-name is required")?;
+    if toolchain.is_empty() {
+        return Err("declare the compiler after `--`, e.g. `-- swiftc` or `-- tsc`. \
+                    Nothing is read out of the environment, so the toolchain is \
+                    a fact in the key"
+            .to_string());
+    }
+    let out = out.unwrap_or_else(|| std::env::temp_dir().join(format!("librarian-{}", route.name)));
+    let root = root.unwrap_or_else(|| PathBuf::from("."));
+    let catalogue = catalogue.unwrap_or_else(crate::build::default_catalogue);
+    let shelf = crate::catalogue::Catalogue::open(&catalogue);
+
+    let fp = fingerprint(route, &module, &sources).map_err(|e| e.to_string())?;
+    println!("route       {} ({})", route.name, route.unit);
+    println!("module      {module}");
+    println!("sources     {}", sources.len());
+    println!("fingerprint {}", fp.short());
+    if route.name == "arkts" {
+        println!(
+            "note        the compiler here is TypeScript's. No ArkTS toolchain \
+             is installed, so every figure is a TypeScript figure"
+        );
+    }
+
+    if !fresh {
+        if let Some(held) = shelf.noted(route.fingerprints, &fp) {
+            println!("surface     {}  recognised — no compiler run", held.short());
+            println!("verdict     RECOGNISED");
+            return Ok(());
+        }
+    }
+
+    let p = emit(route, &module, &sources, &toolchain, &out).map_err(|e| e.to_string())?;
+    let k = key(&p, route, &root, None).map_err(|e| e.to_string())?;
+
+    println!("surface     {}  what dependents can see", p.surface.short());
+    println!("key         {}", k.short());
+    println!("artifacts   {}", p.artifacts.len());
+    for a in &p.artifacts {
+        println!("            {}", a.display());
+    }
+    println!("declares    {} public names", p.declarations);
+    println!("emitted in  {:.1} ms", p.emit_us as f64 / 1000.0);
+    for (name, value) in &p.provenance {
+        println!("lifted      {name} = {value}");
+    }
+    if p.provenance.is_empty() {
+        println!("lifted      nothing — this artifact carries no provenance header");
+    }
+    if explain {
+        println!("\npublished names");
+        for a in &p.artifacts {
+            if let Ok(text) = std::fs::read_to_string(a) {
+                for n in declaration_names(&text) {
+                    println!("  {n}");
+                }
+            }
+        }
+    }
+
+    match shelf.note(route.fingerprints, &fp, &p.surface) {
+        Ok(()) => println!("verdict     EMITTED and recorded"),
+        // Principle 8: not being able to write the note costs the next run a
+        // compiler invocation and nothing else.
+        Err(e) => println!("verdict     EMITTED, not recorded: {e}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SWIFT_IFACE: &str = "\
+// swift-interface-format-version: 1.0
+// swift-compiler-version: Swift version 6.4.1 (swift-6.4.1-RELEASE)
+// swift-module-flags: -target x86_64-unknown-windows-msvc -enable-library-evolution
+// swift-module-flags-ignorable:  -interface-compiler-version 6.4.1
+import Swift
+public struct Catalogue {
+  public init()
+  public var count: Swift::Int {
+    get
+  }
+  public func store(_ name: Swift::String)
+}
+public func describe() -> Swift::String
+";
+
+    const DTS: &str = "\
+export declare class Catalogue {
+    private entries;
+    constructor();
+    get count(): number;
+    add(key: string, value: string): void;
+    describe(): string;
+}
+";
+
+    #[test]
+    fn every_route_has_its_own_rules_and_index() {
+        // Several routes share one catalogue only because each names its own
+        // rules and its own index. Either colliding would let one answer for
+        // another.
+        let mut rules = std::collections::BTreeSet::new();
+        let mut idx = std::collections::BTreeSet::new();
+        for r in ALL {
+            assert!(rules.insert(r.rules), "{} shares a rules string", r.name);
+            assert!(idx.insert(r.fingerprints), "{} shares an index", r.name);
+        }
+        // And neither may collide with the scanner's.
+        assert!(!idx.contains(crate::surface::FINGERPRINTS));
+    }
+
+    #[test]
+    fn the_swift_flags_name_a_language_mode() {
+        // `-emit-module-interface` refuses without an explicit one, which cost
+        // experiment 003 a run to discover.
+        assert!(SWIFT.emit_flags.contains(&"-language-mode"));
+        assert!(SWIFT.emit_flags.contains(&"-enable-library-evolution"));
+    }
+
+    #[test]
+    fn the_arkts_flags_emit_declarations_and_nothing_else() {
+        // Emitting JavaScript as well would put compiled bodies in the output
+        // directory and the surface would then move on every body change.
+        assert!(ARKTS.emit_flags.contains(&"--emitDeclarationOnly"));
+        assert!(ARKTS.emit_flags.contains(&"--declaration"));
+    }
+
+    #[test]
+    fn a_language_without_a_route_is_named_rather_than_guessed() {
+        assert!(by_name("swift").is_some());
+        assert!(by_name("arkts").is_some());
+        assert!(by_name("rust").is_none(), "no route yet, and it must say so");
+    }
+
+    #[test]
+    fn swift_declarations_are_read_off_the_interface() {
+        let names = declaration_names(SWIFT_IFACE);
+        for want in ["Catalogue", "count", "store", "describe"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| n == "Swift"),
+            "an import was read as a declaration: {names:?}"
+        );
+    }
+
+    #[test]
+    fn arkts_declarations_are_read_off_the_declaration_file() {
+        let names = declaration_names(DTS);
+        for want in ["Catalogue", "count", "add", "describe"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_swift_compiler_upgrade_does_not_move_the_surface() {
+        // The whole reason normalisation runs before the digest. 6.4.1 writes
+        // its version into TWO header lines and both have to be lifted.
+        let a = normalise::normalise(
+            Path::new("x.swiftinterface"),
+            SWIFT_IFACE.as_bytes().to_vec(),
+        );
+        let b = normalise::normalise(
+            Path::new("x.swiftinterface"),
+            SWIFT_IFACE.replace("6.4.1", "6.5.0").into_bytes(),
+        );
+        assert_eq!(hash_bytes(&a.content), hash_bytes(&b.content));
+        assert_ne!(a.provenance, b.provenance, "the fact must survive");
+    }
+
+    #[test]
+    fn a_declaration_file_leaks_a_private_member_and_that_is_the_language() {
+        // TypeScript emits `private entries;` because a private member decides
+        // whether two classes are assignable, so a dependent really can see
+        // that it exists. The over-report is the language's rule, not a defect,
+        // and it is the same shape as C# keeping internal types.
+        assert!(DTS.contains("private entries"));
+        let without = DTS.replace("    private entries;\n", "");
+        assert_ne!(
+            hash_bytes(DTS.as_bytes()),
+            hash_bytes(without.as_bytes()),
+            "adding a private member moves an ArkTS surface, and is measured \
+             rather than wished away"
+        );
+    }
+
+    #[test]
+    fn no_sources_is_a_refusal() {
+        let e = emit(&SWIFT, "Demo", &[], &["swiftc".into()], Path::new(".")).unwrap_err();
+        assert!(e.to_string().contains("no sources"), "{e}");
+    }
+
+    #[test]
+    fn no_declared_compiler_is_a_refusal() {
+        // Never read out of the environment: the toolchain is a fact in the
+        // key, so a missing one is an error rather than a default.
+        let e = emit(&SWIFT, "Demo", &[PathBuf::from("a.swift")], &[], Path::new("."))
+            .unwrap_err();
+        assert!(e.to_string().contains("no compiler declared"), "{e}");
+    }
+}

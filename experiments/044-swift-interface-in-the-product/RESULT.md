@@ -23,8 +23,18 @@ That is [003](../003-swift-interface-stability/RESULT.md)'s table, reproduced by
 
 `swiftc -emit-module -emit-module-interface -enable-library-evolution
 -language-mode 5` writes a `.swiftinterface`: the module's public surface, in
-text, every body stripped. [`src/swift.rs`](../../src/swift.rs) runs it, lifts
-the provenance out of the header, and hashes what is left.
+text, every body stripped. The route runs it, lifts the provenance out of the
+header, and hashes what is left.
+
+> **Generalised, 2026-11-07.** `src/swift.rs` has been folded into
+> [`src/declared.rs`](../../src/declared.rs), which holds one `Route` per
+> language whose toolchain publishes an interface — 024's rule, applied to
+> `src/` rather than to a harness. The command is now
+> `librarian interface --language swift` rather than `librarian swift-module`,
+> and this harness was updated with it. Nothing in the result below changed:
+> [045](../045-declared-interfaces/RESULT.md) re-ran these five variants
+> through the generalised route and reproduced the table, then added ArkTS and
+> the scanner's answer beside it.
 
 Its unit is a **module**, which is Swift's own unit of compilation — not a file.
 That matters for the ladder: the scanner in [`src/surface.rs`](../../src/surface.rs)

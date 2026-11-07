@@ -58,7 +58,7 @@ run_variant() {
   # five refusals and looked like a finding about Swift rather than a defect in
   # this script.
   MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$HERE/with-msvc.cmd")" "$(cygpath -w "$BIN")" \
-      swift-module "$(cygpath -w "$d/src/Demo.swift")" \
+      interface "$(cygpath -w "$d/src/Demo.swift")" --language swift \
       --module-name Demo --out "$(cygpath -w "$d/out")" \
       --root "$(cygpath -w "$d/src")" --catalogue "$(cygpath -w "$CAT")" \
       --fresh -- swiftc >"$d/log" 2>&1
@@ -109,7 +109,7 @@ done
 echo
 d="$WORK/v0-baseline"
 first=$(MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$HERE/with-msvc.cmd")" "$(cygpath -w "$BIN")" \
-    swift-module "$(cygpath -w "$d/src/Demo.swift")" --module-name Demo \
+    interface "$(cygpath -w "$d/src/Demo.swift")" --language swift --module-name Demo \
     --out "$(cygpath -w "$d/out")" --root "$(cygpath -w "$d/src")" \
     --catalogue "$(cygpath -w "$CAT")" -- swiftc 2>&1 | grep -m1 '^verdict' | tr -d '\r')
 echo "asking twice about an unchanged module: ${first:-no verdict}"

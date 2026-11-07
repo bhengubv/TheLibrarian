@@ -267,7 +267,7 @@ impl Language {
                 real_code: Some("CircleAI, 577 of 578"),
                 complete: true,
                 own_unit: true,
-                real_route: Some("044, the interface it already emits"),
+                real_route: Some("044, 045 - the interface it emits"),
                 determinism: Some("005"),
                 replayed: None,
                 missing: "a replay over real history, which is the only rung \
@@ -307,13 +307,16 @@ impl Language {
                 scanner: true,
                 real_code: Some("CircleAI, 1017 of 1021"),
                 complete: true,
-                own_unit: false,
-                real_route: None,
+                own_unit: true,
+                real_route: Some("045, the .d.ts via tsc - a stand-in"),
                 determinism: Some("043, via tsc - a stand-in"),
                 replayed: None,
-                missing: "its gate was passed by TYPESCRIPT standing in for \
-                          it, because no ArkTS toolchain exists here. 4 files \
-                          still refuse and its unit is a module",
+                missing: "a replay - and an ArkTS compiler. Both the rungs it \
+                          has just gained rest on TYPESCRIPT standing in for \
+                          it, because the real toolchain is a 3.4 GB \
+                          OpenHarmony SDK. Its .d.ts also leaks private \
+                          member names, which is the language's own rule: a \
+                          private member decides assignability",
             },
         }
     }

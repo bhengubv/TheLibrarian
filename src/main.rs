@@ -19,6 +19,7 @@ mod benchmarking;
 mod build;
 mod cc;
 mod catalogue;
+mod declared;
 mod citations;
 mod identity;
 mod interface;
@@ -31,7 +32,6 @@ mod report;
 mod scan;
 mod schedule;
 mod surface;
-mod swift;
 mod units;
 
 use identity::hash_file;
@@ -208,24 +208,32 @@ librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
   This reports what would not need rebuilding. It never reports what that
   saved, because it compiles nothing and so cannot know what a compile costs.
 
-librarian swift-module <source.swift>... --module-name <M> [--out <dir>]
-                       [--root <dir>] [--catalogue <dir>] [--fresh] [--explain]
-                       -- <swiftc> [flags...]
+librarian interface <source>... --language swift|arkts --module-name <M>
+                    [--out <dir>] [--root <dir>] [--catalogue <dir>] [--fresh]
+                    [--explain] -- <compiler> [flags...]
 
-  Key a Swift module on the interface its own compiler emits. Swift already
-  writes a .swiftinterface - the module's public surface, in text, with every
-  body stripped - which is the artifact this project had to invent for C.
+  Key a unit on the interface its own toolchain publishes. Swift writes a
+  .swiftinterface and TypeScript a .d.ts: the public surface, in text, with the
+  bodies stripped - the artifact this project had to invent for C.
 
-  The cheap question is asked first: a module whose sources have not moved
-  cannot have a different surface, so the compiler is not run at all. --fresh
-  bypasses that and always emits, which is what a determinism check has to do.
+  Asking the compiler beats guessing from the source, because the compiler is
+  the thing whose opinion decides. One route, parameterised by language, rather
+  than one per language.
 
-  Provenance is lifted out of the interface before it is hashed. The header
-  carries the compiler's version in two separate lines as of 6.4.1, and left in
-  the content every interface on earth changes when the compiler is upgraded.
+  The cheap question is asked first: a unit whose sources have not moved cannot
+  have a different surface, so the compiler is not run at all. --fresh bypasses
+  that and always emits, which is what a stability check has to do.
+
+  Provenance is lifted before hashing. A Swift interface carries the compiler's
+  version in TWO header lines as of 6.4.1, and left in the content every
+  interface on earth changes when the compiler is upgraded.
 
   The compiler is declared after `--` and never read out of the environment.
-  On Windows it needs the MSVC environment loaded for its clang headers.
+  swiftc on Windows needs the MSVC environment loaded for its clang headers.
+
+  --language arkts runs TYPESCRIPT. No ArkTS toolchain is installed - the real
+  one is a 3.4 GB OpenHarmony SDK - and ArkTS is extended TypeScript, so every
+  figure under that name is a TypeScript figure and the output says so.
 
 librarian languages
 
@@ -374,8 +382,8 @@ fn main() {
             }
             return;
         }
-        "swift-module" => {
-            if let Err(e) = swift::run(&args[1..]) {
+        "interface" => {
+            if let Err(e) = declared::run(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
