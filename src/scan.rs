@@ -354,6 +354,78 @@ pub fn surface_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `librarian languages` — how far each of the ten has actually got.
+///
+/// The one number at the bottom is the point of it. "Ten languages have a
+/// route" and "ten languages are done" are different sentences, and a count of
+/// rungs is the difference, stated in a way nobody has to take on trust.
+pub fn languages_cmd(_args: &[String]) -> Result<(), String> {
+    println!("librarian languages - how far each route has got\n");
+    println!(
+        "{:<9} {:<9} {:>8}  {:<16} {}",
+        "language", "1234567", "reached", "unit", "evidence"
+    );
+
+    let mut rows: Vec<(Language, surface::Ladder)> =
+        surface::ALL.iter().map(|l| (*l, l.ladder())).collect();
+    // Furthest first, so the state of the project reads off the top of the
+    // table rather than having to be assembled from it.
+    rows.sort_by(|a, b| b.1.reached().cmp(&a.1.reached()).then(a.0.name().cmp(b.0.name())));
+
+    let mut reached = 0usize;
+    for (l, ladder) in &rows {
+        reached += ladder.reached();
+        println!(
+            "{:<9} {:<9} {:>3} of 7  {:<16} {}",
+            l.name(),
+            ladder.marks(),
+            ladder.reached(),
+            l.unit(),
+            ladder.real_code.unwrap_or("-")
+        );
+    }
+    let total = surface::ALL.len() * surface::RUNGS.len();
+    println!(
+        "\n{reached} of {total} rungs. The outline is complete; the polish is not."
+    );
+
+    println!("\nthe rungs, in the order they have to be climbed");
+    for (n, rung) in surface::RUNGS.iter().enumerate() {
+        println!("  {}  {rung}", n + 1);
+    }
+
+    println!("\nwhat each one is missing");
+    for (l, ladder) in &rows {
+        println!("  {:<9} {}", l.name(), wrap(ladder.missing, 66, 12));
+    }
+
+    println!(
+        "\nRung 3 is measured by `scan` on a real tree and moves when the tree does.\n\
+         Rungs 5 to 7 name the experiment that established them. Nothing here is a\n\
+         judgement about how finished something feels."
+    );
+    Ok(())
+}
+
+/// Wrap a sentence to `width`, indenting continuations by `indent`.
+fn wrap(s: &str, width: usize, indent: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for word in s.split_whitespace() {
+        if col > 0 && col + 1 + word.len() > width {
+            out.push('\n');
+            out.push_str(&" ".repeat(indent));
+            col = 0;
+        } else if col > 0 {
+            out.push(' ');
+            col += 1;
+        }
+        out.push_str(word);
+        col += word.len();
+    }
+    out
+}
+
 /// An index of the tree, for turning an import into a file.
 struct Index {
     /// Every relative path, by a normalised suffix of itself without the

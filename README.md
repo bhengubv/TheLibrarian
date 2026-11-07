@@ -67,10 +67,39 @@ And with `hash_bytes` given an extra **parameter** instead:
 One file's surface moved and it reached nine dependents, which is the half that
 must never be lost.
 
-**All ten languages have been run against real trees**: C (libuv, 365 of 369
-files), C++ (re2), C# (circle-concierge, 624 of 626), Java and Kotlin
-(circleone), Swift (xtool), Rust and Python (this repository), ArkTS, and Go -
-**792 files across three trees, every one keyed and every one fully described**.
+### How far each of the ten has got
+
+All ten have been run against a real tree. That is rung 2 of 7, and the rest of
+the distance is the point of this table - `librarian languages` prints it, with
+a sentence per language saying what the next rung actually is.
+
+| language | 1234567 | reached | unit | evidence |
+| --- | --- | --- | --- | --- |
+| C | `++-++++` | **6 of 7** | translation unit | libuv, 365 of 369 |
+| C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
+| C# | `++--+++` | 5 of 7 | assembly | circle-concierge, 624 of 626 |
+| Python | `++++---` | 4 of 7 | module | two trees, 25 of 25 |
+| Swift | `+++--+-` | 4 of 7 | module | xtool, 148 of 158 |
+| Go | `+++----` | 3 of 7 | package | three trees, **792 of 792** |
+| Java | `++-+---` | 3 of 7 | class | circleone, 230 of 230 |
+| ArkTS | `++-----` | 2 of 7 | module | Circle-OS, 3 of 5 |
+| Kotlin | `++-----` | 2 of 7 | file set | circleone, 173 of 180 |
+| Rust | `++-----` | 2 of 7 | crate | this repository, 25 of 26 |
+
+**37 of 70 rungs. The outline is complete; the polish is not.**
+
+The rungs, in the order they have to be climbed: **1** a route in `src/` -
+**2** run against a real tree - **3** every in-project import resolved -
+**4** the scheme's unit is the language's unit - **5** a route better than the
+scanner - **6** the determinism gate passes - **7** replayed over real history.
+
+Rung 3 is measured by `scan` and moves when the tree does. Rungs 5 to 7 each
+name the experiment that established them. Nothing in the table is a judgement
+about how finished something feels, which is why rung 4 is failed by five
+languages whose figures otherwise look good: a Rust crate, a Go package, a C#
+assembly, a Swift module and a Kotlin file set are all larger than a file, so
+every per-file number for those describes something the compiler does not
+build.
 
 Go came out the cleanest in the range and the reason is the language rather
 than the scanner. It states visibility in the identifier itself, so what is

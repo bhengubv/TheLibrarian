@@ -174,6 +174,135 @@ impl Language {
         matches!(self, Language::C | Language::Cpp)
     }
 
+    /// How far this language's route has got. See [`Ladder`].
+    ///
+    /// Every entry here is traceable: a tree on this disk, or an experiment in
+    /// `experiments/`. Nothing in it is a judgement about how finished
+    /// something feels.
+    pub fn ladder(self) -> Ladder {
+        match self {
+            Language::C => Ladder {
+                scanner: true,
+                real_code: Some("libuv, 365 of 369"),
+                complete: false,
+                own_unit: true,
+                real_route: Some("libclang, own-parse, ast-json"),
+                determinism: Some("008, 023"),
+                replayed: Some("020, 037"),
+                missing: "the include path. `#include \"internal.h\"` names one of \
+                          two files and only the build knows which, so 78 files \
+                          keep a hole in their citations",
+            },
+            Language::Cpp => Ladder {
+                scanner: true,
+                real_code: Some("re2, 55 of 55"),
+                complete: false,
+                own_unit: true,
+                real_route: Some("ast-json"),
+                determinism: Some("015"),
+                replayed: Some("041"),
+                missing: "the same include path, and a tree whose own dependencies \
+                          are all on disk - re2's Abseil is not, so 53 files \
+                          cannot be fully described here",
+            },
+            Language::CSharp => Ladder {
+                scanner: true,
+                real_code: Some("circle-concierge, 624 of 626"),
+                complete: false,
+                own_unit: false,
+                real_route: Some("the reference assembly, 1313x"),
+                determinism: Some("005"),
+                replayed: Some("002, 012"),
+                missing: "its unit is an assembly and this scans files, so the \
+                          per-file figures describe something the compiler does \
+                          not build",
+            },
+            Language::Java => Ladder {
+                scanner: true,
+                real_code: Some("circleone, 230 of 230"),
+                complete: false,
+                own_unit: true,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "64 imports unresolved, no determinism gate, and nothing \
+                          better than the scanner. Its unit is a class, which is \
+                          a file, so the next rung is the cheapest in the range",
+            },
+            Language::Kotlin => Ladder {
+                scanner: true,
+                real_code: Some("circleone, 173 of 180"),
+                complete: false,
+                own_unit: false,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "7 files still refuse, 67 imports unresolved, and its \
+                          unit is a file set rather than a file",
+            },
+            Language::Rust => Ladder {
+                scanner: true,
+                real_code: Some("this repository, 25 of 26"),
+                complete: false,
+                own_unit: false,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "its unit is a crate, not a file, and 9 use-paths do not \
+                          resolve. Rust also has its own incremental engine, so \
+                          the comparison here is against something that works",
+            },
+            Language::Swift => Ladder {
+                scanner: true,
+                real_code: Some("xtool, 148 of 158"),
+                complete: true,
+                own_unit: false,
+                real_route: None,
+                determinism: Some("003, 005"),
+                replayed: None,
+                missing: "it already emits a module interface - the artifact this \
+                          project had to invent for C - and nothing in src/ \
+                          consumes it yet",
+            },
+            Language::Go => Ladder {
+                scanner: true,
+                real_code: Some("three trees, 792 of 792"),
+                complete: true,
+                own_unit: false,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "its unit is a package, and its own build cache is \
+                          already content-addressed - so the determinism gate \
+                          and a replay against Go's own tooling are the rungs \
+                          that would mean something",
+            },
+            Language::Python => Ladder {
+                scanner: true,
+                real_code: Some("two trees, 25 of 25"),
+                complete: true,
+                own_unit: true,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "no determinism gate and no replay. And the floor is the \
+                          language's: anything can be replaced at runtime, so the \
+                          underscore convention is as far as visibility goes",
+            },
+            Language::ArkTs => Ladder {
+                scanner: true,
+                real_code: Some("Circle-OS, 3 of 5"),
+                complete: false,
+                own_unit: false,
+                real_route: None,
+                determinism: None,
+                replayed: None,
+                missing: "five files is not evidence. It needs a real ArkTS tree \
+                          before anything else on this row can be believed",
+            },
+        }
+    }
+
     /// Whether an import keyword can open a parenthesised group.
     ///
     /// Go writes its dependencies as `import ( … )` with one per line. Reading
@@ -418,6 +547,86 @@ impl Language {
         }
     }
 }
+
+/// How far a language's route has actually got, as seven facts rather than an
+/// opinion.
+///
+/// This exists because "ten languages are done" and "ten languages have a
+/// rough route" are different sentences, and only one of them is true. Each
+/// rung is a thing somebody can check, and each one names the evidence for it,
+/// so the answer to *how much further* is a count rather than a feeling.
+///
+/// The rungs are in the order they have to be climbed. A language cannot be
+/// replayed over real history before it has a route, and a route whose unit is
+/// the wrong size cannot be measured against a build that uses the right one.
+pub struct Ladder {
+    /// 1. A route in `src/`, at all.
+    pub scanner: bool,
+    /// 2. Run against a real tree, named. Not a fixture written to pass.
+    pub real_code: Option<&'static str>,
+    /// 3. Every in-project import on that tree resolved, so the propagation
+    ///    half has no holes in it.
+    pub complete: bool,
+    /// 4. The scheme's unit is the language's own unit of compilation. Where
+    ///    this is false, every figure is a figure about files and the language
+    ///    builds something larger.
+    pub own_unit: bool,
+    /// 5. A route better than this scanner — the compiler's own view, or an
+    ///    interface artifact the toolchain already produces.
+    pub real_route: Option<&'static str>,
+    /// 6. The determinism gate passes: the same input builds byte-identically,
+    ///    or identity has nothing to key on.
+    pub determinism: Option<&'static str>,
+    /// 7. Replayed over real history with both correctness gates run.
+    pub replayed: Option<&'static str>,
+    /// The next rung, in a sentence. This is the "how far to go" column, and
+    /// it is deliberately specific: a vague one would let the distance look
+    /// shorter than it is.
+    pub missing: &'static str,
+}
+
+impl Ladder {
+    pub fn reached(&self) -> usize {
+        [
+            self.scanner,
+            self.real_code.is_some(),
+            self.complete,
+            self.own_unit,
+            self.real_route.is_some(),
+            self.determinism.is_some(),
+            self.replayed.is_some(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count()
+    }
+
+    /// `+` reached, `-` not. Seven characters, in rung order.
+    pub fn marks(&self) -> String {
+        [
+            self.scanner,
+            self.real_code.is_some(),
+            self.complete,
+            self.own_unit,
+            self.real_route.is_some(),
+            self.determinism.is_some(),
+            self.replayed.is_some(),
+        ]
+        .iter()
+        .map(|x| if *x { '+' } else { '-' })
+        .collect()
+    }
+}
+
+pub const RUNGS: [&str; 7] = [
+    "a route in src/",
+    "run against a real tree",
+    "every in-project import resolved",
+    "the scheme's unit is the language's unit",
+    "a route better than the scanner",
+    "the determinism gate passes",
+    "replayed over real history",
+];
 
 struct Delim {
     open: &'static str,

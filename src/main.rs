@@ -207,6 +207,13 @@ librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
   This reports what would not need rebuilding. It never reports what that
   saved, because it compiles nothing and so cannot know what a compile costs.
 
+librarian languages
+
+  How far each of the ten routes has actually got: seven rungs, each one a
+  thing somebody can check, and the one that is missing named in a sentence.
+  Ends with a single count, because \"ten languages have a route\" and \"ten
+  languages are done\" are different sentences and this is the difference.
+
 librarian surface <file>...
 
   One file, every declaration it publishes, and the reason for any refusal.
@@ -342,6 +349,13 @@ fn main() {
         }
         "scan" => {
             if let Err(e) = scan::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "languages" => {
+            if let Err(e) = scan::languages_cmd(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
