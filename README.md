@@ -75,18 +75,18 @@ a sentence per language saying what the next rung actually is.
 
 | language | 1234567 | reached | unit | evidence |
 | --- | --- | --- | --- | --- |
-| C | `++-++++` | **6 of 7** | translation unit | libuv, 365 of 369 |
+| C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
+| C# | `+++-+++` | **6 of 7** | assembly | CircleAI, 1764 of 1783 |
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
-| C# | `++--+++` | 5 of 7 | assembly | circle-concierge, 624 of 626 |
-| Python | `++++---` | 4 of 7 | module | two trees, 25 of 25 |
-| Swift | `+++--+-` | 4 of 7 | module | xtool, 148 of 158 |
-| Go | `+++----` | 3 of 7 | package | three trees, **792 of 792** |
-| Java | `++-+---` | 3 of 7 | class | circleone, 230 of 230 |
-| ArkTS | `++-----` | 2 of 7 | module | Circle-OS, 3 of 5 |
-| Kotlin | `++-----` | 2 of 7 | file set | circleone, 173 of 180 |
-| Rust | `++-----` | 2 of 7 | crate | this repository, 25 of 26 |
+| Java | `++++---` | 4 of 7 | class | circleone, 42 of 42 |
+| Swift | `+++--+-` | 4 of 7 | module | CircleAI, 577 of 578 |
+| ArkTS | `+++----` | 3 of 7 | module | CircleAI, 1017 of 1021 |
+| Go | `+++----` | 3 of 7 | package | CircleAI, 539 of 539 |
+| Kotlin | `+++----` | 3 of 7 | file set | CircleAI, 580 of 581 |
+| Python | `++-+---` | 3 of 7 | module | CircleAI, 977 of 981 |
+| Rust | `++-----` | 2 of 7 | crate | CircleAI, 496 of 496 |
 
-**37 of 70 rungs. The outline is complete; the polish is not.**
+**40 of 70 rungs. The outline is complete; the polish is not.**
 
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
@@ -101,12 +101,20 @@ assembly, a Swift module and a Kotlin file set are all larger than a file, so
 every per-file number for those describes something the compiler does not
 build.
 
+The evidence tree is the largest one available per language, not the kindest.
+**CircleAI is 6654 files across nine of the ten**, and it is where these figures
+come from: 6623 keyed, 31 refused, **16 files with an unresolved import**, and
+6607 of 6654 described soundly. Measured on smaller trees, two more languages
+would clear rung 3 - which is why the big fixture is the one quoted.
+
 Go came out the cleanest in the range and the reason is the language rather
 than the scanner. It states visibility in the identifier itself, so what is
 exported needs no type knowledge to work out; and its own tooling rule - an
 import path with no dot in its first element is the standard library - says
-precisely which dependencies are someone else's. Every other language needed a
-guess somewhere. [LANGUAGES.md](docs/LANGUAGES.md) picked Go as the control for
+precisely which dependencies are someone else's. Four more languages resolve
+every in-project import now, and each one needed a rule found by measurement -
+C's include search, Python's leading dots, Rust's crate root, the C family's
+shared headers. Go's were already written down. [LANGUAGES.md](docs/LANGUAGES.md) picked Go as the control for
 a different reason, and it earns the name here too.
 
 Two things it is honest about, in the output rather than in a footnote. A

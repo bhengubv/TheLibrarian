@@ -50,7 +50,8 @@ use crate::surface::{self, Language, Surface};
 /// generated sources whose "surface" changes every build.
 const SKIP_DIRS: &[&str] = &[
     ".git", ".hg", ".svn", ".idea", ".vs", ".vscode", ".gradle", ".dart_tool",
-    "node_modules", "target", "build", "out", "dist", "bin", "obj", "vendor",
+    "node_modules", "target", "build", "_build", "out", "dist", "bin", "obj",
+    "vendor",
     "third_party", "3rdparty", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
     ".pytest_cache", "Pods", "DerivedData", ".cargo", ".next", ".nuxt", "coverage",
 ];
@@ -435,13 +436,46 @@ struct Index {
     /// Every directory, by a suffix of itself, to the files in it. A Go
     /// package and a Java package are directories, not files.
     by_dir: BTreeMap<String, Vec<String>>,
+    /// Whole relative paths, and whole paths without their extension, each to
+    /// the file it is. For resolving an include against the directory of the
+    /// file that included it, where only an EXACT match is sound: a suffix
+    /// match on a miss would silently answer with a directory.
+    by_exact: BTreeMap<String, Vec<String>>,
+    /// Directories holding a `lib.rs` or a `main.rs`, longest first. What
+    /// Rust's `crate::` is relative to.
+    crate_roots: Vec<String>,
+    /// What language each file is, so an import only ever resolves against
+    /// files of its own.
+    ///
+    /// Without this, a tree holding nine languages answers `from .contracts
+    /// import X` with a `contracts.ts`, and reports an ambiguity that cannot
+    /// exist: a Python import cannot mean a TypeScript file. It cost 345 of
+    /// CircleAI's Kotlin files and 104 of its Python ones, and only on the
+    /// whole-tree scan - scanning one language at a time hid it, because then
+    /// the index held nothing else to collide with.
+    lang_of: BTreeMap<String, Language>,
+}
+
+/// Whether a file of one language can answer an import written in another.
+///
+/// Only the C family, where a `.c` and a `.cc` both include the same `.h` and
+/// the extension does not say which language wrote it.
+fn same_family(a: Language, b: Language) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (Language::C, Language::Cpp) | (Language::Cpp, Language::C)
+        )
 }
 
 impl Index {
     fn of(scanned: &[Scanned]) -> Index {
         let mut by_suffix: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_exact: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut lang_of: BTreeMap<String, Language> = BTreeMap::new();
         for s in scanned {
+            lang_of.insert(s.rel.clone(), s.language);
             let stem = s
                 .rel
                 .rsplit_once('.')
@@ -490,8 +524,49 @@ impl Index {
                     }
                 }
             }
+            for spelling in [s.rel.as_str(), stem.as_str()] {
+                by_exact
+                    .entry(spelling.to_ascii_lowercase())
+                    .or_default()
+                    .push(s.rel.clone());
+            }
         }
-        Index { by_suffix, by_dir }
+        let mut crate_roots: Vec<String> = scanned
+            .iter()
+            .filter(|s| s.rel.ends_with("/lib.rs") || s.rel.ends_with("/main.rs"))
+            .filter_map(|s| s.rel.rsplit_once('/').map(|(d, _)| d.to_string()))
+            .collect();
+        crate_roots.sort();
+        crate_roots.dedup();
+        // Longest first, so a nested crate wins over the one containing it.
+        crate_roots.sort_by(|a, b| b.len().cmp(&a.len()));
+        Index {
+            by_suffix,
+            by_dir,
+            by_exact,
+            crate_roots,
+            lang_of,
+        }
+    }
+
+    /// Only the hits a file of this language could actually have meant.
+    fn of_family(&self, hits: &[String], want: Language) -> Vec<String> {
+        hits.iter()
+            .filter(|h| {
+                self.lang_of
+                    .get(*h)
+                    .is_some_and(|l| same_family(*l, want))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The crate root a file belongs to, if any.
+    fn crate_root_of(&self, rel: &str) -> Option<&str> {
+        self.crate_roots
+            .iter()
+            .find(|root| rel.starts_with(*root) && rel.as_bytes().get(root.len()) == Some(&b'/'))
+            .map(|r| r.as_str())
     }
 
     /// What one import name points at, trying the most specific reading first.
@@ -501,22 +576,82 @@ impl Index {
     /// after the module prefix fails. A file match of more than one is an
     /// ambiguity and refuses to guess; a directory match of more than one is a
     /// package, which is several files by definition.
-    fn lookup(&self, name: &str) -> Hit {
+    fn lookup(&self, name: &str, want: Language) -> Hit {
         let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
-        for start in 0..parts.len() {
-            let probe = parts[start..].join("/").to_ascii_lowercase();
-            if let Some(hits) = self.by_suffix.get(&probe) {
-                return if hits.len() == 1 {
-                    Hit::Files(hits.clone())
-                } else {
-                    Hit::Ambiguous(hits.clone())
-                };
-            }
-            if let Some(hits) = self.by_dir.get(&probe) {
-                return Hit::Files(hits.clone());
+        if parts.is_empty() {
+            return Hit::Missing;
+        }
+        // Longest sub-path first, so the most specific reading wins - and both
+        // ends have to be tried. A module prefix falls away from the FRONT
+        // (`github.com/example/app/transport`); an imported item name falls
+        // away from the BACK (`crate::units::Toolchain` names the module
+        // `units` and a type inside it). Trying only the front left every such
+        // Rust import unresolved.
+        for len in (1..=parts.len()).rev() {
+            for start in 0..=(parts.len() - len) {
+                let probe = parts[start..start + len].join("/").to_ascii_lowercase();
+                // A FILE match on the last component alone, when the import
+                // named several, is a guess rather than a resolution.
+                // `import kotlinx.serialization.json.Json` is somebody else's
+                // library, and matching it to a `Json.kt` in the tree cost 83
+                // Kotlin files and 13 C# ones. A DIRECTORY match is exempt,
+                // because a package is addressed by its tail: Go's
+                // `github.com/example/app/transport` legitimately resolves to
+                // the directory `transport`.
+                let too_loose = len == 1 && parts.len() >= 2;
+                if let Some(hits) = self.by_suffix.get(&probe).filter(|_| !too_loose) {
+                    let hits = self.of_family(hits, want);
+                    match hits.len() {
+                        0 => {}
+                        1 => return Hit::Files(hits),
+                        _ => return Hit::Ambiguous(hits),
+                    }
+                }
+                if let Some(hits) = self.by_dir.get(&probe) {
+                    let hits = self.of_family(hits, want);
+                    if !hits.is_empty() {
+                        return Hit::Files(hits);
+                    }
+                }
             }
         }
         Hit::Missing
+    }
+
+    /// The file an import names relative to the directory it was written in,
+    /// and nothing else.
+    ///
+    /// Exact on purpose. A near miss falling through to a suffix match would
+    /// answer `src/internal.h` with the directory `src`, and cite every file
+    /// in it.
+    fn beside(&self, dir: &str, name: &str, want: Language) -> Option<Vec<String>> {
+        // Trailing components fall away, because the tail of an import is
+        // usually the ITEM rather than the path: `crate::selector::ChatCapability`
+        // names the module `selector` and a type inside it, and probing only
+        // the whole thing missed, fell through to a name lookup, and reported
+        // an ambiguity the language had already resolved.
+        let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
+        for len in (1..=parts.len()).rev() {
+            let joined = join(dir, &parts[..len].join("/"));
+            // The spelling as written, and then without its extension.
+            // TypeScript and ArkTS import `./contracts.js` and mean
+            // `contracts.ts`, because the path is the one the OUTPUT will
+            // have. 48 of CircleAI's ArkTS files asked for a .js that is not
+            // in any tree.
+            let bare = joined
+                .rsplit_once('.')
+                .filter(|(_, ext)| ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                .map(|(head, _)| head.to_string());
+            for probe in [Some(joined), bare].into_iter().flatten() {
+                if let Some(hits) = self.by_exact.get(&probe.to_ascii_lowercase()) {
+                    let hits = self.of_family(hits, want);
+                    if hits.len() == 1 {
+                        return Some(hits);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Turn one file's import lines into in-project paths.
@@ -555,9 +690,45 @@ impl Index {
             {
                 continue;
             }
-            let looks_local = target.relative
-                || (target.quoted && matches!(s.language, Language::C | Language::Cpp));
-            match self.lookup(&target.name) {
+            // C's own rule, which every C compiler implements: a quoted
+            // include is searched for in the directory of the including file
+            // first. That is not a guess about the build, it is the language -
+            // and it answers 78 of libuv's 87 holes, because `#include
+            // "internal.h"` written in src/unix/ means src/unix/internal.h
+            // and cannot mean src/win/internal.h. The same probe resolves any
+            // import spelled with a leading ./ or ../ in any language.
+            let quoted_local =
+                target.quoted && matches!(s.language, Language::C | Language::Cpp);
+            // Rust's `crate::` is anchored at the crate root, not at the
+            // file. `crate::selector` means the root's selector module and
+            // cannot mean networking/selector.rs, so resolving it by name
+            // produced an ambiguity where the language had already been
+            // precise.
+            if target.root_anchored {
+                if let Some(root) = self.crate_root_of(&s.rel) {
+                    if let Some(hits) = self.beside(root, &target.name, s.language) {
+                        for h in hits {
+                            if h != s.rel {
+                                cites.insert(h);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if target.relative || quoted_local {
+                let dir = s.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if let Some(hits) = self.beside(dir, &target.name, s.language) {
+                    for h in hits {
+                        if h != s.rel {
+                            cites.insert(h);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let looks_local = target.relative || quoted_local || target.root_anchored;
+            match self.lookup(&target.name, s.language) {
                 Hit::Files(hits) => {
                     for h in hits {
                         if h != s.rel {
@@ -607,7 +778,13 @@ enum Hit {
 struct Target {
     name: String,
     quoted: bool,
+    /// Spelled relative to the file that wrote it: `./x`, `../x`, or Python's
+    /// leading dots.
     relative: bool,
+    /// Spelled relative to the root of its own crate: Rust's `crate::`.
+    /// `crate::selector` is the crate root's selector module and cannot mean
+    /// `networking/selector.rs`, however many files share the name.
+    root_anchored: bool,
 }
 
 /// What one import line names, normalised to a path-ish string.
@@ -626,6 +803,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
             name: name.replace('\\', "/").trim_start_matches("./").to_string(),
             quoted: true,
             relative: name.starts_with('.'),
+            root_anchored: false,
         });
     }
     // A quoted module path: JavaScript, TypeScript, ArkTS, Swift's @_exported.
@@ -639,6 +817,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
                     name: strip_ext(name.trim_start_matches("./").trim_start_matches('/')),
                     quoted: true,
                     relative: name.starts_with('.'),
+                    root_anchored: false,
                 });
             }
         }
@@ -665,6 +844,31 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
     if name.is_empty() || name == "static" {
         return None;
     }
+
+    // Python's relative imports. `from .contracts import X` is a sibling
+    // module and `from ..core import Y` is one package up - the dots ARE the
+    // path, and reading them as part of a dotted name turned them into
+    // `/contracts`, which then matched 39 different files called contracts.py
+    // and disqualified 141 files on one spelling.
+    if language == Language::Python && name.starts_with('.') {
+        let dots = name.chars().take_while(|c| *c == '.').count();
+        let rest = name.trim_start_matches('.').replace('.', "/");
+        if rest.is_empty() {
+            // `from . import x` names the package this file is already in.
+            return None;
+        }
+        let mut path = String::new();
+        for _ in 1..dots {
+            path.push_str("../");
+        }
+        path.push_str(&rest);
+        return Some(Target {
+            name: path,
+            quoted: false,
+            relative: true,
+            root_anchored: false,
+        });
+    }
     let dotted = name.replace("::", "/").replace('.', "/");
 
     // `use crate::identity::{hash_bytes, Identity};` names one module and
@@ -688,6 +892,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
     let in_project = ["crate", "self", "super"]
         .iter()
         .any(|p| dotted == *p || dotted.starts_with(&format!("{p}/")));
+    let root_anchored = dotted == "crate" || dotted.starts_with("crate/");
     let trimmed = ["crate/", "self/", "super/"]
         .iter()
         .find_map(|p| dotted.strip_prefix(p))
@@ -697,7 +902,8 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
     Some(Target {
         name: trimmed,
         quoted: false,
-        relative: in_project,
+        relative: in_project && !root_anchored,
+        root_anchored,
     })
 }
 
@@ -888,11 +1094,13 @@ fn report(
     }
 
     if per_file {
-        println!("\n{:<58} {:<8} {:<14} {:<14} {}", "file", "lang", "own", "surface", "state");
+        // Not clipped. A tool whose output cannot be fed back into the
+        // tool is a tool you have to transcribe by hand.
+        println!("\n{:<70} {:<8} {:<14} {:<14} {}", "file", "lang", "own", "surface", "state");
         for s in scanned {
             println!(
-                "{:<58} {:<8} {:<14} {:<14} {}",
-                clip(&s.rel, 58),
+                "{:<70} {:<8} {:<14} {:<14} {}",
+                s.rel,
                 s.language.name(),
                 s.surface.own.short(),
                 published[&s.rel].short(),
@@ -914,6 +1122,23 @@ fn report(
             }
         }
     }
+}
+
+/// Join an include against the directory it was written in, collapsing `.`
+/// and `..` the way a filesystem would. `../uv-common.h` from `src/unix/core.c`
+/// is `src/uv-common.h`.
+fn join(dir: &str, name: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in dir.split('/').chain(name.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn percent(part: usize, whole: usize) -> f64 {

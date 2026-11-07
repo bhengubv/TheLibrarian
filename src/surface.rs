@@ -183,15 +183,17 @@ impl Language {
         match self {
             Language::C => Ladder {
                 scanner: true,
-                real_code: Some("libuv, 365 of 369"),
+                real_code: Some("libuv, 369 of 369"),
                 complete: false,
                 own_unit: true,
                 real_route: Some("libclang, own-parse, ast-json"),
                 determinism: Some("008, 023"),
                 replayed: Some("020, 037"),
-                missing: "the include path. `#include \"internal.h\"` names one of \
-                          two files and only the build knows which, so 78 files \
-                          keep a hole in their citations",
+                missing: "four z/OS headers that are not in the tree, and a \
+                          dataset name that is not a path. The include-path \
+                          ambiguity that cost 78 files is gone: a quoted \
+                          include resolves against the including file's own \
+                          directory, which is C's own rule",
             },
             Language::Cpp => Ladder {
                 scanner: true,
@@ -201,116 +203,111 @@ impl Language {
                 real_route: Some("ast-json"),
                 determinism: Some("015"),
                 replayed: Some("041"),
-                missing: "the same include path, and a tree whose own dependencies \
-                          are all on disk - re2's Abseil is not, so 53 files \
-                          cannot be fully described here",
+                missing: "re2's Abseil is not on disk, so 63 of its files read \
+                          a header nothing here can describe. That is the \
+                          fixture, not the route - a tree whose own \
+                          dependencies are present would clear this rung",
             },
             Language::CSharp => Ladder {
                 scanner: true,
-                real_code: Some("circle-concierge, 624 of 626"),
-                complete: false,
+                real_code: Some("CircleAI, 1764 of 1783"),
+                complete: true,
                 own_unit: false,
                 real_route: Some("the reference assembly, 1313x"),
                 determinism: Some("005"),
                 replayed: Some("002, 012"),
-                missing: "its unit is an assembly and this scans files, so the \
-                          per-file figures describe something the compiler does \
-                          not build",
+                missing: "its unit is an assembly and this scans files, so \
+                          every per-file figure describes something the \
+                          compiler does not build. 19 files still refuse",
             },
             Language::Java => Ladder {
                 scanner: true,
-                real_code: Some("circleone, 230 of 230"),
-                complete: false,
+                real_code: Some("circleone, 42 of 42"),
+                complete: true,
                 own_unit: true,
                 real_route: None,
                 determinism: None,
                 replayed: None,
-                missing: "64 imports unresolved, no determinism gate, and nothing \
-                          better than the scanner. Its unit is a class, which is \
-                          a file, so the next rung is the cheapest in the range",
+                missing: "42 files is thin evidence - the 230 it used to show \
+                          were a build-time copy of another project. It needs \
+                          a real Java tree, and then a determinism gate",
             },
             Language::Kotlin => Ladder {
                 scanner: true,
-                real_code: Some("circleone, 173 of 180"),
-                complete: false,
+                real_code: Some("CircleAI, 580 of 581"),
+                complete: true,
                 own_unit: false,
                 real_route: None,
                 determinism: None,
                 replayed: None,
-                missing: "7 files still refuse, 67 imports unresolved, and its \
-                          unit is a file set rather than a file",
+                missing: "its unit is a file set rather than a file, and \
+                          nothing better than the scanner exists for it",
             },
             Language::Rust => Ladder {
                 scanner: true,
-                real_code: Some("this repository, 25 of 26"),
+                real_code: Some("CircleAI, 496 of 496"),
                 complete: false,
                 own_unit: false,
                 real_route: None,
                 determinism: None,
                 replayed: None,
-                missing: "its unit is a crate, not a file, and 9 use-paths do not \
-                          resolve. Rust also has its own incremental engine, so \
-                          the comparison here is against something that works",
+                missing: "3 paths of 496, all spelled `circle_ai::…` - the \
+                          crate's own name, which only Cargo.toml maps to a \
+                          directory. `crate::` and relative paths resolve \
+                          now. Its unit is a crate",
             },
             Language::Swift => Ladder {
                 scanner: true,
-                real_code: Some("xtool, 148 of 158"),
+                real_code: Some("CircleAI, 577 of 578"),
                 complete: true,
                 own_unit: false,
                 real_route: None,
                 determinism: Some("003, 005"),
                 replayed: None,
-                missing: "it already emits a module interface - the artifact this \
-                          project had to invent for C - and nothing in src/ \
-                          consumes it yet",
+                missing: "it already emits a module interface - the artifact \
+                          this project had to invent for C - and nothing in \
+                          src/ consumes it. Its unit is a module",
             },
             Language::Go => Ladder {
                 scanner: true,
-                real_code: Some("three trees, 792 of 792"),
+                real_code: Some("CircleAI, 539 of 539"),
                 complete: true,
                 own_unit: false,
                 real_route: None,
                 determinism: None,
                 replayed: None,
                 missing: "its unit is a package, and its own build cache is \
-                          already content-addressed - so the determinism gate \
+                          already content-addressed - so a determinism gate \
                           and a replay against Go's own tooling are the rungs \
-                          that would mean something",
+                          that would mean anything",
             },
             Language::Python => Ladder {
                 scanner: true,
-                real_code: Some("two trees, 25 of 25"),
-                complete: true,
+                real_code: Some("CircleAI, 977 of 981"),
+                complete: false,
                 own_unit: true,
                 real_route: None,
                 determinism: None,
                 replayed: None,
-                missing: "no determinism gate and no replay. And the floor is the \
-                          language's: anything can be replaced at runtime, so the \
-                          underscore convention is as far as visibility goes",
+                missing: "2 imports of 981 files, after relative imports and \
+                          parenthesised import lists were fixed. Then a \
+                          determinism gate - and the floor stays the \
+                          language's, since anything can be replaced at \
+                          runtime",
             },
             Language::ArkTs => Ladder {
                 scanner: true,
-                real_code: Some("Circle-OS, 3 of 5"),
-                complete: false,
+                real_code: Some("CircleAI, 1017 of 1021"),
+                complete: true,
                 own_unit: false,
                 real_route: None,
                 determinism: None,
                 replayed: None,
-                missing: "five files is not evidence. It needs a real ArkTS tree \
-                          before anything else on this row can be believed",
+                missing: "4 files still refuse, its unit is a module, and no \
+                          ArkTS toolchain here has ever built it - so the \
+                          determinism gate cannot be run at all",
             },
         }
-    }
-
-    /// Whether an import keyword can open a parenthesised group.
-    ///
-    /// Go writes its dependencies as `import ( … )` with one per line. Reading
-    /// only the first line recorded the dependency as `import (`, left every
-    /// path inside it at a depth no declaration claimed, and refused 503 of
-    /// CircleAI's 539 Go files on the closing bracket alone.
-    fn grouped_imports(self) -> bool {
-        matches!(self, Language::Go)
     }
 
     /// The directive that publishes a name without declaring anything.
@@ -900,26 +897,47 @@ pub fn of_source(language: Language, src: &str) -> Surface {
         }
 
         if let Some(found) = starts_with_word(trimmed, syn.imports) {
-            // A group: `import ( … )`, one dependency per line. Each line
-            // inside is its own import, and the whole block is covered.
-            if language.grouped_imports() && trimmed.ends_with('(') {
-                let end = group_end(&depths, i);
-                for k in (i + 1)..=end {
-                    let inner = plain_lines.get(k).copied().unwrap_or("").trim();
-                    if inner.is_empty() || inner == ")" {
-                        continue;
+            // `export` in ArkTS is both an import keyword and a modifier, and
+            // `export function add(…) {` opens a brace — so the group rule
+            // below would swallow the function as though it were a list of
+            // imported names. A line that declares something is a declaration
+            // first, whatever keyword it begins with.
+            let also_declares = (found == "export" || found == "using" || found == "import")
+                && has_declaration(trimmed, &syn);
+
+            // An import that opens a bracket, in any language that has one:
+            // Go's `import ( … )`, ArkTS's `import { … } from './x'`. Reading
+            // only the first line left every line inside at a depth no
+            // declaration claimed, and the sweep refused the file on the
+            // closing bracket — 503 of CircleAI's 539 Go files, and every
+            // multi-line import in ArkTS.
+            if let Some(end) = if also_declares {
+                None
+            } else {
+                bracket_group_end(&code_lines, i)
+            } {
+                imports.push(plain_lines.get(i).unwrap_or(&"").trim().to_string());
+                // The closing line is where `} from './x'` names the module.
+                if end != i {
+                    imports.push(plain_lines.get(end).unwrap_or(&"").trim().to_string());
+                }
+                // Only a real import LIST names one dependency per line. An
+                // `export default defineConfig({ … })` is a statement, and
+                // handing its contents to the resolver would invent imports
+                // out of object keys.
+                if found == "import" {
+                    for k in (i + 1)..end {
+                        let inner = plain_lines.get(k).copied().unwrap_or("").trim();
+                        if !inner.is_empty() {
+                            imports.push(inner.to_string());
+                        }
                     }
-                    imports.push(inner.to_string());
                 }
                 mark(&mut covered, i, end);
                 i = end + 1;
                 continue;
             }
             imports.push(plain_lines.get(i).unwrap_or(&"").trim().to_string());
-            // `export` in ArkTS is both an import keyword and a modifier, so a
-            // line that also declares something must not stop here.
-            let also_declares = (found == "export" || found == "using" || found == "import")
-                && has_declaration(trimmed, &syn);
             if !also_declares {
                 covered[i] = true;
                 i += 1;
@@ -935,7 +953,15 @@ pub fn of_source(language: Language, src: &str) -> Surface {
             continue;
         }
 
-        if starts_with_any(trimmed, syn.annotation_starts) {
+        // An annotation line that also declares something is a declaration,
+        // not an annotation. `@main struct DemoApp: ExampleApp {` folded as an
+        // attribute left the struct's whole body claimed by nobody, and the
+        // sweep refused 10 of xtool's Swift files on it.
+        //
+        // The test is a declaration KEYWORD, deliberately, and not the
+        // bare-declarator path C and C++ use: `#if defined(ONE)` would
+        // otherwise be read as a declaration of something called `defined`.
+        if starts_with_any(trimmed, syn.annotation_starts) && !has_declaration(trimmed, &syn) {
             // An attribute, an annotation or a conditional directive. It
             // changes what follows it — `#if`, `@Override`, `#[repr(C)]` — so
             // it goes into the remainder rather than being dropped.
@@ -1026,20 +1052,30 @@ fn mark(covered: &mut [bool], from: usize, to: usize) {
     }
 }
 
-/// Where a bracketed group that opens on line `start` closes.
+/// If the line at `start` opens a bracket that closes on a later line, which
+/// line that is.
 ///
-/// The first line after it that leaves the depth back where it began. Used for
-/// an import group, where there is no declaration to take an extent from.
-fn group_end(depths: &[i32], start: usize) -> usize {
-    let base = depths[start];
-    let mut i = start;
-    while i + 1 < depths.len() {
-        if depths[i + 1] <= base {
-            return i;
+/// Counted here rather than read out of the depth table, because Python has no
+/// depth table — its blocks are indentation, so every line reads as depth 0 —
+/// and `from .contracts import ( … )` is the commonest multi-line import in
+/// the range. 372 of CircleAI's 981 Python files refused on the names inside
+/// one.
+fn bracket_group_end(code: &[&str], start: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (n, line) in code.iter().enumerate().skip(start) {
+        for ch in line.chars() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
         }
-        i += 1;
+        if depth <= 0 {
+            // Balanced on its own line: an ordinary one-line import.
+            return if n > start { Some(n) } else { None };
+        }
     }
-    depths.len().saturating_sub(1)
+    None
 }
 
 /// Where a backslash-continued line ends. A multi-line macro is one line of
@@ -1172,22 +1208,54 @@ fn at(b: &[u8], i: usize, needle: &str) -> bool {
 }
 
 /// Brace depth at the start of each line, counted over the scrubbed copy.
+///
+/// A preprocessor directive's brackets are NOT counted, and that is not a
+/// shortcut. libuv writes
+///
+/// ```text
+///   #define UV_BEGIN_DISABLE_CRT_ASSERT()  \
+///     {                                    \
+///       …
+///   #define UV_END_DISABLE_CRT_ASSERT()    \
+///       …                                  \
+///     }
+/// ```
+///
+/// — a brace opened in one macro and closed in another. Counted as block
+/// structure, the depth stays one too deep for the rest of the file, every
+/// later top-level line looks nested, nothing claims it, and the sweep refuses
+/// the file. A macro is text the preprocessor pastes, not a block.
 fn depth_at_line_start(lines: &[&str], syn: &Syntax) -> Vec<i32> {
     let mut out = Vec::with_capacity(lines.len());
     let mut depth = 0i32;
+    let hash_directives = syn.annotation_starts.contains(&"#");
+    let mut in_directive = false;
     for line in lines {
         out.push(depth);
-        if matches!(syn.layout, Layout::Braces) {
-            for ch in line.chars() {
-                match ch {
-                    '{' | '(' | '[' => depth += 1,
-                    '}' | ')' | ']' => depth -= 1,
-                    _ => {}
-                }
+        if !matches!(syn.layout, Layout::Braces) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if hash_directives {
+            if trimmed.starts_with('#') {
+                in_directive = true;
             }
-            if depth < 0 {
-                depth = 0;
+            if in_directive {
+                // A continued directive runs on until a line that does not
+                // end in a backslash.
+                in_directive = line.trim_end().ends_with('\\');
+                continue;
             }
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth < 0 {
+            depth = 0;
         }
     }
     out
