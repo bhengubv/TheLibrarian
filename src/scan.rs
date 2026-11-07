@@ -360,11 +360,15 @@ struct Index {
     /// extension. `src/net/http.go` is reachable as `src/net/http`,
     /// `net/http` and `http`.
     by_suffix: BTreeMap<String, Vec<String>>,
+    /// Every directory, by a suffix of itself, to the files in it. A Go
+    /// package and a Java package are directories, not files.
+    by_dir: BTreeMap<String, Vec<String>>,
 }
 
 impl Index {
     fn of(scanned: &[Scanned]) -> Index {
         let mut by_suffix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for s in scanned {
             let stem = s
                 .rel
@@ -395,8 +399,52 @@ impl Index {
                 let pkg = stem.trim_end_matches("/__init__").to_ascii_lowercase();
                 by_suffix.entry(pkg).or_default().push(s.rel.clone());
             }
+            // And the directory, because in Go the unit of import is a
+            // PACKAGE, which is a directory of files and not a file. An
+            // index that only knew files could not resolve a single
+            // in-project Go import, and would then have called every one of
+            // them somebody else's library — which is the quiet direction:
+            // a change in your own package reaching nothing.
+            if let Some((dir, _)) = s.rel.rsplit_once('/') {
+                let parts: Vec<&str> = dir.split('/').collect();
+                for start in 0..parts.len() {
+                    let suffix = parts[start..].join("/").to_ascii_lowercase();
+                    if suffix.is_empty() {
+                        continue;
+                    }
+                    let at = by_dir.entry(suffix).or_default();
+                    if !at.contains(&s.rel) {
+                        at.push(s.rel.clone());
+                    }
+                }
+            }
         }
-        Index { by_suffix }
+        Index { by_suffix, by_dir }
+    }
+
+    /// What one import name points at, trying the most specific reading first.
+    ///
+    /// An import is matched against suffixes of itself, longest first, so
+    /// `github.com/bhengubv/aether/transport` finds the directory `transport`
+    /// after the module prefix fails. A file match of more than one is an
+    /// ambiguity and refuses to guess; a directory match of more than one is a
+    /// package, which is several files by definition.
+    fn lookup(&self, name: &str) -> Hit {
+        let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
+        for start in 0..parts.len() {
+            let probe = parts[start..].join("/").to_ascii_lowercase();
+            if let Some(hits) = self.by_suffix.get(&probe) {
+                return if hits.len() == 1 {
+                    Hit::Files(hits.clone())
+                } else {
+                    Hit::Ambiguous(hits.clone())
+                };
+            }
+            if let Some(hits) = self.by_dir.get(&probe) {
+                return Hit::Files(hits.clone());
+            }
+        }
+        Hit::Missing
     }
 
     /// Turn one file's import lines into in-project paths.
@@ -413,35 +461,75 @@ impl Index {
             let Some(target) = import_target(line, s.language) else {
                 continue;
             };
-            let looks_local = target.relative || !target.name.is_empty() && target.quoted;
-            let key = target.name.to_ascii_lowercase();
-            match self.by_suffix.get(&key) {
-                Some(hits) if hits.len() == 1 => {
-                    if hits[0] != s.rel {
-                        cites.insert(hits[0].clone());
+            // What "definitely in-project" means is the language's business,
+            // not a quote mark's. In C, `#include "x.h"` says local by the
+            // language's own rules. In Go, `import "fmt"` is quoted and is the
+            // standard library, so treating a quote as local would have marked
+            // every Go dependency unresolved and disqualified every file.
+            // Go's own rule, the one the go command itself uses: an import
+            // path whose first element holds no dot is reserved for the
+            // standard library. Without it, `import "sync"` was matched
+            // against two files in the tree that happen to be called sync.go
+            // and reported as an ambiguity — 57 of aether-protocol's 230 files
+            // disqualified by the standard library.
+            if s.language == Language::Go
+                && !target.relative
+                && !target
+                    .name
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .contains('.')
+            {
+                continue;
+            }
+            let looks_local = target.relative
+                || (target.quoted && matches!(s.language, Language::C | Language::Cpp));
+            match self.lookup(&target.name) {
+                Hit::Files(hits) => {
+                    for h in hits {
+                        if h != s.rel {
+                            cites.insert(h);
+                        }
                     }
                 }
-                Some(hits) => {
+                Hit::Ambiguous(hits) => {
                     // Two files answer the same name. Citing one would be a
                     // guess, and citing both would key this file on something
                     // it does not read.
-                    let mut named: Vec<&str> = hits.iter().map(|h| h.as_str()).collect();
+                    //
+                    // This is the biggest remaining hole and it is not a bug:
+                    // `#include "internal.h"` matches src/unix/internal.h and
+                    // src/win/internal.h, and which one a unit gets is decided
+                    // by the include path the BUILD passes, not by the source.
+                    // Only the build knows what a unit reads.
+                    let mut named: Vec<String> = hits;
                     named.sort();
                     unresolved.push(format!(
                         "{} matches {} files in the tree: {}",
                         target.name,
-                        hits.len(),
+                        named.len(),
                         named.join(", ")
                     ));
                 }
-                None if looks_local => {
-                    unresolved.push(format!("{} looks in-project and is not in the tree", target.name))
-                }
-                None => {}
+                Hit::Missing if looks_local => unresolved.push(format!(
+                    "{} looks in-project and is not in the tree",
+                    target.name
+                )),
+                Hit::Missing => {}
             }
         }
         (cites.into_iter().collect(), unresolved)
     }
+}
+
+/// What an import name was found to be.
+enum Hit {
+    /// One file, or every file of a package.
+    Files(Vec<String>),
+    /// Several files answer the same name and nothing in the source says which.
+    Ambiguous(Vec<String>),
+    Missing,
 }
 
 struct Target {
@@ -1031,6 +1119,111 @@ mod tests {
         // both and reported 104 of libuv's files as unresolvable.
         assert_eq!(t.name, "uv.h");
         assert!(t.quoted);
+    }
+
+    #[test]
+    fn a_go_package_is_a_directory_of_files_not_a_file() {
+        // Go's unit of import is a package, which is a directory. An index
+        // that only knew files could not resolve a single in-project Go
+        // import — and would then have called every one of them somebody
+        // else's library, which is the direction that loses changes.
+        let t = Tree::new("go-package");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial() error {\n\treturn nil\n}\n",
+        );
+        t.file(
+            "transport/frame.go",
+            "package transport\n\nfunc Encode() []byte {\n\treturn nil\n}\n",
+        );
+        t.file(
+            "main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/example/app/transport\"\n)\n\nfunc main() {\n\tfmt.Println(transport.Dial())\n}\n",
+        );
+        let scanned = scan(&t.0);
+        let main = scanned.iter().find(|s| s.rel == "main.go").unwrap();
+        assert!(
+            main.surface.keyable(),
+            "a grouped import block must not refuse the file: {:?}",
+            main.surface.refusals
+        );
+        assert_eq!(
+            main.cites,
+            vec![
+                "transport/conn.go".to_string(),
+                "transport/frame.go".to_string()
+            ],
+            "every file of the package is cited: {:?}",
+            main.unresolved
+        );
+        assert!(main.unresolved.is_empty(), "{:?}", main.unresolved);
+    }
+
+    #[test]
+    fn the_go_standard_library_is_not_a_file_in_the_tree() {
+        // `import "sync"` is the standard library even in a tree that happens
+        // to hold a sync.go. Go's own rule decides it: no dot in the first
+        // path element means stdlib.
+        let t = Tree::new("go-stdlib");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file("internal/sync.go", "package internal\n\nfunc Wait() {}\n");
+        t.file("other/sync.go", "package other\n\nfunc Wait() {}\n");
+        t.file(
+            "main.go",
+            "package main\n\nimport (\n\t\"sync\"\n)\n\nfunc main() {\n\tvar m sync.Mutex\n\t_ = m\n}\n",
+        );
+        let scanned = scan(&t.0);
+        let main = scanned.iter().find(|s| s.rel == "main.go").unwrap();
+        assert!(main.cites.is_empty(), "{:?}", main.cites);
+        assert!(
+            main.unresolved.is_empty(),
+            "the standard library is not an unresolved in-project import: {:?}",
+            main.unresolved
+        );
+        assert!(main.sound());
+    }
+
+    #[test]
+    fn a_go_dependencys_unexported_edit_does_not_reach_its_dependent() {
+        // Go states visibility in the identifier itself — the only language in
+        // the range that does — so this is the one place the scheme can be
+        // exact without knowing anything about types.
+        let t = Tree::new("go-propagate");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial() error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn nil\n}\n",
+        );
+        t.file(
+            "main.go",
+            "package main\n\nimport (\n\t\"github.com/example/app/transport\"\n)\n\nfunc main() {\n\t_ = transport.Dial()\n}\n",
+        );
+
+        let key_of = |t: &Tree| {
+            let s = scan(&t.0);
+            let published: BTreeMap<String, Identity> =
+                s.iter().map(|f| (f.rel.clone(), f.surface.published())).collect();
+            s.iter()
+                .find(|f| f.rel == "main.go")
+                .unwrap()
+                .key(&published)
+        };
+        let before = key_of(&t);
+
+        // An unexported function's body. Nothing a dependent can see.
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial() error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn errors.New(\"x\")\n}\n",
+        );
+        assert_eq!(before, key_of(&t), "an unexported body must not propagate");
+
+        // An exported signature. It must.
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial(addr string) error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn nil\n}\n",
+        );
+        assert_ne!(before, key_of(&t), "an exported signature must propagate");
     }
 
     #[test]

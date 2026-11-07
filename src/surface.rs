@@ -174,6 +174,16 @@ impl Language {
         matches!(self, Language::C | Language::Cpp)
     }
 
+    /// Whether an import keyword can open a parenthesised group.
+    ///
+    /// Go writes its dependencies as `import ( … )` with one per line. Reading
+    /// only the first line recorded the dependency as `import (`, left every
+    /// path inside it at a depth no declaration claimed, and refused 503 of
+    /// CircleAI's 539 Go files on the closing bracket alone.
+    fn grouped_imports(self) -> bool {
+        matches!(self, Language::Go)
+    }
+
     /// The directive that publishes a name without declaring anything.
     ///
     /// A `#define` in a header is as public as a function in it, and folding
@@ -681,6 +691,21 @@ pub fn of_source(language: Language, src: &str) -> Surface {
         }
 
         if let Some(found) = starts_with_word(trimmed, syn.imports) {
+            // A group: `import ( … )`, one dependency per line. Each line
+            // inside is its own import, and the whole block is covered.
+            if language.grouped_imports() && trimmed.ends_with('(') {
+                let end = group_end(&depths, i);
+                for k in (i + 1)..=end {
+                    let inner = plain_lines.get(k).copied().unwrap_or("").trim();
+                    if inner.is_empty() || inner == ")" {
+                        continue;
+                    }
+                    imports.push(inner.to_string());
+                }
+                mark(&mut covered, i, end);
+                i = end + 1;
+                continue;
+            }
             imports.push(plain_lines.get(i).unwrap_or(&"").trim().to_string());
             // `export` in ArkTS is both an import keyword and a modifier, so a
             // line that also declares something must not stop here.
@@ -790,6 +815,22 @@ fn mark(covered: &mut [bool], from: usize, to: usize) {
     for c in covered.iter_mut().take(last + 1).skip(from) {
         *c = true;
     }
+}
+
+/// Where a bracketed group that opens on line `start` closes.
+///
+/// The first line after it that leaves the depth back where it began. Used for
+/// an import group, where there is no declaration to take an extent from.
+fn group_end(depths: &[i32], start: usize) -> usize {
+    let base = depths[start];
+    let mut i = start;
+    while i + 1 < depths.len() {
+        if depths[i + 1] <= base {
+            return i;
+        }
+        i += 1;
+    }
+    depths.len().saturating_sub(1)
 }
 
 /// Where a backslash-continued line ends. A multi-line macro is one line of

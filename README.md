@@ -67,10 +67,18 @@ And with `hash_bytes` given an extra **parameter** instead:
 One file's surface moved and it reached nine dependents, which is the half that
 must never be lost.
 
-**Nine of the ten languages have been run against real trees**: C (libuv, 365
-of 369 files), C++ (re2), C# (circle-concierge, 624 of 626), Java and Kotlin
-(circleone), Swift (xtool), Rust and Python (this repository), ArkTS. Go has a
-route and no real-code evidence yet.
+**All ten languages have been run against real trees**: C (libuv, 365 of 369
+files), C++ (re2), C# (circle-concierge, 624 of 626), Java and Kotlin
+(circleone), Swift (xtool), Rust and Python (this repository), ArkTS, and Go -
+**792 files across three trees, every one keyed and every one fully described**.
+
+Go came out the cleanest in the range and the reason is the language rather
+than the scanner. It states visibility in the identifier itself, so what is
+exported needs no type knowledge to work out; and its own tooling rule - an
+import path with no dot in its first element is the standard library - says
+precisely which dependencies are someone else's. Every other language needed a
+guess somewhere. [LANGUAGES.md](docs/LANGUAGES.md) picked Go as the control for
+a different reason, and it earns the name here too.
 
 Two things it is honest about, in the output rather than in a footnote. A
 **refused** file is rebuilt every time, and the count is printed per language. A
