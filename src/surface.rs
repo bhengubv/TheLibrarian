@@ -214,7 +214,7 @@ impl Language {
                 complete: true,
                 own_unit: false,
                 real_route: Some("the reference assembly, 1313x"),
-                determinism: Some("005"),
+                determinism: Some("001"),
                 replayed: Some("002, 012"),
                 missing: "its unit is an assembly and this scans files, so \
                           every per-file figure describes something the \
@@ -226,11 +226,13 @@ impl Language {
                 complete: true,
                 own_unit: true,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, nothing turned off"),
                 replayed: None,
                 missing: "42 files is thin evidence - the 230 it used to show \
                           were a build-time copy of another project. It needs \
-                          a real Java tree, and then a determinism gate",
+                          a real Java tree, and then a replay over its \
+                          history. Furthest along of the six that had no gate \
+                          this morning",
             },
             Language::Kotlin => Ladder {
                 scanner: true,
@@ -238,23 +240,24 @@ impl Language {
                 complete: true,
                 own_unit: false,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, nothing turned off"),
                 replayed: None,
                 missing: "its unit is a file set rather than a file, and \
-                          nothing better than the scanner exists for it",
+                          nothing better than the scanner exists for it. One \
+                          of only two languages in the range that reproduce \
+                          with nothing turned off",
             },
             Language::Rust => Ladder {
                 scanner: true,
                 real_code: Some("CircleAI, 496 of 496"),
-                complete: false,
+                complete: true,
                 own_unit: false,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, -C link-arg=/DEBUG:NONE"),
                 replayed: None,
-                missing: "3 paths of 496, all spelled `circle_ai::…` - the \
-                          crate's own name, which only Cargo.toml maps to a \
-                          directory. `crate::` and relative paths resolve \
-                          now. Its unit is a crate",
+                missing: "its unit is a crate, not a file, and it already has \
+                          an incremental engine of its own - so a route here \
+                          is measured against something that works",
             },
             Language::Swift => Ladder {
                 scanner: true,
@@ -262,7 +265,7 @@ impl Language {
                 complete: true,
                 own_unit: false,
                 real_route: None,
-                determinism: Some("003, 005"),
+                determinism: Some("005"),
                 replayed: None,
                 missing: "it already emits a module interface - the artifact \
                           this project had to invent for C - and nothing in \
@@ -274,12 +277,13 @@ impl Language {
                 complete: true,
                 own_unit: false,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, -trimpath"),
                 replayed: None,
                 missing: "its unit is a package, and its own build cache is \
-                          already content-addressed - so a determinism gate \
-                          and a replay against Go's own tooling are the rungs \
-                          that would mean anything",
+                          already content-addressed - so a replay against \
+                          Go's own tooling is the rung that would mean \
+                          something. Its default build is the least \
+                          reproducible in the range: 164,806 bytes move",
             },
             Language::Python => Ladder {
                 scanner: true,
@@ -287,13 +291,13 @@ impl Language {
                 complete: false,
                 own_unit: true,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, hash-based pyc"),
                 replayed: None,
-                missing: "2 imports of 981 files, after relative imports and \
-                          parenthesised import lists were fixed. Then a \
-                          determinism gate - and the floor stays the \
-                          language's, since anything can be replaced at \
-                          runtime",
+                missing: "2 imports of 981, and they are not fixable from the \
+                          source: two modules share a name and sys.path \
+                          decides, which is C's include-path problem in \
+                          another language. The floor stays the language's \
+                          besides, since anything can be replaced at runtime",
             },
             Language::ArkTs => Ladder {
                 scanner: true,
@@ -301,11 +305,11 @@ impl Language {
                 complete: true,
                 own_unit: false,
                 real_route: None,
-                determinism: None,
+                determinism: Some("043, via tsc - a stand-in"),
                 replayed: None,
-                missing: "4 files still refuse, its unit is a module, and no \
-                          ArkTS toolchain here has ever built it - so the \
-                          determinism gate cannot be run at all",
+                missing: "its gate was passed by TYPESCRIPT standing in for \
+                          it, because no ArkTS toolchain exists here. 4 files \
+                          still refuse and its unit is a module",
             },
         }
     }

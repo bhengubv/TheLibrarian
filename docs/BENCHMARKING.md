@@ -46,7 +46,8 @@ are the usual sources.
 
 It is also cheap to test, which is the main argument for doing it first.
 
-**Passing for four of ten: C#, Swift, C and C++.** Each of the first three needed
+**Passing for TEN of ten, as of [experiment 043](../experiments/043-determinism-six-languages/RESULT.md).**
+Four had it before that one: C#, Swift, C and C++. Each of the first three needed
 something turned off, and the sources were different every time — a commit hash
 stamped in by SourceLink, a compiler version written into the module interface,
 and in C a wall clock written into every object file's header. The flag that

@@ -643,9 +643,21 @@ impl Index {
                 .filter(|(_, ext)| ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
                 .map(|(head, _)| head.to_string());
             for probe in [Some(joined), bare].into_iter().flatten() {
-                if let Some(hits) = self.by_exact.get(&probe.to_ascii_lowercase()) {
+                let key = probe.to_ascii_lowercase();
+                if let Some(hits) = self.by_exact.get(&key) {
                     let hits = self.of_family(hits, want);
                     if hits.len() == 1 {
+                        return Some(hits);
+                    }
+                }
+                // A module can be a DIRECTORY with no file of its own name:
+                // `crate::hosting` is `hosting/` and there is no hosting.rs
+                // beside it. Citing every file in the directory is broader
+                // than the one the item is declared in, which costs rebuilds
+                // and cannot miss a change.
+                if let Some(hits) = self.by_dir.get(&key) {
+                    let hits = self.of_family(hits, want);
+                    if !hits.is_empty() {
                         return Some(hits);
                     }
                 }
@@ -716,6 +728,23 @@ impl Index {
                     }
                 }
             }
+            // `use super::X` from inference/chat_generator.rs means the
+            // module file inference.rs - which is neither beside the file nor
+            // at the crate root, so neither of the other two probes can see
+            // it.
+            if target.parent_anchored {
+                let dir = s.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if let Some((parent, own)) = dir.rsplit_once('/') {
+                    if let Some(hits) = self.beside(parent, own, s.language) {
+                        for h in hits {
+                            if h != s.rel {
+                                cites.insert(h);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             if target.relative || quoted_local {
                 let dir = s.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 if let Some(hits) = self.beside(dir, &target.name, s.language) {
@@ -727,7 +756,8 @@ impl Index {
                     continue;
                 }
             }
-            let looks_local = target.relative || quoted_local || target.root_anchored;
+            let looks_local =
+                target.relative || quoted_local || target.root_anchored || target.parent_anchored;
             match self.lookup(&target.name, s.language) {
                 Hit::Files(hits) => {
                     for h in hits {
@@ -785,6 +815,10 @@ struct Target {
     /// `crate::selector` is the crate root's selector module and cannot mean
     /// `networking/selector.rs`, however many files share the name.
     root_anchored: bool,
+    /// Spelled relative to the PARENT module: Rust's `super::`. The parent of
+    /// `inference/chat_generator.rs` is the module file `inference.rs`, which
+    /// is neither in its own directory nor at the crate root.
+    parent_anchored: bool,
 }
 
 /// What one import line names, normalised to a path-ish string.
@@ -804,6 +838,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
             quoted: true,
             relative: name.starts_with('.'),
             root_anchored: false,
+parent_anchored: false,
         });
     }
     // A quoted module path: JavaScript, TypeScript, ArkTS, Swift's @_exported.
@@ -818,6 +853,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
                     quoted: true,
                     relative: name.starts_with('.'),
                     root_anchored: false,
+parent_anchored: false,
                 });
             }
         }
@@ -867,6 +903,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
             quoted: false,
             relative: true,
             root_anchored: false,
+parent_anchored: false,
         });
     }
     let dotted = name.replace("::", "/").replace('.', "/");
@@ -893,6 +930,7 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
         .iter()
         .any(|p| dotted == *p || dotted.starts_with(&format!("{p}/")));
     let root_anchored = dotted == "crate" || dotted.starts_with("crate/");
+    let parent_anchored = dotted == "super" || dotted.starts_with("super/");
     let trimmed = ["crate/", "self/", "super/"]
         .iter()
         .find_map(|p| dotted.strip_prefix(p))
@@ -902,8 +940,9 @@ fn import_target(line: &str, language: Language) -> Option<Target> {
     Some(Target {
         name: trimmed,
         quoted: false,
-        relative: in_project && !root_anchored,
+        relative: in_project && !root_anchored && !parent_anchored,
         root_anchored,
+        parent_anchored,
     })
 }
 
