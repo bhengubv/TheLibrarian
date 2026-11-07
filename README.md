@@ -75,23 +75,35 @@ a sentence per language saying what the next rung actually is.
 
 | language | 1234567 | reached | unit | evidence |
 | --- | --- | --- | --- | --- |
+| C# | `+++++++` | **7 of 7** | assembly | CircleAI, 1764 of 1783 |
 | C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
-| C# | `+++-+++` | **6 of 7** | assembly | CircleAI, 1764 of 1783 |
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
+| Swift | `++++++-` | **6 of 7** | module | CircleAI, 577 of 578 |
 | Java | `++++-+-` | 5 of 7 | class | circleone, 42 of 42 |
 | ArkTS | `+++--+-` | 4 of 7 | module | CircleAI, 1017 of 1021 |
 | Go | `+++--+-` | 4 of 7 | package | CircleAI, 539 of 539 |
 | Kotlin | `+++--+-` | 4 of 7 | file set | CircleAI, 580 of 581 |
 | Python | `++-+-+-` | 4 of 7 | module | CircleAI, 977 of 981 |
 | Rust | `+++--+-` | 4 of 7 | crate | CircleAI, 496 of 496 |
-| Swift | `+++--+-` | 4 of 7 | module | CircleAI, 577 of 578 |
 
-**47 of 70 rungs. The outline is complete; the polish is not.**
+**50 of 70 rungs. The outline is complete; the polish is not.**
 
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
-**4** the scheme's unit is the language's unit - **5** a route better than the
-scanner - **6** the determinism gate passes - **7** replayed over real history.
+**4** the **best route's** unit is the language's unit - **5** a route better
+than the scanner - **6** the determinism gate passes - **7** replayed over real
+history.
+
+**Swift reaches 6 of 7** in
+[044](experiments/044-swift-interface-in-the-product/RESULT.md): it already
+emits a `.swiftinterface` — the artifact this project had to invent for C — and
+`librarian swift-module` now keys a module on it, asking the compiler only when
+the sources have moved.
+
+Rung 4 reads *the best route's* unit, which is a correction: rungs 5 and 7 were
+already scored that way, and scoring rung 4 against the scanner alone said C#
+had the wrong unit while `librarian build <csproj>` had been keying assemblies
+since the first week. It understated two languages rather than flattering them.
 
 Rung 3 is measured by `scan` and moves when the tree does. Rungs 5 to 7 each
 name the experiment that established them. Nothing in the table is a judgement
@@ -203,6 +215,8 @@ What is established, with the measurement attached:
 | Whether the machine is measured or only listed | **It was only listed, and the omission was the largest number in the project.** `assessments.rs` reported core counts, installed memory and a governor's name - every row a fact read out of a file - and `accelerator.* = unmeasured`. It now measures the cache hierarchy, memory copy bandwidth, and **what a stat and a 64 KB read cost in a named directory**: on this machine **1 µs and 4 µs on the local disk against 391 µs and 1937 µs on the mount the checkout lives on**, agreeing within 1% with an independent instrument, and classified **IMPOSED** - the hardware answers a stat in one microsecond, something in the way charges 391, and lifting it means moving the tree. Under WSL there is no `cpufreq` at all, so the module's two original examples of an imposed limit - a frequency ceiling and a governor - **cannot be read here**, and that is stated rather than guessed. One failing test then settled a rule worth more than the rows: **a cost reading must not be in a work identity.** Buckets are not stable either - under test-suite load a bandwidth reading crossed a bucket edge and the machine identity moved, which in a catalogue means every unit misses because the machine got busy - and the deeper reason is that **an identity is over what can change an output, not what can change a cost**: the same tree on both filesystems produces byte-identical objects nine times apart in wall time. [040](experiments/040-the-machine-measured/RESULT.md) |
 
 | What it costs on real C++ history | **7.29x the wall time and 37.1% of rebuilds avoided - worse than C on both counts, on the tree Plan 6 went looking for.** 99 first-parent commits of re2, pinned to the last revision whose library needs no Abseil, through the same harness parameterised by fixture. Both gates hold: identity rebuilt a subset of the timestamp rule's set on every commit and all **2037** units served from the shelf compiled to byte-identical objects. 245 rebuilds become **154** where **79** were needed, so the timestamp rule wastes 67.8% and identity 48.7%. **A derivation here is relatively CHEAPER than on libuv - 227% of a compile against 387% - and the replay is dearer anyway**, because re2's median unit compiles in **11 ms** against the 529 ms a unit 035 measured on a real C++ tree, and 50 of 99 commits have nothing stale at all. **027's trap, a sixth time**: the plan wanted C++ for a bigger denominator and got a tree whose compiles are tiny. And before any of that, the route **could not key a single unit of C++**: a file-header comment and 22 implicit using-shadows are top-level nodes with no name, and the walk refused every unit over each in turn - the second one against a rule `interface.rs` had stated since 015 and never asked at its own top level. [041](experiments/041-a-cpp-tree-replayed/RESULT.md) |
+
+| Whether a toolchain that already publishes an interface can simply be read | **Yes, and it found a hole in our own normalisation.** Swift emits a `.swiftinterface` — its public surface, in text, bodies stripped — and `librarian swift-module` keys a module on it. 003's five Collection variants reproduce through the product: a comment, a body change and a new private member leave the surface **identical**, a new public method moves it, and asking twice about an unchanged module runs **no compiler at all**. The hole: 6.4.1 writes its version into a FOURTH header line that nothing was lifting, so a compiler upgrade would still have moved every module's surface — which is exactly what [002](experiments/002-replay-circleai-core/REPLAY.md) measured as 0% on the .NET side before SourceLink was stripped. Found by emitting a real interface instead of trusting the one quoted in the earlier result. And 003's harness never checked the compiler's exit status, so a variant that did not compile read a stale artifact and passed; this one refuses with the compiler's own error. [044](experiments/044-swift-interface-in-the-product/RESULT.md) |
 
 | Whether every toolchain in the range is reproducible enough to key on | **Gate 1 now passes for ten of ten languages**, where it passed for four. One harness, six new languages, two arms each - as it ships, and with whatever had to be turned off, named. **Java and Kotlin reproduce with nothing turned off**; Rust needs `-C link-arg=/DEBUG:NONE` and its 16 differing bytes are the `RSDS` PDB GUID, which is [008](experiments/008-c-determinism/RESULT.md)'s COFF clock in another costume; Go moves **164,806 bytes** until given `-trimpath`. And **Python's default is this project's whole argument in four bytes**: a `.pyc` is invalidated by comparing a clock reading, the four that differ sit at offset 10 and are the source's mtime, and the fix shipped in the standard library in 2017 is to hash the content instead. Two defects in the harness were mine - outputs named differently, so the linker wrote different debug names into them, and a failing arm that PASSED because nothing touched the source's mtime and the gate never reached its own case. [043](experiments/043-determinism-six-languages/RESULT.md) |
 
@@ -444,6 +458,7 @@ it does not show.
 | [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build. Three defects, and the third was not in the key: **the key cannot be more precise than the compiler's dead-code elimination**, and ours emitted every unused `static` in every header — 110,320 bytes of it. Both gates pass now, and **032's 1.2-4.1% is a marginal walk measured on a debug binary**: 2.3-11.5% of a release compile, where a deciding derivation is 93-109% of one |
 | [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary. **The own-parse route over the same 100 commits: 54.7% avoided at 2.18x, both gates passing, 3301 units byte-identical** |
 | [041](experiments/041-a-cpp-tree-replayed/RESULT.md) | The replay over a C++ tree with real history - 99 commits of re2, pinned before its Abseil dependency. **37.1% avoided at 7.29x the wall time**, both gates passing over 2037 served units, and **worse than C on both counts** because re2's median unit compiles in 11 ms. It also found two shapes that refused every unit of C++ - an unattached comment and an implicit using-shadow - and the method lesson: **enumerate the class of defect before re-running the measurement**, which turned one run per shape into one survey |
+| [044](experiments/044-swift-interface-in-the-product/RESULT.md) | Rung 5 for Swift: the module interface its own compiler emits, consumed by `src/` rather than by a shell script. Reproduces 003's table through the product, adds the exit-status check 003 lacked, and lifts a third header line that was putting the compiler's version back into the content |
 | [043](experiments/043-determinism-six-languages/RESULT.md) | Gate 1 for the six languages that had no gate: Java, Kotlin, Rust, Python, Go and ArkTS. **Ten of ten pass now.** One harness rather than six, which is 024's rule, and each language's condition is named rather than left in the experiment that found it. ArkTS was measured through **TypeScript as a stand-in**, because no ArkTS toolchain exists on this machine - the rung is held up by a different compiler than the one named, and says so |
 | [042](experiments/042-the-libclang-scheme-on-windows/RESULT.md) | The libclang extraction route on Windows and in `src/`. **No download: the toolchain already had a 96 MB `libclang.dll` and was missing 27 KB of headers.** It found `clang_Cursor_Evaluate` aborting on a wide string literal - a crash on an asserts build, a UTF-16 buffer read as bytes on a release one - and 026's own precision and consistency gates re-run unchanged over the ported renderer: **31 caught, 3 wasted, 0 missed, 963 of 963 names consistent** |
 | [040](experiments/040-the-machine-measured/RESULT.md) | The machine measured rather than listed: the cache hierarchy, memory bandwidth, and **a stat at 1 µs on the local disk against 391 µs on the mount the checkout lives on** - 391x, agreeing within 1% with an independent instrument, and classified **imposed**, because the hardware answers in one microsecond and something in the way charges for the rest. It also settled a rule: **a cost reading never goes into a work identity**, since the same tree on both filesystems produces byte-identical objects |

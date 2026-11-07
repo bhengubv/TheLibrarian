@@ -212,13 +212,16 @@ impl Language {
                 scanner: true,
                 real_code: Some("CircleAI, 1764 of 1783"),
                 complete: true,
-                own_unit: false,
+                own_unit: true,
                 real_route: Some("the reference assembly, 1313x"),
                 determinism: Some("001"),
                 replayed: Some("002, 012"),
-                missing: "its unit is an assembly and this scans files, so \
-                          every per-file figure describes something the \
-                          compiler does not build. 19 files still refuse",
+                missing: "nothing on this ladder - `librarian build <csproj>` \
+                          keys an assembly, which is its unit. What is left for \
+                          C# is not a rung: it is the one language where the \
+                          cost criterion PASSES, so the open question is \
+                          whether that survives a tree nobody chose to flatter \
+                          it. 19 of 1783 files still refuse the scanner",
             },
             Language::Java => Ladder {
                 scanner: true,
@@ -263,13 +266,14 @@ impl Language {
                 scanner: true,
                 real_code: Some("CircleAI, 577 of 578"),
                 complete: true,
-                own_unit: false,
-                real_route: None,
+                own_unit: true,
+                real_route: Some("044, the interface it already emits"),
                 determinism: Some("005"),
                 replayed: None,
-                missing: "it already emits a module interface - the artifact \
-                          this project had to invent for C - and nothing in \
-                          src/ consumes it. Its unit is a module",
+                missing: "a replay over real history, which is the only rung \
+                          it has left. Its route keys a MODULE, and the \
+                          artifact it keys on is handed over by the toolchain \
+                          for nothing - the thing C had to have invented",
             },
             Language::Go => Ladder {
                 scanner: true,
@@ -568,9 +572,16 @@ pub struct Ladder {
     /// 3. Every in-project import on that tree resolved, so the propagation
     ///    half has no holes in it.
     pub complete: bool,
-    /// 4. The scheme's unit is the language's own unit of compilation. Where
-    ///    this is false, every figure is a figure about files and the language
-    ///    builds something larger.
+    /// 4. The unit of the BEST route available is the language's own unit of
+    ///    compilation. Where this is false, every figure is a figure about
+    ///    files and the language builds something larger.
+    ///
+    ///    Scored against the best route rather than against the scanner, which
+    ///    is a correction: rungs 5 and 7 were already scored that way, and
+    ///    scoring this one against the scanner alone said C# had the wrong
+    ///    unit while `librarian build <csproj>` had been keying assemblies all
+    ///    along. The inconsistency was mine and it flattered nothing — it
+    ///    understated two languages.
     pub own_unit: bool,
     /// 5. A route better than this scanner — the compiler's own view, or an
     ///    interface artifact the toolchain already produces.
@@ -623,7 +634,7 @@ pub const RUNGS: [&str; 7] = [
     "a route in src/",
     "run against a real tree",
     "every in-project import resolved",
-    "the scheme's unit is the language's unit",
+    "the best route's unit is the language's unit",
     "a route better than the scanner",
     "the determinism gate passes",
     "replayed over real history",

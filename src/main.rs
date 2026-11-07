@@ -31,6 +31,7 @@ mod report;
 mod scan;
 mod schedule;
 mod surface;
+mod swift;
 mod units;
 
 use identity::hash_file;
@@ -207,6 +208,25 @@ librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
   This reports what would not need rebuilding. It never reports what that
   saved, because it compiles nothing and so cannot know what a compile costs.
 
+librarian swift-module <source.swift>... --module-name <M> [--out <dir>]
+                       [--root <dir>] [--catalogue <dir>] [--fresh] [--explain]
+                       -- <swiftc> [flags...]
+
+  Key a Swift module on the interface its own compiler emits. Swift already
+  writes a .swiftinterface - the module's public surface, in text, with every
+  body stripped - which is the artifact this project had to invent for C.
+
+  The cheap question is asked first: a module whose sources have not moved
+  cannot have a different surface, so the compiler is not run at all. --fresh
+  bypasses that and always emits, which is what a determinism check has to do.
+
+  Provenance is lifted out of the interface before it is hashed. The header
+  carries the compiler's version in two separate lines as of 6.4.1, and left in
+  the content every interface on earth changes when the compiler is upgraded.
+
+  The compiler is declared after `--` and never read out of the environment.
+  On Windows it needs the MSVC environment loaded for its clang headers.
+
 librarian languages
 
   How far each of the ten routes has actually got: seven rungs, each one a
@@ -349,6 +369,13 @@ fn main() {
         }
         "scan" => {
             if let Err(e) = scan::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "swift-module" => {
+            if let Err(e) = swift::run(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

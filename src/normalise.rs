@@ -57,10 +57,20 @@ fn swift_interface(bytes: Vec<u8>) -> Normalised {
         return Normalised::untouched(Vec::new());
     };
 
-    const LIFT: [&str; 2] = [
+    const LIFT: [&str; 3] = [
         "// swift-compiler-version:",
         "// swift-interface-format-version:",
+        // Swift's own name for this line says it is ignorable, and it carries
+        // `-interface-compiler-version 6.4.1`. Keeping it in the content put
+        // the compiler's version back into the bytes through a second door,
+        // which is the defect this module exists to stop — found by emitting a
+        // real interface rather than by reading the one quoted in experiment
+        // 003, whose header had three lines where 6.4.1 emits four.
+        "// swift-module-flags-ignorable:",
     ];
+    // `// swift-module-flags:` is deliberately NOT lifted. It holds the
+    // target, the language mode and library-evolution — facts that change what
+    // the module IS rather than facts about the run that produced it.
 
     let mut content = String::with_capacity(text.len());
     let mut provenance = Vec::new();
@@ -91,10 +101,15 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// The header as Swift 6.4.1 actually emits it — four lines, not three.
+    /// Taken from a real `-emit-module-interface` run rather than retyped,
+    /// because the fixture in experiment 003 was missing the fourth and the
+    /// test over it passed while the real artifact would have failed.
     const IFACE: &str = "\
 // swift-interface-format-version: 1.0
 // swift-compiler-version: Swift version 6.4.1 (swift-6.4.1-RELEASE)
-// swift-module-flags: -target x86_64-unknown-windows-msvc
+// swift-module-flags: -target x86_64-unknown-windows-msvc -disable-objc-interop -enable-library-evolution -language-mode 5 -module-name Demo
+// swift-module-flags-ignorable:  -formal-cxx-interoperability-mode=off -interface-compiler-version 6.4.1
 public struct Catalogue {
   public init()
 }
@@ -129,6 +144,27 @@ public struct Catalogue {
         let a = normalise(Path::new("x.swiftinterface"), IFACE.as_bytes().to_vec());
         let b = normalise(Path::new("x.swiftinterface"), changed.into_bytes());
         assert_ne!(a.content, b.content);
+    }
+
+    #[test]
+    fn the_version_does_not_survive_in_a_second_line() {
+        // The whole header, as emitted. No part of the content may hold the
+        // compiler's version, by any route.
+        let n = normalise(Path::new("Demo.swiftinterface"), IFACE.as_bytes().to_vec());
+        let text = String::from_utf8(n.content).unwrap();
+        assert!(
+            !text.contains("6.4.1"),
+            "the version is still in the content:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_flags_that_change_what_a_module_is_stay_in_the_content() {
+        // `-enable-library-evolution` decides what the interface even contains.
+        // Lifting it would make two genuinely different modules hash alike.
+        let n = normalise(Path::new("Demo.swiftinterface"), IFACE.as_bytes().to_vec());
+        let text = String::from_utf8(n.content).unwrap();
+        assert!(text.contains("-enable-library-evolution"), "{text}");
     }
 
     #[test]
