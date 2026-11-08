@@ -144,13 +144,19 @@ is the wrong question. The sound options, in the order they are worth trying:
    compiler's own answer about what crosses the boundary, rather than a
    document about what a human should know.
 2. **The text scanner**, which carries a public declaration's whole extent,
-   body included. Sound, and coarse in the way
-   [048](../048-the-replay-generalised/RESULT.md) measured for Rust: one
-   public body edit moves the whole unit. This is where Go sits until option 1
-   is built, and it is where Kotlin sat before the ABI plugin.
+   body included — ~~sound, and coarse~~.
 
-Until then **Go is 5 of 7**, with rung 5 denied rather than falsely earned.
-Nothing about rungs 1, 2, 3, 4 or 6 is affected: the unit is still the
+> **This option was wrong and
+> [052](../052-go-export-data/RESULT.md) caught it the same day.** The
+> scanner decides by VISIBILITY, and inlining is transitive: a private helper
+> reached through an exported inlinable function is inlined into the
+> dependent as well, and the dependent's answer went from 7 to 34 while the
+> scanner held at `de5cf8b9ae69`. It misses a change too. Option 1 was built
+> instead, and on the five variants the export data is 0 missed and 0 wasted
+> against the scanner's 1 missed — so Go is **6 of 7** with rung 5 earned
+> again, not 5 of 7 with the scanner as its floor.
+
+Nothing about rungs 1, 2, 3, 4 or 6 was ever affected: the unit is still the
 directory, the imports still resolve, and `-trimpath` still makes the build
 reproducible.
 

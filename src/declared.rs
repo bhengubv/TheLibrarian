@@ -104,6 +104,24 @@ pub enum Refine {
         /// The extension the captured output is given.
         ext: &'static str,
     },
+    /// The first tool PRINTS A PATH to an archive, and the interface is one
+    /// member inside it. Go is the instance: `go list -export` names the
+    /// archive its build cache already holds, and `go tool pack x` takes the
+    /// member out.
+    ///
+    /// The distinction from [`Refine::ClassesToStdout`] is where the artifact
+    /// comes from. Java's refiner READS the compiler's output directory and
+    /// prints a new thing; Go's first stage produces no output of its own and
+    /// hands over a filename, so the archive is copied in before the refiner
+    /// runs — a cache entry is not ours to work inside.
+    ArchiveMemberFromPath {
+        flags: &'static [&'static str],
+        /// The member to take out, named exactly as the archive holds it.
+        member: &'static str,
+        /// The extension the extracted member is given, which is also what
+        /// [`crate::normalise`] dispatches on.
+        ext: &'static str,
+    },
 }
 
 /// A language whose toolchain publishes its own interface.
@@ -268,34 +286,63 @@ pub const ARKTS: Route = Route {
     artifact: Artifact::PerSource("d.ets"),
 };
 
-/// Go, through `go doc`.
+/// Go, through its own export data.
 ///
-/// Go's exported surface is exported identifiers and their signatures, and
-/// `go doc -all` prints exactly those. The unit is a package, so the "source"
-/// handed to it is a package directory rather than a list of files — the only
-/// route in here whose argument is not a file.
+/// The unit is a package, so the "source" handed over is a package directory
+/// rather than a list of files — the only route in here whose argument is not
+/// a file. `go list -export` builds what it must and prints the path of the
+/// archive its cache holds; `go tool pack x` takes `__.PKGDEF` out of it; and
+/// [`crate::normalise`] lifts the two header lines before anything is hashed.
 ///
-/// Sound for the question this project asks. Go's export data does carry
-/// inlinable bodies, but a body change cannot decide whether a dependent
-/// COMPILES, and that is the decision being keyed. It over-reports on one
-/// thing: `go doc -all` prints doc comments, so editing a comment above an
-/// exported function moves the surface. Measured rather than wished away, as
-/// ArkTS's private members are.
+/// **This route replaced `go doc -all`, which could miss a change.** The
+/// comment that used to sit here said Go's export data carries inlinable
+/// bodies "but a body change cannot decide whether a dependent COMPILES, and
+/// that is the decision being keyed". That argument is wrong, and
+/// [051](../experiments/051-the-inlining-class/RESULT.md) measured it wrong
+/// twice over:
+///
+///   * `go doc -all`. An exported function's body went from `x + y` to
+///     `x - y`, signature and doc comment untouched. The compiler reported
+///     `inlining call to a.Add`, the dependent's binary changed, the program
+///     answered 7 and then -1, and the surface held at `2f914bb32a5c`.
+///   * the TEXT SCANNER, which was the obvious fallback and is worse. It
+///     decides by visibility, and inlining is transitive: a PRIVATE helper
+///     reached through an exported inlinable function is inlined into the
+///     dependent too — `inlining call to a.helper` — and the dependent's
+///     answer went from 7 to 34 while the scanner held at `de5cf8b9ae69`.
+///
+/// So a published surface cannot be computed from visibility in this
+/// language, and the export data is not merely the better artifact, it is the
+/// only sound one. It costs one over-report the scanner does not have: a
+/// private body that happens NOT to be inlined anywhere still moves it. That
+/// is the safe direction, and the measurement above is what the unsafe
+/// direction looks like.
+///
+/// It is the same correction `jvm-abi-gen` made for Kotlin — ask the
+/// compiler what crosses the boundary rather than a document about what a
+/// reader should know.
 pub const GO: Route = Route {
     name: "go",
-    rules: "go-exported-declarations-v1-via-go-doc",
+    rules: "go-export-data-v2-pkgdef-provenance-lifted",
     fingerprints: "unit-fingerprints-go",
     unit: "package",
-    emit_flags: &["doc", "-all"],
+    // -trimpath is not an optimisation here. Without it the export data
+    // carries the absolute source path, which makes every copy of a package
+    // a different surface — 044's defect, in a third artifact.
+    emit_flags: &["list", "-export", "-trimpath", "-f", "{{.Export}}"],
     module_flag: None,
     out_flag: None,
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
     argfile: false,
-    stdout_artifact: Some("goapi"),
-    refine: None,
-    artifact: Artifact::PerModule("goapi"),
+    stdout_artifact: None,
+    refine: Some(Refine::ArchiveMemberFromPath {
+        flags: &["x"],
+        member: "__.PKGDEF",
+        ext: "pkgdef",
+    }),
+    artifact: Artifact::PerModule("pkgdef"),
 };
 
 /// Python, through its own parser.
@@ -414,6 +461,10 @@ pub struct Published {
     /// Facts taken out of the bytes and declared instead.
     pub provenance: Vec<(String, String)>,
     pub declarations: usize,
+    /// Whether `declarations` means anything. False for an artifact that is
+    /// not text - Kotlin's class tree, Go's export data - where a count of
+    /// zero would read as "declares nothing" rather than "cannot be read".
+    pub countable: bool,
     pub emit_us: u128,
 }
 
@@ -567,6 +618,56 @@ pub fn emit(
         std::fs::write(out.join(format!("{module}.{ext}")), &printed.stdout)?;
     }
 
+    // The second stage, where the first tool named a file instead of writing
+    // one.
+    if let Some(Refine::ArchiveMemberFromPath { flags, member, ext }) = route.refine {
+        let (rprog, rextra) = refiner.split_first().ok_or_else(|| {
+            io::Error::other("no refiner declared after the second `--`")
+        })?;
+        let printed = String::from_utf8_lossy(&done.stdout);
+        let named = printed.trim();
+        if named.is_empty() {
+            return Err(io::Error::other(format!(
+                "{program} succeeded and named no archive. A unit whose \
+                 surface we cannot read is one we cannot describe"
+            )));
+        }
+        // Copied, not read in place. `go list -export` names an entry in the
+        // build cache, which the toolchain owns and may evict or rewrite; the
+        // refiner also extracts into its working directory, and that is not a
+        // directory to be writing in.
+        let local = out.join(format!("{module}.a"));
+        std::fs::copy(named, &local).map_err(|e| {
+            io::Error::other(format!("could not take a copy of {named}: {e}"))
+        })?;
+        let mut r = Command::new(rprog);
+        r.current_dir(out)
+            .args(rextra)
+            .args(flags)
+            .arg(format!("{module}.a"))
+            .arg(member);
+        let taken = r.output()?;
+        if !taken.status.success() {
+            let err = String::from_utf8_lossy(&taken.stderr);
+            return Err(io::Error::other(format!(
+                "{rprog} failed on {module}.a: {}",
+                err.lines().next().unwrap_or("no output")
+            )));
+        }
+        let extracted = out.join(member);
+        if !extracted.exists() {
+            return Err(io::Error::other(format!(
+                "{rprog} succeeded but {member} is not under {}. An absent \
+                 member is not an empty one",
+                out.display()
+            )));
+        }
+        std::fs::rename(&extracted, out.join(format!("{module}.{ext}")))?;
+        // The archive is not the artifact. Leaving it behind would put the
+        // compiled object into the output directory beside the surface.
+        let _ = std::fs::remove_file(&local);
+    }
+
     let artifacts = collect(route, module, out)?;
     if artifacts.is_empty() {
         return Err(io::Error::other(format!(
@@ -583,6 +684,7 @@ pub fn emit(
     stream.push('\n');
     let mut provenance: Vec<(String, String)> = Vec::new();
     let mut declarations = 0usize;
+    let mut countable = false;
     for a in &artifacts {
         let rel = a
             .strip_prefix(out)
@@ -592,10 +694,15 @@ pub fn emit(
         let n = normalise::normalise(a, std::fs::read(a)?);
         // Only where the artifact is text. Reading names out of class bytes
         // with a line-based reader produces a number, and a number nobody can
-        // act on is worse than no number.
+        // act on is worse than no number. Go's export data is binary after
+        // its two header lines, so `from_utf8` is the test rather than a
+        // second list of extensions to keep in step — a lossy conversion
+        // would have counted declarations in the compiler's own encoding.
         if route.artifact != Artifact::Tree {
-            let text = String::from_utf8_lossy(&n.content).into_owned();
-            declarations += declaration_names(&text).len();
+            if let Ok(text) = String::from_utf8(n.content.clone()) {
+                declarations += declaration_names(&text).len();
+                countable = true;
+            }
         }
         provenance.extend(n.provenance);
         stream.push_str("artifact\t");
@@ -615,6 +722,7 @@ pub fn emit(
         surface: hash_bytes(stream.as_bytes()),
         provenance,
         declarations,
+        countable,
         emit_us,
     })
 }
@@ -1003,7 +1111,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
              binary ABI, not text"
         );
     } else {
-        println!("declares    {} public names", p.declarations);
+        // A binary artifact has no readable declaration count, and printing
+        // `0` for it says something false in the same shape as something
+        // true. Kotlin's class tree and Go's export data both land here. The
+        // flag is carried rather than inferred from the count, because a TEXT
+        // artifact that declares nothing recognisable is a different fact
+        // from one that cannot be read at all.
+        if p.countable {
+            println!("declares    {} public names", p.declarations);
+        } else {
+            println!(
+                "declares    not counted — this artifact is not text, so a \
+                 count would be a number nobody can act on"
+            );
+        }
     }
     println!("emitted in  {:.1} ms", p.emit_us as f64 / 1000.0);
     for (name, value) in &p.provenance {

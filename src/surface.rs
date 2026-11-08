@@ -325,38 +325,40 @@ impl Language {
                 real_code: Some("CircleAI, 539 of 539"),
                 complete: true,
                 own_unit: true,
-                real_route: None,
+                real_route: Some("052, its own export data"),
                 determinism: Some("043, -trimpath"),
                 replayed: None,
-                missing: "rung 5, WITHDRAWN rather than unearned, and a \
-                          replay. 046 awarded it to `go doc -all` at 0 wasted \
-                          rebuilds of 4 against the scanner's 1. \
+                missing: "a replay, and it is the one that would mean \
+                          most: Go's own build cache is already \
+                          content-addressed, so the comparison is against \
+                          something that works. Rung 5 was WITHDRAWN and \
+                          then earned again in one day, and the second \
+                          half is the finding. \
                           [051](../experiments/051-the-inlining-class/RESULT.md) \
-                          took it back: Go's export data carries the bodies \
-                          of INLINABLE functions, which is how cross-package \
-                          inlining works, and `go doc` has never printed a \
-                          body. Measured - an exported function's body \
-                          changed from `x + y` to `x - y`, the signature and \
-                          the doc comment untouched; the compiler reported \
-                          `inlining call to a.Add`, the dependent's binary \
-                          changed, the program's answer went from 7 to -1, \
-                          and the published surface held at `2f914bb32a5c`. \
-                          That is a missed change, and better cannot mean \
-                          cheaper-and-unsound: the scanner carries a public \
-                          declaration's whole extent and is sound. It is the \
-                          same defect that kept `javap` away from Kotlin. \
-                          Constants are NOT the problem here - `go doc -all` \
-                          renders `const Limit = 1` and 051 measured the \
-                          surface moving. The sound route is Go's own export \
-                          data, via `go list -export`, which is the analogue \
-                          of the `jvm-abi-gen` plugin that made Kotlin's \
-                          route sound. Until it exists the scanner is Go's \
-                          floor. A replay would mean most of any in the \
-                          range, since Go's own build cache is already \
-                          content-addressed - but replaying an unsound route \
-                          would publish a figure that flatters it. Its \
-                          default build is the least reproducible in the \
-                          range: 164,806 bytes move",
+                          measured `go doc -all` missing a change - an \
+                          exported body went from `x + y` to `x - y`, the \
+                          dependent answered 7 then -1, and the surface \
+                          held - and named the text scanner as Go's floor. \
+                          [052](../experiments/052-go-export-data/RESULT.md) \
+                          found the scanner unsound too: inlining is \
+                          TRANSITIVE, so a PRIVATE helper reached through \
+                          an exported inlinable function is inlined into \
+                          the dependent as well, whose answer went from 7 \
+                          to 34 while the scanner held at `de5cf8b9ae69`. \
+                          A published surface cannot be computed from \
+                          VISIBILITY in this language. The route is now \
+                          Go's own export data - `go list -export \
+                          -trimpath` names the archive, `go tool pack x` \
+                          takes `__.PKGDEF` out, and two header lines are \
+                          lifted - and on the five variants it is 0 missed \
+                          and 0 wasted against `go doc`'s 2 missed and 1 \
+                          wasted and the scanner's 1 missed. The first \
+                          route in the range to clear rung 5 without a \
+                          trade. What that costs is unmeasured: `go list \
+                          -export` COMPILES the package where `go doc` \
+                          only typechecked it. Its default build is the \
+                          least reproducible in the range: 164,806 bytes \
+                          move",
             },
             Language::Python => Ladder {
                 scanner: true,

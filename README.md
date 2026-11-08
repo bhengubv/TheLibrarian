@@ -81,12 +81,12 @@ a sentence per language saying what the next rung actually is.
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
-| Go | `++++-+-` | 5 of 7 | package | CircleAI, 539 of 539 |
+| Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `++++-++` | **6 of 7** | crate | CircleAI, 496 of 496 |
 
-**62 of 70 rungs. The outline is complete; the polish is not.**
+**63 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -131,12 +131,36 @@ compiler reports `inlining call to a.Add`, the dependent's binary changes, the
 program's answer goes from **7 to -1**, and the published surface holds at
 `2f914bb32a5c`. Go's export data carries inlinable bodies, which is how
 cross-package inlining works at all, and `go doc` has never printed a body.
-**Rung 5 is withdrawn rather than unearned** — better cannot mean
-cheaper-and-unsound when the scanner it is measured against carries a public
-declaration's whole extent and is sound. Go is **5 of 7** until its own export
-data is read, via `go list -export`, which is the analogue of the plugin that
-made Kotlin's route sound. Constants are not Go's problem: `go doc -all`
-renders `const Limit = 1` and 051 measured the surface moving.
+Rung 5 was withdrawn rather than unearned — better cannot mean
+cheaper-and-unsound. Constants are not Go's problem: `go doc -all` renders
+`const Limit = 1` and 051 measured the surface moving.
+
+**Then the fallback turned out to be unsound as well, and that is the more
+important finding.** 051 named the text scanner as Go's floor, because it
+carries a public declaration's whole extent.
+[052](experiments/052-go-export-data/RESULT.md) measured it missing a change:
+**inlining is transitive.** A PRIVATE helper reached through an exported
+inlinable function is inlined into the dependent too — `inlining call to
+a.helper` — and the dependent's answer went from **7 to 34** while the
+scanner held at `de5cf8b9ae69`. **A published surface cannot be computed from
+visibility in this language.** That sentence is more general than Go: any
+scheme asking "is this declaration public?" rather than "does the compiler
+copy this across the boundary?" is unsound wherever inlining is transitive.
+Kotlin escapes it only because the language forbids a public `inline`
+function from touching private members; **Rust does not**, and 048's recorded
+plan for Rust's rung 5 is still a visibility rule.
+
+**So Go's surface now comes from the compiler, and rung 5 is earned again.**
+`go list -export -trimpath` names the archive its cache already holds,
+`go tool pack x` takes `__.PKGDEF` out of it, and two header lines — the
+object banner and the build id — are lifted before anything is hashed. On the
+five variants it is **0 missed and 0 wasted**, against `go doc`'s 2 missed and
+1 wasted and the scanner's 1 missed: the first route in the range to clear
+rung 5 without a trade. The move it makes on a private body, which looked like
+over-reporting when it was first measured, is the one route getting it right.
+Go is **6 of 7**; the replay is what is left, and it costs more than it would
+have, because `go list -export` compiles the package where `go doc` only
+typechecked it.
 
 **Java's was one flag, and 045's variants are why it survived.** `javac` folds
 a `public static final` into every dependent — one of `LIMIT = 1` holds

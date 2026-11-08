@@ -19,22 +19,22 @@
 #                  so no commit needs a dependency fetched and nothing is ever
 #                  checked out: each version is read straight out of the object
 #                  store. 1685 commits in 31 minutes.
-#   LANG_=go       The unit is the DIRECTORY. `go doc -all`, which TYPECHECKS,
-#                  so unlike Python's arm it needs the whole module present
-#                  and its dependencies resolvable - which is why this arm
-#                  checks out each commit and Python's arm does not.
+#   LANG_=go       The unit is the DIRECTORY, through Go's own export data -
+#                  `go list -export -trimpath` and `go tool pack x`, which
+#                  [052](../052-go-export-data/RESULT.md) made Go's route.
+#                  It COMPILES the package, so unlike Python's arm it needs
+#                  the whole module present and its dependencies resolvable,
+#                  which is why this arm checks out each commit and Python's
+#                  arm does not.
 #
-#                  **Its figure has deliberately NOT been published.** The arm
-#                  works - a control over 22 commits of pocketbase's
-#                  tools/cron gave 50% of 14 events - but
-#                  [051](../051-the-inlining-class/RESULT.md) then measured
-#                  `go doc -all` MISSING A CHANGE, because Go's export data
-#                  carries inlinable function bodies and `go doc` prints none.
-#                  Replaying an unsound route would have published 2062
-#                  package events of a figure that flatters it, which is 048's
-#                  defect with the arithmetic working. The arm is kept so that
-#                  it is ready the moment Go has a sound route - its own export
-#                  data, via `go list -export`.
+#                  **Its figure has not been published yet.** The arm was
+#                  controlled over 22 commits of pocketbase's tools/cron and
+#                  gave 50% of 14 events - but through `go doc -all`, which
+#                  051 then measured MISSING A CHANGE, and 052 measured the
+#                  text scanner missing one too. The control has to be re-run
+#                  through the sound route before any figure is worth
+#                  printing, and it costs more than it did: `go list -export`
+#                  compiles where `go doc` typechecked.
 #
 # Three rules, two carried over from 047 and one that the Python arm adds:
 #
@@ -154,12 +154,17 @@ surface_of() {
         | grep -m1 '^surface' | awk '{print $2}' | tr -d '\r'
       ;;
     go)
-      # `go doc` needs a main module, so it runs from the clone's root. The
+      # `go list` needs a main module, so it runs from the clone's root. The
       # route's source is the package DIRECTORY, which is Go's own unit.
+      #
+      # TWO tools, after two `--`: `go list -export` names the archive and
+      # `go tool pack x` takes the interface out of it. A refiner is a fact
+      # in the key like the compiler is, which is why the product makes it be
+      # declared rather than inferred.
       ( cd "$CLONE" && "$BIN" interface "$(cygpath -w "$target")" --language go \
           --module-name "$module" --out "$(cygpath -w "$OUT")" \
           --root "$(cygpath -w "$CLONE")" --catalogue "$(cygpath -w "$CAT")" \
-          --fresh -- "$GO" 2>/dev/null ) \
+          --fresh -- "$GO" -- "$GO" tool pack 2>/dev/null ) \
         | grep -m1 '^surface' | awk '{print $2}' | tr -d '\r'
       ;;
   esac

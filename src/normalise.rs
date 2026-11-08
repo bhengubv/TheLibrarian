@@ -44,7 +44,76 @@ impl Normalised {
 pub fn normalise(path: &std::path::Path, bytes: Vec<u8>) -> Normalised {
     match path.extension().and_then(|e| e.to_str()) {
         Some("swiftinterface") => swift_interface(bytes),
+        Some("pkgdef") => go_export(bytes),
         _ => Normalised::untouched(bytes),
+    }
+}
+
+/// Go's export data — the `__.PKGDEF` member of the archive `go list -export`
+/// names. Two ASCII header lines, then binary.
+///
+/// This is the artifact that made Go's route sound.
+/// [051](../experiments/051-the-inlining-class/RESULT.md) measured both of the
+/// alternatives missing a change: `go doc -all` prints no bodies, and the text
+/// scanner decides by VISIBILITY, which cannot work in a language where
+/// inlining is transitive — a private helper reached through an exported
+/// inlinable function is inlined into the dependent, and the dependent's
+/// answer went from 7 to 34 while the scanner held.
+///
+/// Two facts about the run have to come out, and they are LIFTED rather than
+/// dropped, so that a compiler upgrade is visible in the key and absent from
+/// the surface:
+///
+///   * `go object windows amd64 go1.27.3 GOAMD64=v1 X:...` — the compiler,
+///     its target and its experiments.
+///   * `build id "..."` — a hash over the build inputs, which include the
+///     things being lifted. Leaving it in makes the surface a function of its
+///     own provenance.
+///
+/// The source path is NOT lifted. `-trimpath`, which this route passes and
+/// which 043 already established for Go's determinism gate, reduces it to
+/// `probe/a/a.go` — module-relative, and which files a package is made of is
+/// part of what the package is.
+///
+/// Operating on bytes rather than text is the point: everything after the
+/// second line is the compiler's binary encoding, and `String::from_utf8`
+/// would refuse the whole artifact.
+fn go_export(bytes: Vec<u8>) -> Normalised {
+    const LIFT: [(&[u8], &str); 2] = [
+        (b"go object ", "object-header"),
+        (b"build id ", "build-id"),
+    ];
+
+    let mut rest = bytes.as_slice();
+    let mut provenance = Vec::new();
+    // Only leading lines, and only in order. A `build id` further in is
+    // content: this walks the header and stops at the first line that is not
+    // one of these, rather than searching the binary for a pattern that
+    // could occur inside it.
+    loop {
+        let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let line = &rest[..nl];
+        let Some((prefix, key)) = LIFT
+            .iter()
+            .find(|(p, _)| line.starts_with(p))
+            .map(|(p, k)| (*p, *k))
+        else {
+            break;
+        };
+        let value = String::from_utf8_lossy(&line[prefix.len()..])
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        provenance.push((format!("go.{key}"), value));
+        rest = &rest[nl + 1..];
+    }
+
+    provenance.sort();
+    Normalised {
+        content: rest.to_vec(),
+        provenance,
     }
 }
 
