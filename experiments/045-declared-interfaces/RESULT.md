@@ -7,6 +7,18 @@
 > the SDK's `ets-loader`, 5.1.0.107, API 18 — and the digests changed while
 > **every verdict stayed the same**. The stand-in was telling the truth. That
 > was not knowable until the real one ran.
+>
+> **Re-run again, and this time a verdict here was wrong.**
+> [051](../051-the-inlining-class/RESULT.md) found that **this experiment's
+> five variants cannot see a defect about VALUES.** They change a comment, a
+> body, a private declaration and a new public declaration - all structure.
+> So `0 wasted of 4` for Java below was reported in good faith for a route
+> that could MISS A CHANGE: `javac` folds a `public static final` into every
+> dependent, and `javap -public` printed the name without the value. The
+> route now passes `-constants`, every Java digest in the tables below has
+> moved, and the verdicts came back identical - same, same, same, CHANGED.
+> The figure was right; the probe set was not. The Collection gained
+> `v5-constant` and `v6-constvalue` for that reason.
 
 **Rung 5 for ArkTS, and the first measurement of what a declared interface buys
 over the text scanner.** [044](../044-swift-interface-in-the-product/RESULT.md)

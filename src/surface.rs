@@ -228,7 +228,7 @@ impl Language {
                 real_code: Some("circleone, 42 of 42"),
                 complete: true,
                 own_unit: true,
-                real_route: Some("045, javap -public"),
+                real_route: Some("045, javap -public -constants"),
                 determinism: Some("043, nothing turned off"),
                 replayed: None,
                 missing: "a replay, and a bigger tree - 42 files is thin \
@@ -236,7 +236,20 @@ impl Language {
                           build-time copy of another project. It is the ONLY \
                           language in the range whose unit is a file, so the \
                           scanner and the route agree about what they are \
-                          describing",
+                          describing. Rung 5 was WRONG until \
+                          [051](../experiments/051-the-inlining-class/RESULT.md) \
+                          and is right again: `javap -public` alone prints \
+                          `public static final int LIMIT;` with no value, \
+                          while `javac` folds that value into every \
+                          dependent - a dependent of `LIMIT = 1` holds \
+                          `iconst_1` and never reads the field. The surface \
+                          held across 1 -> 2 and the rebuild would not have \
+                          happened. `-constants` prints the value, 045 \
+                          re-ran with every Java digest moved and its \
+                          verdicts unchanged at 0 wasted of 4, so soundness \
+                          cost no precision. The reason it survived three \
+                          experiments is that 045's five variants change \
+                          structure and never a VALUE",
             },
             Language::Kotlin => Ladder {
                 scanner: true,
@@ -312,19 +325,38 @@ impl Language {
                 real_code: Some("CircleAI, 539 of 539"),
                 complete: true,
                 own_unit: true,
-                real_route: Some("046, go doc -all"),
+                real_route: None,
                 determinism: Some("043, -trimpath"),
                 replayed: None,
-                missing: "a replay, and it is the one that would mean \
-                          most: Go's own build cache is already \
-                          content-addressed, so the comparison is against \
-                          something that works. 046 earned rung 5 with 0 \
-                          wasted rebuilds of 4 against the scanner's 1 - \
-                          `go doc -all` prints a signature where the scanner \
-                          carries the whole public body. A doc comment would \
-                          move it and was not among the variants. Its default \
-                          build is the least reproducible in the range: \
-                          164,806 bytes move",
+                missing: "rung 5, WITHDRAWN rather than unearned, and a \
+                          replay. 046 awarded it to `go doc -all` at 0 wasted \
+                          rebuilds of 4 against the scanner's 1. \
+                          [051](../experiments/051-the-inlining-class/RESULT.md) \
+                          took it back: Go's export data carries the bodies \
+                          of INLINABLE functions, which is how cross-package \
+                          inlining works, and `go doc` has never printed a \
+                          body. Measured - an exported function's body \
+                          changed from `x + y` to `x - y`, the signature and \
+                          the doc comment untouched; the compiler reported \
+                          `inlining call to a.Add`, the dependent's binary \
+                          changed, the program's answer went from 7 to -1, \
+                          and the published surface held at `2f914bb32a5c`. \
+                          That is a missed change, and better cannot mean \
+                          cheaper-and-unsound: the scanner carries a public \
+                          declaration's whole extent and is sound. It is the \
+                          same defect that kept `javap` away from Kotlin. \
+                          Constants are NOT the problem here - `go doc -all` \
+                          renders `const Limit = 1` and 051 measured the \
+                          surface moving. The sound route is Go's own export \
+                          data, via `go list -export`, which is the analogue \
+                          of the `jvm-abi-gen` plugin that made Kotlin's \
+                          route sound. Until it exists the scanner is Go's \
+                          floor. A replay would mean most of any in the \
+                          range, since Go's own build cache is already \
+                          content-addressed - but replaying an unsound route \
+                          would publish a figure that flatters it. Its \
+                          default build is the least reproducible in the \
+                          range: 164,806 bytes move",
             },
             Language::Python => Ladder {
                 scanner: true,

@@ -88,9 +88,11 @@ pub struct EmbeddedOut {
 /// its own but ships a tool that will print one.
 ///
 /// Java is the instance. `javac` writes class files, which hold the bodies, so
-/// hashing them would move the surface on every body change. `javap -public`
-/// prints the public signatures and nothing else — the same artifact Swift and
-/// TypeScript write directly, one tool later.
+/// hashing them would move the surface on every body change.
+/// `javap -public -constants` prints the public signatures and the values
+/// `javac` folds into dependents, and nothing else — the same artifact Swift
+/// and TypeScript write directly, one tool later. Dropping `-constants` makes
+/// it cheaper and unsound; see [`JAVA`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refine {
     /// Run the refiner over the class files the compiler produced and capture
@@ -182,7 +184,7 @@ pub const SWIFT: Route = Route {
     artifact: Artifact::PerModule("swiftinterface"),
 };
 
-/// Java, through `javac` and then `javap -public`.
+/// Java, through `javac` and then `javap -public -constants`.
 ///
 /// The only language in the range whose unit — a class — is a file, so the
 /// scanner's unit and this route's unit agree. `-g:none` is the flag
@@ -190,9 +192,26 @@ pub const SWIFT: Route = Route {
 /// established for its determinism gate, and it does a second job here: it
 /// drops the SourceFile attribute, so `javap` does not print
 /// `Compiled from "Catalogue.java"` and there is no provenance to lift.
+///
+/// **`-constants` is not a refinement, it is a soundness fix.** Without it
+/// this route could miss a change, which is the one failure this project
+/// cannot have. `javac` folds a `public static final int` into every
+/// dependent that reads it — a dependent of `LIMIT = 1` compiles to
+/// `iconst_1`, not to a field read — and `javap -public` alone prints
+/// `public static final int LIMIT;` with no value, identically before and
+/// after the constant changes. Measured in
+/// [051](../experiments/051-the-inlining-class/RESULT.md): the surface held
+/// at `7c815bded98d` across `LIMIT = 1` → `2` while the dependent kept
+/// `iconst_1`. `-constants` prints `public static final int LIMIT = 1;` and
+/// the surface moves.
+///
+/// It is the same defect that kept `javap` away from Kotlin — an `inline`
+/// function's body is part of its contract — arriving by a second door. The
+/// rules string names the flag because a surface computed without it is not
+/// comparable with one computed with it.
 pub const JAVA: Route = Route {
     name: "java",
-    rules: "java-public-signatures-v1-via-javap",
+    rules: "java-public-signatures-v2-via-javap-constants",
     fingerprints: "unit-fingerprints-java",
     unit: "class",
     emit_flags: &["-g:none"],
@@ -204,7 +223,7 @@ pub const JAVA: Route = Route {
     argfile: true,
     stdout_artifact: None,
     refine: Some(Refine::ClassesToStdout {
-        flags: &["-public"],
+        flags: &["-public", "-constants"],
         classpath_flag: "-classpath",
         ext: "japi",
     }),

@@ -81,12 +81,12 @@ a sentence per language saying what the next rung actually is.
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
-| Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
+| Go | `++++-+-` | 5 of 7 | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `++++-++` | **6 of 7** | crate | CircleAI, 496 of 496 |
 
-**63 of 70 rungs. The outline is complete; the polish is not.**
+**62 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -116,6 +116,41 @@ route is sound, through the `jvm-abi-gen` plugin Gradle itself uses, and it
 wastes **1 of 5 exactly as the scanner does**: its waste is a comment, because
 the ABI keeps line numbers for inlining. A tie is not better, and the rung
 says better.
+
+**Two routes could miss a change, and the project had rejected that exact
+defect before.** [051](experiments/051-the-inlining-class/RESULT.md) is the
+class: a fact the compiler copies ACROSS the unit boundary, so that a
+provider's edit changes what its dependent compiles to. `javap -public` was
+kept away from Kotlin in 046 for precisely this — an `inline` function's body
+is part of its contract — and it was sitting in **Java's** route by a second
+door and in **Go's** by the first.
+
+**Go's is measured and it is a missed change.** An exported function's body
+goes from `x + y` to `x - y`, signature and doc comment untouched. The
+compiler reports `inlining call to a.Add`, the dependent's binary changes, the
+program's answer goes from **7 to -1**, and the published surface holds at
+`2f914bb32a5c`. Go's export data carries inlinable bodies, which is how
+cross-package inlining works at all, and `go doc` has never printed a body.
+**Rung 5 is withdrawn rather than unearned** — better cannot mean
+cheaper-and-unsound when the scanner it is measured against carries a public
+declaration's whole extent and is sound. Go is **5 of 7** until its own export
+data is read, via `go list -export`, which is the analogue of the plugin that
+made Kotlin's route sound. Constants are not Go's problem: `go doc -all`
+renders `const Limit = 1` and 051 measured the surface moving.
+
+**Java's was one flag, and 045's variants are why it survived.** `javac` folds
+a `public static final` into every dependent — one of `LIMIT = 1` holds
+`iconst_1` and never reads the field — and `javap -public` prints the name
+without the value, so the surface held across `1` → `2`. `-constants` fixes
+it. The reason it lasted three experiments is that 045's five variants change
+a comment, a body, a private declaration and a new public declaration, and
+**never a value**: all five pass for a route that drops them. The Collection
+gained `v5-constant` and `v6-constvalue`, differing in one character, and the
+other four declared routes were put through the same pair — ArkTS, Kotlin and
+Go move, Python holds and is right to, since nothing folds a Python constant.
+Swift holds and is **unmeasured**: its interface does not carry the value, so
+it is sound only if a `public static let` does not cross a module boundary,
+which is the expectation and not a measurement.
 
 **Python reached rung 7 at 85%, the highest figure here, and it is the test
 048's reading had to pass.** [049](experiments/049-a-python-history-replayed/RESULT.md)
@@ -189,8 +224,13 @@ for the interface it already publishes —
 over the text scanner, and it is the first time rung 5's word *better* has had a
 number behind it: **0 wasted rebuilds of 4 for Swift and Java, 1 for ArkTS,
 against 2 for the scanner in all three**. Java needs two declared tools rather
-than one — `javac` writes class files that hold the bodies, and `javap -public`
-prints the signatures — so the route grew a second stage and a second `--`.
+than one — `javac` writes class files that hold the bodies, and
+`javap -public -constants` prints the signatures and the values `javac` folds
+into dependents — so the route grew a second stage and a second `--`. That
+second flag was missing until
+[051](experiments/051-the-inlining-class/RESULT.md) and its absence was a
+missed change, not a refinement; 045 was re-run with it and Java's verdicts
+did not move.
 ArkTS's one over-report is the compiler emitting `private entries;`, because a
 private member decides class assignability — the language's rule, and the third
 toolchain with that shape of ceiling after C#'s internal types and C++'s whole
