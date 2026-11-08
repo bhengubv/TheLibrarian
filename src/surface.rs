@@ -333,8 +333,22 @@ impl Language {
                 own_unit: true,
                 real_route: Some("046, its own ast"),
                 determinism: Some("043, hash-based pyc"),
-                replayed: None,
-                missing: "a replay. Rung 3 is earned: 0 unresolved \
+                replayed: Some("049, and it avoided 2599 of 3043 - 85%"),
+                missing: "nothing on this ladder, and the last rung came \
+                          with the highest figure in the range: 049 replayed \
+                          1685 commits of yt-dlp's core and identity held \
+                          the surface for 85% of the 3043 module edits a \
+                          timestamp rule would rebuild for. 048 had argued \
+                          that its three near-zeros were the fixtures rather \
+                          than the routes, from a pair inside one repository; \
+                          this is that argument's prediction run in a fourth \
+                          language against a maintenance history, and it \
+                          could have failed. What it cannot see is a \
+                          star-import re-export: a package __init__ that \
+                          publishes `from ._utils import *` prints no \
+                          declarations, so the product refuses it rather \
+                          than claim an empty surface - 82 events of 3043, \
+                          failing closed. Rung 3 is earned: 0 unresolved \
                           imports of 981 on CircleAI, where 2 modules shared \
                           a name and scan now cites EVERY candidate rather \
                           than refusing - broader than what the file reads, \

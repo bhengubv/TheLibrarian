@@ -7,6 +7,14 @@
 > additive histories**, and identity cannot help with a commit that adds public
 > API, because the correct answer there is always "propagates". See
 > [the evidence was the variable](#the-evidence-was-the-variable).
+>
+> **That reading was tested and it held.**
+> [049](../049-a-python-history-replayed/RESULT.md) replayed a maintenance
+> history - 1685 commits of yt-dlp's core, in a fourth language, through a
+> fourth route - and avoided **85%** of 3043 module edits. The argument below
+> is built from a pair inside one repository and could have been an
+> after-the-fact story; 049 is the prediction it implies, and it came back at
+> the top of the range rather than near zero.
 
 ## Rust's crate avoided nothing
 

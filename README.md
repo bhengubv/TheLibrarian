@@ -82,11 +82,11 @@ a sentence per language saying what the next rung actually is.
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
 | Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
-| Python | `++++++-` | **6 of 7** | module | CircleAI, 977 of 981 |
+| Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `++++-++` | **6 of 7** | crate | CircleAI, 496 of 496 |
 
-**62 of 70 rungs. The outline is complete; the polish is not.**
+**63 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -116,6 +116,36 @@ route is sound, through the `jvm-abi-gen` plugin Gradle itself uses, and it
 wastes **1 of 5 exactly as the scanner does**: its waste is a comment, because
 the ABI keeps line numbers for inlining. A tie is not better, and the rung
 says better.
+
+**Python reached rung 7 at 85%, the highest figure here, and it is the test
+048's reading had to pass.** [049](experiments/049-a-python-history-replayed/RESULT.md)
+replayed **1685 commits** of yt-dlp's core: 3043 module edits a timestamp rule
+would rebuild for, and the published surface held for **2599** of them. 048
+had argued its three near-zeros were the fixtures rather than the routes, from
+a pair inside one repository - 28% for CircleAI's mature C# against 2% for its
+recent Kotlin port - and that argument was open to the objection that it had
+been built after the fact. This is its prediction, in a fourth language,
+against a tree chosen for its maintenance history before any figure existed.
+It could have come back at 2%.
+
+The shape had to change to ask it. 047 and 048 replay ONE unit, which is right
+for a module or a crate and wrong for a language whose unit is the file, and
+their denominators were 3, 36 and 49. 049 counts **module-modification
+events** - every (module, commit) pair whose bytes changed - and checks out
+nothing at all, reading each version out of the object store, because 048
+measured `git checkout` dominating its own clock.
+
+**85% was audited before it was believed**, because 048's defect "failed in
+the flattering direction" and this is the same shape of answer. A control on
+one subdirectory first (67%, two of its avoided events read as diffs); **15 of
+15 gap probes** agreeing with what was stated beforehand, the last four aimed
+at the route's own documented exclusions; the three largest avoided events
+read individually - all three a list of Chrome version strings, whose value
+the route excludes by design; and every one of the 124 avoided events whose
+diff touched a `def` or `class` line, four read in full and all four functions
+nested inside a function body. The 82 refusals are one shape: a package
+`__init__` publishing `from ._utils import *`, which the parse cannot follow,
+so the product refuses rather than claim an empty surface.
 
 **Swift reached rung 7, and the replay avoided nothing.**
 [047](experiments/047-a-swift-module-replayed/RESULT.md) walked 10 commits of
