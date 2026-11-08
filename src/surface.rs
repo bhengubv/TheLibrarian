@@ -245,7 +245,7 @@ impl Language {
                 own_unit: true,
                 real_route: None,
                 determinism: Some("043, nothing turned off"),
-                replayed: None,
+                replayed: Some("048, and it avoided 1 of 49"),
                 missing: "rung 5, measured and NOT earned, which is the \
                           useful kind of no. 046 gave it a sound route - \
                           jvm-abi-gen, the plugin Gradle uses, which keeps \
@@ -264,9 +264,16 @@ impl Language {
                 own_unit: true,
                 real_route: None,
                 determinism: Some("043, -C link-arg=/DEBUG:NONE"),
-                replayed: None,
-                missing: "rung 5 alone. Rung 4 is earned: 2 crates over \
-                          363 files on CircleAI, and every file in tests/ is \
+                replayed: Some("048, and it avoided 0 of 36"),
+                missing: "rung 5, and 048 turned wanting it into \
+                          needing it. The replay avoided 0 of 36 on a \
+                          362-file crate, and the reason is the route rather \
+                          than the fixture: the scanner's surface carries a \
+                          public item's BODY, so one public body edit in one \
+                          file of 362 moves the whole crate - measured, not \
+                          reasoned about. A coarse unit and a per-item rule \
+                          that keeps bodies multiply. Rung 4 is earned: 2 \
+                          crates over 363 files, and every file in tests/ is \
                           its OWN crate, which is Cargo's rule and which a \
                           directory fallback got wrong until a real tree \
                           showed it. Rung 5 has no route \
@@ -286,11 +293,19 @@ impl Language {
                 own_unit: true,
                 real_route: Some("044, 045 - the interface it emits"),
                 determinism: Some("005"),
-                replayed: None,
-                missing: "a replay over real history, which is the only rung \
-                          it has left. Its route keys a MODULE, and the \
-                          artifact it keys on is handed over by the toolchain \
-                          for nothing - the thing C had to have invented",
+                replayed: Some("047, and it avoided 0 of 3"),
+                missing: "nothing on this ladder, and the last rung came with \
+                          a zero: 047 replayed 10 commits of a real module \
+                          and identity avoided NONE of the 3 rebuilds \
+                          timestamps would do. The fixture is why - 3 files, \
+                          where nearly everything is public, so nearly every \
+                          edit is a surface change. The two larger Swift \
+                          packages here cannot be measured: CircleAI's \
+                          imports CryptoKit, which is Apple-only, and \
+                          aether-protocol needs swift-crypto fetched. Its \
+                          route keys a MODULE and the artifact is handed over \
+                          by the toolchain for nothing - the thing C had to \
+                          have invented",
             },
             Language::Go => Ladder {
                 scanner: true,

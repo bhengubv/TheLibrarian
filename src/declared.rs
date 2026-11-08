@@ -137,6 +137,13 @@ pub struct Route {
     /// A flag naming the compiler's own primary output and the extension it
     /// takes. Swift's `-o Demo.swiftmodule`, beside which the interface lands.
     pub primary_out: Option<(&'static str, &'static str)>,
+    /// Whether this route's tool accepts `@<file>` in place of a source list.
+    ///
+    /// Set only where it has been tried. `swiftc`, `javac` and the Kotlin
+    /// compiler all take a response file; `go doc` takes a package and a
+    /// Python script takes whatever it was written to take, so neither of
+    /// those needs one.
+    pub argfile: bool,
     /// When the tool PRINTS the interface instead of writing a file, the
     /// extension the captured output is given.
     ///
@@ -169,6 +176,7 @@ pub const SWIFT: Route = Route {
     embedded_out: None,
     artifact_root: "",
     primary_out: Some(("-o", "swiftmodule")),
+    argfile: true,
     stdout_artifact: None,
     refine: None,
     artifact: Artifact::PerModule("swiftinterface"),
@@ -193,6 +201,7 @@ pub const JAVA: Route = Route {
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
+    argfile: true,
     stdout_artifact: None,
     refine: Some(Refine::ClassesToStdout {
         flags: &["-public"],
@@ -234,6 +243,7 @@ pub const ARKTS: Route = Route {
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
+    argfile: false,
     stdout_artifact: None,
     refine: None,
     artifact: Artifact::PerSource("d.ets"),
@@ -263,6 +273,7 @@ pub const GO: Route = Route {
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
+    argfile: false,
     stdout_artifact: Some("goapi"),
     refine: None,
     artifact: Artifact::PerModule("goapi"),
@@ -293,6 +304,7 @@ pub const PYTHON: Route = Route {
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
+    argfile: false,
     stdout_artifact: Some("pyapi"),
     refine: None,
     artifact: Artifact::PerModule("pyapi"),
@@ -353,6 +365,7 @@ pub const KOTLIN: Route = Route {
     }),
     artifact_root: "abi",
     primary_out: None,
+    argfile: true,
     stdout_artifact: None,
     refine: None,
     artifact: Artifact::Tree,
@@ -436,8 +449,24 @@ pub fn emit(
         cmd.arg(e.flag)
             .arg(format!("{}{}", e.prefix, dir.display()));
     }
-    for s in sources {
-        cmd.arg(s);
+    // A response file when the names alone would overrun a command line.
+    // Windows stops one at 32 KB and CircleAI's Kotlin source set is 32,703
+    // bytes of paths, so the limit is not theoretical - it is the next unit
+    // along. 30,000 leaves room for the flags, which are counted too.
+    let listed: usize = sources.iter().map(|s| s.as_os_str().len() + 3).sum();
+    if route.argfile && listed > 30_000 {
+        let list = out.join("sources.argfile");
+        let mut text = String::new();
+        for s in sources {
+            text.push_str(&s.to_string_lossy());
+            text.push('\n');
+        }
+        std::fs::write(&list, text)?;
+        cmd.arg(format!("@{}", list.display()));
+    } else {
+        for s in sources {
+            cmd.arg(s);
+        }
     }
     if let Some((flag, ext)) = route.primary_out {
         // Swift names its own output and the interface lands beside it.
@@ -874,6 +903,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument: {other}"))
+            }
+            // A response file, because a large unit cannot be named on a
+            // command line. CircleAI's Kotlin source set is 322 paths and
+            // 32,703 bytes; Windows stops a command line at 32 KB, and the
+            // control that found this failed with "Argument list too long"
+            // before it reached the compiler at all.
+            //
+            // The same convention every toolchain here already uses, so a
+            // caller does not have to learn a new one.
+            other if other.starts_with('@') => {
+                let list = &other[1..];
+                let text = std::fs::read_to_string(list)
+                    .map_err(|e| format!("cannot read the source list {list}: {e}"))?;
+                for line in text.lines() {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        sources.push(PathBuf::from(line));
+                    }
+                }
+                i += 1;
             }
             other => {
                 sources.push(PathBuf::from(other));

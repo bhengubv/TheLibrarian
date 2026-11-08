@@ -204,6 +204,10 @@ librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
 
   --language  one of: c, c++, c#, java, kotlin, rust, swift, go, python, arkts
   --per-file  one line per file with its two digests and its state
+  --per-unit  one line per UNIT of compilation with its surface and its key,
+              where the unit is larger than a file: a Go package, a Rust
+              crate, a Kotlin source set. This is the layer a replay reads,
+              because it is the thing the compiler actually builds
 
   This reports what would not need rebuilding. It never reports what that
   saved, because it compiles nothing and so cannot know what a compile costs.

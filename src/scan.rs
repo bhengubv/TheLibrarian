@@ -335,6 +335,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut catalogue: Option<PathBuf> = None;
     let mut only: Option<Language> = None;
     let mut per_file = false;
+    let mut per_unit = false;
     let mut show_refusals = 10usize;
     let mut i = 0;
     while i < args.len() {
@@ -367,6 +368,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--per-file" => {
                 per_file = true;
+                i += 1;
+            }
+            "--per-unit" => {
+                per_unit = true;
                 i += 1;
             }
             "--refusals" => {
@@ -475,7 +480,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         per_file,
         show_refusals,
     );
-    report_units(&grouped, &unit_published, &unit_keys, before.as_ref());
+    report_units(&grouped, &unit_published, &unit_keys, before.as_ref(), per_unit);
 
     let record = Record {
         published: published.clone(),
@@ -1423,6 +1428,7 @@ fn report_units(
     unit_published: &BTreeMap<String, Identity>,
     unit_keys: &BTreeMap<String, Identity>,
     before: Option<&Record>,
+    per_unit: bool,
 ) {
     let grouped: Vec<&Unit> = units.iter().filter(|u| u.is_grouped()).collect();
     if grouped.is_empty() {
@@ -1469,6 +1475,31 @@ fn report_units(
         println!("  same surface      {same_surface:>6}  dependents of these need no rebuild");
         println!("  moved surface     {moved:>6}  these reach their dependents");
         println!("  new               {new:>6}");
+    }
+
+    if per_unit {
+        // Not clipped, and the address last, so the two digests line up in a
+        // column a replay can read. A tool whose output cannot be fed back
+        // into the tool is a tool you transcribe by hand.
+        println!("\n{:<10} {:<14} {:<14} {:<6} {}", "language", "surface", "key", "files", "unit");
+        let mut rows: Vec<&&Unit> = grouped.iter().collect();
+        rows.sort_by(|a, b| (a.language.name(), &a.address).cmp(&(b.language.name(), &b.address)));
+        for u in rows {
+            println!(
+                "{:<10} {:<14} {:<14} {:<6} {}",
+                u.language.name(),
+                unit_published
+                    .get(&u.id)
+                    .map(|i| i.short().to_string())
+                    .unwrap_or_else(|| "-".into()),
+                unit_keys
+                    .get(&u.id)
+                    .map(|i| i.short().to_string())
+                    .unwrap_or_else(|| "-".into()),
+                u.members.len(),
+                u.address
+            );
+        }
     }
 
     println!(

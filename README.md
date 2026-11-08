@@ -80,13 +80,13 @@ a sentence per language saying what the next rung actually is.
 | C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
-| Swift | `++++++-` | **6 of 7** | module | CircleAI, 577 of 578 |
+| Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
 | Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
 | Python | `++++++-` | **6 of 7** | module | CircleAI, 977 of 981 |
-| Kotlin | `++++-+-` | 5 of 7 | file set | CircleAI, 580 of 581 |
-| Rust | `++++-+-` | 5 of 7 | crate | CircleAI, 496 of 496 |
+| Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
+| Rust | `++++-++` | **6 of 7** | crate | CircleAI, 496 of 496 |
 
-**59 of 70 rungs. The outline is complete; the polish is not.**
+**62 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -116,6 +116,30 @@ route is sound, through the `jvm-abi-gen` plugin Gradle itself uses, and it
 wastes **1 of 5 exactly as the scanner does**: its waste is a comment, because
 the ABI keeps line numbers for inlining. A tie is not better, and the rung
 says better.
+
+**Swift reached rung 7, and the replay avoided nothing.**
+[047](experiments/047-a-swift-module-replayed/RESULT.md) walked 10 commits of
+a real module: 3 touched its bytes, 3 moved its published surface, **0
+avoided**. All three were a canonical wire format and two renames — public
+API, every one. That is what a **three-file** module looks like, where nearly
+everything is public and a scheme that skips private edits has nothing to
+skip. The honest reading is not that identity is worthless for Swift but that
+this fixture is too small to show what it buys, and the two are easy to
+confuse. The larger Swift packages here cannot be measured on this machine:
+CircleAI's imports CryptoKit, which is Apple-only, and aether-protocol's
+targets need swift-crypto fetched.
+
+**Rust's crate was replayed and avoided nothing, and that is about the
+route.** [048](experiments/048-the-replay-generalised/RESULT.md) walked 43
+commits of a **362-file** crate: 36 touched its bytes, 36 moved its published
+surface, **0 avoided**. Swift's zero was a three-file fixture; this one is not.
+Three scans say why — a statement inside a **public** function's body, in one
+file of 362, moves the whole crate's surface; the same statement in a private
+function does not. The scanner's surface carries a public item's whole extent,
+which is sound and, at crate scale, ruinous: the unit layer did not introduce
+that crudeness, it **amplified** it. Before this replay, preferring a declared
+route for Rust was a preference. After it, it is the difference between 0% and
+a number.
 
 **Rust's own metadata was tested and rejected.** `rustc --emit=metadata` is
 deterministic and safe and reports **four changes of four** — a private body
