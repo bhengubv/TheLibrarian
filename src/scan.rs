@@ -107,7 +107,8 @@ impl Scanned {
 /// The rules that derived a unit's digest, in the digest. Separate from
 /// [`Language::rules`], which is the per-file walk: this is the layer above it
 /// and can change without the walk changing.
-const UNIT_RULES: &str = "unit-v1-members-own-bytes-and-cited-unit-surfaces";
+const UNIT_RULES: &str =
+    "unit-v2-members-own-bytes-cited-unit-surfaces-and-inline-reachable-bodies";
 
 /// One unit of compilation, assembled out of the files in it.
 ///
@@ -129,6 +130,21 @@ struct Unit {
     cites: Vec<String>,
     /// Every member described, every import found.
     sound: bool,
+    /// Private declarations whose BODIES dependents compile against anyway,
+    /// because they are reachable from a published declaration whose body
+    /// travels: a Rust `#[inline]` or generic function.
+    ///
+    /// `(member, name, digest)`, sorted. Empty for every language except
+    /// Rust, and empty for a Rust crate that publishes no such function.
+    ///
+    /// This is 053's defect closed. The walk runs over the whole UNIT rather
+    /// than per file, because the private helper is usually in another module
+    /// of the same crate — and a crate's members are exactly the scope in
+    /// which a private name can be resolved at all, which is why the rule
+    /// needs no conservative fallback: a mention that matches no member row
+    /// belongs to another crate, to std, or to a local, and the first of
+    /// those is covered by that crate's own surface.
+    exposed: Vec<(String, String, String)>,
 }
 
 /// A unit's address is only unique within its language: a directory can hold
@@ -151,6 +167,14 @@ impl Unit {
             if let Some(p) = published.get(m) {
                 w.input(m, p.clone());
             }
+        }
+        // Labelled apart from the members' published surfaces, because they
+        // are a different claim: not "this is what the member publishes" but
+        // "this is a private body a dependent compiles against". Reading the
+        // stream back, the distinction is the whole explanation for why a
+        // private edit propagated.
+        for (member, name, digest) in &self.exposed {
+            w.environment(&format!("inline-reachable\t{member}\t{name}"), digest);
         }
         w.identity()
     }
@@ -209,6 +233,7 @@ fn units(scanned: &[Scanned], index: &Index) -> Vec<Unit> {
             members: Vec::new(),
             cites: Vec::new(),
             sound: true,
+            exposed: Vec::new(),
         });
         u.members.push(s.rel.clone());
         u.sound &= s.sound();
@@ -218,8 +243,12 @@ fn units(scanned: &[Scanned], index: &Index) -> Vec<Unit> {
             }
         }
     }
+    let by_rel: BTreeMap<&str, &Scanned> =
+        scanned.iter().map(|s| (s.rel.as_str(), s)).collect();
+
     for u in grouped.values_mut() {
         u.members.sort();
+        u.exposed = inline_reachable(u, &by_rel);
         u.cites.sort();
         u.cites.dedup();
         // A unit does not cite itself. Every member of a package cites its
@@ -228,6 +257,98 @@ fn units(scanned: &[Scanned], index: &Index) -> Vec<Unit> {
         u.cites.retain(|c| *c != u.id);
     }
     grouped.into_values().collect()
+}
+
+/// The private declarations a dependent of this unit compiles against.
+///
+/// **Why this exists.** A surface computed from visibility is unsound in a
+/// language that copies bodies across the unit boundary.
+/// [053](../experiments/053-rust-and-visibility/RESULT.md) measured it: a
+/// private `helper`, reached from a public generic and a public `#[inline]`
+/// function, went from `n * 1` to `n * 10`; the dependent's answers went from
+/// `4 5` to `31 41`, its binary moved, and the scanner held at
+/// `d192badc9690`. 048's recorded plan — keep public bodies only for generics
+/// and `#[inline]` — would not have fixed it, because the exposure is
+/// transitive THROUGH those functions rather than inside them.
+///
+/// **Why it is a walk and not a flag.** The reachable set has to close:
+/// a generic calls a private helper, which calls another private helper, and
+/// all of them are compiled into the dependent.
+///
+/// **Why it runs over the unit.** The helper is usually in another module of
+/// the same crate, so a per-file walk would miss it — and the crate is
+/// exactly the scope in which a private name can be resolved, so no
+/// conservative fallback is needed: a mention matching no member row belongs
+/// to another crate, to the standard library, or to a local, and the first of
+/// those is already covered by that crate's own published surface.
+///
+/// **What it over-approximates, in the safe direction.** Mentions are every
+/// identifier in a declaration's extent, so a local variable sharing a name
+/// with a private function pulls that function in; and two private items with
+/// the same name in different modules are both pulled in. Both widen what the
+/// surface carries, which costs a rebuild and cannot miss a change.
+fn inline_reachable(
+    unit: &Unit,
+    by_rel: &BTreeMap<&str, &Scanned>,
+) -> Vec<(String, String, String)> {
+    if !unit.language.inlines_across_units() {
+        return Vec::new();
+    }
+
+    // Every row in the unit, by name. A name can answer to more than one row.
+    let mut rows_by_name: BTreeMap<&str, Vec<(&str, &crate::surface::Row)>> = BTreeMap::new();
+    for m in &unit.members {
+        let Some(s) = by_rel.get(m.as_str()) else {
+            continue;
+        };
+        for r in &s.surface.rows {
+            rows_by_name.entry(r.name.as_str()).or_default().push((m.as_str(), r));
+        }
+    }
+
+    // Seed: what the published body-travelling declarations mention.
+    let mut queue: Vec<&str> = Vec::new();
+    for m in &unit.members {
+        let Some(s) = by_rel.get(m.as_str()) else {
+            continue;
+        };
+        for r in &s.surface.rows {
+            if r.published && r.exposes_body {
+                for word in &r.mentions {
+                    queue.push(word.as_str());
+                }
+            }
+        }
+    }
+
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut out: BTreeMap<(String, String), String> = BTreeMap::new();
+    while let Some(word) = queue.pop() {
+        if !seen.insert(word) {
+            continue;
+        }
+        let Some(hits) = rows_by_name.get(word) else {
+            continue;
+        };
+        for (member, row) in hits {
+            // A published row is already in the member's published surface.
+            // Only the private ones are missing from it, and they are what
+            // this function is for.
+            if !row.published {
+                out.insert(
+                    ((*member).to_string(), row.name.clone()),
+                    row.digest.full().to_string(),
+                );
+            }
+            // Either way the walk continues through it: a published generic
+            // can reach a private helper through another published function.
+            for next in &row.mentions {
+                queue.push(next.as_str());
+            }
+        }
+    }
+
+    out.into_iter().map(|((m, n), d)| (m, n, d)).collect()
 }
 
 /// The directory a file is in, or `.` for one at the root of the tree.
@@ -1454,6 +1575,21 @@ fn report_units(
         println!(
             "{:<10} {:<12} {:>6} {:>8} {:>7} {:>8}",
             name, t.unit, t.units, t.members, t.sound, t.largest
+        );
+    }
+
+    // What the reachability rule actually reached. Printed rather than left
+    // implicit, because it is the difference between a surface computed from
+    // visibility and one that is sound — and because a figure of zero on a
+    // crate full of generics would mean the walk is not working.
+    let exposed: usize = grouped.iter().map(|u| u.exposed.len()).sum();
+    if exposed > 0 {
+        let crates = grouped.iter().filter(|u| !u.exposed.is_empty()).count();
+        println!(
+            "\n{exposed} private declarations are reachable from a published \
+             body that travels, in {crates} of {} units. Their bodies are in \
+             the published surface: a dependent compiles against them.",
+            grouped.len()
         );
     }
 

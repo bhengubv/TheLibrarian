@@ -174,6 +174,38 @@ impl Language {
         matches!(self, Language::C | Language::Cpp)
     }
 
+    /// Whether this language copies a declaration's BODY across a unit
+    /// boundary, so that a private item reached from a published one is part
+    /// of what dependents compile against.
+    ///
+    /// **Rust only, and the list is short for reasons rather than by
+    /// accident.** Go does it too — that is
+    /// [052](../experiments/052-go-export-data/RESULT.md) — but Go's route is
+    /// the compiler's own export data, which answers the question without
+    /// being asked. Kotlin's `inline` does it and the language forbids a
+    /// public `inline` function from touching private members, so there is
+    /// nothing for a walk to reach. C and C++ put inline bodies in headers,
+    /// where the preprocessed text already carries them. Swift's interface
+    /// carries `@inlinable` bodies itself.
+    ///
+    /// So this is for the one language whose toolchain publishes nothing
+    /// usable and whose surface is therefore ours to compute —
+    /// [053](../experiments/053-rust-and-visibility/RESULT.md) measured both
+    /// halves of that.
+    pub fn inlines_across_units(self) -> bool {
+        matches!(self, Language::Rust)
+    }
+
+    /// The attribute that makes a declaration's body travel, where the
+    /// language spells it as an attribute above the declaration rather than
+    /// as a modifier on it.
+    fn inline_attribute(self) -> Option<&'static str> {
+        match self {
+            Language::Rust => Some("inline"),
+            _ => None,
+        }
+    }
+
     /// How far this language's route has got. See [`Ladder`].
     ///
     /// Every entry here is traceable: a tree on this disk, or an experiment in
@@ -278,41 +310,50 @@ impl Language {
                 real_route: None,
                 determinism: Some("043, -C link-arg=/DEBUG:NONE"),
                 replayed: Some("048, and it avoided 0 of 36"),
-                missing: "rung 5, and 053 rewrote what earning it would \
-                          take. The scanner is Rust's only route and it is \
-                          UNSOUND: it decides by visibility, and a private \
-                          body reached through a public generic or a \
-                          public #[inline] function is compiled into the \
-                          dependent anyway. Measured - a private helper \
-                          went from `n * 1` to `n * 10`, the dependent's \
-                          answers went from `4 5` to `31 41`, its binary \
-                          moved, and the scanner held at `d192badc9690`. \
-                          So 048's recorded plan - drop public bodies \
-                          except generics and #[inline] - would NOT have \
-                          fixed it: the exposure is transitive THROUGH \
-                          those functions rather than inside them. Go's \
-                          answer does not transfer either. 052 keyed Go's \
-                          own export data because its two provenance lines \
-                          lift out cleanly; Rust's equivalent is .rmeta, \
-                          and 046 was right to reject it - 053 measured a \
-                          reworded COMMENT moving it, so it is an identity \
-                          rather than a surface, and what makes it one is \
-                          the crate hash inside an unstable binary format, \
-                          with nothing to lift. rustdoc's JSON drops \
-                          bodies, so it would miss the same change, and it \
-                          is nightly-gated besides. What is left is a \
-                          reachability rule in our own scanner: a private \
-                          item's body belongs to the surface when it is \
-                          reachable from any public generic or #[inline] \
-                          item - conservatively, every private body in a \
-                          crate that has one, which is sound and coarse. \
-                          048's 0 of 36 is undisturbed by this, since a \
-                          route that avoided nothing cannot have been \
-                          flattered by its unsoundness. Rung 4 is earned: \
-                          2 crates over 363 files, and every file in \
-                          tests/ is its OWN crate, which is Cargo's rule \
-                          and which a directory fallback got wrong until a \
-                          real tree showed it",
+                missing: "rung 5, and what would earn it is now a question \
+                          about the RUNG rather than about Rust. 053 \
+                          measured the scanner missing a change - a \
+                          private helper reached from a public generic and \
+                          a public #[inline] fn went from `n * 1` to `n * \
+                          10`, the dependent's answers went from `4 5` to \
+                          `31 41`, and the surface held at `d192badc9690` \
+                          - and measured that Go's fix does not transfer, \
+                          since .rmeta moves when a COMMENT is reworded \
+                          and is therefore an identity with nothing to \
+                          lift. \
+                          [054](../experiments/054-reachability-in-the-scanner/RESULT.md) \
+                          closed it: a private declaration's body is in \
+                          the published surface when it is reachable from \
+                          a published declaration whose own body travels, \
+                          walked transitively over the whole crate. Four \
+                          cases, two that must move and two that must \
+                          hold, 4 of 4 - so the rule is sound AND still \
+                          holds on a private body nothing exposes, which a \
+                          conservative fix would not. The rung is the open \
+                          part. Its words are \"a route better than the \
+                          scanner\", and Rust's route IS the scanner, \
+                          because its toolchain publishes nothing usable. \
+                          Reading it as \"a scanner that is right\" would \
+                          award it; reading it as written leaves it \
+                          unearnable until a declared route exists. That \
+                          is a decision about the ladder and is not taken \
+                          here. Two things 054 found are worth more than \
+                          the rule: a head-only version of the test \
+                          reported ZERO exposed declarations on a 362-file \
+                          crate and looked like it worked, because 29 of \
+                          that crate's 30 public generic functions are \
+                          indented inside an impl block and a Rust row is \
+                          a top-level item - reading the whole extent \
+                          instead reports 1372; and the cross-file case \
+                          was never broken but OVER-reported, since a \
+                          helper in another module must carry pub(crate) \
+                          and this scanner reads that as published, which \
+                          is a separate imprecision nobody can name from \
+                          outside the crate. Rung 4 is earned: 2 crates \
+                          over 363 files, and every file in tests/ is its \
+                          OWN crate, which is Cargo's rule and which a \
+                          directory fallback got wrong until a real tree \
+                          showed it",
             },
             Language::Swift => Ladder {
                 scanner: true,
@@ -816,6 +857,20 @@ pub struct Row {
     /// was reformatted.
     pub mentions: Vec<String>,
     pub line: usize,
+    /// Whether this declaration's own BODY travels to dependents, so that
+    /// everything the body reaches is part of what dependents compile
+    /// against — a Rust `#[inline]` function, or a generic one, whose body is
+    /// in the metadata or monomorphised in the caller's crate.
+    ///
+    /// [053](../experiments/053-rust-and-visibility/RESULT.md) is why this
+    /// field exists. A private helper reached through one of these is
+    /// compiled into the dependent, and a surface computed from VISIBILITY
+    /// cannot see it: the helper went from `n * 1` to `n * 10`, the
+    /// dependent's answers went from `4 5` to `31 41`, and the scanner held.
+    /// The flag seeds a reachability walk rather than deciding anything on
+    /// its own — [`crate::scan`] runs it across a whole crate, because the
+    /// helper is usually in another file.
+    pub exposes_body: bool,
 }
 
 /// Why a file cannot be keyed. Each one costs a rebuild and nothing else.
@@ -1097,8 +1152,67 @@ pub fn of_source(language: Language, src: &str) -> Surface {
         }
 
         match declaration_at(&code_lines, &plain_lines, &depths, i, &syn, language) {
-            Ok((row, next)) => {
+            Ok((mut row, next)) => {
                 mark(&mut covered, i, next.saturating_sub(1));
+                // Whether this declaration's body travels to dependents.
+                //
+                // The test reads the whole EXTENT, not the head, and that is
+                // the correction that made this rule work at all. A Rust
+                // row is a top-level item, so nearly every method lives
+                // inside an `impl` block and the row is the impl — named
+                // after the type, with a head like `impl Foo {` that says
+                // nothing about the generics inside it. On CircleAI's crate
+                // **29 of its 30 public generic functions are indented
+                // inside an impl**, so a head-only test found ZERO exposed
+                // declarations in a 362-file crate and looked like a working
+                // rule.
+                //
+                // Reading the extent over-approximates: one generic method
+                // makes the whole impl expose everything it mentions. That
+                // widens the surface, which costs a rebuild and cannot miss
+                // a change.
+                //
+                // The attribute test also looks ABOVE the declaration,
+                // because `#[inline]` on a top-level item is folded into the
+                // remainder on its own line and is not inside the extent.
+                if language.inlines_across_units() {
+                    let attr = language.inline_attribute();
+                    let last = next.saturating_sub(1).min(code_lines.len().saturating_sub(1));
+                    for k in i..=last {
+                        let line = code_lines[k].trim();
+                        if line.contains("fn ") && generic_head(line) {
+                            row.exposes_body = true;
+                            break;
+                        }
+                        if generic_head(line) && starts_with_word(line, &["impl"]).is_some() {
+                            row.exposes_body = true;
+                            break;
+                        }
+                        if let Some(a) = attr {
+                            if starts_with_any(line, syn.annotation_starts) && line.contains(a) {
+                                row.exposes_body = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(a) = attr {
+                        let mut k = i;
+                        while k > 0 && !row.exposes_body {
+                            let above = code_lines[k - 1].trim();
+                            if above.is_empty() {
+                                k -= 1;
+                                continue;
+                            }
+                            if !starts_with_any(above, syn.annotation_starts) {
+                                break;
+                            }
+                            if above.contains(a) {
+                                row.exposes_body = true;
+                            }
+                            k -= 1;
+                        }
+                    }
+                }
                 rows.push(row);
                 i = next;
             }
@@ -1236,7 +1350,26 @@ fn span_row(
         published,
         mentions,
         line: from + 1,
+        // Set by the caller, which is the only place that can see the
+        // attribute lines above a declaration: `#[inline]` is folded into the
+        // remainder on its own line, so a row built from the declaration's
+        // extent alone cannot know about it.
+        exposes_body: false,
     }
+}
+
+/// Whether a declaration head is generic: a `<` before whatever opens the
+/// declaration's parameters or body.
+///
+/// `fn f<T>(x: T)` is generic; `fn f(x: Vec<i32>)` is not, and the position
+/// test is what separates them. Being wrong in the generic direction costs
+/// precision and nothing else, since it only ever widens what the surface
+/// carries.
+fn generic_head(head: &str) -> bool {
+    let stop = head
+        .find(['(', '{', '=', ';'])
+        .unwrap_or(head.len());
+    head[..stop].contains('<')
 }
 
 /// Blank out what is not code.

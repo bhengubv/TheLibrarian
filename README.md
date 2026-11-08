@@ -163,9 +163,32 @@ identity is the crate hash inside an unstable binary format, with no line to
 lift. `rustdoc`'s JSON is nightly-gated and drops bodies, so it would miss the
 same change. What is left is a reachability rule in our own scanner: a private
 body belongs to the surface when it is reachable from any public generic or
-`#[inline]` item. Rust is the one language here whose toolchain publishes
-nothing usable, so rung 5 — "a route better than the scanner" — has to be read
-for Rust as "a scanner that is right".
+`#[inline]` item.
+
+**That rule is now in**, in
+[054](experiments/054-reachability-in-the-scanner/RESULT.md), walked
+transitively over the whole crate. Four cases, two that must move and two that
+must hold: **4 of 4**, so it is sound and still holds on a private body
+nothing exposes, which a conservative fix would not. 048's replay was re-run
+through it and came back at **0 of 36, exactly as before** — the figure was
+already zero because one public body edit moves the whole crate, so there was
+nothing left for the widening to take.
+
+Two things it found are worth more than the rule. A head-only version of the
+test reported **zero** exposed declarations on a 362-file crate and looked
+like it worked, because **29 of that crate's 30 public generic functions are
+indented inside an `impl` block** and a Rust row here is a top-level item, so
+the row IS the impl; reading the whole extent instead reports **1372**. And
+the cross-file case this was meant to fix was never broken but
+**over-reported**: a helper in another module must carry `pub(crate)`, which
+this scanner reads as published — a separate imprecision, since no dependent
+can name it.
+
+**Rung 5 is not awarded**, and that is a decision about the ladder rather than
+about Rust. Its words are "a route better than the scanner", and Rust's route
+IS the scanner, because its toolchain publishes nothing usable. Reading it as
+"a scanner that is right" would award it; reading it as written leaves it
+unearnable until a declared route exists.
 
 **So Go's surface now comes from the compiler, and rung 5 is earned again.**
 `go list -export -trimpath` names the archive its cache already holds,
