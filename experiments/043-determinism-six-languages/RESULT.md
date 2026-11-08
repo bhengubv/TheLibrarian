@@ -13,7 +13,7 @@
 | python | hash-based `.pyc` | **PASS** | `CHECKED_HASH` |
 | go | as it ships | **FAIL** | **164,806 bytes**, first at 3977 |
 | go | `-trimpath` | **PASS** | |
-| arkts | as it ships | **PASS** | tsc 7.0.2 — **TypeScript standing in** |
+| arkts | as it ships | **PASS** | OpenHarmony 5.1.0.107, API 18 — its own compiler |
 
 Already gated and not re-measured here: C# ([001](../001-interface-stability/RESULT.md)),
 Swift ([005](../005-swift-determinism/RESULT.md)),
@@ -60,12 +60,17 @@ Worth recording precisely, because the obvious flag does not work:
 | `-C strip=debuginfo` | **still 16 bytes** — it strips symbols, not the debug directory |
 | `-C link-arg=/DEBUG:NONE` | **PASS** |
 
-## Java and Kotlin reproduce with nothing turned off
+## Java, Kotlin and ArkTS reproduce with nothing turned off
 
-The only two in the range. Both target a bytecode with no place to put a clock
-and no absolute paths unless asked, and `javac` needed `-g:none` no more than
-it needed anything else — the arm is kept because a flag that turns out to be
-unnecessary is a result too.
+The only three in the range. All three target a bytecode or a text output with
+no place to put a clock and no absolute paths unless asked, and `javac` needed
+`-g:none` no more than it needed anything else — the arm is kept because a flag
+that turns out to be unnecessary is a result too.
+
+ArkTS was two of these until the re-run: the arm passed with stock TypeScript
+standing in, and it passes with the OpenHarmony compiler too. A stand-in that
+turns out to have been right is still a stand-in — the only way to know was to
+run the real one.
 
 ## Two defects in this harness, both mine
 
@@ -122,9 +127,12 @@ the wrong reason. `WORK=<dir>` to run two at once.
 
 ## What this does not show
 
-- **ArkTS was not measured. TypeScript was.** No ArkTS toolchain exists on this
-  machine. ArkTS is extended TypeScript and the stand-in is honest about what
-  it is, but the rung is held up by a different compiler than the one named.
+- **ArkTS's fixture does not use ArkTS's own syntax.** The compiler is real
+  now — the OpenHarmony SDK is on the disk, and this arm runs the patched
+  TypeScript inside its `ets-loader`, which reads the `.ets` the Collection
+  holds. But `lib.ets` and `app.ets` are a function, a constant and an import:
+  no `struct`, no state decorators, no UI. The compiler accepts all three; this
+  arm does not exercise them.
 - **A gate is not a replay.** This says the toolchains are reproducible enough
   to key on. It says nothing about whether identity pays for any of these six —
   that is rung 7, and only C, C++ and C# have it.

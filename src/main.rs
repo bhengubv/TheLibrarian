@@ -208,12 +208,12 @@ librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
   This reports what would not need rebuilding. It never reports what that
   saved, because it compiles nothing and so cannot know what a compile costs.
 
-librarian interface <source>... --language swift|arkts --module-name <M>
+librarian interface <source>... --language swift|arkts|java|go|python --module-name <M>
                     [--out <dir>] [--root <dir>] [--catalogue <dir>] [--fresh]
                     [--explain] -- <compiler> [flags...]
 
   Key a unit on the interface its own toolchain publishes. Swift writes a
-  .swiftinterface and TypeScript a .d.ts: the public surface, in text, with the
+  .swiftinterface and ArkTS a .d.ets: the public surface, in text, with the
   bodies stripped - the artifact this project had to invent for C.
 
   Asking the compiler beats guessing from the source, because the compiler is
@@ -231,9 +231,10 @@ librarian interface <source>... --language swift|arkts --module-name <M>
   The compiler is declared after `--` and never read out of the environment.
   swiftc on Windows needs the MSVC environment loaded for its clang headers.
 
-  --language arkts runs TYPESCRIPT. No ArkTS toolchain is installed - the real
-  one is a 3.4 GB OpenHarmony SDK - and ArkTS is extended TypeScript, so every
-  figure under that name is a TypeScript figure and the output says so.
+  --language arkts wants the OpenHarmony SDK's own compiler, which is a patched
+  TypeScript inside ets-loader: it reads .ets and emits .d.ets. Stock tsc emits
+  .d.ts, so it cannot satisfy this route - which is the point of naming the
+  artifact's extension in the route rather than in a comment.
 
 librarian languages
 

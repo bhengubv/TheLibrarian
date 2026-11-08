@@ -242,26 +242,42 @@ impl Language {
                 scanner: true,
                 real_code: Some("CircleAI, 580 of 581"),
                 complete: true,
-                own_unit: false,
+                own_unit: true,
                 real_route: None,
                 determinism: Some("043, nothing turned off"),
                 replayed: None,
-                missing: "its unit is a file set rather than a file, and \
-                          nothing better than the scanner exists for it. One \
-                          of only two languages in the range that reproduce \
-                          with nothing turned off",
+                missing: "rung 5, measured and NOT earned, which is the \
+                          useful kind of no. 046 gave it a sound route - \
+                          jvm-abi-gen, the plugin Gradle uses, which keeps \
+                          inline bodies where javap would have missed them - \
+                          and on the Collection's variants it wastes one \
+                          rebuild of five, exactly as the scanner does. Its \
+                          waste is a COMMENT, because the ABI keeps line \
+                          numbers for inlining; the scanner's is a public \
+                          body. A tie is not better. Rung 4 is earned: 4 \
+                          source sets over 576 files on CircleAI",
             },
             Language::Rust => Ladder {
                 scanner: true,
                 real_code: Some("CircleAI, 496 of 496"),
                 complete: true,
-                own_unit: false,
+                own_unit: true,
                 real_route: None,
                 determinism: Some("043, -C link-arg=/DEBUG:NONE"),
                 replayed: None,
-                missing: "its unit is a crate, not a file, and it already has \
-                          an incremental engine of its own - so a route here \
-                          is measured against something that works",
+                missing: "rung 5 alone. Rung 4 is earned: 2 crates over \
+                          363 files on CircleAI, and every file in tests/ is \
+                          its OWN crate, which is Cargo's rule and which a \
+                          directory fallback got wrong until a real tree \
+                          showed it. Rung 5 has no route \
+                          and 046 says why: rustc --emit=metadata is \
+                          deterministic and SAFE and moves on all four \
+                          changes, a private body included, because a .rmeta \
+                          carries the crate hash and is an identity rather \
+                          than a surface. The text scanner beats it. \
+                          rustdoc's JSON would be a real surface and is \
+                          nightly-gated, so it is a download and not a \
+                          measurement",
             },
             Language::Swift => Ladder {
                 scanner: true,
@@ -280,44 +296,56 @@ impl Language {
                 scanner: true,
                 real_code: Some("CircleAI, 539 of 539"),
                 complete: true,
-                own_unit: false,
-                real_route: None,
+                own_unit: true,
+                real_route: Some("046, go doc -all"),
                 determinism: Some("043, -trimpath"),
                 replayed: None,
-                missing: "its unit is a package, and its own build cache is \
-                          already content-addressed - so a replay against \
-                          Go's own tooling is the rung that would mean \
-                          something. Its default build is the least \
-                          reproducible in the range: 164,806 bytes move",
+                missing: "a replay, and it is the one that would mean \
+                          most: Go's own build cache is already \
+                          content-addressed, so the comparison is against \
+                          something that works. 046 earned rung 5 with 0 \
+                          wasted rebuilds of 4 against the scanner's 1 - \
+                          `go doc -all` prints a signature where the scanner \
+                          carries the whole public body. A doc comment would \
+                          move it and was not among the variants. Its default \
+                          build is the least reproducible in the range: \
+                          164,806 bytes move",
             },
             Language::Python => Ladder {
                 scanner: true,
                 real_code: Some("CircleAI, 977 of 981"),
-                complete: false,
+                complete: true,
                 own_unit: true,
-                real_route: None,
+                real_route: Some("046, its own ast"),
                 determinism: Some("043, hash-based pyc"),
                 replayed: None,
-                missing: "2 imports of 981, and they are not fixable from the \
-                          source: two modules share a name and sys.path \
-                          decides, which is C's include-path problem in \
-                          another language. The floor stays the language's \
-                          besides, since anything can be replaced at runtime",
+                missing: "a replay. Rung 3 is earned: 0 unresolved \
+                          imports of 981 on CircleAI, where 2 modules shared \
+                          a name and scan now cites EVERY candidate rather \
+                          than refusing - broader than what the file reads, \
+                          which costs a rebuild and cannot miss a change. \
+                          Rung 5 is earned at 0 wasted of 4 against the \
+                          scanner's 1, through Python's own ast - a parse \
+                          rather than a compile, which is a weaker claim than \
+                          asking a compiler and the strongest footing Python \
+                          offers. The floor stays the language's besides, \
+                          since anything can be replaced at runtime",
             },
             Language::ArkTs => Ladder {
                 scanner: true,
                 real_code: Some("CircleAI, 1017 of 1021"),
                 complete: true,
                 own_unit: true,
-                real_route: Some("045, the .d.ts via tsc - a stand-in"),
-                determinism: Some("043, via tsc - a stand-in"),
+                real_route: Some("045, the .d.ets via the OpenHarmony SDK"),
+                determinism: Some("043, nothing turned off"),
                 replayed: None,
-                missing: "a replay - and an ArkTS compiler. Both the rungs it \
-                          has just gained rest on TYPESCRIPT standing in for \
-                          it, because the real toolchain is a 3.4 GB \
-                          OpenHarmony SDK. Its .d.ts also leaks private \
-                          member names, which is the language's own rule: a \
-                          private member decides assignability",
+                missing: "a replay. The stand-in is gone: both rungs are now \
+                          held by OpenHarmony 5.1.0.107's own compiler, which \
+                          reads .ets and emits .d.ets. That artifact leaks \
+                          private member names, and the real compiler leaks \
+                          them exactly as the stand-in did - it is the \
+                          language's own rule, since a private member decides \
+                          assignability",
             },
         }
     }

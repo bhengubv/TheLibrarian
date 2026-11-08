@@ -5,8 +5,8 @@
 # [044](../044-swift-interface-in-the-product/RESULT.md) put Swift's
 # `.swiftinterface` into the product and measured it on five Collection
 # variants. This generalises the route — one `Route` per language rather than
-# one module per language, which is 024's rule — adds ArkTS through its `.d.ts`,
-# and puts the SCANNER's answer in the same table.
+# one module per language, which is 024's rule — adds ArkTS through its
+# `.d.ets`, and puts the SCANNER's answer in the same table.
 #
 # That last column is the point. Rung 5 says "a route better than the scanner",
 # and better is a claim that has to be measured: both are safe, and the
@@ -17,11 +17,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 BIN="$ROOT/target/debug/librarian.exe"
 MSVC="$ROOT/experiments/044-swift-interface-in-the-product/with-msvc.cmd"
-# node and the compiler's own entry point, not the `.bin` shim. That shim is a
-# shell script, so a process cannot exec it — "%1 is not a valid Win32
-# application (os error 193)" is what five ArkTS refusals looked like, and it
-# was the harness rather than the route.
-TSC_JS="/c/Development/toolchains/typescript/node_modules/typescript/lib/tsc.js"
+# ArkTS's own compiler, out of the OpenHarmony SDK (5.1.0.107, API 18): a
+# patched TypeScript 4.9.5 that reads `.ets` and emits `.d.ets`. Stock tsc
+# refuses the extension with TS6054, which is why this harness used to copy
+# every variant twice.
+#
+# node and the compiler's own entry point, not a `.bin` shim. A shim is a shell
+# script, so a process cannot exec it — "%1 is not a valid Win32 application
+# (os error 193)" is what five ArkTS refusals looked like once, and it was the
+# harness rather than the route.
+ETSC="/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/node_modules/typescript/lib/tsc.js"
 # The JDK is not on PATH - it is inside Android Studio. Declared by path,
 # like every other toolchain here.
 JBR="/c/Program Files/Android/Android Studio/jbr/bin"
@@ -45,15 +50,13 @@ VARIANTS="v0-baseline v1-comment v2-body v3-private v4-newpublic"
 
 # One variant, one language, through the declared-interface route.
 declared() {
-  local lang=$1 v=$2 ext=$3 kext=$4
+  local lang=$1 v=$2 ext=$3
   local d="$WORK/$lang/$v"
   rm -rf "$d"; mkdir -p "$d/src"
-  # Two copies when the compiler will not read the language's own extension.
-  # `tsc` refuses `.ets` outright — TS6054, unsupported extension — which is a
-  # small fact about the stand-in rather than about ArkTS: the scanner reads
-  # the `.ets` the Collection holds, and the compiler is handed a `.ts`.
+  # One copy, in the language's own extension. This used to be two, because
+  # stock tsc refuses `.ets`; the SDK's compiler does not, so the scanner and
+  # the compiler now read the same file.
   cp "$ROOT/collection/$lang/$v.$ext" "$d/src/Catalogue.$ext"
-  [ "$kext" != "$ext" ] && cp "$ROOT/collection/$lang/$v.$ext" "$d/src/Catalogue.$kext"
 
   # --fresh: this is a stability check, so it has to ask the compiler every
   # time rather than answer from the fingerprint recorded for a sibling.
@@ -63,21 +66,21 @@ declared() {
   # five refusals in 044 and looked like a finding about Swift.
   if [ "$lang" = swift ]; then
     MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$MSVC")" "$(cygpath -w "$BIN")" \
-        interface "$(cygpath -w "$d/src/Catalogue.$kext")" \
+        interface "$(cygpath -w "$d/src/Catalogue.$ext")" \
         --language swift --module-name Demo --out "$(cygpath -w "$d/out")" \
         --root "$(cygpath -w "$d/src")" --catalogue "$(cygpath -w "$CAT")" \
         --fresh -- swiftc >"$d/log" 2>&1
   elif [ "$lang" = java ]; then
     # Two stages, two declared tools: javac writes class files, which hold
     # the bodies, and javap -public prints the signatures and nothing else.
-    "$BIN" interface "$d/src/Catalogue.$kext" \
+    "$BIN" interface "$d/src/Catalogue.$ext" \
         --language java --module-name Demo --out "$d/out" \
         --root "$d/src" --catalogue "$CAT" --fresh \
         -- "$JBR/javac.exe" -- "$JBR/javap.exe" >"$d/log" 2>&1
   else
-    "$BIN" interface "$d/src/Catalogue.$kext" \
+    "$BIN" interface "$d/src/Catalogue.$ext" \
         --language arkts --module-name Demo --out "$d/out" \
-        --root "$d/src" --catalogue "$CAT" --fresh -- node "$TSC_JS" >"$d/log" 2>&1
+        --root "$d/src" --catalogue "$CAT" --fresh -- node "$ETSC" >"$d/log" 2>&1
   fi
   if [ $? -ne 0 ]; then
     grep -m1 -i error "$d/log" | tr -d '\r' | cut -c1-60 | sed 's/^/REFUSED: /'
@@ -105,15 +108,15 @@ echo
 echo "Experiment 045 — the declared interface, against the scanner"
 echo
 
-for pair in "swift swift swift" "arkts ets ts" "java java java"; do
+for pair in "swift swift" "arkts ets" "java java"; do
   set -- $pair
-  lang=$1; ext=$2; kext=$3
+  lang=$1; ext=$2
   echo "$lang"
   printf "  %-14s %-14s %-9s %-14s %s\n" variant interface verdict scanner verdict
   printf "  %-14s %-14s %-9s %-14s %s\n" ------- --------- ------- ------- -------
   ibase=""; sbase=""
   for v in $VARIANTS; do
-    idig=$(declared "$lang" "$v" "$ext" "$kext")
+    idig=$(declared "$lang" "$v" "$ext")
     case "$idig" in
       REFUSED*) printf "  %-14s %s\n" "$v" "$idig"; continue ;;
     esac
@@ -129,24 +132,24 @@ done
 
 # ---------------------------------------------------- the cheap question -----
 echo "asking twice about an unchanged unit:"
-for pair in "swift swift swift" "arkts ets ts" "java java java"; do
+for pair in "swift swift" "arkts ets" "java java"; do
   set -- $pair
-  lang=$1; ext=$2; kext=$3
+  lang=$1; ext=$2
   d="$WORK/$lang/v0-baseline"
   if [ "$lang" = swift ]; then
     out=$(MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$MSVC")" "$(cygpath -w "$BIN")" \
-        interface "$(cygpath -w "$d/src/Catalogue.$kext")" --language swift \
+        interface "$(cygpath -w "$d/src/Catalogue.$ext")" --language swift \
         --module-name Demo --out "$(cygpath -w "$d/out")" \
         --root "$(cygpath -w "$d/src")" --catalogue "$(cygpath -w "$CAT")" \
         -- swiftc 2>&1)
   elif [ "$lang" = java ]; then
-    out=$("$BIN" interface "$d/src/Catalogue.$kext" --language java \
+    out=$("$BIN" interface "$d/src/Catalogue.$ext" --language java \
         --module-name Demo --out "$d/out" --root "$d/src" --catalogue "$CAT" \
         -- "$JBR/javac.exe" -- "$JBR/javap.exe" 2>&1)
   else
-    out=$("$BIN" interface "$d/src/Catalogue.$kext" --language arkts \
+    out=$("$BIN" interface "$d/src/Catalogue.$ext" --language arkts \
         --module-name Demo --out "$d/out" --root "$d/src" --catalogue "$CAT" \
-        -- node "$TSC_JS" 2>&1)
+        -- node "$ETSC" 2>&1)
   fi
   printf "  %-8s %s\n" "$lang" "$(echo "$out" | grep -m1 '^verdict' | tr -d '\r' | awk '{$1=""; print substr($0,2)}')"
 done

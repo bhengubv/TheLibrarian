@@ -27,7 +27,7 @@ WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-0
 
 JBR="/c/Program Files/Android/Android Studio/jbr/bin"
 KOTLINC="/c/Program Files/Android/Android Studio/plugins/Kotlin/kotlinc/bin/kotlinc.bat"
-TSC="/c/Development/toolchains/typescript/node_modules/.bin/tsc"
+ETSC="/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/node_modules/typescript/lib/tsc.js"
 export JAVA_HOME="C:/Program Files/Android/Android Studio/jbr"
 
 # ----------------------------------------------------------------- the lock --
@@ -155,10 +155,12 @@ for name in ('lib', 'app'):
 twice python default "timestamp pyc (the default), same content, two clocks" build_python_timestamp ""
 
 # ------------------------------------------------------------------ arkts ----
-# TypeScript stands in: no ArkTS toolchain exists on this machine, and ArkTS is
-# extended TypeScript. That is a stand-in and is labelled as one.
-build_ts() { "$TSC" "$COLL/typescript/lib.ts" "$COLL/typescript/app.ts" --outDir "$1"; }
-twice arkts default "tsc 7.0.2 (TypeScript stands in for ArkTS)" build_ts ""
+# ArkTS's own compiler now, out of the OpenHarmony SDK: the patched TypeScript
+# inside ets-loader, which reads the `.ets` the Collection holds. The arm used
+# to compile `collection/typescript/` with stock tsc and was labelled a
+# stand-in; the SDK is on the disk, so the label can go rather than be excused.
+build_ets() { node "$ETSC" "$COLL/arkts/lib.ets" "$COLL/arkts/app.ets" --outDir "$1"; }
+twice arkts default "OpenHarmony 5.1.0.107 ets tsc 4.9.5, as it ships" build_ets ""
 
 # --------------------------------------------------------------------- go ----
 # In WSL, where the Go toolchain is. A script file rather than an inline
@@ -185,7 +187,7 @@ done
 
 echo
 echo "Already gated elsewhere, not re-measured here:"
-echo "  c#     005   a commit hash stamped in by SourceLink"
-echo "  swift  003   a compiler version written into the module interface"
+echo "  c#     001   a commit hash stamped in by SourceLink"
+echo "  swift  005   a compiler version written into the module interface"
 echo "  c      008   a wall clock in every COFF header; passes without debug info"
 echo "  c++    015   the same single flag C needed, and nothing more"

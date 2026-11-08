@@ -1,5 +1,13 @@
 # 045 — the declared interface, against the scanner it is meant to beat
 
+> **Re-run, 2026-11-08.** ArkTS's rows were measured through stock TypeScript
+> standing in for it, because the OpenHarmony SDK download looked as though it
+> had failed. It had not: 4.0 GB of it was on the disk the whole time. Every
+> ArkTS row below is now its own compiler — the patched TypeScript 4.9.5 inside
+> the SDK's `ets-loader`, 5.1.0.107, API 18 — and the digests changed while
+> **every verdict stayed the same**. The stand-in was telling the truth. That
+> was not knowable until the real one ran.
+
 **Rung 5 for ArkTS, and the first measurement of what a declared interface buys
 over the text scanner.** [044](../044-swift-interface-in-the-product/RESULT.md)
 put Swift's `.swiftinterface` into the product; this generalises the route to
@@ -20,11 +28,11 @@ and puts the scanner's answer in the same table.
 
 | variant | interface | | scanner | |
 | --- | --- | --- | --- | --- |
-| v0-baseline | `1e9946d37a23` | baseline | `455bc6570362` | baseline |
-| v1-comment | `1e9946d37a23` | same | `455bc6570362` | same |
-| v2-body | `1e9946d37a23` | same | `13c5c4617f87` | **CHANGED** |
-| v3-private | `77a2a2ef7bed` | **CHANGED** | `f9441a59459f` | **CHANGED** |
-| v4-newpublic | `428688541526` | **CHANGED** | `07060a04979c` | **CHANGED** |
+| v0-baseline | `aa8c14b71f5e` | baseline | `455bc6570362` | baseline |
+| v1-comment | `aa8c14b71f5e` | same | `455bc6570362` | same |
+| v2-body | `aa8c14b71f5e` | same | `13c5c4617f87` | **CHANGED** |
+| v3-private | `1e494af4e4c6` | **CHANGED** | `f9441a59459f` | **CHANGED** |
+| v4-newpublic | `c965378a54b1` | **CHANGED** | `07060a04979c` | **CHANGED** |
 
 ## java
 
@@ -71,11 +79,15 @@ export declare class Catalogue {
 }
 ```
 
-TypeScript emits private members because **a private member decides whether two
-classes are assignable**. A dependent that assigns a structurally identical
+The compiler emits private members because **a private member decides whether
+two classes are assignable**. A dependent that assigns a structurally identical
 object to a `Catalogue` is affected by `entries` existing, so the compiler
 cannot leave it out. Dropping it in normalisation would be unsound, not merely
 cruder — so it stays, and the over-report is measured instead of wished away.
+
+ArkTS's own compiler leaks it exactly as the stand-in did, which is the useful
+part of re-running: the ceiling is the language's rule and not an artefact of
+the wrong compiler.
 
 This is now the third toolchain with the same shape of ceiling:
 
@@ -83,7 +95,7 @@ This is now the third toolchain with the same shape of ceiling:
 | --- | --- | --- |
 | **C#** reference assembly | internal types | `InternalsVisibleTo` cannot be ruled out |
 | **C++** ([015](../015-cpp/RESULT.md)) | a class, whole | `private` controls lookup, not layout |
-| **ArkTS** `.d.ts` | private member names | private members decide assignability |
+| **ArkTS** `.d.ets` | private member names | private members decide assignability |
 | **Swift** module interface | nothing | it simply does not emit what is not exposed |
 
 Swift is the only one of the four that is both safe and exact, which is what
@@ -130,7 +142,7 @@ its unit:
 
 | | Swift | ArkTS | Java |
 | --- | --- | --- | --- |
-| artifact | one `.swiftinterface` per module | one `.d.ts` **per source** | one `.japi` per module |
+| artifact | one `.swiftinterface` per module | one `.d.ets` **per source** | one `.japi` per module |
 | stages | one | one | **two** — `javac`, then `javap` |
 | provenance to lift | **three** header lines | none | none |
 | unit | module | module | **class, which is a file** |
@@ -151,9 +163,19 @@ cannot exec it, and all five ArkTS rows came back
 `node …/typescript/lib/tsc.js`.
 
 **`tsc` refuses `.ets`.** `error TS6054: File … has an unsupported extension`.
-The Collection keeps ArkTS's own extension, so the harness now copies the
-variant twice — the scanner reads the `.ets`, the stand-in compiler is handed a
-`.ts`. A small fact about the stand-in rather than about ArkTS.
+The Collection keeps ArkTS's own extension, so the harness copied each variant
+twice — the scanner read the `.ets`, the stand-in compiler was handed a `.ts`.
+Both copies are gone as of the re-run: ArkTS's own compiler reads `.ets` and
+emits `.d.ets`, so the scanner and the compiler read the same file. The route
+now asks for `d.ets`, which means a stand-in cannot satisfy it by accident —
+the extension is the fact in the key, rather than a warning in a comment.
+
+**I reported a download as failed without looking at the folder.** The SDK
+fetch printed 5.6% and exited 0, and I wrote "no ArkTS toolchain exists on this
+machine" into the route, the ladder, two RESULTs and the README. It had
+finished: 4.0 GB in `C:/Development/toolchains/arkts/sdk`. `du -sh` on the
+target folder would have answered it, and a stand-in was carried for a day
+instead.
 
 **A patch script with a backslash in it, twice.** Heredocs in this environment
 eat backslashes, which is written down in this project's own notes and was
@@ -179,11 +201,12 @@ The Swift arm needs the MSVC environment, loaded by 044's
 
 ## What this does not show
 
-- **ArkTS was not measured. TypeScript was.** No ArkTS toolchain is installed;
-  the real one is a **3.4 GB** OpenHarmony SDK which reached 5.6% and stopped.
-  ArkTS adds its own declarations — `struct`, state decorators — that `tsc`
-  does not understand, so a real ArkTS surface could differ. Both of ArkTS's
-  recently earned rungs rest on a stand-in and the ladder says so.
+- **ArkTS's fixture is not ArkTS-shaped.** The compiler is now ArkTS's own,
+  but the five variants are a plain class: no `struct`, no state decorators, no
+  UI. The SDK's compiler parses all three — a probe with `@Component struct`
+  and `@State` got past the syntax and failed only on declarations this fixture
+  does not import — so what a `struct` does to a `.d.ets` surface is a real and
+  unanswered question, and the one a UI-heavy OpenHarmony tree would turn on.
 - **No replay.** Rung 7 is untouched for both. Nothing here says what a real
   Swift or ArkTS history would avoid, or what it would cost.
 - **Java's fixture has no package and one class.** `javap` is handed the class

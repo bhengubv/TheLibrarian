@@ -6,7 +6,7 @@
 //! refuses what it cannot name.
 //!
 //! But some toolchains will simply tell you. Swift writes a
-//! `.swiftinterface`; TypeScript writes a `.d.ts`. Both are the public surface,
+//! `.swiftinterface`; ArkTS writes a `.d.ets`. Both are the public surface,
 //! in text, with the bodies stripped — and asking the compiler is always better
 //! than guessing from the source, because the compiler is the thing whose
 //! opinion decides.
@@ -55,10 +55,33 @@ pub enum Artifact {
     /// One file for the whole module, named after it: Swift's
     /// `<module>.swiftinterface`.
     PerModule(&'static str),
-    /// One file per source, collected by extension: TypeScript's `.d.ts`.
+    /// One file per source, collected by extension: ArkTS's `.d.ets`.
     /// The surface is the set, which is why this hashes a sorted list of
     /// (path, content) rather than a single file.
     PerSource(&'static str),
+    /// Every file under the artifact root, whatever it is called.
+    ///
+    /// Kotlin's ABI output is a directory of class files AND a
+    /// `META-INF/main.kotlin_module`. The module file is part of what the
+    /// compiler publishes — it says which file each top-level declaration
+    /// came from — so collecting only `*.class` would drop a real piece of
+    /// the surface.
+    Tree,
+}
+
+/// An output directory passed INSIDE a single argument rather than as the
+/// next word.
+///
+/// Kotlin's ABI generator is a compiler plugin, and a plugin is configured
+/// with `-P plugin:<id>:<option>=<value>` — one argument holding a colon, an
+/// equals sign and a path. Two words, not three, and the path cannot be
+/// separated from the option name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EmbeddedOut {
+    pub flag: &'static str,
+    pub prefix: &'static str,
+    /// The subdirectory of the output root it names.
+    pub subdir: &'static str,
 }
 
 /// A second stage, for a toolchain whose compiler emits no text interface of
@@ -100,11 +123,26 @@ pub struct Route {
     pub emit_flags: &'static [&'static str],
     /// Whether the module's name is passed to the compiler, and how.
     pub module_flag: Option<&'static str>,
-    /// Whether the output directory is passed, and how.
-    pub out_flag: Option<&'static str>,
+    /// Whether the output directory is passed, and how. The second element
+    /// is a subdirectory of the output root, for a route that writes two
+    /// kinds of output and keys only one of them: Kotlin's compiler writes
+    /// full class files with `-d` while its plugin writes the ABI elsewhere,
+    /// and only the ABI is the surface.
+    pub out_flag: Option<(&'static str, &'static str)>,
+    /// An output directory that has to travel inside one argument.
+    pub embedded_out: Option<EmbeddedOut>,
+    /// Where under the output root this route's artifacts are. `""` is the
+    /// root itself.
+    pub artifact_root: &'static str,
     /// A flag naming the compiler's own primary output and the extension it
     /// takes. Swift's `-o Demo.swiftmodule`, beside which the interface lands.
     pub primary_out: Option<(&'static str, &'static str)>,
+    /// When the tool PRINTS the interface instead of writing a file, the
+    /// extension the captured output is given.
+    ///
+    /// `go doc` and a walk of Python's `ast` both print. An empty print is a
+    /// refusal: an empty interface is not an interface.
+    pub stdout_artifact: Option<&'static str>,
     /// A second tool that turns the compiler's output into the text interface.
     /// When this is set, a second toolchain must be declared after a second
     /// `--`, because the refiner is a fact in the key like the compiler is.
@@ -128,7 +166,10 @@ pub const SWIFT: Route = Route {
     ],
     module_flag: Some("-module-name"),
     out_flag: None,
+    embedded_out: None,
+    artifact_root: "",
     primary_out: Some(("-o", "swiftmodule")),
+    stdout_artifact: None,
     refine: None,
     artifact: Artifact::PerModule("swiftinterface"),
 };
@@ -148,8 +189,11 @@ pub const JAVA: Route = Route {
     unit: "class",
     emit_flags: &["-g:none"],
     module_flag: None,
-    out_flag: Some("-d"),
+    out_flag: Some(("-d", "")),
+    embedded_out: None,
+    artifact_root: "",
     primary_out: None,
+    stdout_artifact: None,
     refine: Some(Refine::ClassesToStdout {
         flags: &["-public"],
         classpath_flag: "-classpath",
@@ -158,16 +202,22 @@ pub const JAVA: Route = Route {
     artifact: Artifact::PerModule("japi"),
 };
 
-/// ArkTS, through `tsc`.
+/// ArkTS, through the OpenHarmony SDK's own compiler.
 ///
-/// **The compiler is TypeScript's, not ArkTS's.** No ArkTS toolchain exists on
-/// this machine — the real one is a 3.4 GB OpenHarmony SDK — and ArkTS is
-/// extended TypeScript. Every figure this route produces for ArkTS is a
-/// TypeScript figure wearing an ArkTS name, and the results say so rather than
-/// quietly implying otherwise.
+/// This route used to run stock TypeScript as a stand-in, and said so in every
+/// line it printed. It no longer has to: the SDK is on the disk — 5.1.0.107,
+/// API 18 — and `ets-loader` ships a patched TypeScript 4.9.5 that reads
+/// `.ets`, parses `struct` and the state decorators, and emits `.d.ets`.
+/// Stock `tsc` does none of the three: it refuses the extension outright with
+/// TS6054.
+///
+/// The artifact extension is what makes that a fact in the key rather than a
+/// claim in a comment. A route asking for `d.ets` cannot be satisfied by a
+/// compiler that writes `d.ts`, so a stand-in refuses here instead of
+/// answering under ArkTS's name.
 pub const ARKTS: Route = Route {
     name: "arkts",
-    rules: "arkts-declaration-file-v1-via-tsc",
+    rules: "arkts-declaration-file-v2-d-ets",
     fingerprints: "unit-fingerprints-arkts",
     unit: "module",
     emit_flags: &[
@@ -180,13 +230,135 @@ pub const ARKTS: Route = Route {
         "--strict",
     ],
     module_flag: None,
-    out_flag: Some("--outDir"),
+    out_flag: Some(("--outDir", "")),
+    embedded_out: None,
+    artifact_root: "",
     primary_out: None,
+    stdout_artifact: None,
     refine: None,
-    artifact: Artifact::PerSource("d.ts"),
+    artifact: Artifact::PerSource("d.ets"),
 };
 
-pub const ALL: [&Route; 3] = [&SWIFT, &ARKTS, &JAVA];
+/// Go, through `go doc`.
+///
+/// Go's exported surface is exported identifiers and their signatures, and
+/// `go doc -all` prints exactly those. The unit is a package, so the "source"
+/// handed to it is a package directory rather than a list of files — the only
+/// route in here whose argument is not a file.
+///
+/// Sound for the question this project asks. Go's export data does carry
+/// inlinable bodies, but a body change cannot decide whether a dependent
+/// COMPILES, and that is the decision being keyed. It over-reports on one
+/// thing: `go doc -all` prints doc comments, so editing a comment above an
+/// exported function moves the surface. Measured rather than wished away, as
+/// ArkTS's private members are.
+pub const GO: Route = Route {
+    name: "go",
+    rules: "go-exported-declarations-v1-via-go-doc",
+    fingerprints: "unit-fingerprints-go",
+    unit: "package",
+    emit_flags: &["doc", "-all"],
+    module_flag: None,
+    out_flag: None,
+    embedded_out: None,
+    artifact_root: "",
+    primary_out: None,
+    stdout_artifact: Some("goapi"),
+    refine: None,
+    artifact: Artifact::PerModule("goapi"),
+};
+
+/// Python, through its own parser.
+///
+/// **A weaker claim than the others, and the difference matters.** Swift, Java
+/// and ArkTS each ask a COMPILER what it publishes. Python has no compiler to
+/// ask, so this asks the `ast` module — Python's own parser, the same one the
+/// interpreter uses — and prints the public names and signatures itself. The
+/// parse is Python's; the printing is ours, in
+/// [`tools/py-surface.py`](../tools/py-surface.py), which is declared after
+/// `--` like any other toolchain and is therefore a fact in the key.
+///
+/// Python's floor stays the language's: anything can be replaced at runtime,
+/// so no static surface is the last word. What this buys is the same thing the
+/// others buy — bodies out, signatures in — on the strongest footing Python
+/// offers.
+pub const PYTHON: Route = Route {
+    name: "python",
+    rules: "python-public-declarations-v1-via-ast",
+    fingerprints: "unit-fingerprints-python",
+    unit: "module",
+    emit_flags: &[],
+    module_flag: None,
+    out_flag: None,
+    embedded_out: None,
+    artifact_root: "",
+    primary_out: None,
+    stdout_artifact: Some("pyapi"),
+    refine: None,
+    artifact: Artifact::PerModule("pyapi"),
+};
+
+/// Kotlin, through its own ABI generator.
+///
+/// **The route `javap` could not give it.** Kotlin compiles to JVM class
+/// files, so the obvious move was Java's route unchanged — and it is unsound.
+/// Kotlin's surface is not only its Java-visible signatures: an `inline`
+/// function's BODY is part of its contract, because every caller inlines it.
+/// `javap -public` prints no bodies, so rewriting an inline function would
+/// leave the surface unmoved and the dependents unrebuilt. That is a missed
+/// change, the one failure this project cannot have, and it is why this route
+/// is not Java's.
+///
+/// `jvm-abi-gen.jar` ships in the Kotlin distribution and is the plugin
+/// Gradle itself uses for ABI-based incremental compilation. It strips
+/// non-inline bodies and KEEPS inline ones, which is exactly the distinction
+/// that matters. Measured on four questions before it was written:
+///
+/// | | |
+/// | --- | --- |
+/// | the same bytes twice | **same** |
+/// | a private body rewritten | **same** |
+/// | a public signature changed | **CHANGED** |
+/// | an `inline` body rewritten | **CHANGED** |
+///
+/// The plugin jar is part of the toolchain, so it is declared after `--` with
+/// the compiler and lands in the key, like `node tsc.js` and `javap` do:
+///
+/// ```text
+/// -- java -cp .../kotlin-compiler.jar \
+///      org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+///      -kotlin-home .../kotlinc -Xplugin=.../jvm-abi-gen.jar
+/// ```
+///
+/// The compiler's own entry point rather than `kotlinc.bat`: the batch
+/// wrapper re-splits any argument holding whitespace, `=`, `;` or `,`, and
+/// the plugin option holds two of those. It arrives as
+/// `'C:\Program' is not recognized`, which looks like a path problem and is
+/// a quoting one.
+pub const KOTLIN: Route = Route {
+    name: "kotlin",
+    rules: "kotlin-abi-v1-via-jvm-abi-gen",
+    fingerprints: "unit-fingerprints-kotlin",
+    unit: "file set",
+    // Nothing. 043 established that kotlinc reproduces with nothing turned
+    // off, and the ABI output reproduces too — so a flag here would be a
+    // flag this route does not need.
+    emit_flags: &[],
+    module_flag: Some("-module-name"),
+    out_flag: Some(("-d", "classes")),
+    embedded_out: Some(EmbeddedOut {
+        flag: "-P",
+        prefix: "plugin:org.jetbrains.kotlin.jvm.abi:outputDir=",
+        subdir: "abi",
+    }),
+    artifact_root: "abi",
+    primary_out: None,
+    stdout_artifact: None,
+    refine: None,
+    artifact: Artifact::Tree,
+};
+
+pub const ALL: [&Route; 6] = [&SWIFT, &ARKTS, &JAVA, &GO, &PYTHON, &KOTLIN];
 
 pub fn by_name(name: &str) -> Option<&'static Route> {
     ALL.iter()
@@ -253,8 +425,16 @@ pub fn emit(
     if let Some(flag) = route.module_flag {
         cmd.arg(flag).arg(module);
     }
-    if let Some(flag) = route.out_flag {
-        cmd.arg(flag).arg(out);
+    if let Some((flag, subdir)) = route.out_flag {
+        let dir = sub_out(out, subdir);
+        std::fs::create_dir_all(&dir)?;
+        cmd.arg(flag).arg(&dir);
+    }
+    if let Some(e) = route.embedded_out {
+        let dir = sub_out(out, e.subdir);
+        std::fs::create_dir_all(&dir)?;
+        cmd.arg(e.flag)
+            .arg(format!("{}{}", e.prefix, dir.display()));
     }
     for s in sources {
         cmd.arg(s);
@@ -283,6 +463,19 @@ pub fn emit(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".into()),
         )));
+    }
+
+    // A tool that prints its interface rather than writing it. The capture
+    // happens here, so everything downstream — normalisation, the digest, the
+    // declaration count — sees a file like any other artifact.
+    if let Some(ext) = route.stdout_artifact {
+        if done.stdout.is_empty() {
+            return Err(io::Error::other(format!(
+                "{program} succeeded and printed nothing. An empty interface \
+                 is not an interface"
+            )));
+        }
+        std::fs::write(out.join(format!("{module}.{ext}")), &done.stdout)?;
     }
 
     // The second stage, where the compiler writes no text interface itself.
@@ -349,8 +542,13 @@ pub fn emit(
             .to_string_lossy()
             .replace('\\', "/");
         let n = normalise::normalise(a, std::fs::read(a)?);
-        let text = String::from_utf8_lossy(&n.content).into_owned();
-        declarations += declaration_names(&text).len();
+        // Only where the artifact is text. Reading names out of class bytes
+        // with a line-based reader produces a number, and a number nobody can
+        // act on is worse than no number.
+        if route.artifact != Artifact::Tree {
+            let text = String::from_utf8_lossy(&n.content).into_owned();
+            declarations += declaration_names(&text).len();
+        }
         provenance.extend(n.provenance);
         stream.push_str("artifact\t");
         stream.push_str(&rel);
@@ -399,32 +597,54 @@ fn class_names(out: &Path) -> Vec<String> {
     names
 }
 
+/// A subdirectory of the output root, or the root itself when the route names
+/// none.
+fn sub_out(out: &Path, subdir: &str) -> PathBuf {
+    if subdir.is_empty() {
+        out.to_path_buf()
+    } else {
+        out.join(subdir)
+    }
+}
+
+/// Every file under `dir`, recursively.
+fn every_file(dir: &Path, found: &mut Vec<PathBuf>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                found.push(p);
+            }
+        }
+    }
+}
+
 fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> {
+    // Not `out` itself: a route can write two kinds of output and key only
+    // one of them. Kotlin's compiler writes full class files with `-d` while
+    // its plugin writes the ABI beside them, and hashing both would put every
+    // method body back into the surface.
+    let root = sub_out(out, route.artifact_root);
     let mut found = Vec::new();
     match route.artifact {
         Artifact::PerModule(ext) => {
-            let p = out.join(format!("{module}.{ext}"));
+            let p = root.join(format!("{module}.{ext}"));
             if p.exists() {
                 found.push(p);
             }
         }
         Artifact::PerSource(ext) => {
             let suffix = format!(".{ext}");
-            let mut stack = vec![out.to_path_buf()];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.to_string_lossy().ends_with(&suffix) {
-                        found.push(p);
-                    }
-                }
-            }
+            every_file(&root, &mut found);
+            found.retain(|p| p.to_string_lossy().ends_with(&suffix));
         }
+        Artifact::Tree => every_file(&root, &mut found),
     }
     found.sort();
     Ok(found)
@@ -439,12 +659,14 @@ fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> 
 pub fn key(p: &Published, route: &Route, root: &Path, machine: Option<Identity>) -> io::Result<Identity> {
     let mut w = Work::new(format!("{}-interface", route.name));
     for s in &p.sources {
-        let rel = s
-            .strip_prefix(root)
-            .unwrap_or(s)
-            .to_string_lossy()
-            .replace('\\', "/");
-        w.input(rel, hash_bytes(&std::fs::read(s)?));
+        for f in source_files(s)? {
+            let rel = f
+                .strip_prefix(root)
+                .unwrap_or(&f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            w.input(rel, hash_bytes(&std::fs::read(&f)?));
+        }
     }
     w.environment("rules", route.rules);
     w.environment("unit", route.unit);
@@ -465,6 +687,33 @@ pub fn key(p: &Published, route: &Route, root: &Path, machine: Option<Identity>)
 /// bytes, so the same question can be asked cheaply and the compiler run only
 /// when the answer could have changed. Experiment 011 measured that at 0.2% of
 /// a compile on the C side; here what is avoided is a whole compiler process.
+/// The files a declared source stands for.
+///
+/// Every route but Go's is handed files. Go's unit is a PACKAGE, which is a
+/// directory, and `go doc` wants the package rather than its files — so the
+/// source argument is a directory and the bytes to hash are the files in it.
+///
+/// Hashing the directory itself is not merely wrong, it fails: reading a
+/// directory on Windows is `Access is denied (os error 5)`, which arrived as
+/// five refusals that looked like the route being broken.
+fn source_files(s: &Path) -> io::Result<Vec<PathBuf>> {
+    if !s.is_dir() {
+        return Ok(vec![s.to_path_buf()]);
+    }
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(s)?.flatten() {
+        let p = e.path();
+        // One level. A Go package is the files in ONE directory: a
+        // subdirectory is a different package, and hashing it here would key
+        // this package on one it does not import.
+        if p.is_file() {
+            found.push(p);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 pub fn fingerprint(route: &Route, module: &str, sources: &[PathBuf]) -> io::Result<Identity> {
     let mut stream = String::from(route.rules);
     stream.push('\n');
@@ -472,11 +721,13 @@ pub fn fingerprint(route: &Route, module: &str, sources: &[PathBuf]) -> io::Resu
     stream.push('\n');
     let mut rows: Vec<String> = Vec::new();
     for s in sources {
-        rows.push(format!(
-            "{}\t{}",
-            s.to_string_lossy().replace('\\', "/"),
-            hash_bytes(&std::fs::read(s)?)
-        ));
+        for f in source_files(s)? {
+            rows.push(format!(
+                "{}\t{}",
+                f.to_string_lossy().replace('\\', "/"),
+                hash_bytes(&std::fs::read(&f)?)
+            ));
+        }
     }
     rows.sort();
     for r in rows {
@@ -631,7 +882,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let route = language.ok_or("--language is required (swift, arkts)")?;
+    let route = language.ok_or_else(|| {
+        format!(
+            "--language is required. Routes that exist: {}",
+            ALL.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
+        )
+    })?;
     let module = module.ok_or("--module-name is required")?;
     if toolchain.is_empty() {
         return Err("declare the compiler after `--`, e.g. `-- swiftc` or `-- tsc`. \
@@ -654,12 +910,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     println!("module      {module}");
     println!("sources     {}", sources.len());
     println!("fingerprint {}", fp.short());
-    if route.name == "arkts" {
-        println!(
-            "note        the compiler here is TypeScript's. No ArkTS toolchain \
-             is installed, so every figure is a TypeScript figure"
-        );
-    }
 
     if !fresh {
         if let Some(held) = shelf.noted(route.fingerprints, &fp) {
@@ -679,7 +929,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     for a in &p.artifacts {
         println!("            {}", a.display());
     }
-    println!("declares    {} public names", p.declarations);
+    if route.artifact == Artifact::Tree {
+        println!(
+            "declares    not counted — this artifact is the compiler's own \
+             binary ABI, not text"
+        );
+    } else {
+        println!("declares    {} public names", p.declarations);
+    }
     println!("emitted in  {:.1} ms", p.emit_us as f64 / 1000.0);
     for (name, value) in &p.provenance {
         println!("lifted      {name} = {value}");

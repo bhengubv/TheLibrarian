@@ -29,6 +29,13 @@
 //!   Go package, a C# assembly and a Swift module are all larger than a file,
 //!   so a per-file figure for those is a figure about files and is labelled
 //!   that way. See [`crate::surface::Language::file_is_the_unit`].
+//!
+//!   Where the boundary is in the TREE rather than in the build, this now keys
+//!   the unit as well: a Go package is a directory, a Rust crate is its root,
+//!   a Kotlin source set is `src/<name>/kotlin`. A unit's surface is a digest
+//!   over its members' published surfaces, so an edit private to one file does
+//!   not move the package it is in. Swift's and C#'s units are facts about the
+//!   build, not the tree, and their own routes key them.
 //! - **Nothing here is a cost measurement.** It reports what would not need
 //!   rebuilding, never what that saved, because this command compiles nothing
 //!   and so cannot know what a compile would have cost. The project has one
@@ -97,34 +104,192 @@ impl Scanned {
     }
 }
 
+/// The rules that derived a unit's digest, in the digest. Separate from
+/// [`Language::rules`], which is the per-file walk: this is the layer above it
+/// and can change without the walk changing.
+const UNIT_RULES: &str = "unit-v1-members-own-bytes-and-cited-unit-surfaces";
+
+/// One unit of compilation, assembled out of the files in it.
+///
+/// Rung 4 of the ladder, and the reason it is a rung: a key over the wrong
+/// unit is a key over nothing. A Go package, a Rust crate and a Kotlin source
+/// set are each larger than a file, so a per-file figure for those is a figure
+/// about something the compiler never produces. This is the file layer's
+/// answer to that, and it needs no compiler to compute — the boundaries are in
+/// the tree.
+struct Unit {
+    /// Language and address, for the maps. Never printed.
+    id: String,
+    /// What to call it on screen: the directory, crate root or source set.
+    address: String,
+    language: Language,
+    /// Relative paths of its members, sorted.
+    members: Vec<String>,
+    /// The ids of the units this one cites, itself excluded.
+    cites: Vec<String>,
+    /// Every member described, every import found.
+    sound: bool,
+}
+
+/// A unit's address is only unique within its language: a directory can hold
+/// both a Go package and a Rust crate root.
+fn unit_id(language: Language, address: &str) -> String {
+    format!("{}\u{1f}{}", language.name(), address)
+}
+
+impl Unit {
+    /// What dependents can see: a digest over the members' published surfaces.
+    ///
+    /// A member's private body is not in it, which is the entire point of the
+    /// unit being the unit rather than the file.
+    fn published(&self, published: &BTreeMap<String, Identity>) -> Identity {
+        let mut w = crate::identity::Work::new("unit-surface");
+        w.environment("language", self.language.name());
+        w.environment("unit", self.language.unit());
+        w.environment("rules", UNIT_RULES);
+        for m in &self.members {
+            if let Some(p) = published.get(m) {
+                w.input(m, p.clone());
+            }
+        }
+        w.identity()
+    }
+
+    /// Whether the grouping did anything, i.e. whether this unit is larger
+    /// than the file.
+    ///
+    /// Derived rather than listed against a set of languages, so that
+    /// [`Index::unit_address`] stays the one place deciding what a unit is.
+    fn is_grouped(&self) -> bool {
+        self.members.len() > 1 || self.members.first().is_some_and(|m| *m != self.address)
+    }
+
+    /// Whether this unit has to be compiled again: every member's own bytes,
+    /// and the published surface of every unit it cites.
+    ///
+    /// The member paths carry the address, so a renamed package is a different
+    /// unit without the address having to be hashed separately.
+    fn key(
+        &self,
+        own: &BTreeMap<String, Identity>,
+        unit_published: &BTreeMap<String, Identity>,
+    ) -> Identity {
+        let mut w = crate::identity::Work::new("unit");
+        w.environment("language", self.language.name());
+        w.environment("rules", UNIT_RULES);
+        for m in &self.members {
+            if let Some(o) = own.get(m) {
+                w.input(m, o.clone());
+            }
+        }
+        for dep in &self.cites {
+            if let Some(p) = unit_published.get(dep) {
+                w.cites(dep, p.clone());
+            }
+        }
+        w.identity()
+    }
+}
+
+/// Group the scanned files into the units their languages actually compile.
+fn units(scanned: &[Scanned], index: &Index) -> Vec<Unit> {
+    let of: BTreeMap<&str, String> = scanned
+        .iter()
+        .map(|s| (s.rel.as_str(), unit_id(s.language, &index.unit_address(s))))
+        .collect();
+
+    let mut grouped: BTreeMap<String, Unit> = BTreeMap::new();
+    for s in scanned {
+        let id = of[s.rel.as_str()].clone();
+        let address = index.unit_address(s);
+        let u = grouped.entry(id.clone()).or_insert_with(|| Unit {
+            id,
+            address,
+            language: s.language,
+            members: Vec::new(),
+            cites: Vec::new(),
+            sound: true,
+        });
+        u.members.push(s.rel.clone());
+        u.sound &= s.sound();
+        for c in &s.cites {
+            if let Some(dep) = of.get(c.as_str()) {
+                u.cites.push(dep.clone());
+            }
+        }
+    }
+    for u in grouped.values_mut() {
+        u.members.sort();
+        u.cites.sort();
+        u.cites.dedup();
+        // A unit does not cite itself. Every member of a package cites its
+        // siblings, and keeping those would put the unit's own bytes into its
+        // key twice and call the second copy a dependency.
+        u.cites.retain(|c| *c != u.id);
+    }
+    grouped.into_values().collect()
+}
+
+/// The directory a file is in, or `.` for one at the root of the tree.
+fn dir_of(rel: &str) -> String {
+    rel.rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// The Gradle source set a Kotlin file belongs to: the path through
+/// `src/<name>/kotlin`, or `src/<name>/java`, which is where an Android
+/// module's Kotlin usually lives.
+///
+/// Everything below that is the package directory, and a Kotlin package is not
+/// a compilation boundary — the source set is. This is read off the path
+/// rather than asked of Gradle, because the convention IS the layout: Gradle
+/// would answer the same question after a configuration phase.
+fn source_set(rel: &str) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, p) in parts.iter().enumerate() {
+        if *p == "src" && i + 2 < parts.len() && matches!(parts[i + 2], "kotlin" | "java") {
+            return Some(parts[..i + 3].join("/"));
+        }
+    }
+    None
+}
+
 /// The record of one scan, as text.
 ///
 /// Text for the reason manifests are: this is read exactly when something has
 /// been reported unchanged that should not have been.
-const RECORD_SCHEME: &str = "librarian-scan-v1";
+/// Bumped to v2 when the unit layer arrived. A v1 record holds no unit rows,
+/// and reading one would report every unit as new — which is a wrong
+/// comparison rather than a missing one, so the whole record is refused and
+/// the next scan says there is nothing to compare.
+const RECORD_SCHEME: &str = "librarian-scan-v2";
 
 struct Record {
     published: BTreeMap<String, Identity>,
     keys: BTreeMap<String, Identity>,
+    unit_published: BTreeMap<String, Identity>,
+    unit_keys: BTreeMap<String, Identity>,
 }
 
 impl Record {
     fn render(&self) -> String {
         let mut s = String::from(RECORD_SCHEME);
         s.push('\n');
-        for (rel, id) in &self.published {
-            s.push_str("published\t");
-            s.push_str(rel);
-            s.push('\t');
-            s.push_str(id.full());
-            s.push('\n');
-        }
-        for (rel, id) in &self.keys {
-            s.push_str("key\t");
-            s.push_str(rel);
-            s.push('\t');
-            s.push_str(id.full());
-            s.push('\n');
+        for (label, rows) in [
+            ("published", &self.published),
+            ("key", &self.keys),
+            ("unitpub", &self.unit_published),
+            ("unitkey", &self.unit_keys),
+        ] {
+            for (name, id) in rows.iter() {
+                s.push_str(label);
+                s.push('\t');
+                s.push_str(name);
+                s.push('\t');
+                s.push_str(id.full());
+                s.push('\n');
+            }
         }
         s
     }
@@ -136,6 +301,8 @@ impl Record {
         }
         let mut published = BTreeMap::new();
         let mut keys = BTreeMap::new();
+        let mut unit_published = BTreeMap::new();
+        let mut unit_keys = BTreeMap::new();
         for line in lines {
             if line.is_empty() {
                 continue;
@@ -146,13 +313,20 @@ impl Record {
             match label {
                 "published" => published.insert(rel.to_string(), id),
                 "key" => keys.insert(rel.to_string(), id),
+                "unitpub" => unit_published.insert(rel.to_string(), id),
+                "unitkey" => unit_keys.insert(rel.to_string(), id),
                 // A label this reader does not know means a newer writer wrote
                 // it. Refusing the whole record is a miss; guessing would make
                 // the comparison wrong.
                 _ => return None,
             };
         }
-        Some(Record { published, keys })
+        Some(Record {
+            published,
+            keys,
+            unit_published,
+            unit_keys,
+        })
     }
 }
 
@@ -269,6 +443,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .map(|s| (s.rel.clone(), s.key(&published)))
         .collect();
 
+    // The layer above the file. Same order of work: every unit's published
+    // surface before any unit's key, because a key cites them.
+    let grouped = units(&scanned, &index);
+    let own: BTreeMap<String, Identity> = scanned
+        .iter()
+        .map(|s| (s.rel.clone(), s.surface.own.clone()))
+        .collect();
+    let unit_published: BTreeMap<String, Identity> = grouped
+        .iter()
+        .map(|u| (u.id.clone(), u.published(&published)))
+        .collect();
+    let unit_keys: BTreeMap<String, Identity> = grouped
+        .iter()
+        .map(|u| (u.id.clone(), u.key(&own, &unit_published)))
+        .collect();
+
     let catalogue = catalogue.unwrap_or_else(crate::build::default_catalogue);
     let record_path = record_path(&catalogue, &root, only);
     let before = std::fs::read_to_string(&record_path)
@@ -285,10 +475,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         per_file,
         show_refusals,
     );
+    report_units(&grouped, &unit_published, &unit_keys, before.as_ref());
 
     let record = Record {
         published: published.clone(),
         keys: keys.clone(),
+        unit_published: unit_published.clone(),
+        unit_keys: unit_keys.clone(),
     };
     if let Some(parent) = record_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -561,6 +754,47 @@ impl Index {
             .collect()
     }
 
+    /// The address of the unit of compilation a file belongs to.
+    ///
+    /// For the four languages whose unit IS the file, the file. For the three
+    /// where it is larger and the boundary is in the tree:
+    ///
+    /// - **Go** — a package is a directory.
+    /// - **Rust** — a crate is its root, the directory holding `lib.rs` or
+    ///   `main.rs`; `crate_roots` already finds them, longest first, so a
+    ///   nested crate wins over the one containing it.
+    /// - **Kotlin** — a source set is `<module>/src/<name>/kotlin`.
+    ///
+    /// A Rust or Kotlin file outside those boundaries is **its own unit**, and
+    /// that is Cargo's rule rather than a fallback: every file in `tests/` or
+    /// `examples/` is compiled as a separate crate. Grouping CircleAI's 300-odd
+    /// `rust/tests/*.rs` into one unit was not a crude answer, it was a wrong
+    /// one, and it took a scan of a real tree to see it. Kotlin's strays are
+    /// `.gradle.kts` build scripts, which belong to no source set and are each
+    /// compiled on their own.
+    ///
+    /// The directory is deliberately NOT the fallback. For Go it is the right
+    /// answer; for these two it would assert a boundary the language does not
+    /// have.
+    ///
+    /// Swift, C# and ArkTS stay at the file deliberately, and it is not an
+    /// omission. Their unit is larger too, and for all three the DECLARED
+    /// route already keys it: `librarian build <csproj>` keys an assembly and
+    /// `librarian interface` keys a module. A Swift module boundary is not in
+    /// the tree at all — it is a fact about the build — so inventing one here
+    /// would be a guess wearing a unit's name.
+    fn unit_address(&self, s: &Scanned) -> String {
+        match s.language {
+            Language::Go => dir_of(&s.rel),
+            Language::Rust => self
+                .crate_root_of(&s.rel)
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| s.rel.clone()),
+            Language::Kotlin => source_set(&s.rel).unwrap_or_else(|| s.rel.clone()),
+            _ => s.rel.clone(),
+        }
+    }
+
     /// The crate root a file belongs to, if any.
     fn crate_root_of(&self, rel: &str) -> Option<&str> {
         self.crate_roots
@@ -574,8 +808,9 @@ impl Index {
     /// An import is matched against suffixes of itself, longest first, so
     /// `github.com/bhengubv/aether/transport` finds the directory `transport`
     /// after the module prefix fails. A file match of more than one is an
-    /// ambiguity and refuses to guess; a directory match of more than one is a
-    /// package, which is several files by definition.
+    /// ambiguity, reported as such and resolved by citing every candidate; a
+    /// directory match of more than one is a package, which is several files
+    /// by definition.
     fn lookup(&self, name: &str, want: Language) -> Hit {
         let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
@@ -767,23 +1002,29 @@ impl Index {
                     }
                 }
                 Hit::Ambiguous(hits) => {
-                    // Two files answer the same name. Citing one would be a
-                    // guess, and citing both would key this file on something
-                    // it does not read.
+                    // Two files answer the same name and the source does not
+                    // say which: `#include "internal.h"` matches
+                    // src/unix/internal.h and src/win/internal.h, and the
+                    // include path the BUILD passes decides. Only the build
+                    // knows what a unit reads.
                     //
-                    // This is the biggest remaining hole and it is not a bug:
-                    // `#include "internal.h"` matches src/unix/internal.h and
-                    // src/win/internal.h, and which one a unit gets is decided
-                    // by the include path the BUILD passes, not by the source.
-                    // Only the build knows what a unit reads.
-                    let mut named: Vec<String> = hits;
-                    named.sort();
-                    unresolved.push(format!(
-                        "{} matches {} files in the tree: {}",
-                        target.name,
-                        named.len(),
-                        named.join(", ")
-                    ));
+                    // So cite BOTH, which is the rule this resolver already
+                    // applies to a module that is a directory and to a Go
+                    // package: broader than what the file reads, costs
+                    // rebuilds, cannot miss a change. Principle 7.
+                    //
+                    // Refusing instead was strictly worse, not merely
+                    // different. An unresolved import makes the file unsound,
+                    // and an unsound file is rebuilt every time AND loses
+                    // every claim about its dependents. Over-citing loses the
+                    // first of those and keeps the second. Both answers waste
+                    // a rebuild of this file; only one of them still answers
+                    // the question about everything downstream of it.
+                    for h in hits {
+                        if h != s.rel {
+                            cites.insert(h);
+                        }
+                    }
                 }
                 Hit::Missing if looks_local => unresolved.push(format!(
                     "{} looks in-project and is not in the tree",
@@ -1163,6 +1404,82 @@ fn report(
     }
 }
 
+#[derive(Default)]
+struct UnitTally {
+    unit: &'static str,
+    units: usize,
+    members: usize,
+    sound: usize,
+    largest: usize,
+}
+
+/// The unit layer, printed only where the grouping did something.
+///
+/// For C, C++, Java and Python the unit is the file and this would print the
+/// table above it again. For Swift, C# and ArkTS the unit is larger but its
+/// boundary is not in the tree, and their declared routes key it already.
+fn report_units(
+    units: &[Unit],
+    unit_published: &BTreeMap<String, Identity>,
+    unit_keys: &BTreeMap<String, Identity>,
+    before: Option<&Record>,
+) {
+    let grouped: Vec<&Unit> = units.iter().filter(|u| u.is_grouped()).collect();
+    if grouped.is_empty() {
+        return;
+    }
+
+    let mut per: BTreeMap<&str, UnitTally> = BTreeMap::new();
+    for u in &grouped {
+        let e = per.entry(u.language.name()).or_default();
+        e.unit = u.language.unit();
+        e.units += 1;
+        e.members += u.members.len();
+        e.sound += usize::from(u.sound);
+        e.largest = e.largest.max(u.members.len());
+    }
+
+    println!("\nthe unit of compilation, where it is larger than a file\n");
+    println!(
+        "{:<10} {:<12} {:>6} {:>8} {:>7} {:>8}",
+        "language", "unit", "units", "files", "sound", "largest"
+    );
+    for (name, t) in &per {
+        println!(
+            "{:<10} {:<12} {:>6} {:>8} {:>7} {:>8}",
+            name, t.unit, t.units, t.members, t.sound, t.largest
+        );
+    }
+
+    if let Some(prev) = before.filter(|p| !p.unit_keys.is_empty()) {
+        let (mut same_key, mut same_surface, mut moved, mut new) = (0, 0, 0, 0);
+        for u in &grouped {
+            match prev.unit_published.get(&u.id) {
+                None => new += 1,
+                Some(was) if Some(was) == unit_published.get(&u.id) => same_surface += 1,
+                Some(_) => moved += 1,
+            }
+            let held = prev.unit_keys.get(&u.id);
+            if held.is_some() && held == unit_keys.get(&u.id) {
+                same_key += 1;
+            }
+        }
+        println!("\nagainst the last scan, by unit");
+        println!("  same key          {same_key:>6}  nothing this unit reads has moved");
+        println!("  same surface      {same_surface:>6}  dependents of these need no rebuild");
+        println!("  moved surface     {moved:>6}  these reach their dependents");
+        println!("  new               {new:>6}");
+    }
+
+    println!(
+        "\nA unit's surface is a digest over its members' published surfaces, so an\n\
+         edit private to one file in a package does not move the package. The\n\
+         boundaries are read off the tree - a Go package is a directory, a Rust\n\
+         crate is its root, a Kotlin source set is src/<name>/kotlin - so no\n\
+         compiler was run to find them."
+    );
+}
+
 /// Join an include against the directory it was written in, collapsing `.`
 /// and `..` the way a filesystem would. `../uv-common.h` from `src/unix/core.c`
 /// is `src/uv-common.h`.
@@ -1352,15 +1669,53 @@ mod tests {
     }
 
     #[test]
-    fn an_ambiguous_name_is_unresolved_rather_than_a_guess() {
+    fn an_ambiguous_name_cites_every_candidate_rather_than_guessing_one() {
+        // Citing one would be a guess. Citing both is broader than what the
+        // file reads, which costs a rebuild and cannot miss a change - the
+        // same answer this resolver already gives for a Go package and for a
+        // module that is a directory.
         let t = Tree::new("ambiguous");
         t.file("one/util.py", "def helper():\n    return 1\n");
         t.file("two/util.py", "def helper():\n    return 2\n");
         t.file("app.py", "import util\n\ndef go():\n    return util\n");
         let scanned = scan(&t.0);
         let app = scanned.iter().find(|s| s.rel == "app.py").unwrap();
-        assert!(app.cites.is_empty(), "citing one of two would be a guess");
-        assert_eq!(app.unresolved.len(), 1, "{:?}", app.unresolved);
+        assert_eq!(
+            app.cites,
+            vec!["one/util.py".to_string(), "two/util.py".to_string()],
+            "both candidates are cited: {:?}",
+            app.unresolved
+        );
+        assert!(app.unresolved.is_empty());
+        assert!(app.sound(), "over-citing keeps the file sound");
+    }
+
+    #[test]
+    fn an_ambiguous_import_still_propagates_from_either_candidate() {
+        // The reason over-citing is sound: a change to EITHER file the name
+        // could have meant reaches the dependent. The one it does not read
+        // costs a rebuild; the one it does read is never missed.
+        let t = Tree::new("ambiguous-propagate");
+        t.file("one/util.py", "def helper():\n    return 1\n");
+        t.file("two/util.py", "def helper():\n    return 2\n");
+        t.file("app.py", "import util\n\ndef go():\n    return util\n");
+
+        let key_of = |t: &Tree| {
+            let s = scan(&t.0);
+            let published: BTreeMap<String, Identity> = s
+                .iter()
+                .map(|f| (f.rel.clone(), f.surface.published()))
+                .collect();
+            s.iter().find(|f| f.rel == "app.py").unwrap().key(&published)
+        };
+        let before = key_of(&t);
+
+        t.file("two/util.py", "def helper(extra):\n    return 2\n");
+        assert_ne!(
+            before,
+            key_of(&t),
+            "a public change in either candidate must reach the dependent"
+        );
     }
 
     #[test]
@@ -1434,10 +1789,176 @@ mod tests {
         published.insert("a.rs".to_string(), hash_bytes(b"one"));
         let mut keys = BTreeMap::new();
         keys.insert("a.rs".to_string(), hash_bytes(b"two"));
-        let r = Record { published, keys };
+        let mut unit_published = BTreeMap::new();
+        unit_published.insert(unit_id(Language::Rust, "src"), hash_bytes(b"three"));
+        let mut unit_keys = BTreeMap::new();
+        unit_keys.insert(unit_id(Language::Rust, "src"), hash_bytes(b"four"));
+        let r = Record {
+            published,
+            keys,
+            unit_published,
+            unit_keys,
+        };
         let back = Record::parse(&r.render()).unwrap();
         assert_eq!(back.published.len(), 1);
         assert_eq!(back.keys.len(), 1);
+        // The unit id holds a unit separator, not a tab, so it survives a
+        // tab-delimited record.
+        assert_eq!(back.unit_published.len(), 1);
+        assert_eq!(back.unit_keys.len(), 1);
+    }
+
+    /// Group a scanned tree the way `run` does.
+    fn grouped(root: &Path) -> Vec<Unit> {
+        let scanned = scan(root);
+        let index = Index::of(&scanned);
+        let mut u = units(&scanned, &index);
+        u.retain(|u| u.is_grouped());
+        u
+    }
+
+    #[test]
+    fn a_go_package_is_one_unit_and_not_three_files() {
+        let t = Tree::new("unit-go");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file("transport/conn.go", "package transport\n\nfunc Dial() error {\n\treturn nil\n}\n");
+        t.file("transport/frame.go", "package transport\n\nfunc Encode() []byte {\n\treturn nil\n}\n");
+        t.file("transport/wire.go", "package transport\n\nfunc Flush() {}\n");
+        let units = grouped(&t.0);
+        assert_eq!(units.len(), 1, "{:?}", units.iter().map(|u| &u.address).collect::<Vec<_>>());
+        assert_eq!(units[0].address, "transport");
+        assert_eq!(units[0].members.len(), 3);
+        assert_eq!(units[0].language.unit(), "package");
+    }
+
+    #[test]
+    fn a_rust_crate_is_one_unit_however_many_modules_it_has() {
+        let t = Tree::new("unit-rust");
+        t.file("engine/src/lib.rs", "pub mod net;\npub fn go() {}\n");
+        t.file("engine/src/net.rs", "pub fn open() {}\n");
+        t.file("tool/src/main.rs", "fn main() {}\n");
+        let mut units = grouped(&t.0);
+        units.sort_by(|a, b| a.address.cmp(&b.address));
+        assert_eq!(units.len(), 2, "two crate roots, two crates");
+        assert_eq!(units[0].address, "engine/src");
+        assert_eq!(units[0].members.len(), 2);
+        assert_eq!(units[1].address, "tool/src");
+    }
+
+    #[test]
+    fn a_rust_integration_test_is_its_own_crate() {
+        // Cargo's rule, and the one a directory fallback got wrong: every file
+        // in tests/ is compiled as a separate crate. Grouping them would key
+        // 300 independent crates as one.
+        let t = Tree::new("unit-rust-tests");
+        t.file("engine/src/lib.rs", "pub fn go() {}\n");
+        t.file("engine/tests/a_test.rs", "#[test]\nfn a() {}\n");
+        t.file("engine/tests/b_test.rs", "#[test]\nfn b() {}\n");
+        let scanned = scan(&t.0);
+        let index = Index::of(&scanned);
+        let all = units(&scanned, &index);
+        let addresses: Vec<&str> = all.iter().map(|u| u.address.as_str()).collect();
+        assert!(
+            addresses.contains(&"engine/tests/a_test.rs")
+                && addresses.contains(&"engine/tests/b_test.rs"),
+            "each integration test is its own crate: {addresses:?}"
+        );
+        assert!(
+            !addresses.contains(&"engine/tests"),
+            "the directory is not a crate: {addresses:?}"
+        );
+    }
+
+    #[test]
+    fn a_kotlin_build_script_is_not_part_of_a_source_set() {
+        // A .gradle.kts belongs to no source set and is compiled on its own.
+        // The directory it sits in is not a Kotlin compilation boundary.
+        let t = Tree::new("unit-kotlin-script");
+        t.file("app/src/main/kotlin/com/example/A.kt", "package com.example\n\nfun a() {}\n");
+        t.file("app/build.gradle.kts", "plugins {\n    kotlin(\"jvm\")\n}\n");
+        let scanned = scan(&t.0);
+        let index = Index::of(&scanned);
+        let all = units(&scanned, &index);
+        let addresses: Vec<&str> = all.iter().map(|u| u.address.as_str()).collect();
+        assert!(addresses.contains(&"app/src/main/kotlin"), "{addresses:?}");
+        assert!(
+            addresses.contains(&"app/build.gradle.kts") || !addresses.contains(&"app"),
+            "the script's directory must not become a source set: {addresses:?}"
+        );
+    }
+
+    #[test]
+    fn a_kotlin_source_set_is_the_unit_and_a_package_is_not() {
+        // The Gradle convention IS the layout: <module>/src/<name>/kotlin. The
+        // package directories below it are not compilation boundaries.
+        let t = Tree::new("unit-kotlin");
+        t.file("app/src/main/kotlin/com/example/A.kt", "package com.example\n\nfun a() {}\n");
+        t.file("app/src/main/kotlin/com/example/deep/B.kt", "package com.example.deep\n\nfun b() {}\n");
+        t.file("app/src/test/kotlin/com/example/T.kt", "package com.example\n\nfun t() {}\n");
+        let mut units = grouped(&t.0);
+        units.sort_by(|a, b| a.address.cmp(&b.address));
+        assert_eq!(units.len(), 2, "main and test are two source sets");
+        assert_eq!(units[0].address, "app/src/main/kotlin");
+        assert_eq!(units[0].members.len(), 2, "the package below it is not a boundary");
+        assert_eq!(units[1].address, "app/src/test/kotlin");
+    }
+
+    #[test]
+    fn an_edit_private_to_one_file_does_not_move_its_package() {
+        // Rung 4's point, with no compiler in it. The file moves; the unit
+        // does not, because the unit's surface is over what its members
+        // publish.
+        let t = Tree::new("unit-propagate");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial() error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn nil\n}\n",
+        );
+        t.file("transport/frame.go", "package transport\n\nfunc Encode() []byte {\n\treturn nil\n}\n");
+
+        let surface_of = |t: &Tree| {
+            let scanned = scan(&t.0);
+            let index = Index::of(&scanned);
+            let published: BTreeMap<String, Identity> = scanned
+                .iter()
+                .map(|s| (s.rel.clone(), s.surface.published()))
+                .collect();
+            let u = units(&scanned, &index);
+            let one = u.iter().find(|u| u.address == "transport").unwrap();
+            one.published(&published)
+        };
+        let before = surface_of(&t);
+
+        // An unexported body. Go states visibility in the identifier.
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial() error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn errNope\n}\n",
+        );
+        assert_eq!(before, surface_of(&t), "a private edit must not move the package");
+
+        // An exported signature must.
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nfunc Dial(addr string) error {\n\treturn helper()\n}\n\nfunc helper() error {\n\treturn nil\n}\n",
+        );
+        assert_ne!(before, surface_of(&t), "an exported change must move the package");
+    }
+
+    #[test]
+    fn a_unit_does_not_cite_itself() {
+        // Every file in a package cites its siblings. Keeping those would put
+        // the unit's own bytes in its key twice and call the second copy a
+        // dependency.
+        let t = Tree::new("unit-self");
+        t.file("go.mod", "module github.com/example/app\n");
+        t.file(
+            "transport/conn.go",
+            "package transport\n\nimport \"github.com/example/app/transport\"\n\nfunc Dial() error {\n\treturn nil\n}\n",
+        );
+        t.file("transport/frame.go", "package transport\n\nfunc Encode() []byte {\n\treturn nil\n}\n");
+        let units = grouped(&t.0);
+        assert_eq!(units.len(), 1);
+        assert!(units[0].cites.is_empty(), "{:?}", units[0].cites);
     }
 
     #[test]

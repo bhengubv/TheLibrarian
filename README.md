@@ -81,12 +81,47 @@ a sentence per language saying what the next rung actually is.
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `++++++-` | **6 of 7** | module | CircleAI, 577 of 578 |
-| Go | `+++--+-` | 4 of 7 | package | CircleAI, 539 of 539 |
-| Kotlin | `+++--+-` | 4 of 7 | file set | CircleAI, 580 of 581 |
-| Python | `++-+-+-` | 4 of 7 | module | CircleAI, 977 of 981 |
-| Rust | `+++--+-` | 4 of 7 | crate | CircleAI, 496 of 496 |
+| Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
+| Python | `++++++-` | **6 of 7** | module | CircleAI, 977 of 981 |
+| Kotlin | `++++-+-` | 5 of 7 | file set | CircleAI, 580 of 581 |
+| Rust | `++++-+-` | 5 of 7 | crate | CircleAI, 496 of 496 |
 
-**53 of 70 rungs. The outline is complete; the polish is not.**
+**59 of 70 rungs. The outline is complete; the polish is not.**
+
+Six of those arrived together, in
+[046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
+layer that came with it, and the shape of them is worth more than the number.
+
+**The scanner keys the language's unit now, where the boundary is in the
+tree** — a Go package is a directory, a Rust crate is its root, a Kotlin
+source set is `src/<name>/kotlin`. A unit's surface is a digest over its
+members' published surfaces, so an edit private to one file does not move the
+package it sits in. No compiler is involved: on CircleAI that is 2 Go
+packages over 539 files, 4 Kotlin source sets over 576, and 2 Rust crates over
+363, each matching what the tree actually holds. **Every file in Rust's
+`tests/` is its own crate**, which is Cargo's rule and which a directory
+fallback got wrong until a real tree was scanned.
+
+**An ambiguous import now cites every candidate instead of refusing.** Two
+files answering one name used to make a file unsound, and an unsound file is
+rebuilt every time AND loses every claim about its dependents. Citing both
+pays the same rebuild and keeps the downstream answer, which is principle 7
+rather than a trade. Python's last 2 unresolved imports of 981 went to **0**.
+
+**Go and Python earned rung 5; Kotlin measured and did not.** `go doc -all`
+and a walk of Python's own `ast` each waste **0 rebuilds of 4** against the
+scanner's 1 — the scanner carries a public declaration's whole body, so it
+moves when a public function's body is rewritten and they do not. Kotlin's
+route is sound, through the `jvm-abi-gen` plugin Gradle itself uses, and it
+wastes **1 of 5 exactly as the scanner does**: its waste is a comment, because
+the ABI keeps line numbers for inlining. A tie is not better, and the rung
+says better.
+
+**Rust's own metadata was tested and rejected.** `rustc --emit=metadata` is
+deterministic and safe and reports **four changes of four** — a private body
+included — because a `.rmeta` carries the crate hash and is an identity rather
+than a surface. The text scanner beats it. `rustdoc`'s JSON would be a real
+surface and is nightly-gated, so it is a download and not a measurement.
 
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
@@ -101,13 +136,19 @@ over the text scanner, and it is the first time rung 5's word *better* has had a
 number behind it: **0 wasted rebuilds of 4 for Swift and Java, 1 for ArkTS,
 against 2 for the scanner in all three**. Java needs two declared tools rather
 than one — `javac` writes class files that hold the bodies, and `javap -public`
-prints the signatures — so the route grew a second stage and a second `--`. ArkTS's one over-report is TypeScript emitting
-`private entries;`, because a private member decides class assignability — the
-language's rule, and the third toolchain with that shape of ceiling after C#'s
-internal types and C++'s whole classes.
+prints the signatures — so the route grew a second stage and a second `--`.
+ArkTS's one over-report is the compiler emitting `private entries;`, because a
+private member decides class assignability — the language's rule, and the third
+toolchain with that shape of ceiling after C#'s internal types and C++'s whole
+classes.
 
-Both of ArkTS's new rungs rest on **TypeScript standing in for it**: no ArkTS
-compiler is installed and the real one is a 3.4 GB OpenHarmony SDK.
+ArkTS's two rungs were measured through stock TypeScript standing in for it,
+because the OpenHarmony SDK download looked as though it had failed. It had
+not — 4.0 GB of it was on the disk — so both were re-run through **ArkTS's own
+compiler** (5.1.0.107, API 18, the patched TypeScript inside `ets-loader`). The
+digests moved; **every verdict held**. The route now asks for a `.d.ets`, which
+stock `tsc` cannot produce, so the stand-in can no longer answer under ArkTS's
+name by accident.
 
 **Swift reaches 6 of 7** in
 [044](experiments/044-swift-interface-in-the-product/RESULT.md): it already
@@ -130,7 +171,8 @@ build.
 
 **Rung 6 passes for all ten**, as of
 [experiment 043](experiments/043-determinism-six-languages/RESULT.md) — four
-had it before that. Only Java and Kotlin reproduce with nothing turned off; Go
+had it before that. Only Java, Kotlin and ArkTS reproduce with nothing turned
+off; Go
 moves 164,806 bytes between two builds of the same six lines until it is given
 `-trimpath`, and Python's default `.pyc` differs by **four bytes at offset 10**,
 which are the source's modification time.
@@ -473,9 +515,9 @@ it does not show.
 | [038](experiments/038-wiring-the-own-parse-key/RESULT.md) | The own-parse key wired into the build. Three defects, and the third was not in the key: **the key cannot be more precise than the compiler's dead-code elimination**, and ours emitted every unused `static` in every header — 110,320 bytes of it. Both gates pass now, and **032's 1.2-4.1% is a marginal walk measured on a debug binary**: 2.3-11.5% of a release compile, where a deciding derivation is 93-109% of one |
 | [037](experiments/037-the-replay-on-linux/RESULT.md) | The replay on Linux: **71.3% of rebuilds avoided, both byte gates passing, and 6.15x the wall time** - worse than Windows' 4.53x, because the compile got ten times cheaper and the JSON round trip only three. **94.6%** of what a shared-header commit rebuilds is unnecessary. **The own-parse route over the same 100 commits: 54.7% avoided at 2.18x, both gates passing, 3301 units byte-identical** |
 | [041](experiments/041-a-cpp-tree-replayed/RESULT.md) | The replay over a C++ tree with real history - 99 commits of re2, pinned before its Abseil dependency. **37.1% avoided at 7.29x the wall time**, both gates passing over 2037 served units, and **worse than C on both counts** because re2's median unit compiles in 11 ms. It also found two shapes that refused every unit of C++ - an unattached comment and an implicit using-shadow - and the method lesson: **enumerate the class of defect before re-running the measurement**, which turned one run per shape into one survey |
-| [045](experiments/045-declared-interfaces/RESULT.md) | The declared-interface route generalised — one `Route` per language rather than one module per language — plus ArkTS through its `.d.ts`, and the scanner's answer in the same table. **0 wasted of 4 for Swift, 1 for ArkTS, 2 for the scanner in both**, which is rung 5's word *better* measured rather than asserted. Three harness defects were mine: a `.bin` shim that cannot be exec'd, `tsc` refusing ArkTS's own extension, and a patch script with a backslash in a heredoc — twice, against this project's own written note |
+| [045](experiments/045-declared-interfaces/RESULT.md) | The declared-interface route generalised — one `Route` per language rather than one module per language — plus Java through `javap` and ArkTS through its `.d.ets`, and the scanner's answer in the same table. **0 wasted of 4 for Swift and Java, 1 for ArkTS, 2 for the scanner in all three**, which is rung 5's word *better* measured rather than asserted. Re-run through ArkTS's own compiler once the SDK I had written off turned out to be on the disk: same verdicts, different digests. Four harness defects were mine: a `.bin` shim that cannot be exec'd, `tsc` refusing ArkTS's own extension, a patch script with a backslash in a heredoc — twice, against this project's own written note — and a name reader that took Java's return type for its declaration |
 | [044](experiments/044-swift-interface-in-the-product/RESULT.md) | Rung 5 for Swift: the module interface its own compiler emits, consumed by `src/` rather than by a shell script. Reproduces 003's table through the product, adds the exit-status check 003 lacked, and lifts a third header line that was putting the compiler's version back into the content |
-| [043](experiments/043-determinism-six-languages/RESULT.md) | Gate 1 for the six languages that had no gate: Java, Kotlin, Rust, Python, Go and ArkTS. **Ten of ten pass now.** One harness rather than six, which is 024's rule, and each language's condition is named rather than left in the experiment that found it. ArkTS was measured through **TypeScript as a stand-in**, because no ArkTS toolchain exists on this machine - the rung is held up by a different compiler than the one named, and says so |
+| [043](experiments/043-determinism-six-languages/RESULT.md) | Gate 1 for the six languages that had no gate: Java, Kotlin, Rust, Python, Go and ArkTS. **Ten of ten pass now.** One harness rather than six, which is 024's rule, and each language's condition is named rather than left in the experiment that found it. ArkTS's arm was a TypeScript stand-in and is now the OpenHarmony SDK's own compiler on a real `.ets` pair: it passes with nothing turned off, which only Java and Kotlin otherwise do |
 | [042](experiments/042-the-libclang-scheme-on-windows/RESULT.md) | The libclang extraction route on Windows and in `src/`. **No download: the toolchain already had a 96 MB `libclang.dll` and was missing 27 KB of headers.** It found `clang_Cursor_Evaluate` aborting on a wide string literal - a crash on an asserts build, a UTF-16 buffer read as bytes on a release one - and 026's own precision and consistency gates re-run unchanged over the ported renderer: **31 caught, 3 wasted, 0 missed, 963 of 963 names consistent** |
 | [040](experiments/040-the-machine-measured/RESULT.md) | The machine measured rather than listed: the cache hierarchy, memory bandwidth, and **a stat at 1 µs on the local disk against 391 µs on the mount the checkout lives on** - 391x, agreeing within 1% with an independent instrument, and classified **imposed**, because the hardware answers in one microsecond and something in the way charges for the rest. It also settled a rule: **a cost reading never goes into a work identity**, since the same tree on both filesystems produces byte-identical objects |
 | [039](experiments/039-sharing-the-headers/RESULT.md) | One include, preprocessed once per build instead of once per unit: **a build of libuv runs 2.5-3.1x faster with every object byte-identical and every key unchanged**. Measured first, which is why it is this cache and not 038's: **lexing is 26% of a compile and macro expansion 58%**, so a path-to-tokens cache was worth 27% and this one 86%. And the control that corrected everything else - the same unit is **893 ms on a 9p mount against 100 ms on the local disk**, four fifths of it `is_file` calls searching the include path |
