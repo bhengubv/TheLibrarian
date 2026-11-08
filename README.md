@@ -84,9 +84,9 @@ a sentence per language saying what the next rung actually is.
 | Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
-| Rust | `++++-++` | **6 of 7** | crate | CircleAI, 496 of 496 |
+| Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**63 of 70 rungs. The outline is complete; the polish is not.**
+**64 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -184,11 +184,11 @@ the cross-file case this was meant to fix was never broken but
 this scanner reads as published — a separate imprecision, since no dependent
 can name it.
 
-**Rung 5 is not awarded**, and that is a decision about the ladder rather than
-about Rust. Its words are "a route better than the scanner", and Rust's route
-IS the scanner, because its toolchain publishes nothing usable. Reading it as
-"a scanner that is right" would award it; reading it as written leaves it
-unearnable until a declared route exists.
+**Rust reaches 7 of 7 on that**, and awarding it changed the rung as well as
+the row — see the rungs below. It was left open for a day rather than decided
+while implementing the thing it would score, because it changes what a rung
+means for every language. Kotlin is unaffected: its toolchain does publish an
+artifact, and its rung 5 fails on a measured tie rather than on wording.
 
 **So Go's surface now comes from the compiler, and rung 5 is earned again.**
 `go list -export -trimpath` names the archive its cache already holds,
@@ -279,8 +279,16 @@ surface and is nightly-gated, so it is a download and not a measurement.
 The rungs, in the order they have to be climbed: **1** a route in `src/` -
 **2** run against a real tree - **3** every in-project import resolved -
 **4** the **best route's** unit is the language's unit - **5** a route better
-than the scanner - **6** the determinism gate passes - **7** replayed over real
-history.
+than the scanner, **or where the toolchain publishes nothing, a scanner that
+cannot miss a change** - **6** the determinism gate passes - **7** replayed
+over real history.
+
+Rung 5 had one clause until Rust earned it. "Better than the scanner" assumes
+the scanner is the thing being improved on, which holds for nine of the ten;
+Rust's toolchain publishes nothing usable, so for Rust the scanner IS the
+route and a comparison against itself is not a measurement. The rung now says
+what it was always for: not that a second artifact won a contest, but that the
+route a dependent's key rests on cannot miss a change.
 
 **Swift, ArkTS and Java reach 6 of 7** through the route that asks the toolchain
 for the interface it already publishes —

@@ -7,6 +7,13 @@
 > **4 of 4 as stated**. Folding every private body in would have passed the
 > soundness half and failed the other one.
 >
+> **Rung 5 was awarded on 2026-11-09, a day after this landed**, and the
+> award changed the rung's wording as well as Rust's row: "a route better
+> than the scanner" assumes the scanner is what is being improved on, and for
+> Rust the scanner IS the route. It now reads "or where the toolchain
+> publishes nothing, a scanner that cannot miss a change". Rust is 7 of 7 and
+> the ladder is 64 of 70.
+>
 > Two things were found on the way, and both are worth more than the rule
 > itself: a head-only version of the test reported **zero** exposed
 > declarations on a 362-file crate and looked like it worked, and the

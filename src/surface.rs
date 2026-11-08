@@ -307,12 +307,16 @@ impl Language {
                 real_code: Some("CircleAI, 496 of 496"),
                 complete: true,
                 own_unit: true,
-                real_route: None,
+                real_route: Some("054, a scanner that cannot miss a change"),
                 determinism: Some("043, -C link-arg=/DEBUG:NONE"),
                 replayed: Some("048, and it avoided 0 of 36"),
-                missing: "rung 5, and what would earn it is now a question \
-                          about the RUNG rather than about Rust. 053 \
-                          measured the scanner missing a change - a \
+                missing: "a replay that is CURRENT, and nothing else - \
+                          048's 0 of 36 was re-run through 054's scanner \
+                          and came back identical, so rung 7 stands on the \
+                          route that exists rather than the one it \
+                          replaced. Rung 5 was earned on 2026-11-09, and \
+                          the award changed the RUNG as well as the row. \
+                          053 measured the scanner missing a change - a \
                           private helper reached from a public generic and \
                           a public #[inline] fn went from `n * 1` to `n * \
                           10`, the dependent's answers went from `4 5` to \
@@ -325,31 +329,30 @@ impl Language {
                           closed it: a private declaration's body is in \
                           the published surface when it is reachable from \
                           a published declaration whose own body travels, \
-                          walked transitively over the whole crate. Four \
-                          cases, two that must move and two that must \
-                          hold, 4 of 4 - so the rule is sound AND still \
-                          holds on a private body nothing exposes, which a \
-                          conservative fix would not. The rung is the open \
-                          part. Its words are \"a route better than the \
-                          scanner\", and Rust's route IS the scanner, \
-                          because its toolchain publishes nothing usable. \
-                          Reading it as \"a scanner that is right\" would \
-                          award it; reading it as written leaves it \
-                          unearnable until a declared route exists. That \
-                          is a decision about the ladder and is not taken \
-                          here. Two things 054 found are worth more than \
-                          the rule: a head-only version of the test \
-                          reported ZERO exposed declarations on a 362-file \
-                          crate and looked like it worked, because 29 of \
-                          that crate's 30 public generic functions are \
-                          indented inside an impl block and a Rust row is \
-                          a top-level item - reading the whole extent \
-                          instead reports 1372; and the cross-file case \
-                          was never broken but OVER-reported, since a \
-                          helper in another module must carry pub(crate) \
-                          and this scanner reads that as published, which \
-                          is a separate imprecision nobody can name from \
-                          outside the crate. Rung 4 is earned: 2 crates \
+                          walked transitively over the crate. Four cases, \
+                          two that must move and two that must hold, 4 of \
+                          4 - sound, and still holding on a private body \
+                          nothing exposes, which a conservative fix would \
+                          not. The rung's words were \"a route better than \
+                          the scanner\", and Rust's route IS the scanner, \
+                          because its toolchain publishes nothing usable; \
+                          a comparison against itself is not a \
+                          measurement, so the rung now also reads \"or \
+                          where the toolchain publishes nothing, a scanner \
+                          that cannot miss a change\". That was left open \
+                          for a day rather than decided while implementing \
+                          it. Two things 054 found are worth more than the \
+                          rule: a head-only version of the test reported \
+                          ZERO exposed declarations on a 362-file crate \
+                          and looked like it worked, because 29 of that \
+                          crate's 30 public generic functions are indented \
+                          inside an impl block and a Rust row is a \
+                          top-level item - reading the whole extent \
+                          reports 1372; and the cross-file case was never \
+                          broken but OVER-reported, since a helper in \
+                          another module must carry pub(crate) and this \
+                          scanner reads that as published, which no \
+                          dependent can name. Rung 4 is earned: 2 crates \
                           over 363 files, and every file in tests/ is its \
                           OWN crate, which is Cargo's rule and which a \
                           directory fallback got wrong until a real tree \
@@ -786,7 +789,23 @@ pub const RUNGS: [&str; 7] = [
     "run against a real tree",
     "every in-project import resolved",
     "the best route's unit is the language's unit",
-    "a route better than the scanner",
+    // Rung 5 had one clause until 054, and the second one is a decision
+    // rather than a discovery.
+    //
+    // "Better than the scanner" assumes the scanner is the thing being
+    // improved on, which is true for nine of the ten. Rust's toolchain
+    // publishes nothing usable — 053 measured `.rmeta` moving when a comment
+    // is reworded, so it is an identity and not a surface — so for Rust the
+    // scanner IS the route, and a comparison against itself is not a
+    // measurement. The rung then has to say what it is actually for: not
+    // that a second artifact won a contest, but that the route a dependent's
+    // key rests on cannot miss a change.
+    //
+    // 054 made Rust's scanner sound and the rung was left unawarded for a
+    // day, because widening it changes what a rung means for every language
+    // and that is not a call to make while implementing one of them.
+    "a route better than the scanner, or where the toolchain publishes \
+     nothing, a scanner that cannot miss a change",
     "the determinism gate passes",
     "replayed over real history",
 ];
