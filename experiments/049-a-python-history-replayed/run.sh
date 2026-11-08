@@ -27,14 +27,13 @@
 #                  which is why this arm checks out each commit and Python's
 #                  arm does not.
 #
-#                  **Its figure has not been published yet.** The arm was
-#                  controlled over 22 commits of pocketbase's tools/cron and
-#                  gave 50% of 14 events - but through `go doc -all`, which
-#                  051 then measured MISSING A CHANGE, and 052 measured the
-#                  text scanner missing one too. The control has to be re-run
-#                  through the sound route before any figure is worth
-#                  printing, and it costs more than it did: `go list -export`
-#                  compiles where `go doc` typechecked.
+#                  Its figure is
+#                  [055](../055-a-go-history-replayed/RESULT.md): 283 of
+#                  1904 events avoided over 2253 commits of pocketbase,
+#                  14.9%, in 3h30. The control had given 50% of 14 events on
+#                  tools/cron through `go doc -all`, which 051 then measured
+#                  MISSING A CHANGE - a reminder that a control proves the
+#                  procedure and not the answer.
 #
 # Three rules, two carried over from 047 and one that the Python arm adds:
 #
@@ -190,7 +189,18 @@ for sha in $COMMITS; do
   ci=$((ci + 1))
   # --first-parent makes a merge compare against the branch it landed on, so a
   # squashed pull request counts once rather than per upstream commit.
-  changed=$(git -C "$CLONE" log -1 --first-parent --format='' --name-only \
+  #
+  # `show`, not `log -1`. `git log -1 <sha> -- <pathspec>` WALKS: when the
+  # commit's own diff has nothing matching the pathspec and the
+  # --diff-filter, log does not print it - it prints the nearest ANCESTOR
+  # that does. A commit that only DELETES or only RENAMES has no A/M file at
+  # all, so the harness read an older commit's file list, re-surfaced those
+  # units at today's bytes, and recorded a hold. Four spurious AVOIDED in
+  # 055's Go replay, and four plus a refusal in 049's Python one, every one
+  # of them in the flattering direction. `git show` resolves a single object and never
+  # walks; checked against `git diff <sha>^ <sha>` on a merge in both
+  # fixtures, including the root commit, which still enumerates everything.
+  changed=$(git -C "$CLONE" show --first-parent --format='' --name-only \
               --diff-filter=AM "$sha" -- "$SCOPE" "$EXCLUDE" \
             | grep -E "$PATTERN")
   [ -n "$REJECT" ] && changed=$(printf '%s\n' "$changed" | grep -vE "$REJECT")

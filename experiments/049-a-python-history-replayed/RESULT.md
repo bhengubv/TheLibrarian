@@ -8,6 +8,17 @@
 > it. 048 said its three near-zeros were the fixtures and not the routes. A
 > maintenance history in a fourth language says 85% through a fourth route.
 > That is the claim surviving a test it could have failed.
+>
+> **Corrected on 2026-11-09: 2595 of 3039, still 85%.**
+> [055](../055-a-go-history-replayed/RESULT.md)'s audit found a defect in
+> this harness - `git log -1 <sha> -- <pathspec>` walks to an ANCESTOR when
+> the commit's own diff has no added-or-modified file - and two commits of
+> yt-dlp's core are pure deletions. They produced four events against file
+> lists they never changed, and the surface held because nothing in those
+> modules had moved. Four avoided rebuilds that do not exist, and one
+> refusal that does not either. The figure is unchanged to the integer; the
+> defect is fixed in run.sh, and it inflated the answer, which is the third
+> time in this project that a defect failed in the flattering direction.
 
 ## What it says
 
@@ -15,12 +26,18 @@
   commits touching the scope             1685
   modules first seen (added)               76
   module-modification events             3043
-  refused (unparsable at that commit)      82
+  refused (unparsable at that commit)      82      81 after the correction
   its surface moved - propagates          444
-  surface held - AVOIDED                 2599
-  of the rebuilds timestamps would do     85%
+  surface held - AVOIDED                 2599    2595 after the correction
+  of the rebuilds timestamps would do     85%     85%
   wall                                  1840s
 ```
+
+The five corrected events are `9d83ad93` (`YoutubeDL.py`, `__init__.py` and
+`utils.py` avoided, `__main__.py` refused) and `ab96d1ad`
+(`postprocessor/ffmpeg.py` avoided). Both commits are `[cleanup]` deletions
+that added and modified nothing, so under the fixed walk neither produces an
+event at all. 055 has the mechanism.
 
 The fixture is `bhengubv/yt-dlp`, synced to upstream the day of the run, scoped
 to `yt_dlp/` **without** `extractor/`: 72 modules of core, 1043 site extractors
@@ -177,7 +194,7 @@ figure was computed. It came back at the top of the range.
 - **One scope in one tree.** 72 modules of one project. The extractors were
   excluded for a stated reason, and a run that includes them would answer a
   different and much more additive question.
-- **82 refusals is 2.6% of the events**, all of one shape. A tree that uses
+- **81 refusals is 2.7% of the events**, all of one shape. A tree that uses
   star-import re-exports more heavily would refuse more, and the figure would
   fall rather than the claim weakening.
 

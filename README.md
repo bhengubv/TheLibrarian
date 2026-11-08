@@ -81,12 +81,12 @@ a sentence per language saying what the next rung actually is.
 | C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
-| Go | `++++++-` | **6 of 7** | package | CircleAI, 539 of 539 |
+| Go | `+++++++` | **7 of 7** | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**64 of 70 rungs. The outline is complete; the polish is not.**
+**65 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -198,9 +198,53 @@ five variants it is **0 missed and 0 wasted**, against `go doc`'s 2 missed and
 1 wasted and the scanner's 1 missed: the first route in the range to clear
 rung 5 without a trade. The move it makes on a private body, which looked like
 over-reporting when it was first measured, is the one route getting it right.
-Go is **6 of 7**; the replay is what is left, and it costs more than it would
-have, because `go list -export` compiles the package where `go doc` only
-typechecked it.
+It compiles the package where `go doc` only typechecked it, which is what the
+replay below spent 3h30 on.
+
+**Go reached rung 7 at 14.9%, and the low figure is the finding.**
+[055](experiments/055-a-go-history-replayed/RESULT.md) replayed **2253
+commits** of pocketbase through that route: 1904 package edits a timestamp
+rule would rebuild for, and the published surface held for **283**. Python's
+replay said 85% on the same harness. Both are right, and 048's reading is why
+— the figure is a property of the **commits**. The split by package says it in
+one line: `tools/dbutils` holds 41%, `tools/search` 29%, `tools/filesystem`
+24%, while `forms` holds 2% and `models/settings` 0%. A leaf utility's edits
+are mostly bodies; `core` and `apis` **are** the product's API, so a commit
+that touches them usually touches what a dependent sees. Principle 9's
+inequality is per-unit, and this tree says identity pays for `tools/*` and not
+for `core`. A system that claimed 85% everywhere would be the suspicious one.
+
+**The run printed 15%, and the audit took it down.** All 287 avoided events
+were read by diff, not sampled. Ten were flagged by a classifier that
+deliberately over-flags, and every one was correct: four anonymous structs
+inside `FetchAuthUser` bodies, a field on the **unexported** `providerInfo`, a
+`CREATE INDEX` inside a SQL string, comment-only edits on `Config`'s exported
+fields — and one exported `var` whose **value** changed, `DefaultSeparators`
+going from four separators to one. That last one holds for a reason rather
+than by luck: a package-level `var` in Go is writable from anywhere, so the
+compiler cannot fold its value into a dependent, which compiles against the
+type and links against the symbol. It is the exact mirror of Java's folded
+constant — same edit, opposite answer, and the difference is a language rule.
+
+**Four of the 287 were not real, and the defect was in the harness.** `git
+log -1 <sha> -- <pathspec>` **walks**: when a commit's own diff has no
+added-or-modified file, log prints the nearest ancestor that does. Two
+commits of pocketbase are a pure deletion and a pure rename, so the replay
+read an older commit's file list, re-surfaced those packages at today's bytes,
+found them unchanged, and wrote down avoided rebuilds that do not exist.
+Flattering direction, nothing complaining — the third time in this project.
+`git show` resolves one object and never walks. The same defect was in 049's
+harness, so **Python's figure is corrected to 2595 of 3039**, still 85%.
+
+**57 events refused, and the reason is what compiling costs.** 43 of them are
+a dependency that no longer builds with Go 1.27.3 — one line in
+`golang.org/x/tools`, across eleven pinned versions — and not pocketbase's
+code at all; the other 14 are commits whose code needed a dependency version
+their own `go.mod` did not require. Refusing is principle 7 doing its job:
+when certainty is unavailable the answer is "changed". But it names a
+permanent limit. **A compiling route is hostage to a dependency graph that
+ages**, where Python's parsing route reads a 2021 commit in 2026 without
+asking anyone's permission.
 
 **Java's was one flag, and 045's variants are why it survived.** `javac` folds
 a `public static final` into every dependent — one of `LIMIT = 1` holds
@@ -218,8 +262,9 @@ which is the expectation and not a measurement.
 
 **Python reached rung 7 at 85%, the highest figure here, and it is the test
 048's reading had to pass.** [049](experiments/049-a-python-history-replayed/RESULT.md)
-replayed **1685 commits** of yt-dlp's core: 3043 module edits a timestamp rule
-would rebuild for, and the published surface held for **2599** of them. 048
+replayed **1685 commits** of yt-dlp's core: 3039 module edits a timestamp rule
+would rebuild for, and the published surface held for **2595** of them — four
+events fewer than the run printed, corrected by 055's audit. 048
 had argued its three near-zeros were the fixtures rather than the routes, from
 a pair inside one repository - 28% for CircleAI's mature C# against 2% for its
 recent Kotlin port - and that argument was open to the objection that it had
@@ -242,9 +287,11 @@ at the route's own documented exclusions; the three largest avoided events
 read individually - all three a list of Chrome version strings, whose value
 the route excludes by design; and every one of the 124 avoided events whose
 diff touched a `def` or `class` line, four read in full and all four functions
-nested inside a function body. The 82 refusals are one shape: a package
+nested inside a function body. The 81 refusals are one shape: a package
 `__init__` publishing `from ._utils import *`, which the parse cannot follow,
-so the product refuses rather than claim an empty surface.
+so the product refuses rather than claim an empty surface. 055's audit later
+took four events off the numerator and one off the refusals, which is in
+049's RESULT.md; 85% did not move.
 
 **Swift reached rung 7, and the replay avoided nothing.**
 [047](experiments/047-a-swift-module-replayed/RESULT.md) walked 10 commits of

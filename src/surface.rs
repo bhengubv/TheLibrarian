@@ -386,38 +386,67 @@ impl Language {
                 own_unit: true,
                 real_route: Some("052, its own export data"),
                 determinism: Some("043, -trimpath"),
-                replayed: None,
-                missing: "a replay, and it is the one that would mean \
-                          most: Go's own build cache is already \
-                          content-addressed, so the comparison is against \
-                          something that works. Rung 5 was WITHDRAWN and \
-                          then earned again in one day, and the second \
-                          half is the finding. \
+                replayed: Some("055, and it avoided 283 of 1904 - 14.9%"),
+                missing: "nothing on this ladder, and the figure is the \
+                          lowest in the range that is not a near-zero: \
+                          [055](../experiments/055-a-go-history-replayed/RESULT.md) \
+                          replayed 2253 commits of pocketbase and identity \
+                          held the surface for 14.9% of the 1904 package \
+                          edits a timestamp rule would rebuild for, \
+                          against Python's 85%. That is 048's reading \
+                          TESTED rather than restated - the figure is a \
+                          property of the commits - and the split by \
+                          package says it in a line: `tools/dbutils` holds \
+                          41% and `tools/search` 29% while `forms` holds \
+                          2% and `models/settings` 0%, because a leaf \
+                          utility's edits are mostly bodies and `core` and \
+                          `apis` ARE the product's API. Principle 9 is a \
+                          per-unit inequality, and this tree says identity \
+                          pays for `tools/*` and not for `core`. All 287 \
+                          avoided events were read by diff rather than \
+                          sampled, and the ten the audit flagged were \
+                          every one correct - including an exported `var` \
+                          whose VALUE changed, which is sound because Go \
+                          cannot fold a package-level var into a \
+                          dependent, the exact mirror of 051's folded Java \
+                          constant. The audit also found a defect in 049's \
+                          harness: `git log -1 <sha> -- <pathspec>` WALKS \
+                          to an ancestor when a commit's own diff has no \
+                          added-or-modified file, so two commits that only \
+                          DELETE or RENAME produced four events against \
+                          file lists they never touched and it printed 15%. \
+                          Flattering direction, for the third time here; \
+                          the fix is `git show`, and it corrects Python's \
+                          figure to 2595 of 3039, still 85%. 57 events \
+                          refused, 3.0%, and 43 of those are a DEPENDENCY \
+                          that no longer compiles with Go 1.27.3 rather \
+                          than pocketbase's code - a compiling route is \
+                          hostage to a graph that ages, where a parsing \
+                          route is not. Rung 5 was WITHDRAWN and then \
+                          earned again in one day. \
                           [051](../experiments/051-the-inlining-class/RESULT.md) \
                           measured `go doc -all` missing a change - an \
                           exported body went from `x + y` to `x - y`, the \
                           dependent answered 7 then -1, and the surface \
-                          held - and named the text scanner as Go's floor. \
+                          held - and \
                           [052](../experiments/052-go-export-data/RESULT.md) \
-                          found the scanner unsound too: inlining is \
-                          TRANSITIVE, so a PRIVATE helper reached through \
-                          an exported inlinable function is inlined into \
-                          the dependent as well, whose answer went from 7 \
-                          to 34 while the scanner held at `de5cf8b9ae69`. \
-                          A published surface cannot be computed from \
-                          VISIBILITY in this language. The route is now \
-                          Go's own export data - `go list -export \
+                          found the text scanner unsound too, because \
+                          inlining is TRANSITIVE: a PRIVATE helper reached \
+                          through an exported inlinable function is \
+                          inlined into the dependent, whose answer went \
+                          from 7 to 34 while the scanner held at \
+                          `de5cf8b9ae69`. A published surface cannot be \
+                          computed from VISIBILITY in this language. The \
+                          route is Go's own export data - `go list -export \
                           -trimpath` names the archive, `go tool pack x` \
                           takes `__.PKGDEF` out, and two header lines are \
-                          lifted - and on the five variants it is 0 missed \
-                          and 0 wasted against `go doc`'s 2 missed and 1 \
-                          wasted and the scanner's 1 missed. The first \
-                          route in the range to clear rung 5 without a \
-                          trade. What that costs is unmeasured: `go list \
-                          -export` COMPILES the package where `go doc` \
-                          only typechecked it. Its default build is the \
-                          least reproducible in the range: 164,806 bytes \
-                          move",
+                          lifted - at 0 missed and 0 wasted on the five \
+                          variants against `go doc`'s 2 missed and 1 \
+                          wasted and the scanner's 1 missed. It COMPILES \
+                          where `go doc` typechecked, which is what the \
+                          replay's 3h30 bought, and its default build is \
+                          the least reproducible in the range: 164,806 \
+                          bytes move",
             },
             Language::Python => Ladder {
                 scanner: true,
@@ -426,11 +455,11 @@ impl Language {
                 own_unit: true,
                 real_route: Some("046, its own ast"),
                 determinism: Some("043, hash-based pyc"),
-                replayed: Some("049, and it avoided 2599 of 3043 - 85%"),
+                replayed: Some("049, and it avoided 2595 of 3039 - 85%"),
                 missing: "nothing on this ladder, and the last rung came \
                           with the highest figure in the range: 049 replayed \
                           1685 commits of yt-dlp's core and identity held \
-                          the surface for 85% of the 3043 module edits a \
+                          the surface for 85% of the 3039 module edits a \
                           timestamp rule would rebuild for. 048 had argued \
                           that its three near-zeros were the fixtures rather \
                           than the routes, from a pair inside one repository; \
@@ -440,7 +469,7 @@ impl Language {
                           star-import re-export: a package __init__ that \
                           publishes `from ._utils import *` prints no \
                           declarations, so the product refuses it rather \
-                          than claim an empty surface - 82 events of 3043, \
+                          than claim an empty surface - 81 events of 3039, \
                           failing closed. Rung 3 is earned: 0 unresolved \
                           imports of 981 on CircleAI, where 2 modules shared \
                           a name and scan now cites EVERY candidate rather \
