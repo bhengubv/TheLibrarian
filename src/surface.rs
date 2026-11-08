@@ -278,26 +278,41 @@ impl Language {
                 real_route: None,
                 determinism: Some("043, -C link-arg=/DEBUG:NONE"),
                 replayed: Some("048, and it avoided 0 of 36"),
-                missing: "rung 5, and 048 turned wanting it into \
-                          needing it. The replay avoided 0 of 36 on a \
-                          362-file crate, and the reason is the route rather \
-                          than the fixture: the scanner's surface carries a \
-                          public item's BODY, so one public body edit in one \
-                          file of 362 moves the whole crate - measured, not \
-                          reasoned about. A coarse unit and a per-item rule \
-                          that keeps bodies multiply. Rung 4 is earned: 2 \
-                          crates over 363 files, and every file in tests/ is \
-                          its OWN crate, which is Cargo's rule and which a \
-                          directory fallback got wrong until a real tree \
-                          showed it. Rung 5 has no route \
-                          and 046 says why: rustc --emit=metadata is \
-                          deterministic and SAFE and moves on all four \
-                          changes, a private body included, because a .rmeta \
-                          carries the crate hash and is an identity rather \
-                          than a surface. The text scanner beats it. \
-                          rustdoc's JSON would be a real surface and is \
-                          nightly-gated, so it is a download and not a \
-                          measurement",
+                missing: "rung 5, and 053 rewrote what earning it would \
+                          take. The scanner is Rust's only route and it is \
+                          UNSOUND: it decides by visibility, and a private \
+                          body reached through a public generic or a \
+                          public #[inline] function is compiled into the \
+                          dependent anyway. Measured - a private helper \
+                          went from `n * 1` to `n * 10`, the dependent's \
+                          answers went from `4 5` to `31 41`, its binary \
+                          moved, and the scanner held at `d192badc9690`. \
+                          So 048's recorded plan - drop public bodies \
+                          except generics and #[inline] - would NOT have \
+                          fixed it: the exposure is transitive THROUGH \
+                          those functions rather than inside them. Go's \
+                          answer does not transfer either. 052 keyed Go's \
+                          own export data because its two provenance lines \
+                          lift out cleanly; Rust's equivalent is .rmeta, \
+                          and 046 was right to reject it - 053 measured a \
+                          reworded COMMENT moving it, so it is an identity \
+                          rather than a surface, and what makes it one is \
+                          the crate hash inside an unstable binary format, \
+                          with nothing to lift. rustdoc's JSON drops \
+                          bodies, so it would miss the same change, and it \
+                          is nightly-gated besides. What is left is a \
+                          reachability rule in our own scanner: a private \
+                          item's body belongs to the surface when it is \
+                          reachable from any public generic or #[inline] \
+                          item - conservatively, every private body in a \
+                          crate that has one, which is sound and coarse. \
+                          048's 0 of 36 is undisturbed by this, since a \
+                          route that avoided nothing cannot have been \
+                          flattered by its unsoundness. Rung 4 is earned: \
+                          2 crates over 363 files, and every file in \
+                          tests/ is its OWN crate, which is Cargo's rule \
+                          and which a directory fallback got wrong until a \
+                          real tree showed it",
             },
             Language::Swift => Ladder {
                 scanner: true,

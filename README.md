@@ -147,8 +147,25 @@ visibility in this language.** That sentence is more general than Go: any
 scheme asking "is this declaration public?" rather than "does the compiler
 copy this across the boundary?" is unsound wherever inlining is transitive.
 Kotlin escapes it only because the language forbids a public `inline`
-function from touching private members; **Rust does not**, and 048's recorded
-plan for Rust's rung 5 is still a visibility rule.
+function from touching private members. **Rust does not, and
+[053](experiments/053-rust-and-visibility/RESULT.md) measured it**: a private
+`helper` reached through a public generic and a public `#[inline]` function
+went from `n * 1` to `n * 10`, the dependent's answers went from `4 5` to
+`31 41`, its binary moved, and the scanner held at `d192badc9690`. 048's
+recorded plan for Rust's rung 5 — drop public bodies except generics and
+`#[inline]` — would not have fixed it, because the exposure is transitive
+THROUGH those functions rather than inside them.
+
+**And Rust cannot take Go's fix.** 052 keyed Go's export data because its
+provenance lifts out in two ASCII lines. Rust's `.rmeta` **moves when a
+comment is reworded** — 046 was right to reject it — and what makes it an
+identity is the crate hash inside an unstable binary format, with no line to
+lift. `rustdoc`'s JSON is nightly-gated and drops bodies, so it would miss the
+same change. What is left is a reachability rule in our own scanner: a private
+body belongs to the surface when it is reachable from any public generic or
+`#[inline]` item. Rust is the one language here whose toolchain publishes
+nothing usable, so rung 5 — "a route better than the scanner" — has to be read
+for Rust as "a scanner that is right".
 
 **So Go's surface now comes from the compiler, and rung 5 is earned again.**
 `go list -export -trimpath` names the archive its cache already holds,

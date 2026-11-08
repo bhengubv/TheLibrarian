@@ -237,8 +237,12 @@ is carried through `Published` rather than guessed from the count.
   see inside by accident, which is the accident 046 hit with Kotlin's
   expression bodies. A larger tree would price the route; it would not change
   the soundness answer.
-- **Nothing here re-examines Rust**, which is where the same question now
-  points. That is named, not done.
+- **Rust was re-examined in
+  [053](../053-rust-and-visibility/RESULT.md)** and has the same defect: its
+  scanner held at `d192badc9690` while a dependent's answers moved from
+  `4 5` to `31 41`. It cannot have Go's fix, because `.rmeta` moves when a
+  comment is reworded, so its provenance is not liftable the way the export
+  data's two header lines are.
 
 ## Run it
 
