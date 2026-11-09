@@ -293,12 +293,42 @@ impl Language {
                 real_code: Some("circleone, 42 of 42"),
                 complete: true,
                 own_unit: true,
-                real_route: Some("045, javap -public -constants"),
+                real_route: Some("045, javap -package -constants"),
                 determinism: Some("043, nothing turned off"),
-                replayed: None,
-                missing: "a replay, and a bigger tree - 42 files is thin \
-                          evidence, since the 230 it used to show were a \
-                          build-time copy of another project. It is the ONLY \
+                replayed: Some("058, and it avoided 1909 of 3093 - 61%"),
+                missing: "nothing on this ladder, and the last rung cost \
+                          the route a soundness fix first. `javap -public` \
+                          prints public members only, and 058 measured two \
+                          kinds of edit leaving the surface byte-identical \
+                          while the DEPENDENT's bytes moved: a PROTECTED \
+                          signature, which a subclass in another package \
+                          compiles against, and a PACKAGE-PRIVATE one, \
+                          which a sibling file in the same package does. \
+                          `-package` is the only visibility matching the \
+                          dependent on all three cases; -private \
+                          over-reports on the third, where nothing outside \
+                          the unit can see anything. Four routes in this \
+                          range have now been caught missing a change - go \
+                          doc (052), the Rust scanner (053), Kotlin's \
+                          visibility reading (056) - every one found by \
+                          compiling a dependent. THE DEFECT'S COST IS A \
+                          NUMBER: the same 1425 commits of jsoup avoided \
+                          2299 of 3093 events on `-public` and 1909 of the \
+                          same 3093 on `-package`, so the unsound route \
+                          inflated the figure by 390 events and 13 points. \
+                          61% sits between Go's 14.9% and Python's 85%, \
+                          with 13 refusals of 3106 attempts and every \
+                          cause named - 9 a private constructor jsoup's \
+                          own history briefly left unreachable, 2 \
+                          com.sun.xml.internal.ws.util, which a JDK of \
+                          2025 no longer has. The replay ran as six \
+                          parallel slices merged in global commit order, \
+                          which reproduces the sequential event count \
+                          exactly. 42 files of circleone is still thin \
+                          evidence for the EARLIER rungs, since the 230 it \
+                          used to show were a build-time copy of another \
+                          project and jsoup's 102 files are the replay's \
+                          alone. It is the ONLY \
                           language in the range whose unit is a file, so the \
                           scanner and the route agree about what they are \
                           describing. Rung 5 was WRONG until \
@@ -556,13 +586,44 @@ impl Language {
                 real_route: Some("045, the .d.ets via the OpenHarmony SDK"),
                 determinism: Some("043, nothing turned off"),
                 replayed: None,
-                missing: "a replay. The stand-in is gone: both rungs are now \
-                          held by OpenHarmony 5.1.0.107's own compiler, which \
-                          reads .ets and emits .d.ets. That artifact leaks \
-                          private member names, and the real compiler leaks \
-                          them exactly as the stand-in did - it is the \
-                          language's own rule, since a private member decides \
-                          assignability",
+                missing: "a replay, and after 058 what blocks it is a FIXTURE \
+                          rather than the route. The route was the wall first: \
+                          it handed tsc its options as command-line flags, and \
+                          ArkUI's grammar only exists for the compiler when \
+                          the SDK's compilerOptions.ets block reaches it from \
+                          a tsconfig, for which there is no flag. So `Column() \
+                          {` inside `build()` was a syntax error - most of a \
+                          real application. The product now writes a config \
+                          from one the caller declares, with its digest in \
+                          both the surface and the fingerprint, and over two \
+                          trees the parse errors go to ZERO: 9 to 0 on a \
+                          current HarmonyOS app, 6 to 0 on OpenHarmony's own \
+                          Settings, with surfaced going 6 to 10 of 24 on the \
+                          first. 058 found a second defect in the same place: \
+                          PerSource kept every declaration under the output \
+                          directory, so one file's surface was its whole \
+                          closure's - 11 artifacts for one source. What is \
+                          left is a tree this machine can compile. The \
+                          replay RAN - 198 commits of OpenHarmony's notes, \
+                          in six slices - and refused 496 of 558 attempts, \
+                          85%, where Go published at 2.9% and Python at \
+                          2.7%. 38% of 62 events is a true measurement of a \
+                          tenth of a tree and not a figure. Two of the three \
+                          causes were MINE, and the gate found them rather \
+                          than the reasoning: a toolchain config generated \
+                          once from the tip, and an alias reader that knew \
+                          only oh-package.json5 where the older half of that \
+                          history declares its modules in package.json. \
+                          Fixing the second made the numbers WORSE, which is \
+                          what settled it - once @ohos/utils resolves it \
+                          pulls in @ohos.multimedia.mediaLibrary, and neither \
+                          API 18 nor API 20 has it. That tree is an API 9-11 \
+                          application, so the distance left is an OpenHarmony \
+                          4.x SDK: published, 2.35GB, not fetched. A download \
+                          rather than a defect. Rungs 1 to 6 stand, and \
+                          one distinction is worth writing down: rung 2 was \
+                          scored with the SCANNER, never with this route, \
+                          which is how the gap survived ten experiments",
             },
         }
     }

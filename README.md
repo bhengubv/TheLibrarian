@@ -79,14 +79,14 @@ a sentence per language saying what the next rung actually is.
 | ArkTS | `++++++-` | **6 of 7** | module | CircleAI, 1017 of 1021 |
 | C | `+++++++` | **7 of 7** | translation unit | libuv, 369 of 369 |
 | C++ | `+++++++` | **7 of 7** | translation unit | re2, 55 of 55 |
-| Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
+| Java | `+++++++` | **7 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
 | Go | `+++++++` | **7 of 7** | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
 | Kotlin | `+++++++` | **7 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**68 of 70 rungs. The outline is complete; the polish is not.**
+**69 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -383,7 +383,37 @@ route and a comparison against itself is not a measurement. The rung now says
 what it was always for: not that a second artifact won a contest, but that the
 route a dependent's key rests on cannot miss a change.
 
-**Swift, ArkTS and Java reach 6 of 7** through the route that asks the toolchain
+**Java reached 7 of 7, and the rung before it had to be fixed first.**
+Writing the replay's audit meant asking what a false AVOIDED would look like,
+and the answer was in the route: `javap -public` prints public members only, so
+a **protected** signature change left the surface byte-identical while a
+subclass in another package recompiled to different bytes, and a
+**package-private** one was missed by `-protected` as well — Java's unit here
+is the file, so a sibling in the same package is a dependent like any other.
+`-package` is the only visibility that matches the dependent on all three
+cases. That is the fourth route in this range caught missing a change, after
+`go doc -all`, the Rust scanner and Kotlin's visibility reading, and all four
+were found by compiling a dependent and looking at its bytes.
+
+**Then the same 1425 commits of jsoup were replayed on both routes, which puts
+a number on what an unsound surface buys you**: `-public` avoided 2299 of 3093
+events and `-package` **1909 of the same 3093** — identical denominator,
+because the event count is a property of the commits — so the defect was
+inflating the figure by **390 events and 13 points**. 61% sits between Go's
+14.9% and Python's 85%, with **13 refusals of 3106 attempts**, every cause
+named: nine a private constructor jsoup's own history briefly left unreachable,
+two a JDK-internal package a 2025 JDK no longer ships. The audit read **every**
+one of the 1909 avoided events rather than a sample, and flagged 93; the same
+classifier flags 102 of 120 propagating events, which is what makes the first
+number mean anything.
+
+**It ran in six parallel slices**, because three and a half hours of one javac
+at a time on eight cores is not a measurement anybody waits for twice. A slice
+cannot judge its own verdicts — it starts with an empty table — but a digest is
+a function of the bytes, so the merge recomputes the verdicts in global commit
+order and reproduces the sequential event count exactly.
+
+**Swift and ArkTS reach 6 of 7** through the route that asks the toolchain
 for the interface it already publishes —
 [045](experiments/045-declared-interfaces/RESULT.md) measures what that buys
 over the text scanner, and it is the first time rung 5's word *better* has had a
@@ -408,6 +438,39 @@ compiler** (5.1.0.107, API 18, the patched TypeScript inside `ets-loader`). The
 digests moved; **every verdict held**. The route now asks for a `.d.ets`, which
 stock `tsc` cannot produce, so the stand-in can no longer answer under ArkTS's
 name by accident.
+
+**And that route could not compile a real HarmonyOS application, which took
+until [058](experiments/058-two-histories-and-a-wall/RESULT.md) to find out.**
+Two things were wrong and the second one mattered more. Its emit flags were
+never the toolchain's — `--target ES2022 --module ESNext --strict`, where the
+SDK's own `ets-loader/tsconfig.json` sets `es2021`, `commonjs` and no `strict`
+at all; one file of a current app gave **134 errors** under ours and **none**
+under the SDK's. But options passed as FLAGS cannot carry
+`compilerOptions.ets`, the table of component names and builder forms through
+which the patched compiler learns ArkUI has a declarative grammar, and tsc has
+no flag for it. So `Column() {` inside `build()` was a syntax error — most of
+an application. **The product grew a config-file mode**: the caller declares
+the toolchain's own config the way it declares the compiler, the route derives
+one and appends the unit's sources, and the config's digest goes into the
+surface *and* the fingerprint, because a surface emitted under other settings
+must not be recognised as this one. Over 24 sampled files of two trees the
+parse errors go **9 to 0** and **6 to 0**, and on the current app surfacing
+goes **6 to 10**.
+
+Measuring that found a second defect beside it: `Artifact::PerSource` kept
+every declaration file under the output directory, so the surface of one ArkTS
+file was the surface of its whole closure — **11 artifacts for one source**,
+ten of them another module's. 045's fixture was a single self-contained file,
+where the two readings are identical. Java's arm has the same hazard, and
+`javac -implicit:none` is what answers it there.
+
+What still blocks ArkTS's replay is a **fixture**, and it is now measured
+rather than suspected: no ArkTS tree on this disk was written against SDK
+5.1.0.107. The refusals that are left are the SDK's own ArkUI transformer
+throwing `TypeError: node.getChildren is not a function`, and 15 of 24 files
+reporting "has no exported member" against an older API. That is 055's
+dependency rot in another language, and a replay where the route surfaces 10 of
+24 would publish a figure about the minority that compiled.
 
 **Swift reaches 6 of 7** in
 [044](experiments/044-swift-interface-in-the-product/RESULT.md): it already

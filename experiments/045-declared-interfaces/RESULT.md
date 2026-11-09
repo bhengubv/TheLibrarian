@@ -40,21 +40,50 @@ and puts the scanner's answer in the same table.
 
 | variant | interface | | scanner | |
 | --- | --- | --- | --- | --- |
-| v0-baseline | `aa8c14b71f5e` | baseline | `455bc6570362` | baseline |
-| v1-comment | `aa8c14b71f5e` | same | `455bc6570362` | same |
-| v2-body | `aa8c14b71f5e` | same | `13c5c4617f87` | **CHANGED** |
-| v3-private | `1e494af4e4c6` | **CHANGED** | `f9441a59459f` | **CHANGED** |
-| v4-newpublic | `c965378a54b1` | **CHANGED** | `07060a04979c` | **CHANGED** |
+| v0-baseline | `401c5820105c` | baseline | `455bc6570362` | baseline |
+| v1-comment | `401c5820105c` | same | `455bc6570362` | same |
+| v2-body | `401c5820105c` | same | `13c5c4617f87` | **CHANGED** |
+| v3-private | `03cf8ac64d64` | **CHANGED** | `f9441a59459f` | **CHANGED** |
+| v4-newpublic | `10ef52f55972` | **CHANGED** | `07060a04979c` | **CHANGED** |
+
+> **Re-measured on 2026-11-09, and the interface column moved.** It read
+> `aa8c14b71f5e`, `1e494af4e4c6`, `c965378a54b1`.
+> [058](../058-two-histories-and-a-wall/RESULT.md) took ArkTS's route from v2
+> to **v4** in one day, for two reasons: v2's `--target ES2022 --module ESNext
+> --strict` are not the options the OpenHarmony SDK's own
+> `ets-loader/tsconfig.json` sets, and passing options as FLAGS cannot carry
+> `compilerOptions.ets` at all, which is how the patched compiler learns ArkUI
+> has a declarative grammar. The route now reads a config the caller declares,
+> and **this harness declares the SDK's own, unmodified** — which is why the
+> invocation below grew a `--base-config`. The rules string is the first thing
+> in the surface stream, so every digest moves whether or not the bytes do.
+> **The verdict column did not move**, which is what this experiment is about:
+> v1 same, v2 same, v3 CHANGED, v4 CHANGED, and the private member is still
+> carried.
 
 ## java
 
 | variant | interface | | scanner | |
 | --- | --- | --- | --- | --- |
-| v0-baseline | `aefe78532e9d` | baseline | `9f49e42879e4` | baseline |
-| v1-comment | `aefe78532e9d` | same | `9f49e42879e4` | same |
-| v2-body | `aefe78532e9d` | same | `30312d0e3cde` | **CHANGED** |
-| v3-private | `aefe78532e9d` | same | `1828f6934335` | **CHANGED** |
-| v4-newpublic | `69ab367f7bb4` | **CHANGED** | `f0ff36c42d21` | **CHANGED** |
+| v0-baseline | `b04b6a46e97b` | baseline | `9f49e42879e4` | baseline |
+| v1-comment | `b04b6a46e97b` | same | `9f49e42879e4` | same |
+| v2-body | `b04b6a46e97b` | same | `30312d0e3cde` | **CHANGED** |
+| v3-private | `b04b6a46e97b` | same | `1828f6934335` | **CHANGED** |
+| v4-newpublic | `de105b8b3d5b` | **CHANGED** | `f0ff36c42d21` | **CHANGED** |
+
+> **Also re-measured, and these had been stale for longer.** The column read
+> `aefe78532e9d` and `69ab367f7bb4`, published before
+> [051](../051-the-inlining-class/RESULT.md) added `-constants` to the Java
+> route and took its rules string to
+> `java-public-signatures-v2-via-javap-constants`. Nobody re-ran this table,
+> so it has been quoting pre-051 digests.
+>
+> **It is not the JDK.** The JBR on this machine is now javap 25.0.3 where
+> `docs/TOOLCHAINS.md` records OpenJDK 21.0.12, which would have been the
+> comfortable explanation. Running both over the same `Catalogue.class` prints
+> byte-identical signatures, so the toolchain is ruled out by measurement
+> rather than assumed away. Swift's column reproduces exactly, because Swift
+> 6.4.1 and its rules string are both unchanged.
 
 Four decisions per language — three changes that a dependent cannot see, and
 one it can:

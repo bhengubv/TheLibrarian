@@ -28,14 +28,30 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-BIN="$ROOT/target/debug/librarian.exe"
+# Overridable: a replay holds the binary open for hours, and a second arm
+# cannot be built over it. `cargo build --target-dir <elsewhere>` and point
+# BIN there.
+BIN=${BIN:-"$ROOT/target/debug/librarian.exe"}
 COLL="$ROOT/collection"
 JBR=${JBR:-"/c/Program Files/Android/Android Studio/jbr/bin"}
 KDIR=${KDIR:-"/c/Program Files/Android/Android Studio/plugins/Kotlin/kotlinc"}
 JAVA=${JAVA:-"/c/Program Files/Android/Android Studio/jbr/bin/java.exe"}
 TSC=${TSC:-"/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/node_modules/typescript/lib/tsc.js"}
+# ArkTS's route reads its settings from a config file - three of the SDK's
+# options have no command-line flag, above all compilerOptions.ets - so the
+# toolchain's own config is declared, the way the compiler is. Unmodified:
+# this fixture is one self-contained file with no ArkUI and no @ohos import,
+# so nothing has to be added to it. 058 is the measurement.
+SDK_TSCONFIG=${SDK_TSCONFIG:-"/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/tsconfig.json"}
 MSVC="$ROOT/experiments/044-swift-interface-in-the-product/with-msvc.cmd"
 GO=${GO:-go}
+# Checked, because an absent compiler must not look like a route that held.
+# `go` is not on this machine's PATH - it is at
+# /c/Development/toolchains/go/bin - and without this line the Go arm came
+# back REFUSED, which reads as a finding and is not one. 055's harness has
+# had the check since it was written; this one did not.
+command -v "$GO" >/dev/null \
+  || { echo "go is not on PATH and GO=$GO does not exist"; exit 1; }
 WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-051-constants"}
 
 [ -x "$BIN" ] || { echo "build it first: cargo build"; exit 1; }
@@ -84,7 +100,8 @@ surface_of() {
     arkts)
       "$BIN" interface "$(cygpath -w "$src")" --language arkts --module-name Catalogue \
           --out "$(cygpath -w "$d/out")" --root "$(cygpath -w "$d")" --fresh \
-          -- node "$(cygpath -w "$TSC")" 2>/dev/null \
+          -- node "$(cygpath -w "$TSC")" \
+             --base-config "$(cygpath -w "$SDK_TSCONFIG")" 2>/dev/null \
         | grep -m1 '^surface' | awk '{print $2}' ;;
     swift)
       [ -f "$MSVC" ] || return 1
@@ -97,10 +114,19 @@ surface_of() {
       # parent. `dirname "$src"/..` is one level too high and leaves `go doc`
       # with no main module to work in - it came back REFUSED, which is the
       # safe direction and also no answer at all.
+      #
+      # TWO tools after two `--`. This arm passed one, and 052 replaced
+      # `go doc -all` with the compiler's export data, which needs `go list
+      # -export` AND `go tool pack x`. So it has been coming back REFUSED
+      # since 052 landed, and the refusal sat unread in a harness nobody
+      # re-ran - the same defect 056 found in 046's Go arm, in a second
+      # script. Found by re-running this table in
+      # [058](../058-two-histories-and-a-wall/RESULT.md).
       local mod="$src/.."
       ( cd "$mod" && "$BIN" interface "$(cygpath -w "$src")" --language go \
           --module-name pkg --out "$(cygpath -w "$src/out")" --root "$(cygpath -w "$mod")" \
-          --fresh -- "$GO" 2>/dev/null ) | grep -m1 '^surface' | awk '{print $2}' ;;
+          --fresh -- "$GO" -- "$GO" tool pack 2>/dev/null ) \
+        | grep -m1 '^surface' | awk '{print $2}' ;;
     python)
       "$BIN" interface "$(cygpath -w "$src")" --language python --module-name lib \
           --out "$(cygpath -w "$d/out")" --root "$(cygpath -w "$d")" --fresh \

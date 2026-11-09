@@ -47,6 +47,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::identity::{hash_bytes, Identity, Work};
+use crate::json::Value;
 use crate::normalise;
 
 /// Where a language's interface artifact lands.
@@ -124,6 +125,51 @@ pub enum Refine {
     },
 }
 
+/// A compiler whose settings do not all have command-line flags, so they have
+/// to arrive in a config file.
+///
+/// There is exactly one in the range and it is not a quirk of ours.
+/// OpenHarmony's patched TypeScript learns that ArkUI's declarative grammar
+/// exists from `compilerOptions.ets` - a table of every component name, every
+/// decorator and which of them take parameters - and tsc has no flag for it.
+/// Without it `Column() {` inside `build()` is a syntax error, which is most
+/// of a real application:
+/// [058](../experiments/058-two-histories-and-a-wall/RESULT.md) measured the
+/// route surfacing ONE of 24 sampled files of OpenHarmony's own Settings, and
+/// the same compiler driven by a config taking parse errors from 6 to 0 and
+/// emitted artifacts from 1 to 17.
+///
+/// The split of ownership is the point. The CALLER declares the toolchain's
+/// own config, the way it declares the compiler, after `--base-config`. The
+/// ROUTE owns only what it needs to emit an interface - `ours` below - and
+/// writes a derived config beside the artifacts. Neither guesses at the
+/// other's settings.
+///
+/// **The caller's config is a fact in the key**, hashed into the surface
+/// stream and into the fingerprint, because two different configurations
+/// produce two different declaration files and must not share an answer.
+pub struct ConfigFile {
+    /// The flag the compiler reads a config with. tsc: `-p`.
+    pub flag: &'static str,
+    /// What the derived config is called inside the output directory.
+    pub name: &'static str,
+    /// The object the compiler's own settings live in. tsc: `compilerOptions`.
+    pub options: &'static str,
+    /// The array the input files live in. tsc: `files`.
+    pub inputs: &'static str,
+    /// The setting that names the output directory. tsc: `outDir`.
+    pub out: &'static str,
+    /// The settings the ROUTE owns, as (key, JSON text) pairs. Everything
+    /// else comes from the caller's config, which is the toolchain's.
+    pub ours: &'static [(&'static str, &'static str)],
+    /// Top-level keys to drop, because they would add inputs the route did
+    /// not ask for. tsc's `include` and `exclude` sweep directories.
+    pub drop: &'static [&'static str],
+}
+
+/// What the caller declares the toolchain's own config with.
+pub const BASE_CONFIG: &str = "--base-config";
+
 /// A language whose toolchain publishes its own interface.
 pub struct Route {
     pub name: &'static str,
@@ -174,6 +220,10 @@ pub struct Route {
     /// When this is set, a second toolchain must be declared after a second
     /// `--`, because the refiner is a fact in the key like the compiler is.
     pub refine: Option<Refine>,
+    /// Settings that have to arrive in a file rather than as flags. When this
+    /// is set, `emit_flags`, `module_flag`, `out_flag` and the source list all
+    /// go into the config instead of onto the command line.
+    pub config: Option<ConfigFile>,
     pub artifact: Artifact,
 }
 
@@ -199,6 +249,7 @@ pub const SWIFT: Route = Route {
     argfile: true,
     stdout_artifact: None,
     refine: None,
+    config: None,
     artifact: Artifact::PerModule("swiftinterface"),
 };
 
@@ -229,7 +280,7 @@ pub const SWIFT: Route = Route {
 /// comparable with one computed with it.
 pub const JAVA: Route = Route {
     name: "java",
-    rules: "java-public-signatures-v2-via-javap-constants",
+    rules: "java-visible-signatures-v3-via-javap-package-constants",
     fingerprints: "unit-fingerprints-java",
     unit: "class",
     emit_flags: &["-g:none"],
@@ -240,11 +291,38 @@ pub const JAVA: Route = Route {
     primary_out: None,
     argfile: true,
     stdout_artifact: None,
+    // `-package`, NOT `-public`, and that is a soundness fix rather than a
+    // widening.
+    //
+    // `javap -public` prints public members only, so two kinds of change left
+    // the surface identical while the DEPENDENT's bytes moved — measured at
+    // the dependent, which is 051 and 052's standard:
+    //
+    //   * a PROTECTED signature. `protected int f(int)` became
+    //     `protected long f(int)`; `javap -public` was byte-identical and a
+    //     subclass in another package recompiled to different bytes. A
+    //     protected member is API: that is what subclassing means.
+    //   * a PACKAGE-PRIVATE signature. `int h(int)` became `long h(int)`;
+    //     `-public` AND `-protected` both held, and a second file in the same
+    //     package recompiled to different bytes. Java's unit here is the
+    //     FILE, so a sibling in the same package is a dependent like any
+    //     other.
+    //
+    // `-package` prints package, protected and public, which is exactly the
+    // set another file can see. `-private` would move too and would
+    // over-report: a private member is invisible outside its own top-level
+    // class, which is this unit.
+    //
+    // This is the fourth route in the range caught missing a change —
+    // `go doc -all` (052), the Rust scanner (053), Kotlin's visibility
+    // reading (056) — and all four were found the same way: compile a
+    // dependent and look at its bytes.
     refine: Some(Refine::ClassesToStdout {
-        flags: &["-public", "-constants"],
+        flags: &["-package", "-constants"],
         classpath_flag: "-classpath",
         ext: "japi",
     }),
+    config: None,
     artifact: Artifact::PerModule("japi"),
 };
 
@@ -263,26 +341,82 @@ pub const JAVA: Route = Route {
 /// answering under ArkTS's name.
 pub const ARKTS: Route = Route {
     name: "arkts",
-    rules: "arkts-declaration-file-v2-d-ets",
+    rules: "arkts-declaration-file-v4-sdk-tsconfig",
     fingerprints: "unit-fingerprints-arkts",
     unit: "module",
+    // THE OPTIONS ARE THE SDK'S OWN, and v2's were not.
+    //
+    // v2 emitted with `--target ES2022 --module ESNext --strict`, which were
+    // chosen when 045's fixture was one self-contained file and no option
+    // changed the answer. On a real ArkTS application they are not what the
+    // toolchain uses and they are not survivable: the OpenHarmony SDK's own
+    // `ets-loader/tsconfig.json` sets `target: es2021`, `module: commonjs`,
+    // `moduleResolution: node`, `lib: [es2021]`, `skipLibCheck: true`,
+    // `noImplicitAny: false`, `experimentalDecorators`, `esModuleInterop`
+    // and `alwaysStrict`, and it does NOT set `strict`. Compiling one file of
+    // a current HarmonyOS application under v2's flags produced **134
+    // errors**; under the SDK's own, **none**.
+    //
+    // That matters beyond a refusal count. A declaration file is what a
+    // DEPENDENT compiles against, and `strictNullChecks` changes inferred
+    // types - so under v2 the route emitted a surface the real build never
+    // produces. It is the same defect [052](../experiments/052-go-export-data/RESULT.md)
+    // found in `go doc -all`: an artifact about the code rather than the
+    // artifact the build hands on.
+    //
+    // Every published ArkTS digest moves, which is why the rules string says
+    // v3 rather than keeping v2's name over different bytes.
     emit_flags: &[
         "--declaration",
         "--emitDeclarationOnly",
         "--target",
-        "ES2022",
+        "ES2021",
         "--module",
-        "ESNext",
-        "--strict",
+        "CommonJS",
+        "--moduleResolution",
+        "node",
+        "--lib",
+        "es2021",
+        "--skipLibCheck",
+        "--noImplicitAny",
+        "false",
+        "--experimentalDecorators",
+        "--esModuleInterop",
+        "--alwaysStrict",
     ],
     module_flag: None,
-    out_flag: Some(("--outDir", "")),
+    // Both of these move into the config. `emit_flags` above are kept, and
+    // deliberately: they are what v3 established the SDK's own options to be,
+    // they are what the surface stream records, and a caller whose config
+    // omits one of them still gets a declaration emit. The config wins where
+    // they overlap, because the config is the toolchain's.
+    out_flag: None,
     embedded_out: None,
     artifact_root: "",
     primary_out: None,
     argfile: false,
     stdout_artifact: None,
     refine: None,
+    config: Some(ConfigFile {
+        flag: "-p",
+        name: "tsconfig.json",
+        options: "compilerOptions",
+        inputs: "files",
+        out: "outDir",
+        // Only what it takes to make a declaration file exist, and the two
+        // settings that would stop one existing: `allowJs` cannot be combined
+        // with a declaration emit, and a source map is not a surface.
+        ours: &[
+            ("declaration", "true"),
+            ("emitDeclarationOnly", "true"),
+            ("allowJs", "false"),
+            ("sourceMap", "false"),
+        ],
+        // `include` and `exclude` sweep directories, so a caller's config
+        // written for a whole application would hand tsc the whole
+        // application instead of this unit.
+        drop: &["include", "exclude"],
+    }),
     artifact: Artifact::PerSource("d.ets"),
 };
 
@@ -342,6 +476,7 @@ pub const GO: Route = Route {
         member: "__.PKGDEF",
         ext: "pkgdef",
     }),
+    config: None,
     artifact: Artifact::PerModule("pkgdef"),
 };
 
@@ -373,6 +508,7 @@ pub const PYTHON: Route = Route {
     argfile: false,
     stdout_artifact: Some("pyapi"),
     refine: None,
+    config: None,
     artifact: Artifact::PerModule("pyapi"),
 };
 
@@ -434,6 +570,7 @@ pub const KOTLIN: Route = Route {
     argfile: true,
     stdout_artifact: None,
     refine: None,
+    config: None,
     artifact: Artifact::Tree,
 };
 
@@ -466,6 +603,190 @@ pub struct Published {
     /// zero would read as "declares nothing" rather than "cannot be read".
     pub countable: bool,
     pub emit_us: u128,
+}
+
+/// The toolchain's own config, pulled out of the flags the caller declared.
+///
+/// `None` when the route has no config file, which is nine of the ten. An
+/// error when the route needs one and the caller did not declare it, because a
+/// route quietly falling back to flags is how ArkTS came to refuse 23 of 24
+/// real files and look like a fixture problem.
+///
+/// Returns the path and the digest of its bytes. The digest is what goes into
+/// the key: the same sources compiled under a different configuration are
+/// different work.
+pub fn base_config(
+    route: &'static Route,
+    toolchain: &[String],
+) -> io::Result<Option<(PathBuf, Identity)>> {
+    if route.config.is_none() {
+        // Declared but unusable is a mistake worth naming rather than ignoring.
+        if toolchain.iter().any(|a| a == BASE_CONFIG) {
+            return Err(io::Error::other(format!(
+                "{BASE_CONFIG} was declared, but the {} route takes its \
+                 settings as flags and would ignore it",
+                route.name
+            )));
+        }
+        return Ok(None);
+    }
+    let at = toolchain.iter().position(|a| a == BASE_CONFIG).ok_or_else(|| {
+        io::Error::other(format!(
+            "the {} route reads its settings from a config file, so the \
+             toolchain's own config has to be declared: `-- node tsc.js \
+             {BASE_CONFIG} <path>`. Its contents are a fact in the key like \
+             the compiler is",
+            route.name
+        ))
+    })?;
+    let path = toolchain
+        .get(at + 1)
+        .ok_or_else(|| io::Error::other(format!("{BASE_CONFIG} needs a path after it")))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| io::Error::other(format!("{BASE_CONFIG} {path}: {e}")))?;
+    Ok(Some((PathBuf::from(path), hash_bytes(&bytes))))
+}
+
+/// Everything after `--` except the config's own flag and path, which the
+/// route reads rather than passes on.
+fn passed_through<'a>(extra: &'a [String], has_config: bool) -> Vec<&'a String> {
+    if !has_config {
+        return extra.iter().collect();
+    }
+    let mut keep = Vec::new();
+    let mut skip = false;
+    for a in extra {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == BASE_CONFIG {
+            skip = true;
+            continue;
+        }
+        keep.push(a);
+    }
+    keep
+}
+
+/// Set a key in an ordered object, replacing it in place if it is there.
+///
+/// In place rather than appended, because the order is what gets hashed and an
+/// override that moved a key would change the config's digest for no reason.
+fn set(fields: &mut Vec<(String, Value)>, key: &str, value: Value) {
+    if let Some(slot) = fields.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = value;
+    } else {
+        fields.push((key.to_string(), value));
+    }
+}
+
+/// Write the config the compiler is actually given: the caller's, plus what
+/// the route needs, plus this unit's sources.
+///
+/// The caller's config is the toolchain's and is not second-guessed. The route
+/// overrides only the handful of settings in [`ConfigFile::ours`] and the
+/// output directory, and drops the keys that would sweep in files nobody asked
+/// for.
+fn derive_config(
+    cfg: &ConfigFile,
+    base: &Path,
+    sources: &[PathBuf],
+    out: &Path,
+) -> io::Result<PathBuf> {
+    let text = std::fs::read_to_string(base)?;
+    let parsed = crate::json::parse(&text)
+        .map_err(|e| io::Error::other(format!("{} is not JSON: {e}", base.display())))?;
+    let Value::Object(mut top) = parsed else {
+        return Err(io::Error::other(format!(
+            "{} is JSON but not an object, so it is not a config",
+            base.display()
+        )));
+    };
+
+    let mut options = match top.iter().find(|(k, _)| k == cfg.options).map(|(_, v)| v) {
+        Some(Value::Object(f)) => f.clone(),
+        _ => Vec::new(),
+    };
+    for (k, json) in cfg.ours {
+        let value = crate::json::parse(json)
+            .map_err(|e| io::Error::other(format!("route setting {k}: {e}")))?;
+        set(&mut options, k, value);
+    }
+    set(&mut options, cfg.out, Value::String(slashes(out)));
+    set(&mut top, cfg.options, Value::Object(options));
+
+    // The caller's own inputs stay - a config may name declarations the
+    // compiler has to load, which ArkUI's globals are - and this unit's
+    // sources are appended to them.
+    let mut inputs = match top.iter().find(|(k, _)| k == cfg.inputs).map(|(_, v)| v) {
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    for s in sources {
+        inputs.push(Value::String(slashes(s)));
+    }
+    set(&mut top, cfg.inputs, Value::Array(inputs));
+    top.retain(|(k, _)| !cfg.drop.contains(&k.as_str()));
+
+    let path = out.join(cfg.name);
+    std::fs::write(&path, crate::json::render(&Value::Object(top)))?;
+    Ok(path)
+}
+
+/// A path a config file can hold on either platform. A backslash is an escape
+/// in JSON, so a compiler reading `C:\\Users` would be handed a tab.
+fn slashes(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// The arguments a route states as FLAGS, which is nine of the ten.
+fn flag_args(
+    route: &'static Route,
+    module: &str,
+    sources: &[PathBuf],
+    out: &Path,
+    cmd: &mut Command,
+) -> io::Result<()> {
+    cmd.args(route.emit_flags);
+    if let Some(flag) = route.module_flag {
+        cmd.arg(flag).arg(module);
+    }
+    if let Some((flag, subdir)) = route.out_flag {
+        let dir = sub_out(out, subdir);
+        std::fs::create_dir_all(&dir)?;
+        cmd.arg(flag).arg(&dir);
+    }
+    if let Some(e) = route.embedded_out {
+        let dir = sub_out(out, e.subdir);
+        std::fs::create_dir_all(&dir)?;
+        cmd.arg(e.flag)
+            .arg(format!("{}{}", e.prefix, dir.display()));
+    }
+    // A response file when the names alone would overrun a command line.
+    // Windows stops one at 32 KB and CircleAI's Kotlin source set is 32,703
+    // bytes of paths, so the limit is not theoretical - it is the next unit
+    // along. 30,000 leaves room for the flags, which are counted too.
+    let listed: usize = sources.iter().map(|s| s.as_os_str().len() + 3).sum();
+    if route.argfile && listed > 30_000 {
+        let list = out.join("sources.argfile");
+        let mut text = String::new();
+        for s in sources {
+            text.push_str(&s.to_string_lossy());
+            text.push('\n');
+        }
+        std::fs::write(&list, text)?;
+        cmd.arg(format!("@{}", list.display()));
+    } else {
+        for s in sources {
+            cmd.arg(s);
+        }
+    }
+    if let Some((flag, ext)) = route.primary_out {
+        // Swift names its own output and the interface lands beside it.
+        cmd.arg(flag).arg(out.join(format!("{module}.{ext}")));
+    }
+    Ok(())
 }
 
 /// Emit a unit's interface and describe it.
@@ -503,44 +824,19 @@ pub fn emit(
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out)?;
 
+    let base = base_config(route, toolchain)?;
     let mut cmd = Command::new(program);
-    cmd.args(extra).args(route.emit_flags);
-    if let Some(flag) = route.module_flag {
-        cmd.arg(flag).arg(module);
-    }
-    if let Some((flag, subdir)) = route.out_flag {
-        let dir = sub_out(out, subdir);
-        std::fs::create_dir_all(&dir)?;
-        cmd.arg(flag).arg(&dir);
-    }
-    if let Some(e) = route.embedded_out {
-        let dir = sub_out(out, e.subdir);
-        std::fs::create_dir_all(&dir)?;
-        cmd.arg(e.flag)
-            .arg(format!("{}{}", e.prefix, dir.display()));
-    }
-    // A response file when the names alone would overrun a command line.
-    // Windows stops one at 32 KB and CircleAI's Kotlin source set is 32,703
-    // bytes of paths, so the limit is not theoretical - it is the next unit
-    // along. 30,000 leaves room for the flags, which are counted too.
-    let listed: usize = sources.iter().map(|s| s.as_os_str().len() + 3).sum();
-    if route.argfile && listed > 30_000 {
-        let list = out.join("sources.argfile");
-        let mut text = String::new();
-        for s in sources {
-            text.push_str(&s.to_string_lossy());
-            text.push('\n');
+    cmd.args(passed_through(extra, base.is_some()));
+    match &route.config {
+        // Settings with no flag, so they go into a file the route writes
+        // from the caller's. The sources go in there too, which is why
+        // nothing below this line puts them on the command line.
+        Some(cfg) => {
+            let (path, _) = base.as_ref().expect("a config route has a base config");
+            let derived = derive_config(cfg, path, sources, out)?;
+            cmd.arg(cfg.flag).arg(&derived);
         }
-        std::fs::write(&list, text)?;
-        cmd.arg(format!("@{}", list.display()));
-    } else {
-        for s in sources {
-            cmd.arg(s);
-        }
-    }
-    if let Some((flag, ext)) = route.primary_out {
-        // Swift names its own output and the interface lands beside it.
-        cmd.arg(flag).arg(out.join(format!("{module}.{ext}")));
+        None => flag_args(route, module, sources, out, &mut cmd)?,
     }
 
     let started = Instant::now();
@@ -668,7 +964,7 @@ pub fn emit(
         let _ = std::fs::remove_file(&local);
     }
 
-    let artifacts = collect(route, module, out)?;
+    let artifacts = collect(route, module, sources, out)?;
     if artifacts.is_empty() {
         return Err(io::Error::other(format!(
             "{program} succeeded but emitted no interface under {}. A unit \
@@ -682,6 +978,17 @@ pub fn emit(
     // exactly when something has been recognised that should not have been.
     let mut stream = String::from(route.rules);
     stream.push('\n');
+    // The toolchain's own config, where there is one. Two configurations
+    // produce two different declaration files out of the same sources, so a
+    // surface that did not record which one was used would answer the wrong
+    // question - the same mistake as reading the compiler out of the
+    // environment. Only the DIGEST, because the config holds absolute paths
+    // and a key that moved with a work directory would recognise nothing.
+    if let Some((_, id)) = &base {
+        stream.push_str("base-config\t");
+        stream.push_str(id.full());
+        stream.push('\n');
+    }
     let mut provenance: Vec<(String, String)> = Vec::new();
     let mut declarations = 0usize;
     let mut countable = false;
@@ -781,7 +1088,12 @@ fn every_file(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> {
+fn collect(
+    route: &Route,
+    module: &str,
+    sources: &[PathBuf],
+    out: &Path,
+) -> io::Result<Vec<PathBuf>> {
     // Not `out` itself: a route can write two kinds of output and key only
     // one of them. Kotlin's compiler writes full class files with `-d` while
     // its plugin writes the ABI beside them, and hashing both would put every
@@ -796,9 +1108,31 @@ fn collect(route: &Route, module: &str, out: &Path) -> io::Result<Vec<PathBuf>> 
             }
         }
         Artifact::PerSource(ext) => {
-            let suffix = format!(".{ext}");
+            // THE SOURCES GIVEN, and not every declaration under `out`.
+            //
+            // tsc writes a declaration file for every source it had to read,
+            // and it has no `-implicit:none` the way javac does. Keeping all
+            // of them made the surface of ONE ArkTS file the surface of its
+            // whole closure: `PrefUtil.ets` came back with 11 artifacts, ten
+            // of them another module's, so an edit anywhere in the closure
+            // moved a key that names one file. 045's fixture was a single
+            // self-contained file, where the two readings are the same thing.
+            //
+            // Matched on the file name rather than on the path, because
+            // `outDir` mirrors the tree below the longest common prefix of
+            // the INPUTS, which moves when the inputs do. Two sources sharing
+            // a stem keep each other's declaration, which is broader than
+            // what was asked for and cannot miss a change.
+            let wanted: Vec<String> = sources
+                .iter()
+                .filter_map(|s| s.file_stem().map(|n| format!("{}.{ext}", n.to_string_lossy())))
+                .collect();
             every_file(&root, &mut found);
-            found.retain(|p| p.to_string_lossy().ends_with(&suffix));
+            found.retain(|p| {
+                p.file_name()
+                    .map(|n| wanted.iter().any(|w| w == &n.to_string_lossy().to_string()))
+                    .unwrap_or(false)
+            });
         }
         Artifact::Tree => every_file(&root, &mut found),
     }
@@ -870,11 +1204,28 @@ fn source_files(s: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-pub fn fingerprint(route: &Route, module: &str, sources: &[PathBuf]) -> io::Result<Identity> {
+/// What the compiler would be asked about, cheaply, so it can be asked only
+/// when the answer could have changed.
+///
+/// `base` is the digest of the toolchain's own config where the route has one.
+/// Without it a config change would leave every unit RECOGNISED against a
+/// surface emitted under different settings, which is the one failure this
+/// whole project exists to prevent.
+pub fn fingerprint(
+    route: &Route,
+    module: &str,
+    sources: &[PathBuf],
+    base: Option<&Identity>,
+) -> io::Result<Identity> {
     let mut stream = String::from(route.rules);
     stream.push('\n');
     stream.push_str(module);
     stream.push('\n');
+    if let Some(id) = base {
+        stream.push_str("base-config\t");
+        stream.push_str(id.full());
+        stream.push('\n');
+    }
     let mut rows: Vec<String> = Vec::new();
     for s in sources {
         for f in source_files(s)? {
@@ -1081,7 +1432,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let catalogue = catalogue.unwrap_or_else(crate::build::default_catalogue);
     let shelf = crate::catalogue::Catalogue::open(&catalogue);
 
-    let fp = fingerprint(route, &module, &sources).map_err(|e| e.to_string())?;
+    let base = base_config(route, &compile).map_err(|e| e.to_string())?;
+    let fp = fingerprint(route, &module, &sources, base.as_ref().map(|(_, id)| id))
+        .map_err(|e| e.to_string())?;
     println!("route       {} ({})", route.name, route.unit);
     println!("module      {module}");
     println!("sources     {}", sources.len());
@@ -1156,6 +1509,125 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_asks_javap_for_everything_another_file_can_see() {
+        // `-public` misses two kinds of change, both measured at the
+        // dependent in 058: a protected signature, which a subclass in
+        // another package compiles against, and a package-private one, which
+        // a sibling file in the same package does. Java's unit is the FILE,
+        // so a sibling is a dependent like any other.
+        //
+        // `-private` would be the other mistake: a private member cannot be
+        // seen outside its own top-level class, which is this unit, so
+        // keying it would report edits nobody can observe.
+        let Some(Refine::ClassesToStdout { flags, .. }) = &JAVA.refine else {
+            panic!("java is a two-stage route");
+        };
+        assert!(flags.contains(&"-package"), "{flags:?}");
+        assert!(!flags.contains(&"-public"), "-public misses protected: {flags:?}");
+        assert!(!flags.contains(&"-private"), "-private over-reports: {flags:?}");
+        assert!(flags.contains(&"-constants"), "051's class: {flags:?}");
+    }
+
+
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!("librarian-test-declared-{name}"));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn a_config_route_refuses_when_the_toolchain_config_is_not_declared() {
+        // The whole reason ArkTS's gap went unnoticed is that a route with no
+        // config quietly fell back to flags and refused real files one at a
+        // time. Refusing up front names the cause once.
+        let err = base_config(&ARKTS, &["node".into(), "tsc.js".into()])
+            .expect_err("a config route must say so");
+        let text = err.to_string();
+        assert!(text.contains(BASE_CONFIG), "{text}");
+        assert!(text.contains("fact in the key"), "{text}");
+    }
+
+    #[test]
+    fn a_flag_route_refuses_a_config_rather_than_ignoring_it() {
+        let err = base_config(&JAVA, &["javac".into(), BASE_CONFIG.into(), "x.json".into()])
+            .expect_err("declared and unusable is a mistake, not a no-op");
+        assert!(err.to_string().contains("would ignore it"), "{err}");
+    }
+
+    #[test]
+    fn the_derived_config_keeps_the_callers_settings_and_adds_the_routes() {
+        let work = Scratch::new("derive");
+        let base = work.0.join("base.json");
+        std::fs::write(
+            &base,
+            // A caller's config: the toolchain's own options, one input it
+            // needs loaded, and an `include` that would sweep a whole tree.
+            concat!(
+                "{\"compilerOptions\":{\"target\":\"es2021\",\"declaration\":false},",
+                "\"files\":[\"globals.d.ts\"],\"include\":[\"**/*\"]}"
+            ),
+        )
+        .unwrap();
+        let out = work.0.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let cfg = ARKTS.config.as_ref().unwrap();
+        let derived =
+            derive_config(cfg, &base, &[PathBuf::from("a/b.ets")], &out).unwrap();
+        let text = std::fs::read_to_string(&derived).unwrap();
+        let v = crate::json::parse(&text).unwrap();
+        let options = v.get("compilerOptions").unwrap();
+
+        // The caller's setting survives untouched.
+        assert_eq!(options.str_at("target"), Some("es2021"));
+        // The route's override wins where they overlap.
+        assert_eq!(options.get("declaration"), Some(&Value::Bool(true)));
+        assert_eq!(options.get("emitDeclarationOnly"), Some(&Value::Bool(true)));
+        // The output directory is the route's, with separators a config can
+        // hold.
+        assert!(
+            !options.str_at("outDir").unwrap().contains('\\'),
+            "a backslash in a config is a JSON escape: {:?}",
+            options.str_at("outDir")
+        );
+        // The caller's input is kept and the unit's source appended.
+        let files = v.get("files").unwrap().as_array().unwrap();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files[0], Value::String("globals.d.ts".into()));
+        assert_eq!(files[1], Value::String("a/b.ets".into()));
+        // And the key that would have swept in a whole tree is gone.
+        assert!(v.get("include").is_none(), "include survived: {text}");
+    }
+
+    #[test]
+    fn the_toolchain_config_is_part_of_the_fingerprint() {
+        // Two configurations over the same sources are different work. Without
+        // this, changing a compiler option leaves every unit RECOGNISED
+        // against a surface emitted under the old one.
+        let work = Scratch::new("fp-config");
+        let src = work.0.join("a.ets");
+        std::fs::write(&src, "export const a = 1;\n").unwrap();
+        let one = crate::identity::hash_bytes(b"{}");
+        let two = crate::identity::hash_bytes(b"{\"compilerOptions\":{}}");
+        let without = fingerprint(&ARKTS, "A", &[src.clone()], None).unwrap();
+        let with_one = fingerprint(&ARKTS, "A", &[src.clone()], Some(&one)).unwrap();
+        let with_two = fingerprint(&ARKTS, "A", &[src], Some(&two)).unwrap();
+        assert_ne!(without, with_one);
+        assert_ne!(with_one, with_two);
+    }
+
 
     const SWIFT_IFACE: &str = "\
 // swift-interface-format-version: 1.0

@@ -68,11 +68,29 @@ character**: a public compile-time constant with value 1, and value 2.
   language v5             v6             surface   the toolchain folds it verdict
   java     0e25fc813504   6eca16c595b8   MOVED     yes - 051A             sound
   swift    5bf9303fe8d7   5bf9303fe8d7   held      unmeasured             sound ONLY if nothing folds it
-  arkts    dde3f5af1aaf   3f0c097735a4   MOVED     yes - const enum       sound
-  go       8895566db240   0aa1c17f3365   MOVED     yes - 051A             sound
+  arkts    1b1ee90af206   961e8a7d46ee   MOVED     yes - const enum       sound
+  go       16c3cf5e46a5   cee72d587ba5   MOVED     yes - 051A             sound
   python   e363a94df1a9   e363a94df1a9   held      no - nothing compiles  sound - nothing folds it
   kotlin   c5fadebd9df9   087f7317502d   MOVED     yes - const val        sound
 ```
+
+> **Re-measured on 2026-11-09, and two rows moved while no verdict did.**
+> ArkTS read `dde3f5af1aaf`/`3f0c097735a4`; its route went to **v4** in
+> [058](../058-two-histories-and-a-wall/RESULT.md) - the SDK's own options,
+> and then a config file rather than flags, because three of those options
+> have none - so this harness now declares the SDK's own tsconfig after
+> `--base-config`. Go read
+> `8895566db240`/`0aa1c17f3365`, which is `go doc -all` — the route
+> [052](../052-go-export-data/RESULT.md) retired on this experiment's own
+> evidence, so that row had been stale ever since. Java, Swift, Python and
+> Kotlin reproduce exactly.
+>
+> **And this harness was refusing Go for a third reason, which is worth more
+> than the digest.** It defaults `GO` to `go`, which is not on this machine's
+> PATH, and it did not check — so the arm printed REFUSED, which reads as a
+> finding and is not one. It also passed ONE tool after `--` where 052's route
+> needs two, the same defect 056 found in 046. Both fixed, and the harness now
+> exits rather than refuse quietly.
 
 **A held surface is not automatically a defect, and that is the whole reason
 the table has two columns.** Python folds nothing — a module is read at

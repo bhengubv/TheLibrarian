@@ -15,7 +15,10 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-BIN="$ROOT/target/debug/librarian.exe"
+# Overridable: a replay holds the binary open for hours, and a second arm
+# cannot be built over it. `cargo build --target-dir <elsewhere>` and point
+# BIN there.
+BIN=${BIN:-"$ROOT/target/debug/librarian.exe"}
 MSVC="$ROOT/experiments/044-swift-interface-in-the-product/with-msvc.cmd"
 # ArkTS's own compiler, out of the OpenHarmony SDK (5.1.0.107, API 18): a
 # patched TypeScript 4.9.5 that reads `.ets` and emits `.d.ets`. Stock tsc
@@ -27,6 +30,12 @@ MSVC="$ROOT/experiments/044-swift-interface-in-the-product/with-msvc.cmd"
 # (os error 193)" is what five ArkTS refusals looked like once, and it was the
 # harness rather than the route.
 ETSC="/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/node_modules/typescript/lib/tsc.js"
+# ArkTS's route reads its settings from a config file - three of the SDK's
+# options have no command-line flag, above all compilerOptions.ets - so the
+# toolchain's own config is declared, the way the compiler is. Unmodified:
+# this fixture is one self-contained file with no ArkUI and no @ohos import,
+# so nothing has to be added to it. 058 is the measurement.
+SDK_TSCONFIG=${SDK_TSCONFIG:-"/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/tsconfig.json"}
 # The JDK is not on PATH - it is inside Android Studio. Declared by path,
 # like every other toolchain here.
 JBR="/c/Program Files/Android/Android Studio/jbr/bin"
@@ -80,7 +89,8 @@ declared() {
   else
     "$BIN" interface "$d/src/Catalogue.$ext" \
         --language arkts --module-name Demo --out "$d/out" \
-        --root "$d/src" --catalogue "$CAT" --fresh -- node "$ETSC" >"$d/log" 2>&1
+        --root "$d/src" --catalogue "$CAT" --fresh \
+        -- node "$ETSC" --base-config "$SDK_TSCONFIG" >"$d/log" 2>&1
   fi
   if [ $? -ne 0 ]; then
     grep -m1 -i error "$d/log" | tr -d '\r' | cut -c1-60 | sed 's/^/REFUSED: /'
@@ -149,7 +159,7 @@ for pair in "swift swift" "arkts ets" "java java"; do
   else
     out=$("$BIN" interface "$d/src/Catalogue.$ext" --language arkts \
         --module-name Demo --out "$d/out" --root "$d/src" --catalogue "$CAT" \
-        -- node "$ETSC" 2>&1)
+        -- node "$ETSC" --base-config "$SDK_TSCONFIG" 2>&1)
   fi
   printf "  %-8s %s\n" "$lang" "$(echo "$out" | grep -m1 '^verdict' | tr -d '\r' | awk '{$1=""; print substr($0,2)}')"
 done

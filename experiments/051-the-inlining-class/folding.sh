@@ -21,7 +21,10 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-BIN="$ROOT/target/debug/librarian.exe"
+# Overridable: a replay holds the binary open for hours, and a second arm
+# cannot be built over it. `cargo build --target-dir <elsewhere>` and point
+# BIN there.
+BIN=${BIN:-"$ROOT/target/debug/librarian.exe"}
 JBR=${JBR:-"/c/Program Files/Android/Android Studio/jbr/bin"}
 GO=${GO:-go}
 WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-051-folding"}

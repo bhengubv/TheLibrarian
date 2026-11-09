@@ -53,7 +53,17 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-BIN="$ROOT/target/debug/librarian.exe"
+# Overridable, and that is not a convenience.
+#
+# A replay holds this binary open for hours, so a second arm cannot be built
+# over it - and EDITING THIS FILE while a run is inside it is worse. bash reads
+# a script incrementally: a run that was 1424 commits of 1425 through jsoup's
+# history died on `line 335: ;;` because this file had grown an ArkTS arm
+# underneath it. The events survived, the printed summary did not.
+#
+# So: `cargo build --target-dir <elsewhere>` and point BIN there, and leave the
+# script alone until the run ends.
+BIN=${BIN:-"$ROOT/target/debug/librarian.exe"}
 
 LANG_=${LANG_:-${1:-python}}
 case "$LANG_" in
@@ -86,7 +96,73 @@ case "$LANG_" in
     GO=${GO:-go}
     command -v "$GO" >/dev/null || { echo "go is not on PATH"; exit 1; }
     ;;
-  *) echo "LANG_ must be python or go"; exit 2 ;;
+  java)
+    # jsoup: 1429 of its 2595 commits touch src/main/java, 102 files there,
+    # and its only dependencies are three annotation jars. A Java project
+    # with no runtime dependencies is what this arm needs, because the route
+    # COMPILES and a replay cannot fetch a dependency tree 1429 times.
+    FIXTURE=${FIXTURE:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/claude-fixtures/jsoup"}
+    SCOPE=${SCOPE:-src/main/java}
+    # Nothing to exclude: src/main/java IS the library, and the tests live
+    # under src/test/java which the scope already leaves out.
+    EXCLUDE=${EXCLUDE:-:!**/package-info.java}
+    PATTERN=${PATTERN:-'[.]java$'}
+    REJECT=${REJECT:-}
+    UNIT=file
+    # javac resolves the file's references from the SOURCEPATH, so the whole
+    # tree has to be on disk at that commit. Python's arm can write three
+    # blobs; this one cannot.
+    CHECKOUT=yes
+    JBR=${JBR:-"/c/Program Files/Android/Android Studio/jbr/bin"}
+    JAVAC=${JAVAC:-"$JBR/javac.exe"}
+    JAVAP=${JAVAP:-"$JBR/javap.exe"}
+    JAVA_DEPS=${JAVA_DEPS:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/claude-fixtures/java-deps"}
+    [ -x "$JAVAC" ] || { echo "no javac at $JAVAC"; exit 1; }
+    [ -x "$JAVAP" ] || { echo "no javap at $JAVAP"; exit 1; }
+    # The jars jsoup's own history needs, which is a set found by MEASURING
+    # rather than guessing: every `+import` ever added under src/main/java,
+    # minus java* and org.jsoup, is org.jspecify (73), org.apache.commons.lang
+    # (26), org.w3c.dom (the JDK's), com.sun.xml.internal (the JDK's, and
+    # gone from modern ones), javax.annotation and com.google.re2j. So
+    # jspecify for the era after November 2023, jsr305 for the javax.annotation
+    # one, commons-lang for the 2009-2011 one, and re2j for the Re2jRegex
+    # helper.
+    #
+    # Guessing cost a run. The first attempt carried three of the five and
+    # refused 198 of its first 217 events - 91% - because jsoup's early
+    # classes import org.apache.commons.lang and javac was told nothing about
+    # it. A missing dependency is not a refusal worth reporting; it is the
+    # harness failing to describe the project.
+    CP=""
+    for j in "$JAVA_DEPS"/*.jar; do
+      [ -f "$j" ] || continue
+      CP="$CP$(cygpath -w "$j");"
+    done
+    [ -n "$CP" ] || { echo "no jars under $JAVA_DEPS"; exit 1; }
+    ;;
+  arkts)
+    # OpenHarmony's own Settings application: 199 of its 1429 commits touch a
+    # .ets file and there are 1895 of them, which is the largest ArkTS history
+    # within reach. CircleAI's harmonyos/ has SEVEN such commits, and 048's
+    # finding was that a denominator that small says nothing.
+    FIXTURE=${FIXTURE:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/claude-fixtures/applications_settings"}
+    SCOPE=${SCOPE:-.}
+    EXCLUDE=${EXCLUDE:-:!**/ohosTest/**}
+    PATTERN=${PATTERN:-'[.]ets$'}
+    REJECT=${REJECT:-}
+    UNIT=file
+    # tsc resolves the file's imports off disk, so the tree has to be there.
+    CHECKOUT=yes
+    SDK=${SDK:-/c/Development/toolchains/arkts/sdk/ets}
+    ETSC=${ETSC:-"$SDK/build-tools/ets-loader/node_modules/typescript/lib/tsc.js"}
+    SDK_TSCONFIG=${SDK_TSCONFIG:-"$SDK/build-tools/ets-loader/tsconfig.json"}
+    PY=${PY:-python}
+    [ -f "$ETSC" ] || { echo "no ets-loader tsc at $ETSC"; exit 1; }
+    [ -f "$SDK_TSCONFIG" ] || { echo "no SDK tsconfig at $SDK_TSCONFIG"; exit 1; }
+    command -v node >/dev/null || { echo "node is not on PATH"; exit 1; }
+    command -v "$PY" >/dev/null || { echo "no $PY on PATH"; exit 1; }
+    ;;
+  *) echo "LANG_ must be python, go, java or arkts"; exit 2 ;;
 esac
 
 WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-049-$LANG_"}
@@ -117,6 +193,53 @@ if [ "$CHECKOUT" = yes ]; then
 else
   git clone --quiet --no-hardlinks --no-checkout "$FIXTURE" "$CLONE" 2>/dev/null \
     || { echo "could not clone $FIXTURE"; exit 1; }
+fi
+
+# --------------------------------------------- the ArkTS toolchain's config ----
+# ArkTS's route reads its settings from a config file, because three of them
+# have no command-line flag - above all `compilerOptions.ets`, the table of
+# ArkUI component names and builder forms without which `Column() {` inside
+# `build()` does not parse. The CALLER declares that config, the way it
+# declares the compiler, and 058 is where the measurement is.
+#
+# What goes into it:
+#
+#   1. the SDK's own ets-loader/tsconfig.json, compilerOptions and all;
+#   2. a baseUrl over the SDK's THREE declaration sets - api for `@ohos.*`,
+#      kits for `@kit.*`, arkts for `@arkts.*` - merged, because tsc takes one;
+#   3. ArkUI's global declarations as `files`, since they are script files
+#      rather than modules and so have to be inputs;
+#   4. `paths` for the project's own module aliases, read out of its
+#      oh-package.json5 files, which is what ohpm resolves.
+#
+# It is generated here for the tip and then AGAIN after every checkout, inside
+# the loop. The first version held it fixed, on the reasoning that the config's
+# digest is a fact in the key and regenerating it would move every surface.
+# That reasoning was wrong in effect - the config only changes when the
+# project's own oh-package.json5 files do - and it was the single biggest
+# source of refusals in 058's first ArkTS replay: the tip's module aliases
+# were the only ones that could ever resolve.
+if [ "$LANG_" = arkts ]; then
+  DECLS="$WORK/sdk-decls"
+  GLOBALS="$WORK/arkui-globals.d.ts"
+  BASE_CFG="$WORK/base-tsconfig.json"
+  if [ ! -d "$DECLS" ]; then
+    mkdir -p "$DECLS"
+    for d in api kits arkts; do
+      [ -d "$SDK/$d" ] && cp -r "$SDK/$d/." "$DECLS/"
+    done
+  fi
+  : > "$GLOBALS"
+  for f in "$SDK/component"/*.d.ts; do
+    printf '/// <reference path="%s" />\n' "$(cygpath -m "$f")" >> "$GLOBALS"
+  done
+  echo "SDK declarations merged into $DECLS, $(ls "$DECLS" | wc -l) entries"
+  # The clone is already at its tip here: the per-commit checkout happens
+  # inside the loop below.
+  "$PY" "$ROOT/experiments/058-two-histories-and-a-wall/arkts-base-config.py" \
+      "$(cygpath -w "$BASE_CFG")" "$(cygpath -w "$SDK_TSCONFIG")" \
+      "$(cygpath -w "$CLONE")" "$(cygpath -w "$DECLS")" "$(cygpath -w "$GLOBALS")" \
+    || { echo "could not write the toolchain config"; exit 1; }
 fi
 
 # ---------------------------------------------------------- per language ----
@@ -152,6 +275,53 @@ surface_of() {
           --fresh -- python "$(cygpath -w "$ROOT/tools/py-surface.py")" 2>/dev/null \
         | grep -m1 '^surface' | awk '{print $2}' | tr -d '\r'
       ;;
+    arkts)
+      # ONE tool, and the toolchain's own config declared after it. No other
+      # flags: tsc refuses most of them alongside `-p`, and everything they
+      # would have said is in the config.
+      #
+      # --out is cleared per unit because tsc writes a declaration for every
+      # file it had to read. The route keeps only this unit's - 058 fixed that
+      # too, after one file came back with eleven artifacts, ten of them
+      # another module's.
+      rm -rf "$OUT"; mkdir -p "$OUT"
+      "$BIN" interface "$(cygpath -w "$target")" --language arkts \
+          --module-name "$module" --out "$(cygpath -w "$OUT")" \
+          --root "$(cygpath -w "$CLONE")" \
+          --catalogue "$(cygpath -w "$CAT")" --fresh \
+          -- node "$(cygpath -w "$ETSC")" \
+             --base-config "$(cygpath -w "$BASE_CFG")" 2>/dev/null \
+        | grep -m1 '^surface' | awk '{print $2}' | tr -d '\r'
+      ;;
+    java)
+      # TWO tools, after two `--`: javac writes the class files, which hold
+      # the bodies, and `javap -public -constants` prints the signatures and
+      # the constant values - 051's class, since a `static final` is folded
+      # into every dependent that reads it.
+      #
+      # `-implicit:none` is the whole reason this arm can be per-FILE.
+      # Without it javac writes a class file for every source it had to read
+      # off the sourcepath, they all land in --out, javap reads the lot, and
+      # the "surface of Element.java" comes out as 1982 public names instead
+      # of 158 - the surface of the closure, keyed under one file's name.
+      # With it, javac still READS the sourcepath for type information and
+      # emits only what was named. Checked against the other way of getting
+      # there, a classpath of the whole tree compiled first: both give
+      # 1a03e5da3ef1 for jsoup's Element.java.
+      #
+      # --out is cleared per unit because javap reads whatever class files
+      # are in it, and a stale one from the previous unit would be folded
+      # into this unit's surface.
+      rm -rf "$OUT"; mkdir -p "$OUT"
+      "$BIN" interface "$(cygpath -w "$target")" --language java \
+          --module-name "$module" --out "$(cygpath -w "$OUT")" \
+          --root "$(cygpath -w "$CLONE/$SCOPE")" \
+          --catalogue "$(cygpath -w "$CAT")" --fresh \
+          -- "$(cygpath -w "$JAVAC")" -implicit:none -nowarn \
+             -sourcepath "$(cygpath -w "$CLONE/$SCOPE")" -classpath "$CP" \
+          -- "$(cygpath -w "$JAVAP")" 2>/dev/null \
+        | grep -m1 '^surface' | awk '{print $2}' | tr -d '\r'
+      ;;
     go)
       # `go list` needs a main module, so it runs from the clone's root. The
       # route's source is the package DIRECTORY, which is Go's own unit.
@@ -177,6 +347,36 @@ echo
 
 COMMITS=$(git -C "$CLONE" log --first-parent --reverse --format=%H -- "$SCOPE" "$EXCLUDE")
 nc=$(echo "$COMMITS" | grep -c .)
+
+# SLICE=k/K runs the kth of K contiguous pieces of the history, so K of these
+# can run at once on K clones. A compiling route spends its whole clock in
+# compiler startup, one process at a time, and jsoup's 1425 commits take three
+# and a half hours that way on eight cores.
+#
+# WHY THIS IS NOT AN APPROXIMATION. A slice cannot see the surface a unit had
+# before its first commit, so its own AVOIDED/propagates verdicts are
+# slice-local and wrong at the seams. The DIGESTS are not: a surface is a
+# function of the bytes, so the digest recorded for (unit, commit) is the same
+# whichever slice computed it. merge.sh reads every slice's events.tsv in
+# global commit order and recomputes the verdicts exactly as one sequential
+# run would, which is why a sliced run prints its own tally with a warning
+# rather than a figure.
+if [ -n "${SLICE:-}" ]; then
+  k=${SLICE%%/*}; K=${SLICE##*/}
+  case "$k/$K" in
+    */0|/*|*/) echo "SLICE must be k/K, e.g. 2/6"; exit 2 ;;
+  esac
+  [ "$k" -ge 1 ] && [ "$k" -le "$K" ] || { echo "SLICE k must be 1..K"; exit 2; }
+  per=$(( (nc + K - 1) / K ))
+  from=$(( (k - 1) * per + 1 ))
+  to=$(( k * per ))
+  [ "$to" -gt "$nc" ] && to=$nc
+  COMMITS=$(printf '%s\n' "$COMMITS" | sed -n "${from},${to}p")
+  echo "SLICE $k of $K: commits $from..$to of $nc"
+  echo "  its own verdicts are slice-local. merge.sh is the authority."
+  nc=$(echo "$COMMITS" | grep -c .)
+fi
+
 echo "$nc commits touch the scope, oldest first"
 echo "every (unit, commit) pair where the unit's bytes changed is one event"
 echo
@@ -212,6 +412,23 @@ for sha in $COMMITS; do
 
   if [ "$CHECKOUT" = yes ]; then
     git -C "$CLONE" checkout --quiet --force "$sha" 2>/dev/null || continue
+    # PER COMMIT, and the first version of this held it fixed at the tip.
+    #
+    # The reasoning for holding it was that the config's digest is a fact in
+    # the key, so regenerating it would move every surface. That is wrong in
+    # effect: the config only changes when the project's oh-package.json5
+    # files do, which is rare, so the digest is stable anyway - and the fixed
+    # version made the TIP's module aliases the only ones that ever resolved.
+    # 058's refusal classification found that out the hard way: 12 of 20
+    # sampled refusals were `Cannot find module`, i.e. a historical module
+    # layout the tip's paths could not name. A scope choice that caused most
+    # of the refusals it was then asked to explain.
+    if [ "$LANG_" = arkts ]; then
+      "$PY" "$ROOT/experiments/058-two-histories-and-a-wall/arkts-base-config.py" \
+          "$(cygpath -w "$BASE_CFG")" "$(cygpath -w "$SDK_TSCONFIG")" \
+          "$(cygpath -w "$CLONE")" "$(cygpath -w "$DECLS")" \
+          "$(cygpath -w "$GLOBALS")" >/dev/null 2>&1 || true
+    fi
   else
     for rel in $changed; do
       mkdir -p "$BLOB/$(dirname "$rel")"

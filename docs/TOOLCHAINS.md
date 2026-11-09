@@ -11,11 +11,11 @@ took real effort to obtain.
 | C# | .NET SDK 10.0.401 | Windows `dotnet` |
 | Rust | 1.99.1 | Windows `~/.cargo/bin` (MSVC host) |
 | Swift | 6.4.1 | Windows `%LOCALAPPDATA%\Programs\Swift` · WSL `/usr/local/swift` |
-| Java | OpenJDK 21.0.12 | WSL `/usr/bin/java` |
+| Java | OpenJDK 21.0.12 · JBR 25.0.3 | WSL `/usr/bin/java` · Windows `C:\Program Files\Android\Android Studio\jbr\bin` |
 | Kotlin | 2.4.21 | WSL `/usr/local/kotlinc` |
 | Go | 1.27.3 | WSL `/usr/local/go` |
 | Python | 3.14 · 3.12 | Windows `C:\Python314` · WSL `/usr/bin/python3` |
-| ArkTS | SDK 26.0.0.38-Beta | WSL `/opt/ohos-sdk/unpacked` — see below |
+| ArkTS | SDK 26.0.0.38-Beta · 5.1.0.107 | WSL `/opt/ohos-sdk/unpacked` — see below · Windows `C:\Development\toolchains\arkts\sdk` |
 
 All ten verified by running them.
 

@@ -62,6 +62,78 @@ impl Value {
     }
 }
 
+/// Write a value back out, for the one case that needs it: a compiler whose
+/// settings have no command-line flag and must arrive in a config file.
+///
+/// Compact and in the order the object holds, which is the order it was read
+/// in. That is not a style choice — the same two narrownesses the parser
+/// documents apply backwards. A map would reorder the keys and a float would
+/// reprint `1e308` as something else, and a config file this writes is hashed
+/// into a key.
+///
+/// It does not pretty-print. Nothing reads these but a compiler, and an
+/// indented form is a second thing to keep in step with the digest.
+pub fn render(v: &Value) -> String {
+    let mut s = String::new();
+    write(v, &mut s);
+    s
+}
+
+fn write(v: &Value, s: &mut String) {
+    match v {
+        Value::Null => s.push_str("null"),
+        Value::Bool(true) => s.push_str("true"),
+        Value::Bool(false) => s.push_str("false"),
+        // As written. The parser kept the text for a reason and printing it
+        // back through a float would undo it.
+        Value::Number(n) => s.push_str(n),
+        Value::String(t) => quote(t, s),
+        Value::Array(items) => {
+            s.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                write(item, s);
+            }
+            s.push(']');
+        }
+        Value::Object(fields) => {
+            s.push('{');
+            for (i, (k, value)) in fields.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                quote(k, s);
+                s.push(':');
+                write(value, s);
+            }
+            s.push('}');
+        }
+    }
+}
+
+/// A JSON string. Everything below 0x20 is escaped, because a raw control
+/// character in a config file is a parse error at the other end rather than
+/// something a compiler forgives.
+fn quote(t: &str, s: &mut String) {
+    s.push('"');
+    for c in t.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                s.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
 pub fn parse(text: &str) -> Result<Value, String> {
     let bytes = text.as_bytes();
     let mut p = Parser { bytes, at: 0 };
@@ -330,6 +402,35 @@ fn utf8_len(first: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendering_a_parsed_document_round_trips() {
+        // Key order, number text and escapes all survive, because a config
+        // file this writes is hashed into a key.
+        for text in [
+            "null",
+            "true",
+            "[1,2,3]",
+            "{\"b\":1,\"a\":2}",
+            "{\"n\":1e308,\"s\":\"a\\\"b\\\\c\\nd\",\"deep\":{\"x\":[{}]}}",
+        ] {
+            let once = parse(text).unwrap();
+            let printed = render(&once);
+            assert_eq!(
+                parse(&printed).unwrap(),
+                once,
+                "{text} printed as {printed}"
+            );
+        }
+        assert_eq!(render(&parse("{\"b\":1,\"a\":2}").unwrap()), "{\"b\":1,\"a\":2}");
+    }
+
+    #[test]
+    fn a_control_character_is_escaped_rather_than_written_raw() {
+        let v = Value::String("a\u{1}b".into());
+        assert_eq!(render(&v), "\"a\\u0001b\"");
+        assert_eq!(parse(&render(&v)).unwrap(), v);
+    }
 
     #[test]
     fn scalars() {
