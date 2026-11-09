@@ -56,6 +56,7 @@
 //! shape of the thing is visible — including the parts that will need tearing
 //! out.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
@@ -216,29 +217,61 @@ impl Language {
             Language::C => Ladder {
                 scanner: true,
                 real_code: Some("libuv, 369 of 369"),
-                complete: false,
+                complete: true,
                 own_unit: true,
                 real_route: Some("libclang, own-parse, ast-json"),
                 determinism: Some("008, 023"),
                 replayed: Some("020, 037"),
-                missing: "four z/OS headers that are not in the tree, and a \
-                          dataset name that is not a path. The include-path \
-                          ambiguity that cost 78 files is gone: a quoted \
-                          include resolves against the including file's own \
-                          directory, which is C's own rule",
+                missing: "nothing on this ladder, and rung 3 was earned by \
+                          asking the BUILD rather than the scanner. 057 took \
+                          CMake's own compile_commands.json and handed every \
+                          one of libuv's 473 units back to the compiler as a \
+                          dependency scan: 473 of 473 found every header \
+                          they open, and a unit compiled with a deliberately \
+                          broken include fails, so the zero is a measurement \
+                          and not a silence. None of the 473 is os390.c - \
+                          the build appends it only under OS390, with \
+                          zoslib's include directory - and no z/OS header \
+                          appears in any of the 473 lists, so the four \
+                          __MVS__ branches are never taken here. The scanner \
+                          still reports six files and is right to: it reads \
+                          lines, and a line cannot tell a missing project \
+                          header from a library nobody shipped. Two of those \
+                          six were INVISIBLE until 057, because they are \
+                          written `# include` with a space after the hash, \
+                          and the same blindness folded 2161 macro rows into \
+                          the remainder. What is left is not a rung: libuv \
+                          was measured on Linux, so this machine's own unit \
+                          set is unmeasured, and CircleAI's C shows 5 \
+                          unresolved includes nobody has read",
             },
             Language::Cpp => Ladder {
                 scanner: true,
                 real_code: Some("re2, 55 of 55"),
-                complete: false,
+                complete: true,
                 own_unit: true,
                 real_route: Some("ast-json"),
                 determinism: Some("015"),
                 replayed: Some("041"),
-                missing: "re2's Abseil is not on disk, so 63 of its files read \
-                          a header nothing here can describe. That is the \
-                          fixture, not the route - a tree whose own \
-                          dependencies are present would clear this rung",
+                missing: "nothing on this ladder. This entry used to say that \
+                          re2's 63 holes were the fixture rather than the \
+                          route, and that a tree whose own dependencies were \
+                          present would clear the rung. 057 ran that \
+                          argument: re2's four declared dependencies - \
+                          abseil-cpp 20250814.1, googletest 1.17.0, \
+                          benchmark 1.9.4, pybind11 3.0.0 - were fetched and \
+                          placed beside it, and 63 became ONE. Then the \
+                          build was asked, which is what earns the rung: 51 \
+                          units in CMake's compile_commands.json, 51 of 51 \
+                          found every header they open, and no ICU header in \
+                          any list - the one file left is parse.cc, whose \
+                          ICU includes sit inside #if defined(RE2_USE_ICU) \
+                          and re2 looks for ICU only when that is ON. \
+                          python/_re2.cc and app/app.ts are not units here \
+                          at all. What is left is not a rung: ICU turned ON \
+                          is a different build and unmeasured, and -M proves \
+                          every header was found rather than that the unit \
+                          compiles",
             },
             Language::CSharp => Ladder {
                 scanner: true,
@@ -1133,7 +1166,7 @@ pub fn of_source(language: Language, src: &str) -> Surface {
         // than going into the remainder, where every macro edit would move
         // every dependent.
         if let Some(directive) = language.macro_directive() {
-            if trimmed.starts_with(directive) {
+            if close_up_directive(trimmed).starts_with(directive) {
                 let end = continued_to(&code_lines, i);
                 match words(trimmed).into_iter().nth(1) {
                     Some(name) => {
@@ -1157,7 +1190,7 @@ pub fn of_source(language: Language, src: &str) -> Surface {
             }
         }
 
-        if let Some(found) = starts_with_word(trimmed, syn.imports) {
+        if let Some(found) = starts_with_word(&close_up_directive(trimmed), syn.imports) {
             // `export` in ArkTS is both an import keyword and a modifier, and
             // `export function add(…) {` opens a brace — so the group rule
             // below would swallow the function as though it were a list of
@@ -1598,6 +1631,32 @@ fn depth_at_line_start(lines: &[&str], syn: &Syntax) -> Vec<i32> {
         }
     }
     out
+}
+
+/// A preprocessor directive with the space between `#` and its name closed up,
+/// so one spelling can be matched against.
+///
+/// C and C++ allow whitespace between the `#` and the directive name, and real
+/// code uses it to show nesting. libuv writes
+///
+///     #if defined(__MVS__)
+///     # include "zos-base.h"
+///     #endif
+///
+/// and matching only the closed-up spelling did not MISREAD those lines, it
+/// made them INVISIBLE: no import, no citation, and no hole where a header is
+/// not in the tree. Two of libuv's files read a z/OS header this way, so the
+/// scan reported four unresolved includes when there are six, and 1121 `#
+/// define` macros went into the remainder instead of getting a row each. Both
+/// errors are in the flattering direction.
+///
+/// Borrowed when there is nothing to close up, which is almost every line.
+pub fn close_up_directive(line: &str) -> Cow<'_, str> {
+    let rest = match line.strip_prefix('#') {
+        Some(rest) if rest.starts_with([' ', '\t']) => rest,
+        _ => return Cow::Borrowed(line),
+    };
+    Cow::Owned(format!("#{}", rest.trim_start()))
 }
 
 fn starts_with_word<'a>(line: &str, words: &[&'a str]) -> Option<&'a str> {
@@ -2340,6 +2399,34 @@ mod tests {
             "import os\nfrom pathlib import Path\n\ndef go():\n    return os\n",
         );
         assert_eq!(s.imports, vec!["import os", "from pathlib import Path"]);
+    }
+
+#[test]
+    fn a_directive_indented_after_the_hash_is_still_a_directive() {
+        // C and C++ allow whitespace between `#` and the directive name, and
+        // libuv uses it to show nesting inside `#if`. Matching only the
+        // closed-up spelling made the line invisible rather than wrong: no
+        // import, so no hole where the header is not in the tree.
+        let s = surface(
+            Language::C,
+            "#if defined(__MVS__)\n# include \"Zos.h\"\n#endif\n# define FOO 1\nint go(void);\n",
+        );
+        assert_eq!(s.imports.len(), 1, "{:?}", s.imports);
+        assert!(
+            s.published_names().iter().any(|n| n == "FOO"),
+            "{:?}",
+            s.published_names()
+        );
+    }
+
+    #[test]
+    fn closing_up_a_directive_leaves_everything_else_alone() {
+        assert_eq!(close_up_directive("#include \"x.h\""), "#include \"x.h\"");
+        assert_eq!(close_up_directive("#  include \"x.h\""), "#include \"x.h\"");
+        assert_eq!(close_up_directive("#\tdefine A 1"), "#define A 1");
+        // Not a directive, and a line that merely contains a hash is not one
+        // either.
+        assert_eq!(close_up_directive("int x = 1; // # include"), "int x = 1; // # include");
     }
 
     #[test]

@@ -800,6 +800,18 @@ impl Index {
                 .rsplit_once('.')
                 .map(|(a, _)| a.to_string())
                 .unwrap_or_else(|| s.rel.clone());
+            // A TypeScript DECLARATION file answers an import of the module
+            // it declares: `import x from './_re2'` is `_re2.d.ts`, and
+            // stripping one extension leaves `_re2.d`, which no import ever
+            // spells. re2's `app/app.ts` imports its own `app/_re2.d.ts`,
+            // the file is in the tree, and the scan reported the import
+            // unresolved and the file unsound. `.d` is not an extension and
+            // the pair `.d.ts` is one name - TypeScript's own convention for
+            // the declarations beside a compiled module.
+            let decl_stem = stem
+                .strip_suffix(".d")
+                .filter(|_| s.language == Language::ArkTs)
+                .map(|s| s.to_string());
             // Every suffix of the stem AND of the full path, because which
             // of the two an import names depends on the language. A C include
             // names `uv-common.h` with its extension; a Java import names
@@ -807,7 +819,10 @@ impl Index {
             // `#include "uv-common.h"` match both `uv-common.c` and
             // `uv-common.h`, and 104 of libuv's 372 files were reported as
             // having an unresolved import on nothing but that.
-            for spelling in [stem.as_str(), s.rel.as_str()] {
+            for spelling in [Some(stem.as_str()), Some(s.rel.as_str()), decl_stem.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 let parts: Vec<&str> = spelling.split('/').collect();
                 for start in 0..parts.len() {
                     let suffix = parts[start..].join("/").to_ascii_lowercase();
@@ -843,7 +858,10 @@ impl Index {
                     }
                 }
             }
-            for spelling in [s.rel.as_str(), stem.as_str()] {
+            for spelling in [Some(s.rel.as_str()), Some(stem.as_str()), decl_stem.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 by_exact
                     .entry(spelling.to_ascii_lowercase())
                     .or_default()
@@ -1191,6 +1209,10 @@ struct Target {
 /// What one import line names, normalised to a path-ish string.
 fn import_target(line: &str, language: Language) -> Option<Target> {
     let line = line.trim().trim_end_matches(';');
+    // `# include "x.h"` is the same directive as `#include "x.h"`, and the
+    // import line is recorded verbatim, so the space is still here.
+    let line = surface::close_up_directive(line);
+    let line: &str = &line;
     // Angle brackets are the toolchain's own headers, by definition.
     if let Some(rest) = line.strip_prefix("#include") {
         let rest = rest.trim();
@@ -1820,6 +1842,26 @@ mod tests {
             "a dotted name with no match in the tree is someone else's library: {:?}",
             main.unresolved
         );
+    }
+
+#[test]
+    fn a_declaration_file_answers_an_import_of_the_module_it_declares() {
+        // `./_re2` is `_re2.d.ts`, and stripping one extension leaves
+        // `_re2.d`, which no import ever spells. re2's own `app/app.ts`
+        // imports `./_re2`, the declaration file is right beside it, and the
+        // scan called the import unresolved and the file unsound.
+        let t = Tree::new("declaration-file");
+        t.file("app/app.ts", "import {Info} from './_re2';\nexport const x = 1;\n");
+        t.file("app/_re2.d.ts", "export interface Info { n: number }\n");
+        let scanned = scan(&t.0);
+        let app = scanned.iter().find(|s| s.rel.ends_with("app.ts")).unwrap();
+        assert_eq!(
+            app.cites,
+            vec!["app/_re2.d.ts".to_string()],
+            "{:?}",
+            app.unresolved
+        );
+        assert!(app.unresolved.is_empty(), "{:?}", app.unresolved);
     }
 
     #[test]

@@ -77,8 +77,8 @@ a sentence per language saying what the next rung actually is.
 | --- | --- | --- | --- | --- |
 | C# | `+++++++` | **7 of 7** | assembly | CircleAI, 1764 of 1783 |
 | ArkTS | `++++++-` | **6 of 7** | module | CircleAI, 1017 of 1021 |
-| C | `++-++++` | **6 of 7** | translation unit | libuv, 369 of 369 |
-| C++ | `++-++++` | **6 of 7** | translation unit | re2, 55 of 55 |
+| C | `+++++++` | **7 of 7** | translation unit | libuv, 369 of 369 |
+| C++ | `+++++++` | **7 of 7** | translation unit | re2, 55 of 55 |
 | Java | `++++++-` | **6 of 7** | class | circleone, 42 of 42 |
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
 | Go | `+++++++` | **7 of 7** | package | CircleAI, 539 of 539 |
@@ -86,7 +86,7 @@ a sentence per language saying what the next rung actually is.
 | Kotlin | `+++++++` | **7 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**66 of 70 rungs. The outline is complete; the polish is not.**
+**68 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -420,7 +420,13 @@ already scored that way, and scoring rung 4 against the scanner alone said C#
 had the wrong unit while `librarian build <csproj>` had been keying assemblies
 since the first week. It understated two languages rather than flattering them.
 
-Rung 3 is measured by `scan` and moves when the tree does. Rungs 5 to 7 each
+Rung 3 reads *the best route* too, for the same reason and as of
+[057](experiments/057-the-imports-that-are-not-holes/RESULT.md). For eight
+languages that is `scan`, and it moves when the tree does. For C and C++ the
+scanner is the one route that cannot answer the rung's own question, so the
+build is asked instead: CMake's `compile_commands.json` for what is compiled,
+and the compiler's own dependency scan for what each unit opens. Rungs 5 to 7
+each
 name the experiment that established them. Nothing in the table is a judgement
 about how finished something feels, which is why rung 4 is failed by five
 languages whose figures otherwise look good: a Rust crate, a Go package, a C#
@@ -438,9 +444,54 @@ which are the source's modification time.
 
 The evidence tree is the largest one available per language, not the kindest.
 **CircleAI is 6654 files across nine of the ten**, and it is where these figures
-come from: 6623 keyed, 31 refused, **16 files with an unresolved import**, and
-6607 of 6654 described soundly. Measured on smaller trees, two more languages
-would clear rung 3 - which is why the big fixture is the one quoted.
+come from: 6623 keyed, 31 refused, **11 files with an unresolved import**, and
+6612 of 6654 described soundly. Measured on smaller trees, two more languages
+would clear rung 3 - which is why the big fixture is the one quoted. That
+sentence read "16" and "6607" until
+[057](experiments/057-the-imports-that-are-not-holes/RESULT.md) re-measured the
+tree with the scanner reverted as well as fixed, and found the figure had been
+stale for longer than this change: 11 and 6612 both before and after.
+
+**Rung 3 is earned for C and C++, and it was earned by asking the build.** The
+rung's sentence is *every in-project import resolved*, and for these two the
+only route that had been consulted was the one that cannot answer it. libuv's
+scan reports six files reading a z/OS header, and re2's reported 63 of 88
+reading a dependency that is not in its checkout. So 057 asked CMake for its
+own `compile_commands.json` — the build's statement of what it compiles, with
+which flags — and handed every unit back to the compiler as a dependency scan,
+which fails if it cannot find a header. **473 of libuv's 473 units found every
+header they open, and 51 of re2's 51.** None of libuv's 473 is `os390.c`: the
+build appends it only under `OS390`, with zoslib's include directory, so four
+of the six are in files nothing here compiles and two sit behind `__MVS__`
+branches that are never taken. re2's one remaining is `parse.cc`, whose ICU
+includes are inside `#if defined(RE2_USE_ICU)` and re2 looks for ICU only when
+that is ON. A unit compiled with a deliberately broken include fails in both
+arms, so the zeros are measurements rather than silence. This is the scoring
+rungs 4, 5 and 7 already use; rung 3 was the last one read off the scanner
+alone.
+
+**Before any of that, two blind spots of my own, both flattering.** libuv's
+scan said four files had an unresolved include and the answer is six: C allows
+whitespace between `#` and the directive name, libuv writes `# include` to show
+nesting inside `#if`, and that line was not misread but **invisible** — no
+import, no citation, and no hole where the header is absent. The same miss hid
+`# define`, which is why libuv's published rows went from 4926 to 7087 when it
+was fixed: 2161 macros had been going into the remainder, where one macro edit
+moves every dependent. And re2's `app/app.ts` imports `./_re2` while
+`app/_re2.d.ts` sits beside it — the index strips one extension, leaves
+`_re2.d`, which no import ever spells. `.d.ts` is one name, TypeScript's own.
+Three sessions running, the defect has failed in the direction that flatters
+the result.
+
+**re2's dependencies were put on disk, because this README said that was the
+fixture.** The C++ entry has long claimed the 63 holes were the tree rather
+than the route. 057 ran the claim: abseil-cpp 20250814.1, googletest 1.17.0,
+benchmark 1.9.4 and pybind11 3.0.0 — the four versions re2's own
+`MODULE.bazel` names — were fetched and placed beside it, and **63 became
+one**. The five left in the dependencies' own files are the same classes
+again, and one of them is worth the name: abseil's
+`ABSL_STACKTRACE_INL_HEADER` is a macro that expands to a header name, which
+no scanner of any sophistication resolves without running the preprocessor.
 
 Go came out the cleanest in the range and the reason is the language rather
 than the scanner. It states visibility in the identifier itself, so what is
