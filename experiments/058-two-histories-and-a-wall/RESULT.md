@@ -320,6 +320,48 @@ closure stopped short of that import only because the reader could not find the
 module. A correction that lowers your own figure is worth more than one that
 raises it.
 
+### And the answer, after a fourth SDK: no published SDK can compile these trees
+
+The last candidate was that the SDK was simply the wrong version. The tree
+imports `@ohos.multimedia.mediaLibrary`, which places it in the API 9-11 era,
+so OpenHarmony 4.1 was fetched - 2,352,145,619 bytes, sha256 verified, and its
+`ets` component reports `apiVersion 11`. The module is there. The sweep still
+refused 18 of 30, now on
+
+```
+  MediaLibraryAccess.ets(62,30): error TS2339:
+    Property 'open' does not exist on type 'PhotoAsset'.
+```
+
+Two things came out of chasing that, and the second one closes the question.
+
+**An OpenHarmony application repo at HEAD tracks the in-development SDK**,
+which is not a released artifact - so matching the API number in
+`build-profile.json5` was matching the wrong thing. The repo has a release
+branch per version, and `OpenHarmony-4.1-Release` pairs with the SDK just
+fetched: 408 commits, 132 of them touching `.ets`. It refuses **the same 18 of
+30**.
+
+**Because `PhotoAsset.open` is a system API.** API 11's public
+`photoAccessHelper.PhotoAsset` declares `get`, `set`, `commitModify`,
+`getReadOnlyFd`, `close` and `getThumbnail`. No `open`. It exists only on the
+deprecated `mediaLibrary.FileAsset`. Notes is a SYSTEM application - it ships
+in the OS image - and OpenHarmony strips system-only members from the public
+SDK. The full SDK that has them is built from the OS source tree and is not
+published.
+
+**So the whole `applications_*` family is ruled out permanently**, whatever
+version is fetched: settings, photos, notes and launcher are all system apps.
+And the third-party alternative measured here, jingmo at 10 of 24, needs
+HarmonyOS 6.0.1 / 5.1.1 - Huawei's SDK, not OpenHarmony's, and not publicly
+downloadable at all.
+
+What ArkTS's rung 7 needs is therefore narrower and harder than a download: an
+ArkTS project written against a PUBLIC OpenHarmony SDK, with real history. That
+is a fixture search, not an engineering task, and it is where this stops.
+
+### What was eliminated, and how
+
 ### What ArkTS actually needs, after five trees and three SDKs
 
 | ruled out | by |

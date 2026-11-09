@@ -618,9 +618,23 @@ impl Language {
                           what settled it - once @ohos/utils resolves it \
                           pulls in @ohos.multimedia.mediaLibrary, and neither \
                           API 18 nor API 20 has it. That tree is an API 9-11 \
-                          application, so the distance left is an OpenHarmony \
-                          4.x SDK: published, 2.35GB, not fetched. A download \
-                          rather than a defect. Rungs 1 to 6 stand, and \
+                          application. OpenHarmony 4.1 was then fetched and \
+                          verified - apiVersion 11, which does ship \
+                          mediaLibrary - and the same 18 of 30 files still \
+                          refused, on its own release BRANCH as well as on \
+                          master, because PhotoAsset.open is a SYSTEM api: \
+                          API 11's public photoAccessHelper declares get, \
+                          set, commitModify, getReadOnlyFd, close and \
+                          getThumbnail, and no open. Notes ships in the OS \
+                          image, so it uses system members that OpenHarmony \
+                          strips from every published SDK. That rules out the \
+                          whole applications_* family permanently - settings, \
+                          photos, notes, launcher - and the third-party \
+                          alternative measured here needs Huawei's HarmonyOS \
+                          SDK, which is not published at all. So rung 7 needs \
+                          an ArkTS project written against a PUBLIC \
+                          OpenHarmony SDK with real history: a fixture search, \
+                          not an engineering task. Rungs 1 to 6 stand, and \
                           one distinction is worth writing down: rung 2 was \
                           scored with the SCANNER, never with this route, \
                           which is how the gap survived ten experiments",
