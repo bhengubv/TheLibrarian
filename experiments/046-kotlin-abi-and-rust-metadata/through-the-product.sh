@@ -213,9 +213,13 @@ declared() {
       # `go doc` resolves a package against the module it is run in, so the
       # command's working directory is part of the invocation. The unit here
       # is the PACKAGE, which is why the source argument is a directory.
+      # TWO tools after two `--`, since 052 replaced `go doc -all` with the
+      # compiler's own export data: `go list -export` names the archive and
+      # `go tool pack x` takes `__.PKGDEF` out of it. With one tool this arm
+      # refused, and the refusal sat in the harness until 056 re-ran it.
       (cd "$d/mod" && "$BIN" interface ./pkg --language go --module-name pkg \
           --out "$d/out" --root . --catalogue "$CAT" --fresh \
-          -- "$GO") >"$d/log" 2>&1
+          -- "$GO" -- "$GO" tool pack) >"$d/log" 2>&1
       ;;
     python)
       "$BIN" interface "$d/src/lib.py" --language python --module-name lib \
@@ -329,7 +333,8 @@ for lang in go python kotlin; do
   d="$WORK/$lang/v0"
   case $lang in
     go)     out=$( (cd "$d/mod" && "$BIN" interface ./pkg --language go --module-name pkg \
-                --out "$d/out" --root . --catalogue "$CAT" -- "$GO") 2>&1 ) ;;
+                --out "$d/out" --root . --catalogue "$CAT" \
+                -- "$GO" -- "$GO" tool pack) 2>&1 ) ;;
     python) out=$("$BIN" interface "$d/src/lib.py" --language python --module-name lib \
                 --out "$d/out" --root "$d/src" --catalogue "$CAT" \
                 -- python -I "$ROOT/tools/py-surface.py" 2>&1) ;;

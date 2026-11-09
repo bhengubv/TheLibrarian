@@ -83,10 +83,10 @@ a sentence per language saying what the next rung actually is.
 | Swift | `+++++++` | **7 of 7** | module | CircleAI, 577 of 578 |
 | Go | `+++++++` | **7 of 7** | package | CircleAI, 539 of 539 |
 | Python | `+++++++` | **7 of 7** | module | CircleAI, 977 of 981 |
-| Kotlin | `++++-++` | **6 of 7** | file set | CircleAI, 580 of 581 |
+| Kotlin | `+++++++` | **7 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**65 of 70 rungs. The outline is complete; the polish is not.**
+**66 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -108,14 +108,60 @@ rebuilt every time AND loses every claim about its dependents. Citing both
 pays the same rebuild and keeps the downstream answer, which is principle 7
 rather than a trade. Python's last 2 unresolved imports of 981 went to **0**.
 
-**Go and Python earned rung 5; Kotlin measured and did not.** `go doc -all`
-and a walk of Python's own `ast` each waste **0 rebuilds of 4** against the
-scanner's 1 — the scanner carries a public declaration's whole body, so it
-moves when a public function's body is rewritten and they do not. Kotlin's
-route is sound, through the `jvm-abi-gen` plugin Gradle itself uses, and it
-wastes **1 of 5 exactly as the scanner does**: its waste is a comment, because
-the ABI keeps line numbers for inlining. A tie is not better, and the rung
-says better.
+**Go and Python earned rung 5; Kotlin looked like a tie and was not.** A walk
+of Python's own `ast` wastes **0 rebuilds of 4** against the scanner's 1 — the
+scanner carries a public declaration's whole body, so it moves when a public
+function's body is rewritten and it does not. `go doc -all` scored the same way
+at the time, and that score was wrong in both directions: 051 and 052 measured
+it missing inlined bodies, which cost it the route, and 056 measured the row
+046 counted as its win — a public function's body rewritten — reaching a Go
+dependent, because `Add` is small enough to inline. Go's route is the
+compiler's own export data now, and it moves there correctly.
+
+Kotlin's route, through the `jvm-abi-gen` plugin Gradle itself uses, wasted **1
+of 5 exactly as the scanner does**, on a variant 046 named "a comment no
+interface should carry". The rung stayed unearned across ten experiments on
+the strength of that sentence, and the sentence was never measured.
+
+**056 put a dependent in the harness, and the comment turns out to be a
+change.** [056](experiments/056-kotlins-rung-5-at-the-dependent/RESULT.md)
+compiles a dependent against every variant and digests its class file, which
+is the only authority there is: if those bytes differ, a rebuild was owed. A
+comment above a public `inline` function shifts its line numbers, the ABI keeps
+them, and the dependent's own `SourceDebugExtension` moves with them —
+`11#2,2:10` becomes `13#2,2:10`. Two bytes in the ABI, two in the dependent,
+both for the same reason. Scored that way the route is **0 missed and 0 wasted
+of 5** and the **scanner is 1 missed and 1 wasted**: not a tie, and the half
+the scanner loses is the one that cannot be traded away. The same comment at
+the **end** of the file moves neither, which is what makes the award precise
+rather than lucky. Kotlin is **7 of 7**, and nothing in the product changed to
+get it there.
+
+051 and 052 had already established that soundness can only be checked at the
+dependent. That discipline went into the **missed** column in both and never
+into the **wasted** one, where a route is penalised for being right. What
+moves across that comment is debug metadata, and the dependent's behaviour is
+identical — so a project that defined its surface as
+everything-except-debug-information would score it the other way. This one
+cannot, because identity claims the shelf **is** what a rebuild would
+produce.
+
+**The same thing happens in Go, which makes it a class rather than a quirk.**
+051 named the class as a fact the compiler copies across the unit boundary.
+Two languages now say the fact includes **where the copied body was**: a
+comment above an exported inlinable Go function moves the line attribution on
+the dependent's instructions and the line numbers in its own inline tree, for
+`pkg.Add` and for the private `pkg.helper` that `Add` calls. Go's export data
+moves on it, correctly. **Swift is the open one** — a `.swiftinterface` is
+regenerated source and carries `@inlinable` bodies without the lines they came
+from, so a comment is invisible to the route while the dependent's debug
+mapping may move. Named and unmeasured.
+
+The rule the two measurements share is worth one sentence. **A comment's text
+never reaches a dependent; a comment's line count does, when it sits above a
+body that travels.** Rewording is free — 052 measured the export data holding
+across a reworded one-line doc comment, and the dependent held with it.
+Inserting or deleting a line is not.
 
 **Two routes could miss a change, and the project had rejected that exact
 defect before.** [051](experiments/051-the-inlining-class/RESULT.md) is the

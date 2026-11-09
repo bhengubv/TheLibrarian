@@ -1,5 +1,28 @@
 # 046 — the last two routes: one found, one rejected
 
+> **Corrected on 2026-11-09: Kotlin's rung 5 is earned, and this experiment's
+> route is why.** Everything below about `jvm-abi-gen` stands; what was wrong
+> is the scoring in the last table. The variant called "a comment no interface
+> should carry" IS carried: a comment above a public `inline` function shifts
+> its line numbers, and the dependent's own `SourceDebugExtension` records
+> which line of `lib.kt` the inlined body came from, so the dependent's class
+> file changes too.
+> [056](../056-kotlins-rung-5-at-the-dependent/RESULT.md) measured it by
+> compiling a dependent, which this harness never did. Against the dependent
+> the route is **0 missed and 0 wasted of 5** and the scanner is **1 missed
+> and 1 wasted**. Every KOTLIN digest below reproduces exactly; only the
+> verdict on `v1` moves.
+>
+> **The Go column moved, and not because Go changed.** This harness passed one
+> tool after `--`, so once [052](../052-go-export-data/RESULT.md) replaced
+> `go doc -all` with the compiler's export data, its Go arm refused — and the
+> refusal sat here unread. Fixed in the same commit as 056. Through the real
+> route Go moves on `v1`, on `v2` and on the public-body row, and 056 measured
+> the comment reaching a Go dependent too: the inline tree's line numbers for
+> `pkg.Add` and `pkg.helper` move with it. So the row this experiment counted
+> as `go doc`'s win over the scanner was a change `go doc` MISSED. Go's rung 5
+> is unaffected, because it rests on 052's variants, scored at the dependent.
+
 **Kotlin and Rust were the only two languages left with no route better than
 the text scanner.** Kotlin now has one. Rust does not, and the reason is worth
 more than the route would have been.
@@ -200,7 +223,11 @@ sound and it is crude, and it is the thing asking the toolchain buys.
 | --- | --- | --- |
 | **go** | **0 of 4** | 1 of 4 |
 | **python** | **0 of 4** | 1 of 4 |
-| **kotlin** | 1 of 5 | 1 of 5 |
+| **kotlin** | ~~1 of 5~~ **0 of 5** | 1 of 5, and **1 missed** |
+
+The `go` row is `go doc -all`, the route 052 retired. Read today it is **0
+wasted and 2 missed**: the public-body row above is a change a Go dependent
+sees, because `Add` is small enough to inline.
 
 ```
 asking twice about an unchanged unit:
@@ -209,11 +236,23 @@ asking twice about an unchanged unit:
   kotlin   RECOGNISED
 ```
 
-**So rung 5 is earned for Go and Python, and NOT for Kotlin.** Kotlin's route
-is sound — `v6`/`v7` below prove it sees an inline body change — but it wastes
-one rebuild of five, exactly as the scanner does. Its waste is a **comment**,
-because the ABI keeps line numbers so a debugger can follow inlined code; the
-scanner's is a public body. A tie is not better, and the rung says better.
+**So rung 5 is earned for Go and Python, and — as this read it — NOT for
+Kotlin.** Kotlin's route is sound: `v6`/`v7` below prove it sees an inline body
+change. It appeared to waste one rebuild of five, exactly as the scanner does.
+Its apparent waste is a **comment**, because the ABI keeps line numbers so a
+debugger can follow inlined code; the scanner's is a public body. A tie is not
+better, and the rung says better.
+
+**That reading was wrong, and the mechanism named in the sentence above is the
+reason.** The line numbers the ABI keeps are the line numbers a dependent
+records in its own `SourceDebugExtension`, so the comment reaches the
+dependent and `v1` is a change rather than waste.
+[056](../056-kotlins-rung-5-at-the-dependent/RESULT.md) compiled the dependent
+and scored both routes against it: the route is 0 missed and 0 wasted of 5,
+the scanner is 1 missed and 1 wasted, and Kotlin is 7 of 7. The defect was in
+this harness, which has no dependent in it — the correct answer for each
+variant was supplied by the variant's NAME. For `v4 a new public declaration`
+a name is enough. For a comment it is not.
 
 ### The two Kotlin controls
 

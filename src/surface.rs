@@ -288,19 +288,52 @@ impl Language {
                 real_code: Some("CircleAI, 580 of 581"),
                 complete: true,
                 own_unit: true,
-                real_route: None,
+                real_route: Some("046, its own ABI generator, scored by 056"),
                 determinism: Some("043, nothing turned off"),
                 replayed: Some("048, and it avoided 1 of 49"),
-                missing: "rung 5, measured and NOT earned, which is the \
-                          useful kind of no. 046 gave it a sound route - \
-                          jvm-abi-gen, the plugin Gradle uses, which keeps \
-                          inline bodies where javap would have missed them - \
-                          and on the Collection's variants it wastes one \
-                          rebuild of five, exactly as the scanner does. Its \
-                          waste is a COMMENT, because the ABI keeps line \
-                          numbers for inlining; the scanner's is a public \
-                          body. A tie is not better. Rung 4 is earned: 4 \
-                          source sets over 576 files on CircleAI",
+                missing: "nothing on this ladder, and rung 5 was earned \
+                          without writing a route. 046 gave Kotlin a sound \
+                          one - jvm-abi-gen, the plugin Gradle itself \
+                          uses, which strips non-inline bodies and KEEPS \
+                          inline ones - and then withheld the rung, \
+                          because it wasted one rebuild of five exactly as \
+                          the scanner does, on a variant named \"a comment \
+                          no interface should carry\". That name was an \
+                          ASSERTION. \
+                          [056](../experiments/056-kotlins-rung-5-at-the-dependent/RESULT.md) \
+                          put a DEPENDENT in the harness and compiled it \
+                          against every variant: a comment above a public \
+                          inline function shifts its line numbers, the ABI \
+                          keeps them, and the dependent's own \
+                          SourceDebugExtension moves with them - \
+                          `11#2,2:10` becomes `13#2,2:10`, two bytes in \
+                          the ABI and two in the dependent, both for the \
+                          same reason. Scored against the dependent the \
+                          route is 0 missed and 0 wasted of 5 and the \
+                          SCANNER is 1 missed and 1 wasted, so it is not a \
+                          tie, and the half the scanner loses is the one \
+                          that cannot be traded away. The same comment at \
+                          the END of the file moves neither, which is what \
+                          makes the award precise rather than lucky. 051 \
+                          and 052 had already established that soundness \
+                          can only be checked at the dependent; the \
+                          discipline had been applied to the MISSED column \
+                          in both and never to the WASTED one, where a \
+                          route gets punished for being right. What moves \
+                          is debug metadata and the dependent's behaviour \
+                          is identical, so a project defining its surface \
+                          as everything-except-debug-information would \
+                          score it the other way - this one cannot, \
+                          because identity claims the shelf IS what a \
+                          rebuild would produce. A second dependent that \
+                          inlines nothing holds across all six variants, \
+                          which is the UNIT grain costing both routes two \
+                          of five and deciding nothing. Rung 7 is 048's \
+                          and needed no re-run: 1 avoided of 49 through \
+                          this same ABI route, and the near-zero is the \
+                          fixture - CircleAI's kotlin/ is 46 additive \
+                          commits against 3 of maintenance. Rung 4 is \
+                          earned: 4 source sets over 576 files on CircleAI",
             },
             Language::Rust => Ladder {
                 scanner: true,
