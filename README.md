@@ -86,7 +86,7 @@ a sentence per language saying what the next rung actually is.
 | Kotlin | `+++++++` | **7 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**70 of 70 rungs. Every route has been replayed over real history.**
+**70 of 70 rungs. The outline is complete; the polish is not.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
