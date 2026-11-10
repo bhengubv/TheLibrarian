@@ -19,6 +19,7 @@ mod benchmarking;
 mod build;
 mod cc;
 mod catalogue;
+mod cs;
 mod declared;
 mod citations;
 mod identity;
@@ -308,6 +309,13 @@ fn main() {
         }
         "cc" => {
             if let Err(e) = cc::driver::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "cs" => {
+            if let Err(e) = cs::driver::run(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
