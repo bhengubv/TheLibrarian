@@ -65,9 +65,18 @@ done
 # ArkUI's GLOBAL declarations are separate .d.ts files and are not modules, so
 # they have to be inputs. One barrel of references is one argument instead of
 # 122.
+# TWO directories of globals, not one. `component/` holds ArkUI's component
+# types; `build-tools/ets-loader/declarations/` holds `global.d.ts` - console,
+# setTimeout, the things every file uses - and leaving it out produced
+# `TS2584: Cannot find name` on 6 of 24 sampled files, which reads like the
+# tree's fault and is the harness's.
 : > "$GLOBALS"
-for f in "$SDK/component"/*.d.ts; do
-  printf '/// <reference path="%s" />\n' "$(cygpath -m "$f")" >> "$GLOBALS"
+for d in "$SDK/component" "$SDK/build-tools/ets-loader/declarations"; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*.d.ts; do
+    [ -f "$f" ] || continue
+    printf '/// <reference path="%s" />\n' "$(cygpath -m "$f")" >> "$GLOBALS"
+  done
 done
 
 echo

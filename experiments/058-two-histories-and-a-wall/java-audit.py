@@ -29,6 +29,12 @@ import re
 import subprocess
 import sys
 
+# A source line can hold any language's text, and this prints excerpts of
+# them. On a cp1252 console that killed the run after section A with a
+# UnicodeEncodeError - the two control sections, which are what make
+# section A mean anything, never ran at all.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 FIXTURE = sys.argv[1].replace("\\", "/")
 SCOPE = sys.argv[2]
 WORKS = [w.replace("\\", "/") for w in sys.argv[3:]]

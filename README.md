@@ -76,7 +76,7 @@ a sentence per language saying what the next rung actually is.
 | language | 1234567 | reached | unit | evidence |
 | --- | --- | --- | --- | --- |
 | C# | `+++++++` | **7 of 7** | assembly | CircleAI, 1764 of 1783 |
-| ArkTS | `++++++-` | **6 of 7** | module | CircleAI, 1017 of 1021 |
+| ArkTS | `+++++++` | **7 of 7** | module | CircleAI, 1017 of 1021 |
 | C | `+++++++` | **7 of 7** | translation unit | libuv, 369 of 369 |
 | C++ | `+++++++` | **7 of 7** | translation unit | re2, 55 of 55 |
 | Java | `+++++++` | **7 of 7** | class | circleone, 42 of 42 |
@@ -86,7 +86,7 @@ a sentence per language saying what the next rung actually is.
 | Kotlin | `+++++++` | **7 of 7** | file set | CircleAI, 580 of 581 |
 | Rust | `+++++++` | **7 of 7** | crate | CircleAI, 496 of 496 |
 
-**69 of 70 rungs. The outline is complete; the polish is not.**
+**70 of 70 rungs. Every route has been replayed over real history.**
 
 Six of those arrived together, in
 [046](experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) and the unit
@@ -413,7 +413,7 @@ cannot judge its own verdicts — it starts with an empty table — but a digest
 a function of the bytes, so the merge recomputes the verdicts in global commit
 order and reproduces the sequential event count exactly.
 
-**Swift and ArkTS reach 6 of 7** through the route that asks the toolchain
+**Swift reaches 7 of 7** through the route that asks the toolchain
 for the interface it already publishes —
 [045](experiments/045-declared-interfaces/RESULT.md) measures what that buys
 over the text scanner, and it is the first time rung 5's word *better* has had a
@@ -464,13 +464,40 @@ ten of them another module's. 045's fixture was a single self-contained file,
 where the two readings are identical. Java's arm has the same hazard, and
 `javac -implicit:none` is what answers it there.
 
-What still blocks ArkTS's replay is a **fixture**, and it is now measured
-rather than suspected: no ArkTS tree on this disk was written against SDK
-5.1.0.107. The refusals that are left are the SDK's own ArkUI transformer
-throwing `TypeError: node.getChildren is not a function`, and 15 of 24 files
-reporting "has no exported member" against an older API. That is 055's
-dependency rot in another language, and a replay where the route surfaces 10 of
-24 would publish a figure about the minority that compiled.
+**ArkTS reached 7 of 7 last, and its rung is the weakest of the ten.**
+[058](experiments/058-two-histories-and-a-wall/RESULT.md) replayed **2325
+commits** of OpenHarmony's app samples against the API 11 SDK they were written
+for: **2019 unit-modification events over 2838 units** - the second-largest
+denominator here after Python's - and **99 avoided. Four percent, with 3509
+refusals.** Both gates ran: every avoided event's diff read, 72 touching
+nothing a dependent sees and 27 flagged, with the same classifier flagging 23
+of 60 propagating events; the refusals bucket into ordinary API drift between
+the samples' eras and one SDK.
+
+The figure is low because **the history is additive** - samples are added once
+and rarely edited, so most events are a unit's first appearance and there is
+nothing for identity to avoid. That is 048's lesson about yt-dlp's 1043 site
+extractors in another language, and 049 excluded those for exactly this reason.
+Picking this tree for its commit count without checking the shape of its
+history was my mistake, and the 4% is the honest consequence.
+
+**Getting ArkTS there cost four trees, four SDKs and five defects of my own**,
+every one found by running a gate rather than by reasoning about the code: a
+route passing flags where the SDK's `ets` block has no flag; `PerSource`
+keeping a whole closure, so one file's surface was eleven files'; a toolchain
+config pinned to the tip, so only the tip's module aliases ever resolved; an
+alias reader blind to `package.json`, where the older half of a history
+declares its modules; and a clone that could not check out an **LFS**
+repository, which made six slices spend 34 minutes each failing every checkout
+and report a clean, plausible, entirely empty history. Three of those produced
+a silent zero that looked exactly like a finding.
+
+And one thing no amount of work here fixes: **OpenHarmony's own applications
+cannot be compiled against a published SDK at all.** `PhotoAsset.open` is a
+system member, and the public SDK strips them - measured on API 11, 18, 20 and
+26, on a release branch as well as on master. Settings, Photos, Notes and
+Launcher are all system apps, so the samples repository was the only buildable
+ArkTS tree with real history within reach.
 
 **Swift reaches 6 of 7** in
 [044](experiments/044-swift-interface-in-the-product/RESULT.md): it already

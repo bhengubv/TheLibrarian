@@ -1,7 +1,13 @@
-# 058 — two histories attempted, and the wall one of them hit
+# 058 — two histories replayed, and the five defects between them
 
-> **Java is 7 of 7 and ArkTS is not, and the reason moved three times before it
-> settled.** The product handed tsc its options as **command-line flags**, and
+> **Both reached 7 of 7, and the ladder is 70 of 70.** Java at 61% over 1425
+> commits of jsoup; ArkTS at 4% over 2325 commits of OpenHarmony's app samples,
+> which is the lowest figure in the range and says so on the ladder. Five
+> defects of mine stood between here and there, and every one was caught by
+> running a gate rather than by reasoning about the code.
+>
+> The original reason this was two experiments in one: ArkTS's route was the
+> wall before its fixture was.** The product handed tsc its options as **command-line flags**, and
 > ArkUI's grammar only exists for the compiler when the SDK's
 > `compilerOptions.ets` block reaches it from a **tsconfig**. There is no flag
 > for it, so `Column() {` inside `build()` was a syntax error, which is most of
@@ -359,6 +365,64 @@ downloadable at all.
 What ArkTS's rung 7 needs is therefore narrower and harder than a download: an
 ArkTS project written against a PUBLIC OpenHarmony SDK, with real history. That
 is a fixture search, not an engineering task, and it is where this stops.
+
+### And then it was replayed, on the one buildable tree left
+
+OpenHarmony's own applications are out, permanently. What is left that is
+written against a PUBLIC SDK is `applications_app_samples` - the sample
+applications - on the release branch that pairs with the SDK fetched here. Six
+slices, API 11:
+
+```
+  commits touching the scope            2325
+  unit-modification events              2019
+  units first seen                      2838
+  refused                               3509
+  propagates                            1920
+  AVOIDED                                 99     4%
+```
+
+**2019 events over 2838 units is the second-largest denominator in this
+project**, after Python's 3039. Four percent is the lowest non-zero figure in
+the range, and the reason is not the route:
+
+**the history is ADDITIVE.** A sample app is added once and rarely edited, so
+most events are a unit's first appearance - 2838 of them - and a unit seen once
+has nothing to be compared against. That is 048's finding about yt-dlp's 1043
+site extractors, which 049 excluded from Python's scope for exactly this
+reason. Choosing this tree for its commit count without looking at the shape of
+its history was a mistake, and 4% is its honest consequence.
+
+**Both gates ran.** The audit read every one of the 99 avoided events: 72
+touched nothing a dependent sees, 27 flagged, none had an empty diff, and the
+same classifier flags 23 of 60 propagating events. One flag is worth quoting
+because of what it turned out to be - a file added at `0699daf0` with content
+identical to its version at `ad57b3ac`, because the commit between them was a
+revert and that one a revert of the revert. Identity recognised the restored
+bytes. Five of the 99 are that shape.
+
+The refusals bucket into ordinary API drift between the samples' eras and one
+SDK - `TS2352` conversions, `TS2304` and `TS2552` missing names, `TS2694` a
+namespace member that moved, `TS2307` modules a later SDK renamed. No crashes,
+no missing project modules, nothing left of the harness's own making.
+
+### Three silent zeros, and the gate that caught each one
+
+Each of these produced a clean, plausible, entirely empty or inflated result
+that would have been publishable:
+
+| what | how it looked | how it was caught |
+| --- | --- | --- |
+| a **blobless** clone as the fixture | the replay ran and recorded nothing | reading its log instead of its summary |
+| the sampler's `NR % 1` | "0 of 30 files, surfaced 0" | a tree smaller than the sample size |
+| **LFS** in the samples repo | six slices, 34 minutes each, zero events | checking why, not that |
+
+And two that inflated rather than emptied: the config pinned to the tip, which
+cost 112 events; and the alias reader blind to `package.json`, whose fix made
+slice 2 go from 48 avoided to 0 and settled the diagnosis. A correction that
+lowers your own figure is worth more than one that raises it.
+
+### What was eliminated, and how
 
 ### What was eliminated, and how
 

@@ -34,7 +34,12 @@ for j in "$JAVA_DEPS"/*.jar; do [ -f "$j" ] && CP="$CP$(cygpath -w "$j");"; done
 
 rm -rf "$WORK"; mkdir -p "$WORK"
 CLONE="$WORK/clone"
-git clone --quiet --no-hardlinks "$FIXTURE" "$CLONE" || { echo "clone failed"; exit 1; }
+# LFS off, for the reason the replay harness documents: a repository that
+# keeps binaries in LFS cannot be checked out from a local clone, and every
+# checkout here would fail silently and explain nothing.
+git clone -c filter.lfs.smudge=cat -c filter.lfs.process= \
+    -c filter.lfs.required=false --quiet --no-hardlinks "$FIXTURE" "$CLONE" \
+  || { echo "clone failed"; exit 1; }
 
 : >"$WORK/refusals.tsv"
 for w in "$@"; do

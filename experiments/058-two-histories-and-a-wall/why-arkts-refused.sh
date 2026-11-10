@@ -31,7 +31,12 @@ WORK=${WORK:-"$(cygpath -u "${TEMP:-/tmp}" 2>/dev/null || echo /tmp)/librarian-0
 
 rm -rf "$WORK"; mkdir -p "$WORK"
 CLONE="$WORK/clone"
-git clone --quiet --no-hardlinks "$FIXTURE" "$CLONE" || { echo "clone failed"; exit 1; }
+# LFS off, for the reason the replay harness documents: a repository that
+# keeps binaries in LFS cannot be checked out from a local clone, and every
+# checkout here would fail silently and explain nothing.
+git clone -c filter.lfs.smudge=cat -c filter.lfs.process= \
+    -c filter.lfs.required=false --quiet --no-hardlinks "$FIXTURE" "$CLONE" \
+  || { echo "clone failed"; exit 1; }
 
 # The replay's own config, so the sample is explained under the conditions it
 # refused under. Its `paths` point at the replay's clone, so they are rewritten

@@ -187,11 +187,24 @@ rm -rf "$CLONE" "$CAT" "$BLOB" "$OUT"
 mkdir -p "$BLOB" "$OUT"
 : > "$EVENTS"
 
+# LFS IS TURNED OFF IN THE CLONE, and not as a convenience.
+#
+# A repository that keeps binaries in Git LFS cannot be checked out from a
+# local clone: the objects are not there and there is no endpoint to fetch
+# them from, so `git checkout` dies with `smudge filter lfs failed` on the
+# first jar it meets. OpenHarmony's app samples do this, and the replay spent
+# 34 minutes per slice failing every checkout and reporting ZERO events - a
+# silent nothing that looks exactly like a history with no changes in it.
+#
+# Pointer files instead of binaries is the right trade here: no route in this
+# project reads a jar or a PNG, and a surface is computed from source.
+LFS_OFF=(-c filter.lfs.smudge=cat -c filter.lfs.process= -c filter.lfs.required=false)
+
 if [ "$CHECKOUT" = yes ]; then
-  git clone --quiet --no-hardlinks "$FIXTURE" "$CLONE" 2>/dev/null \
+  git clone "${LFS_OFF[@]}" --quiet --no-hardlinks "$FIXTURE" "$CLONE" 2>/dev/null \
     || { echo "could not clone $FIXTURE"; exit 1; }
 else
-  git clone --quiet --no-hardlinks --no-checkout "$FIXTURE" "$CLONE" 2>/dev/null \
+  git clone "${LFS_OFF[@]}" --quiet --no-hardlinks --no-checkout "$FIXTURE" "$CLONE" 2>/dev/null \
     || { echo "could not clone $FIXTURE"; exit 1; }
 fi
 
@@ -230,8 +243,17 @@ if [ "$LANG_" = arkts ]; then
     done
   fi
   : > "$GLOBALS"
-  for f in "$SDK/component"/*.d.ts; do
-    printf '/// <reference path="%s" />\n' "$(cygpath -m "$f")" >> "$GLOBALS"
+  # TWO directories, not one: `component/` is ArkUI's types and
+  # `build-tools/ets-loader/declarations/` is `global.d.ts` - console,
+  # setTimeout, what every file uses. Leaving the second out produced
+  # `TS2584: Cannot find name` on 6 of 24 sampled files, which reads as the
+  # tree's fault and is the harness's.
+  for d in "$SDK/component" "$SDK/build-tools/ets-loader/declarations"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.d.ts; do
+      [ -f "$f" ] || continue
+      printf '/// <reference path="%s" />\n' "$(cygpath -m "$f")" >> "$GLOBALS"
+    done
   done
   echo "SDK declarations merged into $DECLS, $(ls "$DECLS" | wc -l) entries"
   # The clone is already at its tip here: the per-commit checkout happens

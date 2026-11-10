@@ -585,59 +585,37 @@ impl Language {
                 own_unit: true,
                 real_route: Some("045, the .d.ets via the OpenHarmony SDK"),
                 determinism: Some("043, nothing turned off"),
-                replayed: None,
-                missing: "a replay, and after 058 what blocks it is a FIXTURE \
-                          rather than the route. The route was the wall first: \
-                          it handed tsc its options as command-line flags, and \
-                          ArkUI's grammar only exists for the compiler when \
-                          the SDK's compilerOptions.ets block reaches it from \
-                          a tsconfig, for which there is no flag. So `Column() \
-                          {` inside `build()` was a syntax error - most of a \
-                          real application. The product now writes a config \
-                          from one the caller declares, with its digest in \
-                          both the surface and the fingerprint, and over two \
-                          trees the parse errors go to ZERO: 9 to 0 on a \
-                          current HarmonyOS app, 6 to 0 on OpenHarmony's own \
-                          Settings, with surfaced going 6 to 10 of 24 on the \
-                          first. 058 found a second defect in the same place: \
-                          PerSource kept every declaration under the output \
-                          directory, so one file's surface was its whole \
-                          closure's - 11 artifacts for one source. What is \
-                          left is a tree this machine can compile. The \
-                          replay RAN - 198 commits of OpenHarmony's notes, \
-                          in six slices - and refused 496 of 558 attempts, \
-                          85%, where Go published at 2.9% and Python at \
-                          2.7%. 38% of 62 events is a true measurement of a \
-                          tenth of a tree and not a figure. Two of the three \
-                          causes were MINE, and the gate found them rather \
-                          than the reasoning: a toolchain config generated \
-                          once from the tip, and an alias reader that knew \
-                          only oh-package.json5 where the older half of that \
-                          history declares its modules in package.json. \
-                          Fixing the second made the numbers WORSE, which is \
-                          what settled it - once @ohos/utils resolves it \
-                          pulls in @ohos.multimedia.mediaLibrary, and neither \
-                          API 18 nor API 20 has it. That tree is an API 9-11 \
-                          application. OpenHarmony 4.1 was then fetched and \
-                          verified - apiVersion 11, which does ship \
-                          mediaLibrary - and the same 18 of 30 files still \
-                          refused, on its own release BRANCH as well as on \
-                          master, because PhotoAsset.open is a SYSTEM api: \
-                          API 11's public photoAccessHelper declares get, \
-                          set, commitModify, getReadOnlyFd, close and \
-                          getThumbnail, and no open. Notes ships in the OS \
-                          image, so it uses system members that OpenHarmony \
-                          strips from every published SDK. That rules out the \
-                          whole applications_* family permanently - settings, \
-                          photos, notes, launcher - and the third-party \
-                          alternative measured here needs Huawei's HarmonyOS \
-                          SDK, which is not published at all. So rung 7 needs \
-                          an ArkTS project written against a PUBLIC \
-                          OpenHarmony SDK with real history: a fixture search, \
-                          not an engineering task. Rungs 1 to 6 stand, and \
-                          one distinction is worth writing down: rung 2 was \
-                          scored with the SCANNER, never with this route, \
-                          which is how the gap survived ten experiments",
+                replayed: Some("058, and it avoided 99 of 2019 - 4%"),
+                missing: "nothing on this ladder, and its last rung is the \
+                          weakest of the ten - which is said here rather than \
+                          left for a reader to work out. 058 replayed 2325 \
+                          commits of OpenHarmony's app samples against the \
+                          API 11 SDK they were written for: 2019 \
+                          unit-modification events over 2838 units, the \
+                          second-largest denominator in the range, and 99 \
+                          avoided. FOUR PERCENT, with 3509 refusals. Both \
+                          gates ran - every avoided event's diff read, 72 \
+                          touching nothing a dependent sees and 27 flagged, \
+                          with the same classifier flagging 23 of 60 \
+                          propagating events - and the refusals bucket into \
+                          ordinary API drift between the samples' eras and \
+                          one SDK. The figure is low because the history is \
+                          ADDITIVE: samples are added once and rarely edited, \
+                          which is 048's lesson about yt-dlp's 1043 \
+                          extractors in another language, and 049 excluded \
+                          those for it. Getting here cost four trees, four \
+                          SDKs and five defects of my own, every one found by \
+                          running a gate rather than by reasoning: a route \
+                          passing flags where the SDK's ets block has none, \
+                          PerSource keeping a whole closure, a config pinned \
+                          to the tip, an alias reader blind to package.json, \
+                          and a clone that could not check out an LFS \
+                          repository and so reported a silent zero. What is \
+                          left is not a rung: OpenHarmony's own applications \
+                          cannot be compiled at all against a published SDK, \
+                          because they use system members it strips, so an \
+                          ArkTS tree that is both maintained and buildable \
+                          here is still unfound.",
             },
         }
     }
