@@ -20,6 +20,7 @@ mod build;
 mod cc;
 mod catalogue;
 mod cs;
+mod cxx;
 mod declared;
 mod citations;
 mod identity;
@@ -316,6 +317,13 @@ fn main() {
         }
         "cs" => {
             if let Err(e) = cs::driver::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "cxx" => {
+            if let Err(e) = cxx::driver::run(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

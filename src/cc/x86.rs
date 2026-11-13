@@ -459,13 +459,24 @@ impl<'a> Gen<'a> {
     fn global(&mut self, g: &Global) -> Result<(), Error> {
         let size = self.types.size_of(g.ty).max(1);
         let align = self.types.align_of(g.ty).max(1);
-        if !g.is_static {
-            let s = format!("  .globl {}", g.name);
-            self.raw(&s);
-        }
         let zero = matches!(g.init, Init::None);
-        let sect = if zero { "  .bss" } else { "  .data" };
-        self.raw(sect);
+        if g.is_comdat {
+            let sect = if zero { "bss" } else { "data" };
+            let s = format!(
+                "  .section .{}.{},\"awG\",@progbits,{},comdat",
+                sect, g.name, g.name
+            );
+            self.raw(&s);
+            let w = format!("  .weak {}", g.name);
+            self.raw(&w);
+        } else {
+            if !g.is_static {
+                let s = format!("  .globl {}", g.name);
+                self.raw(&s);
+            }
+            let sect = if zero { "  .bss" } else { "  .data" };
+            self.raw(sect);
+        }
         let a = format!("  .align {align}");
         self.raw(&a);
         let l = format!("{}:", g.name);
@@ -581,15 +592,38 @@ impl<'a> Gen<'a> {
         }
         let frame = ((off + 15) / 16 * 16) as u64;
 
-        if !f.is_static {
-            let s = format!("  .globl {}", f.name);
+        if f.is_comdat {
+            // Its own section group, so the linker keeps one copy of the
+            // many that every unit using it emits.
+            let s = format!(
+                "  .section .text.{},\"axG\",@progbits,{},comdat",
+                f.name, f.name
+            );
             self.raw(&s);
+            let w = format!("  .weak {}", f.name);
+            self.raw(&w);
+        } else {
+            if !f.is_static {
+                let s = format!("  .globl {}", f.name);
+                self.raw(&s);
+            }
+            self.raw("  .text");
         }
-        self.raw("  .text");
         let t = format!("  .type {}, @function", f.name);
         self.raw(&t);
         let l = format!("{}:", f.name);
         self.raw(&l);
+        // The other names for this code, in the same section group.
+        for a in &f.aliases {
+            let g = if f.is_comdat {
+                format!("  .weak {a}")
+            } else {
+                format!("  .globl {a}")
+            };
+            self.raw(&g);
+            let s = format!("  .set {a}, {}", f.name);
+            self.raw(&s);
+        }
         self.emit("push %rbp");
         self.emit("mov %rsp, %rbp");
         if frame > 0 {
@@ -1479,10 +1513,31 @@ impl<'a> Gen<'a> {
             (2, true) => "movswl %ax, %eax",
             (2, false) => "movzwl %ax, %eax",
             // Narrowing to 32 bits clears the top half, which is the
-            // conversion. Widening a signed 32 to 64 needs the sign.
+            // conversion.
             (4, _) => "mov %eax, %eax",
-            (8, true) if self.types.size_of(from) < 8 => "movsx %eax, %rax",
-            (8, false) if self.types.size_of(from) < 8 => "mov %eax, %eax",
+            // WIDENING IS KEYED ON THE SOURCE'S SIGN, NOT THE DESTINATION'S.
+            //
+            // C converts the VALUE first and only then reduces it modulo the
+            // destination's range, so `(unsigned long)(int)-1` is
+            // 0xFFFFFFFFFFFFFFFF: the -1 widens by sign extension and the
+            // reinterpretation changes no bits. Keying on the destination
+            // zero-extended it to 0x00000000FFFFFFFF instead - a different
+            // number, and one that compares unequal to the same expression
+            // written any other way.
+            //
+            // tinyxml2 asks `nBytes == static_cast<size_t>(-1)` to find out
+            // whether a length was given. The comparison was false, so it
+            // never called `strlen`, and `new char[nBytes+1]` asked for
+            // 0xFFFFFFFF+1 bytes of... it allocated, and then `memcpy` was
+            // handed a length of 4 billion. The C test suite never caught
+            // this: libuv passes 426 tests identically with it in place.
+            (8, _) if self.types.size_of(from) < 8 => {
+                if self.types.is_signed(from) {
+                    "movsx %eax, %rax"
+                } else {
+                    "mov %eax, %eax"
+                }
+            }
             _ => return Ok(()),
         };
         self.emit(s);

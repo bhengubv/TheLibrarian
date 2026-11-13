@@ -733,6 +733,26 @@ pub struct Function {
     /// full of `static inline` helpers hands every unit dozens of them.
     pub mentions: Vec<String>,
     pub from_header: bool,
+    /// OTHER NAMES FOR THE SAME CODE, emitted as assembler aliases.
+    ///
+    /// The Itanium ABI gives a constructor two names - `C1` for a complete
+    /// object and `C2` for a base subobject - and a destructor three. Without
+    /// virtual bases they are the same code, and every compiler emits one
+    /// body with the others aliased to it. A separately compiled DERIVED
+    /// constructor calls the base's `C2`, so a library that defines only `C1`
+    /// cannot be linked against one.
+    pub aliases: Vec<String>,
+    /// EMIT THIS DEFINITION AS A WEAK COMDAT GROUP of its own.
+    ///
+    /// C++ requires an inline function, a member defined inside its class and
+    /// a template instantiation to be emitted by EVERY unit that uses one,
+    /// and then for the linker to keep a single copy. The mechanism is a
+    /// section group: `.section .text.NAME,"axG",@progbits,NAME,comdat` with
+    /// a `.weak` symbol. Emitting them as ordinary strong globals - which is
+    /// what this compiler did - means two units that both use one cannot be
+    /// linked together: `multiple definition of ...`. The C front end never
+    /// sets this; C has no such entities.
+    pub is_comdat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -756,6 +776,9 @@ pub struct Global {
     /// Declared but not defined here.
     pub is_extern: bool,
     pub loc: Loc,
+    /// A weak comdat group - see `Function::is_comdat`. A vtable is the
+    /// object this matters for.
+    pub is_comdat: bool,
 }
 
 /// One row of the PUBLISHED SURFACE: a declaration, every name a unit could

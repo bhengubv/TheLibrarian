@@ -159,6 +159,27 @@ const PUNCT: &[&str] = &[
     "=", ",", "#",
 ];
 
+/// The punctuators C++ adds, in the same longest-first order.
+///
+/// A SEPARATE TABLE RATHER THAN THREE MORE ENTRIES IN THE ONE ABOVE. None of
+/// these can appear in valid C, so merging them would be safe in theory - and
+/// the C compiler is the thing that builds libuv and passes its test suite,
+/// which is not a thing to put at risk for three strings. The dialect is a
+/// parameter, so the C path lexes exactly the bytes it lexed before.
+const PUNCT_CXX: &[&str] = &[
+    "...", "<<=", ">>=", "->*", "...", "<=>", "->", ".*", "::", "++", "--", "<<", ">>", "<=",
+    ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "<:",
+    ":>", "<%", "%>", "%:", "[", "]", "(", ")", "{", "}", ".", "&", "*", "+", "-", "~", "!",
+    "/", "%", "<", ">", "^", "|", "?", ":", ";", "=", ",", "#",
+];
+
+/// Which language's lexical grammar to use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialect {
+    C,
+    Cxx,
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub loc: Loc,
@@ -171,11 +192,17 @@ struct Lexer<'a> {
     i: usize,
     line: u32,
     col: u32,
+    dialect: Dialect,
 }
 
 /// Tokenise one file into preprocessing tokens, newlines included.
 pub fn tokenise(file: FileId, text: &str) -> Result<Vec<Token>, Error> {
-    let mut lx = Lexer { src: text.as_bytes(), file, i: 0, line: 1, col: 1 };
+    tokenise_as(file, text, Dialect::C)
+}
+
+/// The same, for a named dialect.
+pub fn tokenise_as(file: FileId, text: &str, dialect: Dialect) -> Result<Vec<Token>, Error> {
+    let mut lx = Lexer { src: text.as_bytes(), file, i: 0, line: 1, col: 1, dialect };
     lx.run()
 }
 
@@ -309,6 +336,15 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            // A RAW STRING, `R"delim(...)delim"`, whose body is not scanned
+            // for escapes or quotes at all. It has to be recognised before the
+            // ordinary identifier path, because `R` is an identifier character.
+            if self.dialect == Dialect::Cxx {
+                if let Some(t) = self.raw_string(loc, had_space, was_bol)? {
+                    out.push(t);
+                    continue;
+                }
+            }
             // An identifier, or a prefixed character or string literal. The
             // prefix cases have to be tried first: `L"x"` is one token, not an
             // identifier followed by a string.
@@ -343,7 +379,11 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            if let Some(p) = PUNCT.iter().find(|p| self.starts_with(p)) {
+            let table = match self.dialect {
+                Dialect::C => PUNCT,
+                Dialect::Cxx => PUNCT_CXX,
+            };
+            if let Some(p) = table.iter().find(|p| self.starts_with(p)) {
                 for _ in 0..p.len() {
                     self.bump();
                 }
@@ -374,6 +414,57 @@ impl<'a> Lexer<'a> {
 
     fn make(&self, kind: Kind, text: String, loc: Loc, space_before: bool, at_bol: bool) -> Token {
         Token { kind, text, loc, space_before, at_bol, no_expand: Vec::new() }
+    }
+
+    /// `R"delim(anything at all)delim"`, if one starts here.
+    ///
+    /// The delimiter exists so the body can contain a quote, a backslash or
+    /// `)` - which is the entire point of the form, and why the body is copied
+    /// byte for byte rather than going through `quoted`.
+    fn raw_string(
+        &mut self,
+        loc: Loc,
+        space: bool,
+        bol: bool,
+    ) -> Result<Option<Token>, Error> {
+        // `R"`, or one of the encoding prefixes followed by `R"`.
+        let mut n = 0usize;
+        for p in ["u8R", "uR", "UR", "LR", "R"] {
+            if self.src[self.i..].starts_with(p.as_bytes()) && self.at(p.len()) == b'"' {
+                n = p.len();
+                break;
+            }
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        for _ in 0..=n {
+            text.push(self.bump() as char); // the prefix and the quote
+        }
+        let mut delim = String::new();
+        while self.i < self.src.len() && self.peek() != b'(' {
+            delim.push(self.bump() as char);
+        }
+        if self.i >= self.src.len() {
+            return Err(Error { loc, message: "unterminated raw string delimiter".into() });
+        }
+        text.push(self.bump() as char); // the `(`
+        let close = format!("){delim}\"");
+        loop {
+            if self.i >= self.src.len() {
+                return Err(Error { loc, message: "unterminated raw string".into() });
+            }
+            if self.starts_with(&close) {
+                for _ in 0..close.len() {
+                    text.push(self.bump() as char);
+                }
+                return Ok(Some(self.make(Kind::Str, text, loc, space, bol)));
+            }
+            // A newline inside a raw string is part of it, and `bump` keeps the
+            // line count right.
+            text.push(self.bump() as char);
+        }
     }
 
     /// `u8`, `u`, `U`, `L` before a quote. Returns the prefix length.

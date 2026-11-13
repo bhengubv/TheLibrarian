@@ -211,3 +211,31 @@ read-only and this suite writes files into its working directory. It refuses
 to report a rate if the extracted test list is implausibly short — the first
 run of it reported a suite of **one** file, because libuv's CMakeLists in a
 Windows checkout is CRLF and the extraction was anchored on `$`.
+
+## A second harness, and one test that did not agree
+
+`suite-windows.sh` runs the same comparison with a **Windows-built**
+`librarian.exe` driven from WSL, which is the arrangement the C++ front end
+is developed under. Its floor is different from `suite.sh`'s above (398 pass,
+85 fail, 1 timeout under gcc rather than 426/57/1), because it builds and
+runs from a Windows checkout and more of the environment-dependent cases fall
+over. The comparison is still the measurement.
+
+On 2026-11-13 that harness reported **one test failing under librarian's
+library and not under gcc's**: `spawn_exercise_sigchld_issue`, three suite
+runs in a row, and still on our side when `order.sh` reversed the running
+order. **It was not a defect in librarian's output**, and the account is
+`experiments/063-libuv-sigchld`:
+
+- the real test, run alone twenty times under each build, alternating, fails
+  **20 of 20 under gcc's library as well as ours**;
+- 033's own run stage, re-run with the same binaries once the investigation
+  was done, reports `gcc 397/86/1` and `lib 397/86/1` and prints "none - the
+  same tests fail in both builds". gcc went 398 to 397: it now fails the test
+  too.
+
+The test exists to provoke a kernel into losing SIGCHLD, and on WSL2 it
+succeeds. It went from working-sometimes to working-never during the
+investigation and took the asymmetry with it. **It is now a test this
+comparison cannot see past on this machine** - failing on both sides, it
+could hide a real difference as easily as it invented one.

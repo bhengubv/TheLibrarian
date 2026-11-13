@@ -844,6 +844,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     None => self.unit.globals.push(Global {
+                        is_comdat: false,
                         name,
                         ty,
                         init,
@@ -905,6 +906,8 @@ impl<'a> Parser<'a> {
         self.in_func = was_in_func;
         self.pop_scope();
         self.unit.functions.push(Function {
+            is_comdat: false,
+            aliases: Vec::new(),
             // Filled in by the caller once the body's tokens are known.
             mentions: Vec::new(),
             from_header: false,
@@ -1883,6 +1886,7 @@ impl<'a> Parser<'a> {
                 };
                 let ty = self.complete_array(ty, &init);
                 self.unit.globals.push(Global {
+                    is_comdat: false,
                     name: label.clone(),
                     ty,
                     init,

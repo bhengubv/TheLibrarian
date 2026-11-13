@@ -196,6 +196,9 @@ fn signature(
 }
 
 pub struct Pp {
+    /// Which language's lexical grammar the files are read in. C unless the
+    /// C++ driver says otherwise, so nothing about the C compiler moves.
+    pub dialect: lex::Dialect,
     pub macros: HashMap<String, Macro>,
     /// ONE ordered search list, `-I` entries first, then `-isystem`.
     ///
@@ -252,8 +255,21 @@ pub struct Pp {
 const MAX_INCLUDE_DEPTH: usize = 200;
 
 impl Pp {
+    /// The same, reading C++.
+    pub fn new_cxx() -> Pp {
+        let mut pp = Pp::new();
+        pp.dialect = lex::Dialect::Cxx;
+        // `__cplusplus` is what every header tests to decide whether it is
+        // being read by a C++ compiler, and the value is the standard's
+        // version. C++17's is 201703.
+        pp.define_simple("__cplusplus", "201703L");
+        pp.define_simple("__GXX_EXPERIMENTAL_CXX0X__", "1");
+        pp
+    }
+
     pub fn new() -> Pp {
         let mut pp = Pp {
+            dialect: lex::Dialect::C,
             macros: HashMap::new(),
             dirs: Vec::new(),
             cur_dir: None,
@@ -349,6 +365,18 @@ impl Pp {
         if f.seen_dep.insert(name.to_string()) {
             f.facts.deps.push((name.to_string(), sig));
         }
+    }
+
+    /// One object-like macro with a value, for the few a dialect adds.
+    pub fn define_simple(&mut self, name: &str, value: &str) {
+        let body = match lex::tokenise(FileId(0), value) {
+            Ok(t) => strip_ends(t),
+            Err(_) => vec![number_token(value)],
+        };
+        self.macros.insert(
+            name.to_string(),
+            Macro::new(name.to_string(), None, false, body, true),
+        );
     }
 
     fn define_builtins(&mut self) {
@@ -558,7 +586,7 @@ impl Pp {
         }
         self.opened.push(path.to_path_buf());
         let t_lex = std::time::Instant::now();
-        let toks = lex::tokenise(file, &text)?;
+        let toks = lex::tokenise_as(file, &text, self.dialect)?;
         stats::add(&stats::LEX_NS, t_lex.elapsed());
         stats::bump(&stats::FILES, 1);
         stats::bump(&stats::BYTES, text.len() as u64);
@@ -578,7 +606,7 @@ impl Pp {
         src: &mut Sources,
     ) -> Result<Vec<Token>, Error> {
         let file = src.add(name.to_string(), text.to_string());
-        let toks = lex::tokenise(file, text)?;
+        let toks = lex::tokenise_as(file, text, self.dialect)?;
         self.run_tokens(toks, Path::new(name), src)
     }
 
@@ -1094,44 +1122,97 @@ impl Pp {
                 i = next;
                 continue;
             }
-            // THE `__has_*` FAMILY.
-            //
-            // clang's own resource headers open with
-            //
-            //     #if defined(__MVS__) && __has_include_next(<stddef.h>)
-            //
-            // and use `__has_builtin`, `__has_attribute`, `__has_feature` and
-            // `__has_extension` throughout. An unknown identifier evaluates to
-            // 0, which is right, but its ARGUMENT LIST is left behind and then
-            // fails to parse - so the whole family has to be consumed here
-            // whether or not it is understood.
-            //
-            // `__has_include` is answered for real, because a header that asks
-            // whether a header exists and is told "no" when it does will take a
-            // different branch and produce a different program.
-            //
-            // The rest answer 0: this compiler does not have those builtins,
-            // attributes or extensions, and claiming otherwise would make a
-            // header compile code against a feature that is not there.
-            // The rule is general rather than a list of names, because a list
-            // is whack-a-mole: `__has_include_next` was followed by
-            // `__has_feature`, then by `__building_module`, each one a separate
-            // failure three headers deeper than the last.
-            //
-            // An identifier in an `#if` that is NOT a known macro and IS
-            // followed by `(` can only be a compiler predicate. The standard
-            // already says the identifier is 0; the argument list is what is
-            // left behind to fail parsing. Checking the macro table first is
-            // what keeps a real function-like macro call from being swallowed.
             if t.kind == Kind::Ident {
                 let probe = t.text.clone();
                 self.consult(&probe);
             }
+            pre.push(t.clone());
+            i += 1;
+        }
+
+        let mut expanded = self.expand_tokens(pre, src)?;
+        expanded.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
+        // AND AGAIN, ON WHAT EXPANSION PRODUCED.
+        //
+        // The pass above catches `__has_include` as it is WRITTEN. libstdc++
+        // hides it behind a macro:
+        //
+        //     #define _GLIBCXX_USE_TBB_PAR_BACKEND __has_include(<tbb/tbb.h>)
+        //     #if _GLIBCXX_USE_TBB_PAR_BACKEND
+        //
+        // so the predicate only appears after the macro is expanded, and its
+        // argument list was left behind to fail parsing - "unexpected `(` in
+        // #if", 873 lines into `bits/c++config.h`, which is the first thing
+        // `#include <cstdio>` reaches.
+        //
+        // `defined` is NOT re-run here, and that is deliberate: expanding it
+        // loses the name it was asking about, so it can only be resolved
+        // before expansion.
+        expanded = self.has_predicates(&expanded, dir, src)?;
+        expanded.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
+        if expanded.is_empty() {
+            return Err(err(at, "#if with no condition"));
+        }
+        let mut ev = CondEval { toks: &expanded, i: 0, live: true };
+        let v = ev.ternary()?;
+        if ev.i != ev.toks.len() {
+            return Err(err(expanded[ev.i].loc, format!("unexpected {} in #if", expanded[ev.i])));
+        }
+        Ok(v)
+    }
+
+    /// Answer the `__has_*` predicates in a token list.
+    ///
+    /// Run BEFORE and AFTER expansion: `bits/c++config.h` line 873 is
+    /// `#if _GLIBCXX_HAS_BUILTIN(...)`, a macro whose body is
+    /// `__has_builtin`, so the predicate only exists once the macro has
+    /// been expanded - and before that pass there was nothing to answer.
+    ///
+    // THE `__has_*` FAMILY.
+    //
+    // clang's own resource headers open with
+    //
+    //     #if defined(__MVS__) && __has_include_next(<stddef.h>)
+    //
+    // and use `__has_builtin`, `__has_attribute`, `__has_feature` and
+    // `__has_extension` throughout. An unknown identifier evaluates to
+    // 0, which is right, but its ARGUMENT LIST is left behind and then
+    // fails to parse - so the whole family has to be consumed here
+    // whether or not it is understood.
+    //
+    // `__has_include` is answered for real, because a header that asks
+    // whether a header exists and is told "no" when it does will take a
+    // different branch and produce a different program.
+    //
+    // The rest answer 0: this compiler does not have those builtins,
+    // attributes or extensions, and claiming otherwise would make a
+    // header compile code against a feature that is not there.
+    // The rule is general rather than a list of names, because a list
+    // is whack-a-mole: `__has_include_next` was followed by
+    // `__has_feature`, then by `__building_module`, each one a separate
+    // failure three headers deeper than the last.
+    //
+    // An identifier in an `#if` that is NOT a known macro and IS
+    // followed by `(` can only be a compiler predicate. The standard
+    // already says the identifier is 0; the argument list is what is
+    // left behind to fail parsing. Checking the macro table first is
+    // what keeps a real function-like macro call from being swallowed.
+    fn has_predicates(
+        &mut self,
+        toks: &[Token],
+        dir: &Path,
+        src: &mut Sources,
+    ) -> Result<Vec<Token>, Error> {
+        let mut out: Vec<Token> = Vec::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = &toks[i];
             if t.kind == Kind::Ident && !self.macros.contains_key(&t.text) {
-                let has_args = line.get(i + 1).map(|n| n.is_punct("(")) == Some(true);
+                let has_args = toks.get(i + 1).map(|n| n.is_punct("(")) == Some(true);
                 if has_args {
-                    let (inner, after) = balanced(line, i + 1)
-                        .ok_or_else(|| err(t.loc, format!("unterminated {} argument", t.text)))?;
+                    let (inner, after) = balanced(toks, i + 1).ok_or_else(|| {
+                        err(t.loc, format!("unterminated {} argument", t.text))
+                    })?;
                     let v = match t.text.as_str() {
                         "__has_include" | "__has_include_next" => {
                             let next = t.text == "__has_include_next";
@@ -1155,26 +1236,15 @@ impl Pp {
                         }
                         _ => "0",
                     };
-                    pre.push(number_token(v));
+                    out.push(number_token(v));
                     i = after;
                     continue;
                 }
             }
-            pre.push(t.clone());
+            out.push(t.clone());
             i += 1;
         }
-
-        let mut expanded = self.expand_tokens(pre, src)?;
-        expanded.retain(|t| t.kind != Kind::Newline && t.kind != Kind::Eof);
-        if expanded.is_empty() {
-            return Err(err(at, "#if with no condition"));
-        }
-        let mut ev = CondEval { toks: &expanded, i: 0, live: true };
-        let v = ev.ternary()?;
-        if ev.i != ev.toks.len() {
-            return Err(err(expanded[ev.i].loc, format!("unexpected {} in #if", expanded[ev.i])));
-        }
-        Ok(v)
+        Ok(out)
     }
 
     // ------------------------------------------------------------- expansion
