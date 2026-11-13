@@ -308,7 +308,49 @@ pub enum Item {
     Using { path: Vec<String>, whole_namespace: bool },
 }
 
+/// ONE DECLARATION OF THE PUBLISHED SURFACE, as the parser saw it.
+///
+/// The C parser publishes a row carrying a resolved type, because its tree is
+/// typed as it goes. This one cannot. `List<T>::iterator` is a path until
+/// something resolves it, a template is not resolved at all until it is
+/// instantiated, and the tree everything lowers to is the C one, which has no
+/// `const`, no `T&` and no notion of a class. A row rendered through it would
+/// make `void f(const T&)` and `void f(T*)` identical: two overloads, two
+/// symbols, one key, and a change that reaches a dependent without moving
+/// anything.
+///
+/// So a C++ row is keyed on the declaration's TOKENS. That is coarser than a
+/// rendering of a type - renaming a parameter moves the key where it need not,
+/// which costs a rebuild nobody needed - and it is sound, which comes first. A
+/// changed field, base, default argument, inline body or template all move it.
+/// Comments and indentation are not tokens, so they move nothing.
+#[derive(Clone, Debug)]
+pub struct SurfaceRow {
+    /// Every name a unit could write to reach this declaration. Empty is a
+    /// refusal rather than an omission, and those are counted instead.
+    pub names: Vec<String>,
+    /// The digest of this declaration's tokens. No file and no line: a
+    /// declaration that moved down a header has not changed.
+    pub digest: String,
+    /// Declared in the file being compiled rather than in a header.
+    pub is_unit: bool,
+    /// Every identifier this declaration writes, which is what closes the use
+    /// set: a class whose field is a `Node*` depends on `Node`.
+    pub mentions: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
     pub items: Vec<Item>,
+    /// The published surface, one row per declaration, in the order seen.
+    /// Filled by the SAME parse that produces the tree.
+    pub surface: Vec<SurfaceRow>,
+    /// Declarations with no name a unit could cite, counted rather than
+    /// recorded: nothing can cite them, so nothing can be excluded from them.
+    pub anon: usize,
+    /// Every identifier the file being compiled writes itself, which is the
+    /// seed of the use set. Taken from the token stream for the reason the C
+    /// parser takes it from there: a function a unit CALLS appears in no
+    /// declaration of the unit's own.
+    pub mentions: Vec<String>,
 }

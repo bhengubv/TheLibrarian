@@ -49,4 +49,5 @@ pub mod driver;
 pub mod lower;
 pub mod mangle;
 pub mod parse;
+pub mod publish;
 pub mod ty;

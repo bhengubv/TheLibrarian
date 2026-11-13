@@ -844,6 +844,18 @@ pub struct DeclRow {
     /// hex digest contains no identifiers. With the digest alone, M8 moved 40
     /// objects and 11 keys.
     pub body_mentions: Vec<String>,
+    /// A RENDERING SUPPLIED BY THE FRONT END, used instead of rendering `ty`.
+    ///
+    /// The C front end leaves this `None` and the type is rendered, which is
+    /// the finer answer: two declarations of the same type render identically
+    /// however they were spelled.
+    ///
+    /// The C++ front end cannot do that, because this tree is the C one. It
+    /// has no `const`, no `T&` and no notion of a class, so `void f(const T&)`
+    /// and `void f(T*)` would render the same - two overloads, two symbols,
+    /// one key, and a missed change. A C++ row therefore carries a digest of
+    /// its own declaration's TOKENS, which says everything the spelling says.
+    pub rendered: Option<String>,
 }
 
 #[derive(Default)]

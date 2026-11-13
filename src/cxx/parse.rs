@@ -128,14 +128,23 @@ pub struct Parser<'a> {
     /// uses it and merged by the linker, so it has to be a weak comdat group
     /// rather than an ordinary global - see `cc::ast::Function::is_comdat`.
     last_inline: bool,
+    /// The file being compiled, so a declaration can be told from one that
+    /// came out of a header.
+    primary: FileId,
+    /// The published surface so far - see `SurfaceRow`. This is the cheap
+    /// half of identity: the parse is happening anyway and this writes down
+    /// what it found.
+    surface: Vec<SurfaceRow>,
+    /// Declarations with no citable name.
+    unnamed: usize,
 }
 
 pub fn parse(
     toks: Vec<Token>,
     src: &Sources,
-    _primary: FileId,
+    primary: FileId,
 ) -> Result<Unit, Error> {
-    let mut p = Parser::new(toks, src);
+    let mut p = Parser::new(toks, src, primary);
     p.unit()
 }
 
@@ -145,7 +154,7 @@ pub fn tokenise(text: &str, file: FileId) -> Result<Vec<Token>, Error> {
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(toks: Vec<Token>, src: &'a Sources) -> Parser<'a> {
+    pub fn new(toks: Vec<Token>, src: &'a Sources, primary: FileId) -> Parser<'a> {
         let mut toks = toks;
         // The stream must end in Eof, for the same reason the C parser
         // guarantees it rather than trusting its caller: `peek` falls back to
@@ -173,6 +182,9 @@ impl<'a> Parser<'a> {
             last_asm: None,
             last_const: false,
             in_class: 0,
+            primary,
+            surface: Vec::new(),
+            unnamed: 0,
             no_gt: 0,
             last_inline: false,
         }
@@ -507,6 +519,17 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------- the unit
 
     pub fn unit(&mut self) -> Result<Unit, Error> {
+        // Every identifier the file being compiled writes, for the use set's
+        // seed. One pass over tokens that have already been produced.
+        let mut mentions: Vec<String> = Vec::new();
+        {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for t in &self.toks {
+                if t.kind == Kind::Ident && t.loc.file == self.primary && seen.insert(&t.text) {
+                    mentions.push(t.text.clone());
+                }
+            }
+        }
         let mut items = Vec::new();
         while !self.done() {
             if self.eat(";") {
@@ -516,12 +539,134 @@ impl<'a> Parser<'a> {
             items.extend(std::mem::take(&mut self.pending));
             items.extend(got);
         }
-        Ok(Unit { items })
+        Ok(Unit {
+            items,
+            surface: std::mem::take(&mut self.surface),
+            anon: self.unnamed,
+            mentions,
+        })
+    }
+
+    /// One top-level declaration, and its row of the published surface.
+    ///
+    /// The row is recorded HERE rather than in `unit`, so that a declaration
+    /// inside a `namespace` or an `extern "C"` block gets one of its own. A
+    /// namespace that was one row would make every declaration in it depend on
+    /// every other: `namespace std { }` as read through one libstdc++ header
+    /// is thousands of declarations, and a single row over all of them would
+    /// move whenever any one of them did.
+    ///
+    /// A container is told from a declaration by whether parsing it recorded
+    /// anything: if it did, the children have already said what they are and
+    /// an outer row would double-count them.
+    fn item(&mut self) -> Result<Vec<Item>, Error> {
+        let start = self.i;
+        let before = self.surface.len();
+        let got = self.item_inner()?;
+        if self.surface.len() == before {
+            let end = self.i;
+            // The names are gathered before the row is recorded, because
+            // `pending` belongs to `self` and the recording needs `self` too.
+            let mut names = Vec::new();
+            for it in got.iter().chain(self.pending.iter()) {
+                Self::citable(it, &mut names);
+            }
+            // A `using` DECLARES NOTHING, so it is not an unnamed declaration -
+            // it is not a declaration. Counting it as one put 172 of them in
+            // tinyxml2's surface report, where the number is meant to say how
+            // much of the surface nothing can cite.
+            let declares = got
+                .iter()
+                .chain(self.pending.iter())
+                .any(|it| !matches!(it, Item::Using { .. }));
+            if declares {
+                self.record_surface(start, end, names);
+            }
+        }
+        Ok(got)
+    }
+
+    /// The names a unit could write to reach this declaration.
+    fn citable(item: &Item, out: &mut Vec<String>) {
+        match item {
+            Item::Class(c) => out.push(c.name.clone()),
+            // AN ENUMERATOR IS CITABLE ON ITS OWN. `XML_SUCCESS` names no
+            // type, and a unit that writes it depends on the enum it came
+            // from - so the enum's row has to answer to that name too.
+            Item::Enum(e) => {
+                out.push(e.name.clone());
+                for (n, _) in &e.values {
+                    out.push(n.clone());
+                }
+            }
+            Item::Function(f) => out.push(f.name.clone()),
+            Item::Var { name, .. } => out.push(name.clone()),
+            Item::Alias { name, .. } => out.push(name.clone()),
+            // `using namespace std;` declares nothing of its own.
+            Item::Using { .. } => {}
+            // Recorded by its children, which this is never reached for.
+            Item::Namespace { .. } => {}
+        }
+    }
+
+    /// Write down one declaration: what it can be cited by, a digest of its
+    /// tokens, and every identifier it writes.
+    fn record_surface(&mut self, start: usize, end: usize, mut names: Vec<String>) {
+        if start >= end {
+            return;
+        }
+        names.retain(|n| !n.is_empty());
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            self.unnamed += 1;
+            return;
+        }
+        let is_unit = self
+            .toks
+            .get(start)
+            .map(|t| t.loc.file == self.primary)
+            .unwrap_or(false);
+        self.surface.push(SurfaceRow {
+            names,
+            digest: self.digest_tokens(start, end),
+            is_unit,
+            mentions: self.identifiers_in(start, end),
+        });
+    }
+
+    /// The digest of the tokens of one declaration.
+    ///
+    /// Text only. Not the line, not the column, not the file: a declaration
+    /// that moved down a header because something above it grew has not
+    /// changed, and a position leaking into a key is the defect this
+    /// repository has found four times.
+    fn digest_tokens(&self, from: usize, to: usize) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"librarian-cxx-decl-v1");
+        for t in &self.toks[from..to.min(self.toks.len())] {
+            h.update(t.text.as_bytes());
+            h.update([0x1f]);
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    /// Every identifier written between two positions in the stream.
+    fn identifiers_in(&self, from: usize, to: usize) -> Vec<String> {
+        let mut out: Vec<String> = self.toks[from..to.min(self.toks.len())]
+            .iter()
+            .filter(|t| t.kind == Kind::Ident)
+            .map(|t| t.text.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// One top-level declaration, which may produce several items: `int a, b;`
     /// is two, and `struct S { } s;` is a class and a variable.
-    fn item(&mut self) -> Result<Vec<Item>, Error> {
+    fn item_inner(&mut self) -> Result<Vec<Item>, Error> {
         self.last_inline = false;
         self.skip_attributes()?;
         let loc = self.here();

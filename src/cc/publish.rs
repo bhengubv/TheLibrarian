@@ -72,6 +72,14 @@ fn words(s: &str, out: &mut Vec<String>) {
 /// One row's rendering, built at the end of the parse so that every type it
 /// names is as complete as it is ever going to be.
 fn render_row(types: &Types, r: &super::ast::DeclRow) -> String {
+    // A front end that renders its own rows says so, and nothing here second
+    // guesses it. See `DeclRow::rendered`.
+    if let Some(text) = &r.rendered {
+        return match &r.body {
+            Some(d) => format!("{text} {{{}}}", &d[..16]),
+            None => text.clone(),
+        };
+    }
     let head = match r.kind {
         RowKind::Layout => {
             if r.is_typedef {

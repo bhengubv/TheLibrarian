@@ -737,6 +737,9 @@ pub struct Headers {
     /// even by a unit none of whose own headers changed.
     pub names: Identity,
     by_path: BTreeMap<String, Identity>,
+    /// The project root these paths are relative to, so that a file which was
+    /// read and NOT collected can still be hashed. See `fingerprint`.
+    root: PathBuf,
 }
 
 impl Headers {
@@ -777,6 +780,7 @@ pub fn headers_of(project_root: &Path) -> io::Result<Headers> {
         count: found.len(),
         names: hash_bytes(names.as_bytes()),
         by_path,
+        root: project,
     })
 }
 
@@ -950,11 +954,24 @@ pub fn fingerprint(
                 stream.push('\t');
                 match headers.content_of(path) {
                     Some(id) => stream.push_str(id.full()),
-                    // A file that was read and is now gone. Writing `absent`
-                    // keeps this distinct from the stream where it was present,
-                    // so the fingerprint misses and the key is recomputed.
-                    // Skipping the line would make a deletion invisible.
-                    None => stream.push_str("absent"),
+                    // NOT COLLECTED IS NOT THE SAME AS NOT THERE, and writing
+                    // one for the other is a missed change rather than a
+                    // wasted rebuild.
+                    //
+                    // `collect_headers` goes by extension, and C++ spells a
+                    // header several ways C never needed: `.tcc`, `.hxx`, and
+                    // no extension at all. A closure path it did not collect
+                    // was being written as `absent` - a constant - so every
+                    // edit to such a file left the fingerprint where it was
+                    // and the unit was recognised against it.
+                    //
+                    // So the disk is asked. A file that is there is hashed; one
+                    // that is genuinely gone is `absent`, which is what that
+                    // word was for.
+                    None => match std::fs::read(headers.root.join(path)) {
+                        Ok(bytes) => stream.push_str(hash_bytes(&bytes).full()),
+                        Err(_) => stream.push_str("absent"),
+                    },
                 }
                 stream.push('\n');
             }
@@ -973,7 +990,13 @@ fn collect_headers(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
             collect_headers(&path, out)?;
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("h") | Some("hh") | Some("hpp") | Some("inc")
+            // The C++ spellings as well as C's. A header this misses is still
+            // hashed by `fingerprint` when a unit reads it, so the list being
+            // short costs breadth in the fallback digest rather than
+            // soundness - but a project's own headers belong in the broad
+            // digest and in `names`, which is what notices a new file.
+            Some("h") | Some("hh") | Some("hpp") | Some("hxx") | Some("h++")
+                | Some("inc") | Some("ipp") | Some("tcc") | Some("tpp")
         ) {
             out.push(path);
         }
@@ -1036,6 +1059,83 @@ const FINGERPRINTS: &str = "unit-fingerprints";
 /// the other would be a stale artifact served under a name nobody computed.
 const OWN_PARSE_RULES: &str = "own-parse-v2-publish-rows-macros-tested-bodies";
 
+/// WHICH OF OUR TWO FRONT ENDS READS THIS UNIT.
+///
+/// By the source's extension, which is what every driver on earth uses and
+/// what the build file already relies on. A `.c` compiled as C++ is a
+/// different compilation with different rules, so if that is ever wanted it
+/// has to be asked for rather than inferred - and it would be a fact in the
+/// key, not a quiet switch.
+fn is_cxx(source: &Path) -> bool {
+    matches!(
+        source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "cpp" | "cc" | "cxx" | "c++" | "cp" | "ii"
+    )
+}
+
+/// WHAT OUR OWN COMPILER NEEDS, DECLARED.
+///
+/// Every field here changes the output, so every field is a fact in the key
+/// rather than ambient state. The system include path has been that since
+/// `src/cc/sysinclude.sh`; the assembler was not, and was silently whatever
+/// `as` happened to mean on the machine - which is the same defect, in the one
+/// place a build cannot run without.
+#[derive(Clone, Debug, Default)]
+pub struct Ours {
+    /// Our compiler's system include path. A different `stddef.h` is a
+    /// different compilation.
+    pub sysinclude: Vec<PathBuf>,
+    /// The assembler our compiler hands its assembly to. `None` leaves the
+    /// driver's own default, which is `as`.
+    pub assembler: Option<String>,
+    /// Arguments that assembler needs, in order, before its input.
+    pub assembler_flags: Vec<String>,
+}
+
+impl Ours {
+    /// The driver arguments these facts amount to.
+    fn args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for dir in &self.sysinclude {
+            out.push("-isystem".into());
+            out.push(dir.display().to_string());
+        }
+        if let Some(tool) = &self.assembler {
+            out.push("--assembler".into());
+            out.push(tool.clone());
+        }
+        for flag in &self.assembler_flags {
+            out.push("--assembler-flag".into());
+            out.push(flag.clone());
+        }
+        out
+    }
+
+    /// The same facts as one line, for the identity.
+    fn rendered(&self) -> String {
+        let mut s = self
+            .sysinclude
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        if let Some(tool) = &self.assembler {
+            s.push_str("	as=");
+            s.push_str(tool);
+        }
+        for flag in &self.assembler_flags {
+            s.push(' ');
+            s.push_str(flag);
+        }
+        s
+    }
+}
+
 /// What our own compiler said about one unit.
 #[derive(Clone, Debug)]
 pub struct OwnParse {
@@ -1086,19 +1186,15 @@ pub fn own_parse(
     toolchain: &Toolchain,
     project_root: &Path,
     machine: &Option<Identity>,
-    sysinclude: &[PathBuf],
+    ours: &Ours,
     object: Option<&Path>,
 ) -> io::Result<OwnParse> {
     let start = Instant::now();
-    let mut args: Vec<String> = Vec::new();
-    // The system include path, declared on the command line rather than read
-    // from the environment — `src/cc/sysinclude.sh` says why, and it is
-    // identity.rs's rule: a toolchain path that affects the result is a fact in
-    // the key.
-    for dir in sysinclude {
-        args.push("-isystem".into());
-        args.push(dir.display().to_string());
-    }
+    // What our own compiler needs, declared on the command line rather than
+    // read from the environment: `src/cc/sysinclude.sh` says why, and it is
+    // identity.rs's rule, that a toolchain fact which affects the result
+    // belongs in the key.
+    let mut args: Vec<String> = ours.args();
     let mut skip = false;
     for flag in &toolchain.flags {
         if skip {
@@ -1128,7 +1224,16 @@ pub fn own_parse(
     }
     args.push(source.display().to_string());
 
-    let produced = crate::cc::driver::run_capturing(&args).map_err(|e| {
+    // ONE CALL, EITHER FRONT END. Both return the same `Produced`, so the
+    // whole of the rest of this function - the closure, the identity, the
+    // facts that go into it - is written once and serves C and C++ alike.
+    let cxx = is_cxx(source);
+    let produced = if cxx {
+        crate::cxx::driver::run_capturing(&args)
+    } else {
+        crate::cc::driver::run_capturing(&args)
+    }
+    .map_err(|e| {
         io::Error::other(format!(
             "our own compiler would not describe {}: {}",
             source.display(),
@@ -1196,15 +1301,18 @@ pub fn own_parse(
     work.environment("cc.flags", toolchain.flags.join(" "));
     // Which parser answered, and under which system headers. Both change the
     // answer, so both are facts rather than ambient state.
-    work.environment("key.parser", "librarian cc, in process");
+    // WHICH FRONT END ANSWERED IS PART OF THE KEY. The two publish rows of
+    // different shapes - a rendered type against a digest of tokens - so a
+    // unit read by one must never be recognised from the other's answer.
     work.environment(
-        "key.sysinclude",
-        sysinclude
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(":"),
+        "key.parser",
+        if cxx {
+            "librarian cxx, in process"
+        } else {
+            "librarian cc, in process"
+        },
     );
+    work.environment("key.sysinclude", ours.rendered());
     if let Some(m) = machine {
         work.machine(m.clone());
     }

@@ -504,6 +504,9 @@ impl<'a> Parser<'a> {
             // after its declarator has already been published.
             body: None,
             body_mentions: Vec::new(),
+            // The C front end renders from the type, which is the finer
+            // answer. Only C++ supplies its own.
+            rendered: None,
         });
     }
 

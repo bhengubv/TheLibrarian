@@ -283,7 +283,7 @@ fn decide(
     machine: &Option<Identity>,
     catalogue: &Catalogue,
     policy: Policy,
-    sysinclude: &[PathBuf],
+    ours: &interface::Ours,
     route: Route,
 ) -> io::Result<Decided> {
     let object = object_of(source);
@@ -345,7 +345,7 @@ fn decide(
             toolchain,
             root,
             machine,
-            sysinclude,
+            ours,
             Some(&root.join(&object)),
         ) {
             Ok(op) => op,
@@ -470,7 +470,7 @@ fn decide(
             // every build and can never be recognised. Wasteful, and it cannot
             // be wrong, which is the only direction this project may fail in.
             Route::OwnParse => {
-                match interface::own_parse(source, toolchain, root, machine, sysinclude, None) {
+                match interface::own_parse(source, toolchain, root, machine, ours, None) {
                     Ok(op) => interface::Keyed {
                         identity: op.identity,
                         remembered: false,
@@ -576,10 +576,10 @@ pub fn build(
     machine: Option<Identity>,
     jobs: usize,
     policy: Policy,
-    // The system include path for our own compiler, needed by
-    // `Policy::Published` and by `Route::OwnParse`. Declared rather than
-    // discovered, because it changes the key - see `src/cc/sysinclude.sh`.
-    sysinclude: &[PathBuf],
+    // What our own compiler needs, needed by `Policy::Published` and by
+    // `Route::OwnParse`. Declared rather than discovered, because it changes
+    // the key - see `interface::Ours`.
+    ours: &interface::Ours,
     route: Route,
 ) -> io::Result<Outcome> {
     std::fs::create_dir_all(root.join("obj"))?;
@@ -591,7 +591,7 @@ pub fn build(
     // ------------------------------------------------- the build somebody waits for
     let wall_us = units::batch(sources, jobs, |source| {
         let d = decide(
-            source, toolchain, root, &headers, &machine, catalogue, policy, sysinclude,
+            source, toolchain, root, &headers, &machine, catalogue, policy, ours,
             route,
         )?;
         decided.lock().unwrap().push(d);
@@ -636,7 +636,7 @@ pub fn build(
                 )?,
                 Route::OwnParse => {
                     match interface::own_parse(
-                        source, toolchain, root, &machine, sysinclude, None,
+                        source, toolchain, root, &machine, ours, None,
                     ) {
                         Ok(op) => interface::Keyed {
                             identity: op.identity,

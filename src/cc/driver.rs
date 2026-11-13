@@ -30,6 +30,12 @@ pub struct Options {
     /// The assembler and the linker, declared rather than assumed, so that
     /// which ones were used is a fact that can go into an identity.
     pub assembler: String,
+    /// Arguments the assembler needs before its input, declared one at a time
+    /// so a program path containing a space stays one word.
+    ///
+    /// `clang --target=x86_64-unknown-linux-gnu` is an assembler on a machine
+    /// with no `as`, and it is one argument away from being unusable here.
+    pub assembler_flags: Vec<String>,
     pub linker: String,
     pub includes: Vec<PathBuf>,
     pub system_includes: Vec<PathBuf>,
@@ -79,6 +85,24 @@ pub struct Produced {
     pub walk_us: u128,
 }
 
+/// THE ONE TARGET THIS COMPILER EMITS.
+///
+/// `cc::x86` is x86-64 System V and nothing else. A command line naming that
+/// target is agreeing with us, so it is accepted; one naming any other is
+/// asking for a compiler this is not, and is refused BY NAME rather than
+/// ignored. Ignoring it would emit System V code and let the caller believe it
+/// had asked for something else.
+fn our_target(t: &str) -> bool {
+    matches!(
+        t,
+        "x86_64-unknown-linux-gnu"
+            | "x86_64-pc-linux-gnu"
+            | "x86_64-linux-gnu"
+            | "x86_64-unknown-linux"
+            | "x86_64-linux"
+    )
+}
+
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut o = Options {
         input: PathBuf::new(),
@@ -88,6 +112,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         asm_only: false,
         compile_only: false,
         assembler: "as".into(),
+        assembler_flags: Vec::new(),
         linker: "cc".into(),
         includes: Vec::new(),
         system_includes: Vec::new(),
@@ -130,7 +155,28 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             i += 1;
             continue;
         }
+        if let Some(t) = a.strip_prefix("--target=").or_else(|| a.strip_prefix("-target=")) {
+            if !our_target(t) {
+                return Err(format!(
+                    "this compiler emits x86-64 System V only, and {t} is not it"
+                ));
+            }
+            i += 1;
+            continue;
+        }
         match a {
+            "-target" | "--target" => {
+                let Some(t) = args.get(i + 1) else {
+                    return Err(format!("{a} needs a value"));
+                };
+                if !our_target(t) {
+                    return Err(format!(
+                        "this compiler emits x86-64 System V only, and {t} is not it"
+                    ));
+                }
+                i += 2;
+                continue;
+            }
             "--publish" => {
                 let Some(v) = args.get(i + 1) else {
                     return Err("--publish needs a value".to_string());
@@ -148,14 +194,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "-S" => o.asm_only = true,
             "-c" => o.compile_only = true,
             "-H" => o.list_headers = true,
-            "--assembler" | "--linker" => {
+            "--assembler" | "--assembler-flag" | "--linker" => {
                 let Some(v) = args.get(i + 1) else {
                     return Err(format!("{a} needs a value"));
                 };
-                if a == "--assembler" {
-                    o.assembler = v.clone();
-                } else {
-                    o.linker = v.clone();
+                match a {
+                    "--assembler" => o.assembler = v.clone(),
+                    "--assembler-flag" => o.assembler_flags.push(v.clone()),
+                    _ => o.linker = v.clone(),
                 }
                 i += 2;
                 continue;
@@ -372,7 +418,14 @@ expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
     } else {
         std::env::temp_dir().join(format!("librarian-{stem}-{}.o", std::process::id()))
     };
-    run_tool(&o.assembler, &["-c".into(), path_arg(&tmp_s), "-o".into(), path_arg(&obj)])?;
+    let mut as_args = o.assembler_flags.clone();
+    as_args.extend([
+        "-c".into(),
+        path_arg(&tmp_s),
+        "-o".into(),
+        path_arg(&obj),
+    ]);
+    run_tool(&o.assembler, &as_args)?;
     let _ = std::fs::remove_file(&tmp_s);
 
     if o.compile_only {

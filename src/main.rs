@@ -100,15 +100,23 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
           unit at a time. The baseline to compare against is this same report
           at --jobs 1, never a sum of per-unit figures.
 
-librarian build-c <source.c>... [--root <dir>] [--catalogue <dir>] [--jobs N]
+librarian build-c <source.c|source.cpp>... [--root <dir>] [--catalogue <dir>] [--jobs N]
                   [--policy eager|deferred|published|compile] [--per-unit]
                   [--derive ast-json|own-parse|libclang] [--jobs auto|<n>] [--key-isystem <dir>]...
+                  [--key-assembler <tool>] [--key-assembler-flag <flag>]...
                   [--share-headers] -- <cc> [flags...]
 
-  Build C translation units, recognising whatever is already held. Reports the
-  wall time to the last object separately from the bookkeeping that follows it,
-  because principle 8 is about the build somebody waits for and gate 3 will not
-  let only one of the two numbers be quoted.
+  Build C or C++ translation units, recognising whatever is already held.
+  Reports the wall time to the last object separately from the bookkeeping that
+  follows it, because principle 8 is about the build somebody waits for and
+  gate 3 will not let only one of the two numbers be quoted.
+
+  `build-cxx` is the same command. WHICH FRONT END READS A UNIT IS DECIDED PER
+  SOURCE FILE, by its extension - .cpp, .cc, .cxx, .c++, .cp and .ii are C++
+  and everything else is C - so one invocation builds a mixed tree. Which one
+  answered is a fact in the unit's key, because the two publish rows of
+  different shapes and a unit must never be recognised from the other's
+  answer.
 
   --per-unit  also print one tab-separated line per unit with its verdict, for
           a caller that has to compare which units were rebuilt against which
@@ -301,7 +309,7 @@ fn main() {
             }
             return;
         }
-        "build-c" => {
+        "build-c" | "build-cxx" => {
             if let Err(e) = cmd_build_c(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -1981,7 +1989,7 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     // discovered, because it changes the key: `src/cc/sysinclude.sh` is how a
     // caller finds it, and it reads the list out of the toolchain standing next
     // to us rather than guessing /usr/include.
-    let mut sysinclude: Vec<PathBuf> = Vec::new();
+    let mut ours = interface::Ours::default();
     let mut route = native::Route::AstJson;
     let mut share_headers = false;
     let mut i = 0;
@@ -2026,7 +2034,21 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--key-isystem" => {
-                sysinclude.push(PathBuf::from(need(i)?));
+                ours.sysinclude.push(PathBuf::from(need(i)?));
+                i += 2;
+            }
+            // THE ASSEMBLER OUR COMPILER HANDS ITS OUTPUT TO, declared for the
+            // same reason the include path is: it changes the object, so it is
+            // a fact in the key rather than whatever `as` happens to mean on
+            // the machine. On a host with no `as` at all,
+            // `--key-assembler clang --key-assembler-flag --target=x86_64-unknown-linux-gnu`
+            // is one.
+            "--key-assembler" => {
+                ours.assembler = Some(need(i)?.clone());
+                i += 2;
+            }
+            "--key-assembler-flag" => {
+                ours.assembler_flags.push(need(i)?.clone());
                 i += 2;
             }
             "--derive" => {
@@ -2050,14 +2072,14 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         }
     }
     if sources.is_empty() {
-        return Err("build-c needs at least one C source file".into());
+        return Err("build-c needs at least one C or C++ source file".into());
     }
     let catalogue_root = catalogue.unwrap_or_else(build::default_catalogue);
     let shelf = catalogue::Catalogue::open(&catalogue_root);
     let machine = assessments::saved_description(&catalogue_root);
 
     if (policy == native::Policy::Published || route == native::Route::OwnParse)
-        && sysinclude.is_empty()
+        && ours.sysinclude.is_empty()
     {
         return Err("--policy published derives the key with our own compiler, which needs the system include path: pass --key-isystem <dir> for each directory `src/cc/sysinclude.sh` prints. Guessing it would put a wrong fact in every key."
             .into());
@@ -2087,7 +2109,7 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         machine,
         jobs,
         policy,
-        &sysinclude,
+        &ours,
         route,
     )
     .map_err(|e| e.to_string())?;
