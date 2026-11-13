@@ -17,6 +17,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut sources: Vec<PathBuf> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut parse_only = false;
+    let mut defines: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -25,6 +26,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 out = Some(PathBuf::from(
                     args.get(i).ok_or("-o needs a path")?.clone(),
                 ));
+            }
+            "-d" | "--define" => {
+                i += 1;
+                let list = args.get(i).ok_or("--define needs a symbol")?;
+                defines.extend(
+                    list.split(|c| c == ';' || c == ',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                );
             }
             "--parse-only" => parse_only = true,
             a if a.starts_with('-') => return Err(format!("{a}: unknown flag")),
@@ -42,7 +53,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut units = Vec::new();
     for s in &sources {
         let text = std::fs::read_to_string(s).map_err(|e| format!("{}: {e}", s.display()))?;
-        let u = parse::unit(&text).map_err(|e| format!("{}: {e}", s.display()))?;
+        let u = parse::unit_with(&text, &defines)
+            .map_err(|e| format!("{}: {e}", s.display()))?;
         units.push(u);
     }
     println!("sources     {}", sources.len());
@@ -170,18 +182,32 @@ pub fn emit(
             let n = em.a.strings.add(m.name.as_bytes());
             let ret = em.sig_of(&m.ret);
             let ps: Vec<Vec<u8>> = m.params.iter().map(|p| em.sig_of(&p.1)).collect();
-            let sig = em.a.blobs.add_blob(&method_sig(!m.static_, &ret, &ps));
-            let mut flags = 0x0006u16; // public
+            let blob = if m.type_params.is_empty() {
+                method_sig(!m.static_, &ret, &ps)
+            } else {
+                generic_method_sig(!m.static_, m.type_params.len() as u32, &ret, &ps)
+            };
+            let sig = em.a.blobs.add_blob(&blob);
+            let mut flags = 0x0006u16 | 0x0080; // public hidebysig
             if m.static_ {
                 flags |= 0x0010;
             }
-            if m.body.is_none() {
+            // A body the runtime writes and a body nobody writes look the
+            // same here - `None` either way - and they are different things
+            // in metadata: one is `runtime managed`, the other is abstract.
+            if m.body.is_none() && !m.runtime {
                 flags |= 0x0400; // abstract
             }
-            let mut impl_flags = 0u16; // IL, managed
-            if m.body.is_none() {
-                impl_flags = 0;
+            if m.runtime && !m.is_ctor {
+                flags |= 0x0040 | 0x0100; // virtual newslot
             }
+            // The runtime matches an interface member only against a method
+            // that is virtual. `final` says nothing else may override it,
+            // which is what a generated member wants.
+            if m.virtual_ {
+                flags |= 0x0040 | 0x0100 | 0x0020; // virtual newslot final
+            }
+            let impl_flags: u16 = if m.runtime { 0x0003 } else { 0 };
             if m.is_ctor {
                 flags |= 0x1800; // SpecialName | RTSpecialName
             }
@@ -202,15 +228,39 @@ pub fn emit(
         }
     }
 
+    // GenericParam rows, collected rather than pushed as they are found.
+    //
+    // The table must be SORTED by its owner's coded index, and the coding
+    // interleaves the two owner kinds: a TypeDef's row shifts left by one, a
+    // MethodDef's shifts and sets the low bit. So method 1 (coded 3) sorts
+    // between type 1 (coded 2) and type 2 (coded 4), and pushing them in
+    // declaration order produces a table the runtime rejects.
+    let mut generics: Vec<(u32, u16, String)> = Vec::new();
+    let mut interfaces: Vec<(u32, u32)> = Vec::new();
+    for (mi, row) in &method_rows {
+        for (n, name) in binder.methods[*mi].type_params.iter().enumerate() {
+            generics.push(((row << 1) | 1, n as u16, name.clone()));
+        }
+    }
+
     // ---- TypeDef rows, now that the member runs are known ----
     for ti in 0..binder.types.len() {
         let t = binder.types[ti].clone();
         let n = em.a.strings.add(t.name.as_bytes());
         let ns = em.a.strings.add(t.namespace.as_bytes());
         // Public | AutoLayout | Class | BeforeFieldInit
-        let flags: u32 = 0x00100001;
+        let mut flags: u32 = 0x00100001;
+        if t.kind == super::ast::TypeKind::Delegate {
+            // Public | Sealed, and no BeforeFieldInit: a delegate has no
+            // static fields to initialise.
+            flags = 0x0001 | 0x0100;
+        }
         let base = match t.kind {
             super::ast::TypeKind::Interface => 0,
+            super::ast::TypeKind::Delegate => {
+                let r = em.type_ref("System", "MulticastDelegate");
+                (r << 2) | 1
+            }
             _ => {
                 let r = em.type_ref("System", "Object");
                 (r << 2) | 1
@@ -219,7 +269,31 @@ pub fn emit(
         let mut r = RowBuilder::new(em.a);
         r.u32(flags).string(n).string(ns).table(base);
         r.table(first_field[ti]).table(first_method[ti]);
-        em.a.push(T_TYPEDEF, r.done());
+        let row = em.a.push(T_TYPEDEF, r.done());
+        for (k, name) in t.type_params.iter().enumerate() {
+            generics.push((row << 1, k as u16, name.clone()));
+        }
+        for i in &t.interfaces {
+            let coded = em.type_def_or_ref_index(i);
+            interfaces.push((row, coded));
+        }
+    }
+
+    // InterfaceImpl must be sorted by the implementing class.
+    interfaces.sort();
+    for (class, iface) in &interfaces {
+        let mut r = RowBuilder::new(em.a);
+        r.table(*class).table(*iface);
+        em.a.push(T_INTERFACEIMPL, r.done());
+    }
+
+    generics.sort_by_key(|(owner, n, _)| (*owner, *n));
+    for (owner, n, name) in &generics {
+        let no = em.a.strings.add(name.as_bytes());
+        let mut r = RowBuilder::new(em.a);
+        // Number, Flags (no variance, no constraints), Owner, Name.
+        r.u16(*n).u16(0).table(*owner).string(no);
+        em.a.push(T_GENERICPARAM, r.done());
     }
 
     // ---- bodies ----
@@ -276,13 +350,13 @@ pub fn emit(
 /// What the compiler cannot do, printed rather than discovered.
 pub fn limits() -> &'static [&'static str] {
     &[
-        "generics: parsed, refused by name",
-        "async and iterators: no state machine",
-        "try, switch, foreach, using, lock: parsed, not emitted",
-        "lambdas and delegates: parsed, not emitted",
-        "the preprocessor is skipped, not evaluated",
         "the referenced API is a table, not read from metadata",
         "overloads resolve by arity and widening, not by better-conversion",
+        "generic constraints are parsed and not checked",
+        "foreach needs an array, a string or a sequence named in the table",
+        "yield inside try, using, lock or foreach",
+        "a lambda argument needs one candidate method, not an overload set",
+        "no ref or out parameters, no operator overloading, no events",
     ]
 }
 
@@ -339,6 +413,12 @@ mod tests {
 
     #[test]
     fn what_it_cannot_do_is_listed() {
-        assert!(limits().iter().any(|l| l.contains("generics")));
+        assert!(limits().iter().any(|l| l.contains("better-conversion")));
+        for gone in ["generics:", "no state machine", "lambdas and delegates"] {
+            assert!(
+                !limits().iter().any(|l| l.contains(gone)),
+                "{gone} is emitted now, so the list must not still claim it"
+            );
+        }
     }
 }

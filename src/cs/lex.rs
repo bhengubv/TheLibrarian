@@ -102,14 +102,30 @@ pub struct Lexer<'a> {
     i: usize,
     line: u32,
     col: u32,
+    /// The symbols `#if` tests, from the caller's build.
+    defines: Vec<String>,
+    /// One frame per open `#if`: whether this branch is kept, and whether any
+    /// branch of the group has been taken.
+    conditions: Vec<(bool, bool)>,
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
+    lex_with(src, &[])
+}
+
+/// Lex with the build's conditional symbols.
+///
+/// The preprocessor is EVALUATED rather than skipped. Skipping kept both
+/// branches of every `#if`, which is a parse error on any file whose branches
+/// declare different members - and that is most files that have an `#if`.
+pub fn lex_with(src: &str, defines: &[String]) -> Result<Vec<Token>, String> {
     Lexer {
         b: src.as_bytes(),
         i: 0,
         line: 1,
         col: 1,
+        defines: defines.to_vec(),
+        conditions: Vec::new(),
     }
     .run()
 }
@@ -141,6 +157,13 @@ impl<'a> Lexer<'a> {
         loop {
             self.trivia()?;
             if self.i >= self.b.len() {
+                if !self.conditions.is_empty() {
+                    return Err(format!(
+                        "{}: {} #if without #endif",
+                        self.line,
+                        self.conditions.len()
+                    ));
+                }
                 out.push(self.tok(Tok::Eof));
                 return Ok(out);
             }
@@ -161,11 +184,11 @@ impl<'a> Lexer<'a> {
 
     /// Whitespace, both comment forms, and preprocessor lines.
     ///
-    /// The preprocessor is SKIPPED rather than evaluated, and that is a stated
-    /// limit: `#if DEBUG` keeps both branches, which can only produce a parse
-    /// error rather than a wrong program, because a discarded branch is still
-    /// syntax. Evaluating it needs the build's defines, which the caller has
-    /// and this does not.
+    /// The preprocessor is EVALUATED. The defines come from the caller, which
+    /// is the only place they exist: they are a property of the build, not of
+    /// the file. A branch that is not kept is skipped a character at a time
+    /// rather than by searching for the matching `#endif`, because the skipped
+    /// region may itself contain conditionals.
     fn trivia(&mut self) -> Result<(), String> {
         loop {
             match self.peek() {
@@ -193,10 +216,14 @@ impl<'a> Lexer<'a> {
                         self.bump();
                     }
                 }
-                b'#' if self.col == 1 => {
-                    while self.i < self.b.len() && self.peek() != b'\n' {
-                        self.bump();
-                    }
+                b'#' if self.at_line_start() => {
+                    self.directive()?;
+                }
+                // A line inside a `#if` whose condition is false. Skipped a
+                // character at a time rather than by searching for `#endif`,
+                // because the skipped region may contain nested conditionals.
+                _ if self.skipping() && self.i < self.b.len() => {
+                    self.bump();
                 }
                 _ => return Ok(()),
             }
@@ -257,6 +284,158 @@ impl<'a> Lexer<'a> {
             self.col,
             c as char
         ))
+    }
+
+    /// Whether only whitespace precedes this position on its line. A
+    /// directive may be indented - `    #if DEBUG` is ordinary C# - so column
+    /// 1 is the wrong test.
+    fn at_line_start(&self) -> bool {
+        self.b[..self.i]
+            .iter()
+            .rev()
+            .take_while(|c| **c != b'\n')
+            .all(|c| *c == b' ' || *c == b'\t' || *c == b'\r')
+    }
+
+    /// Whether the current position is inside a branch that is not kept.
+    fn skipping(&self) -> bool {
+        self.conditions.iter().any(|(keep, _)| !*keep)
+    }
+
+    /// One `#` line. `#if`, `#elif`, `#else` and `#endif` are evaluated;
+    /// `#define` and `#undef` change the symbol set; `#region`, `#pragma`,
+    /// `#line` and `#nullable` are ignored; `#error` is reported, because a
+    /// file that says it is wrong is wrong.
+    fn directive(&mut self) -> Result<(), String> {
+        let (l, c) = (self.line, self.col);
+        self.bump(); // the hash
+        let start = self.i;
+        while self.i < self.b.len() && self.peek() != b'\n' {
+            self.bump();
+        }
+        let text = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
+        let text = text.trim();
+        let (word, rest) = match text.find(|ch: char| ch.is_whitespace()) {
+            Some(n) => (&text[..n], text[n..].trim()),
+            None => (text, ""),
+        };
+        match word {
+            "if" => {
+                let keep = !self.skipping() && self.condition(rest)?;
+                self.conditions.push((keep, keep));
+            }
+            "elif" => {
+                let Some((_, taken)) = self.conditions.pop() else {
+                    return Err(format!("{l}:{c}: #elif without #if"));
+                };
+                let outer_ok = !self.skipping();
+                let keep = outer_ok && !taken && self.condition(rest)?;
+                self.conditions.push((keep, taken || keep));
+            }
+            "else" => {
+                let Some((_, taken)) = self.conditions.pop() else {
+                    return Err(format!("{l}:{c}: #else without #if"));
+                };
+                let outer_ok = !self.skipping();
+                let keep = outer_ok && !taken;
+                self.conditions.push((keep, true));
+            }
+            "endif" => {
+                if self.conditions.pop().is_none() {
+                    return Err(format!("{l}:{c}: #endif without #if"));
+                }
+            }
+            "define" => {
+                if !self.skipping() && !rest.is_empty() {
+                    self.defines.push(rest.to_string());
+                }
+            }
+            "undef" => {
+                if !self.skipping() {
+                    self.defines.retain(|d| d != rest);
+                }
+            }
+            "error" => {
+                if !self.skipping() {
+                    return Err(format!("{l}:{c}: #error {rest}"));
+                }
+            }
+            "region" | "endregion" | "pragma" | "line" | "nullable" | "warning" => {}
+            other => {
+                // An unknown directive is refused rather than skipped: a `#`
+                // line nobody understands may be changing what compiles.
+                if !self.skipping() {
+                    return Err(format!(
+                        "{l}:{c}: #{other} is not a directive this lexer knows"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A `#if` expression: symbols, `!`, `&&`, `||`, parentheses, `true` and
+    /// `false`, which is the whole grammar the standard allows here.
+    fn condition(&self, text: &str) -> Result<bool, String> {
+        let toks = cond_tokens(text);
+        let mut at = 0usize;
+        let v = self.cond_or(&toks, &mut at)?;
+        if at != toks.len() {
+            return Err(format!("#if {text}: trailing {:?}", toks[at]));
+        }
+        Ok(v)
+    }
+
+    fn cond_or(&self, t: &[String], at: &mut usize) -> Result<bool, String> {
+        let mut v = self.cond_and(t, at)?;
+        while t.get(*at).map(|s| s == "||").unwrap_or(false) {
+            *at += 1;
+            let r = self.cond_and(t, at)?;
+            v = v || r;
+        }
+        Ok(v)
+    }
+
+    fn cond_and(&self, t: &[String], at: &mut usize) -> Result<bool, String> {
+        let mut v = self.cond_unary(t, at)?;
+        while t.get(*at).map(|s| s == "&&").unwrap_or(false) {
+            *at += 1;
+            let r = self.cond_unary(t, at)?;
+            v = v && r;
+        }
+        Ok(v)
+    }
+
+    fn cond_unary(&self, t: &[String], at: &mut usize) -> Result<bool, String> {
+        match t.get(*at).map(|s| s.as_str()) {
+            Some("!") => {
+                *at += 1;
+                Ok(!self.cond_unary(t, at)?)
+            }
+            Some("(") => {
+                *at += 1;
+                let v = self.cond_or(t, at)?;
+                if t.get(*at).map(|s| s != ")").unwrap_or(true) {
+                    return Err("#if: unbalanced parenthesis".to_string());
+                }
+                *at += 1;
+                Ok(v)
+            }
+            Some("true") => {
+                *at += 1;
+                Ok(true)
+            }
+            Some("false") => {
+                *at += 1;
+                Ok(false)
+            }
+            Some(name) => {
+                let name = name.to_string();
+                *at += 1;
+                Ok(self.defines.iter().any(|d| *d == name))
+            }
+            None => Err("#if: expected a symbol".to_string()),
+        }
     }
 
     fn ident_text(&mut self) -> String {
@@ -545,6 +724,44 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// A `#if` expression's tokens: names, operators and parentheses.
+fn cond_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let b: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '&' || c == '|' {
+            if b.get(i + 1) == Some(&c) {
+                out.push(format!("{c}{c}"));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '!' || c == '(' || c == ')' {
+            out.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        out.push(b[start..i].iter().collect());
+    }
+    out
+}
+
 fn is_ident_start(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphabetic() || c >= 0x80
 }
@@ -559,6 +776,105 @@ mod tests {
 
     fn kinds(src: &str) -> Vec<Tok> {
         lex(src).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    fn names(src: &str, defs: &[&str]) -> Vec<String> {
+        let d: Vec<String> = defs.iter().map(|s| s.to_string()).collect();
+        lex_with(src, &d)
+            .unwrap()
+            .into_iter()
+            .filter_map(|t| match t.tok {
+                Tok::Ident(n) => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_if_keeps_only_the_branch_the_build_asked_for() {
+        let src = "#if DEBUG\nloud\n#else\nquiet\n#endif\n";
+        assert_eq!(names(src, &["DEBUG"]), vec!["loud"]);
+        assert_eq!(names(src, &[]), vec!["quiet"]);
+    }
+
+    #[test]
+    fn an_elif_chain_takes_the_first_true_branch_only() {
+        let src = "#if A\na\n#elif B\nb\n#elif C\nc\n#else\nd\n#endif\n";
+        assert_eq!(names(src, &["B", "C"]), vec!["b"]);
+        assert_eq!(names(src, &["C"]), vec!["c"]);
+        assert_eq!(names(src, &[]), vec!["d"]);
+        assert_eq!(names(src, &["A", "B"]), vec!["a"]);
+    }
+
+    #[test]
+    fn a_nested_if_inside_a_dead_branch_does_not_reopen_it() {
+        // The reason a dead branch is skipped a character at a time rather
+        // than by searching for `#endif`: the inner `#endif` here would
+        // otherwise close the outer group.
+        let src = "#if A\n#if B\nx\n#endif\ny\n#endif\nz\n";
+        assert_eq!(names(src, &["B"]), vec!["z"]);
+        assert_eq!(names(src, &["A", "B"]), vec!["x", "y", "z"]);
+        assert_eq!(names(src, &["A"]), vec!["y", "z"]);
+    }
+
+    #[test]
+    fn the_condition_grammar_is_and_or_not_and_parentheses() {
+        let src = "#if (A || B) && !C\nyes\n#endif\n";
+        assert_eq!(names(src, &["A"]), vec!["yes"]);
+        assert_eq!(names(src, &["B"]), vec!["yes"]);
+        assert_eq!(names(src, &["A", "C"]), Vec::<String>::new());
+        assert_eq!(names(src, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn true_and_false_are_literals_not_symbols() {
+        assert_eq!(names("#if true\na\n#endif\n", &[]), vec!["a"]);
+        assert_eq!(names("#if false\na\n#endif\n", &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn define_and_undef_change_what_follows_them() {
+        let src = "#define X\n#if X\na\n#endif\n#undef X\n#if X\nb\n#endif\n";
+        assert_eq!(names(src, &[]), vec!["a"]);
+    }
+
+    #[test]
+    fn a_define_in_a_dead_branch_does_not_happen() {
+        let src = "#if false\n#define X\n#endif\n#if X\na\n#endif\n";
+        assert_eq!(names(src, &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn error_is_reported_and_an_unreached_error_is_not() {
+        let e = lex("#if true\n#error build is wrong\n#endif\n").unwrap_err();
+        assert!(e.contains("#error build is wrong"), "{e}");
+        lex("#if false\n#error build is wrong\n#endif\n").unwrap();
+    }
+
+    #[test]
+    fn region_and_pragma_are_ignored_but_an_unknown_directive_is_refused() {
+        assert_eq!(
+            names("#region R\na\n#pragma warning disable\n#endregion\n", &[]),
+            vec!["a"]
+        );
+        let e = lex("#nonsense\n").unwrap_err();
+        assert!(e.contains("#nonsense"), "{e}");
+    }
+
+    #[test]
+    fn an_unbalanced_group_is_reported_rather_than_assumed() {
+        assert!(lex("#endif\n").unwrap_err().contains("#endif without #if"));
+        assert!(lex("#else\n").unwrap_err().contains("#else without #if"));
+    }
+
+    #[test]
+    fn a_hash_that_is_not_at_the_start_of_a_line_is_not_a_directive() {
+        // A `#` with a token before it on the line is punctuation, which no
+        // C# grammar rule accepts - the parser refuses it, the lexer does not
+        // silently skip the rest of the line.
+        let t = kinds("a #if B\n");
+        assert_eq!(t[0], Tok::Ident("a".into()));
+        assert_eq!(t[1], Tok::Punct("#".into()));
     }
 
     #[test]
@@ -639,7 +955,7 @@ mod tests {
 
     #[test]
     fn comments_and_preprocessor_lines_are_trivia() {
-        let t = kinds("#if DEBUG\n// x\n/* y */ a");
+        let t = kinds("#if DEBUG\n// x\n#endif\n/* y */ a");
         assert_eq!(t[0], Tok::Ident("a".into()));
     }
 

@@ -59,7 +59,17 @@ pub struct Parser {
 }
 
 pub fn unit(src: &str) -> Result<Unit, String> {
-    let mut p = Parser { t: lex(src)?, i: 0, pending: Vec::new() };
+    unit_with(src, &[])
+}
+
+/// Parse with the build's conditional symbols. The defines belong to the
+/// build rather than to the file, so they can only come from the caller.
+pub fn unit_with(src: &str, defines: &[String]) -> Result<Unit, String> {
+    let mut p = Parser {
+        t: super::lex::lex_with(src, defines)?,
+        i: 0,
+        pending: Vec::new(),
+    };
     p.compilation_unit()
 }
 
@@ -233,63 +243,16 @@ impl Parser {
     }
 
     fn type_decl(&mut self) -> Result<TypeDecl, String> {
+        // The modifiers, then the same body every other caller uses. This
+        // used to be a second copy of `type_decl_inner`, and the two had
+        // drifted: the copy here never drained `pending`, so `int a, b;` in a
+        // top-level type lost `b` while the same line in a NESTED type kept
+        // it.
         self.skip_attributes()?;
         let mods = self.modifiers();
-        let kind = if self.eat_keyword("class") {
-            TypeKind::Class
-        } else if self.eat_keyword("struct") {
-            TypeKind::Struct
-        } else if self.eat_keyword("interface") {
-            TypeKind::Interface
-        } else if self.eat_keyword("enum") {
-            TypeKind::Enum
-        } else {
-            return Err(format!(
-                "{}: expected class, struct, interface or enum, found {}",
-                self.at().at(),
-                self.show()
-            ));
-        };
-        let name = self.want_name()?;
-        let type_params = self.type_param_list()?;
-        let mut bases = Vec::new();
-        if self.eat_punct(":") {
-            loop {
-                bases.push(self.type_ref()?);
-                if !self.eat_punct(",") {
-                    break;
-                }
-            }
-        }
-        // `where T : class` — parsed and dropped with the rest of the
-        // constraint grammar, which the binder does not use yet.
-        while self.at().is_ident("where") {
-            while !self.at().is_punct("{") && !self.done() {
-                self.bump();
-            }
-        }
-        self.want_punct("{")?;
-        let mut members = Vec::new();
-        let mut enum_values = Vec::new();
-        if kind == TypeKind::Enum {
-            while !self.at().is_punct("}") && !self.done() {
-                self.skip_attributes()?;
-                let n = self.want_name()?;
-                let v = if self.eat_punct("=") { Some(self.expr()?) } else { None };
-                enum_values.push((n, v));
-                if !self.eat_punct(",") {
-                    break;
-                }
-            }
-        } else {
-            while !self.at().is_punct("}") && !self.done() {
-                members.push(self.member(&name)?);
-            }
-        }
-        self.want_punct("}")?;
-        // A braced type may be followed by a stray semicolon.
-        self.eat_punct(";");
-        Ok(TypeDecl { kind, mods, name, type_params, bases, members, enum_values })
+        let mut d = self.type_decl_inner()?;
+        d.mods = mods;
+        Ok(d)
     }
 
     fn type_param_list(&mut self) -> Result<Vec<String>, String> {
@@ -316,7 +279,11 @@ impl Parser {
         let mods = self.modifiers();
         if matches!(
             &self.at().tok,
-            Tok::Keyword(k) if k == "class" || k == "struct" || k == "interface" || k == "enum"
+            Tok::Keyword(k) if k == "class"
+                || k == "struct"
+                || k == "interface"
+                || k == "enum"
+                || k == "delegate"
         ) {
             // A nested type: re-enter with the modifiers already eaten, which
             // `type_decl` tolerates because `modifiers` on no modifier is
@@ -473,10 +440,41 @@ impl Parser {
             TypeKind::Struct
         } else if self.eat_keyword("interface") {
             TypeKind::Interface
-        } else {
-            self.bump();
+        } else if self.eat_keyword("delegate") {
+            TypeKind::Delegate
+        } else if self.eat_keyword("enum") {
             TypeKind::Enum
+        } else {
+            return Err(format!(
+                "{}: expected class, struct, interface, enum or delegate, found {}",
+                self.at().at(),
+                self.show()
+            ));
         };
+        // A delegate is `delegate RET Name<T>(params);` - the return type
+        // comes before the name, which no other declaration does.
+        if kind == TypeKind::Delegate {
+            let ret = self.type_ref()?;
+            let name = self.want_name()?;
+            let type_params = self.type_param_list()?;
+            let params = self.param_list()?;
+            while self.at().is_ident("where") {
+                while !self.at().is_punct(";") && !self.done() {
+                    self.bump();
+                }
+            }
+            self.want_punct(";")?;
+            return Ok(TypeDecl {
+                kind,
+                mods: Modifiers::default(),
+                name,
+                type_params,
+                bases: Vec::new(),
+                members: Vec::new(),
+                enum_values: Vec::new(),
+                delegate_sig: Some((ret, params)),
+            });
+        }
         let name = self.want_name()?;
         let type_params = self.type_param_list()?;
         let mut bases = Vec::new();
@@ -515,7 +513,16 @@ impl Parser {
         }
         self.want_punct("}")?;
         self.eat_punct(";");
-        Ok(TypeDecl { kind, mods: Modifiers::default(), name, type_params, bases, members, enum_values })
+        Ok(TypeDecl {
+            kind,
+            mods: Modifiers::default(),
+            name,
+            type_params,
+            bases,
+            members,
+            enum_values,
+            delegate_sig: None,
+        })
     }
 
     fn param_list(&mut self) -> Result<Vec<Param>, String> {
@@ -749,6 +756,21 @@ impl Parser {
             self.want_punct(";")?;
             return Ok(Stmt::Continue);
         }
+        // `yield return e;` and `yield break;`. `yield` is contextual, so
+        // it is only one of these when `return` or `break` follows it.
+        if self.at().is_ident("yield")
+            && (self.ahead(1).is_keyword("return") || self.ahead(1).is_keyword("break"))
+        {
+            self.bump();
+            if self.eat_keyword("break") {
+                self.want_punct(";")?;
+                return Ok(Stmt::Yield(None));
+            }
+            self.eat_keyword("return");
+            let e = self.expr()?;
+            self.want_punct(";")?;
+            return Ok(Stmt::Yield(Some(e)));
+        }
         if self.eat_keyword("throw") {
             let e = if self.at().is_punct(";") { None } else { Some(self.expr()?) };
             self.want_punct(";")?;
@@ -767,15 +789,16 @@ impl Parser {
                     }
                     self.want_punct(")")?;
                 }
-                // `catch (E e) when (cond)` — the filter is parsed and
-                // dropped, which makes the catch broader and never narrower.
+                // `catch (E e) when (cond)`. The filter is KEPT: a dropped
+                // one catches what the source said not to catch.
+                let mut filter = None;
                 if self.at().is_ident("when") {
                     self.bump();
                     self.want_punct("(")?;
-                    let _ = self.expr()?;
+                    filter = Some(self.expr()?);
                     self.want_punct(")")?;
                 }
-                catches.push(Catch { ty, name, body: self.block()? });
+                catches.push(Catch { ty, name, filter, body: self.block()? });
             }
             let finally = if self.eat_keyword("finally") { Some(self.block()?) } else { None };
             return Ok(Stmt::Try { body, catches, finally });
@@ -1032,12 +1055,11 @@ impl Parser {
             }
         }
         if self.at().is_ident("await") && !self.ahead(1).is_punct("=") {
-            // `await e` is parsed and the await DROPPED: without async
-            // lowering it cannot be emitted, and a unary node nobody lowers
-            // would be a silent wrong answer rather than a refusal. The
-            // binder refuses an async method outright.
+            // `await` is contextual: it is only this when something that can
+            // start an expression follows it.
             self.bump();
-            return self.unary();
+            let of = self.unary()?;
+            return Ok(Expr::Await(Box::new(of)));
         }
         // A cast: `(T)e`, told from `(e)` by speculation.
         if self.at().is_punct("(") {

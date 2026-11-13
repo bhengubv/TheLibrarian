@@ -91,6 +91,8 @@ pub enum Expr {
     Interp { parts: Vec<String>, holes: Vec<Expr> },
     /// `a?.b` and `a?[i]`: the whole chain is null-conditional.
     Conditional { of: Box<Expr>, then: Box<Expr> },
+    /// `await e`, which is a resumption point and not an operator.
+    Await(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +130,8 @@ pub enum Stmt {
     /// try/finally.
     Using { ty: TypeRef, name: String, init: Expr, body: Box<Stmt> },
     Lock { on: Expr, body: Box<Stmt> },
+    /// `yield return e;`, or `yield break;` with nothing.
+    Yield(Option<Expr>),
     Empty,
 }
 
@@ -135,6 +139,10 @@ pub enum Stmt {
 pub struct Catch {
     pub ty: Option<TypeRef>,
     pub name: Option<String>,
+    /// `catch (E e) when (cond)`. It decides whether this clause handles the
+    /// exception at all, so dropping it makes the catch broader - which is a
+    /// wrong answer, not a narrower one.
+    pub filter: Option<Expr>,
     pub body: Vec<Stmt>,
 }
 
@@ -229,6 +237,9 @@ pub enum TypeKind {
     Struct,
     Interface,
     Enum,
+    /// `delegate int F(int x);` - a class with two methods the RUNTIME
+    /// implements, which is why it has no members of its own here.
+    Delegate,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +254,8 @@ pub struct TypeDecl {
     pub members: Vec<Member>,
     /// Enum members, in order, with their explicit values where given.
     pub enum_values: Vec<(String, Option<Expr>)>,
+    /// A delegate's signature: what `Invoke` returns and takes.
+    pub delegate_sig: Option<(TypeRef, Vec<Param>)>,
 }
 
 #[derive(Clone, Debug)]

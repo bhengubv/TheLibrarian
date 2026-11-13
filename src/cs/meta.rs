@@ -44,6 +44,16 @@ pub const T_MEMBERREF: usize = 0x0A;
 pub const T_CUSTOMATTRIBUTE: usize = 0x0C;
 pub const T_ASSEMBLY: usize = 0x20;
 pub const T_ASSEMBLYREF: usize = 0x23;
+pub const T_INTERFACEIMPL: usize = 0x09;
+pub const T_STANDALONESIG: usize = 0x11;
+pub const T_PROPERTYMAP: usize = 0x15;
+pub const T_PROPERTY: usize = 0x17;
+pub const T_METHODSEMANTICS: usize = 0x18;
+pub const T_TYPESPEC: usize = 0x1B;
+pub const T_NESTEDCLASS: usize = 0x29;
+pub const T_GENERICPARAM: usize = 0x2A;
+pub const T_METHODSPEC: usize = 0x2B;
+pub const T_GENERICPARAMCONSTRAINT: usize = 0x2C;
 
 /// Element types from II.23.1.16, the ones a subset compiler needs.
 pub mod et {
@@ -54,9 +64,29 @@ pub mod et {
     pub const I8: u8 = 0x0a;
     pub const R8: u8 = 0x0d;
     pub const STRING: u8 = 0x0e;
+    pub const I1: u8 = 0x04;
+    pub const U1: u8 = 0x05;
+    pub const I2: u8 = 0x06;
+    pub const U2: u8 = 0x07;
+    pub const U4: u8 = 0x09;
+    pub const U8: u8 = 0x0b;
+    pub const R4: u8 = 0x0c;
+    /// `native int`: a method pointer, which a delegate's constructor takes.
+    pub const I: u8 = 0x18;
+    /// `&T`. An async builder's `Start` and `AwaitUnsafeOnCompleted` take the
+    /// state machine BY REFERENCE, so there is no way to call them without
+    /// this.
+    pub const BYREF: u8 = 0x10;
+    pub const VALUETYPE: u8 = 0x11;
     pub const CLASS: u8 = 0x12;
+    /// `!n`: a type parameter of the enclosing TYPE.
+    pub const VAR: u8 = 0x13;
+    /// A constructed generic type: `GENERICINST CLASS List`1 1 I4`.
+    pub const GENERICINST: u8 = 0x15;
     pub const OBJECT: u8 = 0x1c;
     pub const SZARRAY: u8 = 0x1d;
+    /// `!!n`: a type parameter of the enclosing METHOD.
+    pub const MVAR: u8 = 0x1e;
 }
 
 /// A heap that de-duplicates by content and hands back offsets.
@@ -266,6 +296,44 @@ pub fn method_sig(instance: bool, ret: &[u8], params: &[Vec<u8>]) -> Vec<u8> {
     b.extend_from_slice(ret);
     for p in params {
         b.extend_from_slice(p);
+    }
+    b
+}
+
+/// A generic method's signature: the GENERIC bit, then how many type
+/// parameters it has, then the ordinary shape.
+///
+/// The count comes BEFORE the parameter count, and a reader that does not
+/// expect it mis-parses everything after - which is why a generic signature
+/// is a separate function rather than an argument to the one above.
+pub fn generic_method_sig(
+    instance: bool,
+    type_params: u32,
+    ret: &[u8],
+    params: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut cc = 0x10u8; // GENERIC
+    if instance {
+        cc |= 0x20;
+    }
+    b.push(cc);
+    compressed(&mut b, type_params);
+    compressed(&mut b, params.len() as u32);
+    b.extend_from_slice(ret);
+    for p in params {
+        b.extend_from_slice(p);
+    }
+    b
+}
+
+/// A MethodSpec's instantiation blob: the GENERICINST calling convention,
+/// then one type per argument.
+pub fn method_spec_sig(args: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0x0a];
+    compressed(&mut b, args.len() as u32);
+    for a in args {
+        b.extend_from_slice(a);
     }
     b
 }
@@ -547,7 +615,14 @@ fn tables_stream(a: &Assembly) -> Vec<u8> {
     out.extend_from_slice(&valid.to_le_bytes());
     // Sorted: the tables the runtime requires to be ordered. CustomAttribute
     // is the only one here that must be.
-    let sorted: u64 = 1u64 << T_CUSTOMATTRIBUTE;
+    // GenericParam, InterfaceImpl, MethodSemantics and NestedClass are
+    // required to be ordered too, and the emitter pushes them in that order.
+    let sorted: u64 = (1u64 << T_CUSTOMATTRIBUTE)
+        | (1u64 << T_GENERICPARAM)
+        | (1u64 << T_GENERICPARAMCONSTRAINT)
+        | (1u64 << T_INTERFACEIMPL)
+        | (1u64 << T_METHODSEMANTICS)
+        | (1u64 << T_NESTEDCLASS);
     out.extend_from_slice(&sorted.to_le_bytes());
     for t in a.rows.keys() {
         out.extend_from_slice(&a.count(*t).to_le_bytes());
