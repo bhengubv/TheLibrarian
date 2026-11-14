@@ -1532,6 +1532,165 @@ mod tests {
 
 
 
+    // ---- one test per route, and the route's own soundness claim ----------
+    //
+    // Six declared routes, and until now three of them had no test of their
+    // own. A route's doc comment states what it does and why, and a comment
+    // is not a gate: each of these asserts the property the comment claims,
+    // so the property cannot be edited away by someone who did not know it
+    // was load-bearing. Every one of them is a claim some experiment paid
+    // for, and the four routes caught MISSING A CHANGE were each caught by
+    // compiling a dependent and reading its bytes.
+
+    #[test]
+    fn go_trims_the_path_or_every_copy_of_a_package_is_a_new_surface() {
+        // Not an optimisation. Without `-trimpath` the export data carries
+        // the absolute source path, so the same package checked out twice
+        // publishes two surfaces and nothing is ever recognised. 044's
+        // defect, in a third artifact.
+        assert!(GO.emit_flags.contains(&"-trimpath"), "{:?}", GO.emit_flags);
+        assert!(GO.emit_flags.contains(&"-export"), "{:?}", GO.emit_flags);
+    }
+
+    #[test]
+    fn go_keys_the_package_definition_and_not_the_whole_archive() {
+        // The archive holds compiled code as well as the surface. Keying the
+        // archive would move the surface for any change to a body.
+        let Some(Refine::ArchiveMemberFromPath { member, .. }) = &GO.refine else {
+            panic!("go reads one member out of an archive");
+        };
+        assert_eq!(*member, "__.PKGDEF");
+    }
+
+    #[test]
+    fn python_prints_its_surface_and_asks_no_compiler() {
+        // A WEAKER CLAIM THAN THE OTHERS, AND IT SHOULD STAY VISIBLE. Swift,
+        // Java, Kotlin, Go and ArkTS each ask a compiler what a unit
+        // publishes. Python has none to ask, so the route drives Python's own
+        // `ast` module and prints the public names itself. The printing is
+        // ours and is therefore declared after `--` like any toolchain, which
+        // is what puts it in the key.
+        assert!(PYTHON.stdout_artifact.is_some(), "python's route prints");
+        assert!(PYTHON.emit_flags.is_empty(), "there is no compiler to flag");
+        assert!(PYTHON.refine.is_none(), "one stage, not two");
+        assert!(PYTHON.config.is_none());
+    }
+
+    #[test]
+    fn kotlin_keeps_inline_bodies_which_is_why_it_is_not_javas_route() {
+        // Kotlin compiles to JVM class files, so `javap` looked like the
+        // answer and is unsound: an `inline` function's BODY is part of its
+        // contract, because every caller inlines it. `javap -public` prints
+        // no bodies, so rewriting an inline function would leave the surface
+        // unmoved and its dependents unrebuilt - a missed change.
+        //
+        // The ABI plugin keeps inline bodies and drops the rest, and the two
+        // outputs go to two directories. Only the plugin's is the surface,
+        // and this is the assertion that says so: if the artifact root ever
+        // became the compiler's own `-d` directory, the surface would be full
+        // class files and every body change would propagate.
+        let out = KOTLIN.out_flag.expect("the compiler writes class files");
+        let plugin = KOTLIN.embedded_out.as_ref().expect("the plugin writes the ABI");
+        assert_eq!(out.0, "-d");
+        assert_ne!(out.1, KOTLIN.artifact_root, "the surface is the compiler's own output");
+        assert_eq!(plugin.subdir, KOTLIN.artifact_root, "the ABI is not what is keyed");
+        assert!(KOTLIN.refine.is_none(), "javap is not in this route");
+    }
+
+    #[test]
+    fn kotlins_plugin_option_travels_inside_one_argument() {
+        // `-Xplugin=` and the plugin's own `-P plugin:...=dir` are not two
+        // flags with a value each; the directory rides inside the option.
+        // Splitting it produced `'C:\Program' is not recognized`, which
+        // reads as a path problem and is a quoting one.
+        let plugin = KOTLIN.embedded_out.as_ref().unwrap();
+        assert_eq!(plugin.flag, "-P");
+        assert!(plugin.prefix.ends_with('='), "{:?}", plugin.prefix);
+        assert!(plugin.prefix.contains("jvm.abi"), "{:?}", plugin.prefix);
+    }
+
+    #[test]
+    fn every_route_names_the_unit_its_language_names() {
+        // A key over the wrong unit is a key over nothing. The scanner always
+        // keys a file; a declared route is supposed to key the language's own
+        // unit, which is rung 4 of the ladder, and these are the five where
+        // the two differ.
+        use crate::surface::Language;
+        for (route, language) in [
+            (&SWIFT, Language::Swift),
+            (&ARKTS, Language::ArkTs),
+            (&JAVA, Language::Java),
+            (&GO, Language::Go),
+            (&PYTHON, Language::Python),
+            (&KOTLIN, Language::Kotlin),
+        ] {
+            assert_eq!(
+                route.unit,
+                language.unit(),
+                "{} keys a {} where the language's unit is a {}",
+                route.name,
+                route.unit,
+                language.unit()
+            );
+        }
+    }
+
+    #[test]
+    fn a_two_stage_route_is_the_only_kind_that_refines() {
+        // A refiner is a second toolchain and has to be declared after a
+        // second `--`, because it is a fact in the key like the compiler is.
+        // A route that refined without saying so would key the output of a
+        // tool nobody named.
+        for r in ALL {
+            if r.refine.is_some() {
+                assert!(
+                    matches!(r.name, "java" | "go"),
+                    "{} grew a second stage without a word about it",
+                    r.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_of_the_ten_languages_has_a_route_and_says_which() {
+        // THE WHOLE RANGE, NOT THE SIX THAT PUBLISH SOMETHING. Four languages
+        // have no declared route and each has a reason that is a measurement
+        // rather than an omission:
+        //
+        //   C, C++  - our own front end keys them from the parse that
+        //             compiles them, which no external artifact can beat
+        //   C#      - a reference assembly, through `src/cs`
+        //   Rust    - the toolchain publishes nothing usable. 046 measured
+        //             `--emit=metadata` and rejected it: a `.rmeta` carries
+        //             the crate hash, so it is an identity and not a surface.
+        //             The text scanner beats it, so for Rust the scanner IS
+        //             the route.
+        //
+        // The point of the test is that the mapping is TOTAL. A language
+        // added to the range with neither a declared route nor a recorded
+        // reason would otherwise be keyed by the scanner silently.
+        use crate::surface::Language;
+        let declared = ["swift", "arkts", "java", "go", "python", "kotlin"];
+        let own_front_end = [Language::C, Language::Cpp, Language::CSharp];
+        let scanner_is_the_route = [Language::Rust];
+        for l in crate::surface::ALL {
+            let has_declared = declared.contains(&l.name());
+            let covered = has_declared
+                || own_front_end.contains(&l)
+                || scanner_is_the_route.contains(&l);
+            assert!(covered, "{} has no route and no reason", l.name());
+            if has_declared {
+                assert!(by_name(l.name()).is_some(), "{} is listed and absent", l.name());
+            }
+        }
+        assert_eq!(
+            declared.len() + own_front_end.len() + scanner_is_the_route.len(),
+            crate::surface::ALL.len(),
+            "a language is in two categories or in none"
+        );
+    }
+
     struct Scratch(PathBuf);
 
     impl Scratch {

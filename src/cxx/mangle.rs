@@ -529,7 +529,18 @@ impl<'a> Mangler<'a> {
             return;
         }
         let cl = &self.classes.list[c];
-        let nested = !cl.scope.is_empty() || cl.parent.is_some();
+        // `::std::` IS WRITTEN `St`, AND IT IS NOT A NESTED NAME.
+        //
+        // `std::logic_error` mangles as `St11logic_error`, with no `N ... E`
+        // around it, because `St` already stands for the qualification. Only
+        // a name with a FURTHER component inside `std` - the real case being
+        // `std::__cxx11::basic_string` - goes back to being nested, as
+        // `NSt7__cxx1112basic_stringE`. Writing `N3std11logic_errorE` is a
+        // name g++ never emits, so every reference to a standard type was to
+        // a symbol nothing defines.
+        let std_only =
+            cl.parent.is_none() && cl.scope.len() == 1 && cl.scope[0] == "std";
+        let nested = (!cl.scope.is_empty() || cl.parent.is_some()) && !std_only;
         if nested {
             self.out.push('N');
         }
@@ -650,6 +661,14 @@ impl<'a> Mangler<'a> {
         if let Some((i, k)) = best {
             self.write_sub(&k);
             start = i;
+        }
+        // `std` AT THE FRONT IS A SUBSTITUTION THE ABI PREDEFINES. It is
+        // written `St`, and - unlike a substitution this name earned - it
+        // takes no numbered slot and is not remembered, because every name
+        // may use it without having written it first.
+        if start == 0 && scope.first().map(|s| s.as_str()) == Some("std") {
+            self.out.push_str("St");
+            start = 1;
         }
         for i in start..scope.len() {
             let part = scope[i].clone();

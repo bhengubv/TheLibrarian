@@ -413,3 +413,470 @@ fn diag(src: &Sources, e: &crate::cc::pp::Error) -> String {
         caret
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // WHAT OUR OWN COMPILER EMITS, WITH NOTHING INSTALLED.
+    //
+    // `-S` stops before the assembler, so every test here runs the whole
+    // front end - preprocessor, parser, lowering, code generator - and reads
+    // the assembly, on any machine. The programs are deliberately written
+    // against `extern "C"` declarations rather than system headers for the
+    // same reason.
+    //
+    // Experiment 065 links these programs and RUNS them, which is the claim
+    // that matters and needs WSL, clang and g++. These are the part of it
+    // that can run in `cargo test`, and they exist because the exception
+    // tables were written with no gate of their own: two of the defects 065
+    // found - a missing call-site entry for the handler range, and a pointer
+    // copied by address - are each one assertion below.
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!("librarian-test-cxx-{name}"));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn asm(name: &str, src: &str) -> String {
+        let work = Scratch::new(name);
+        let cpp = work.0.join("t.cpp");
+        let out = work.0.join("t.s");
+        std::fs::write(&cpp, src).unwrap();
+        let args = vec![
+            "-S".to_string(),
+            cpp.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        run(&args).expect("our compiler should accept this");
+        std::fs::read_to_string(&out).unwrap()
+    }
+
+    /// WHY a program was refused, not merely that it was.
+    ///
+    /// The driver prints each refusal and hands its caller a count, so the
+    /// reasons are read here from the lowering itself - the same four steps
+    /// `run_capturing` takes. A test that only checked for failure would pass
+    /// on a refusal for the wrong reason, which is how a hole gets papered
+    /// over by a typo.
+    fn refusals(name: &str, text: &str) -> Vec<String> {
+        let work = Scratch::new(name);
+        let cpp = work.0.join("t.cpp");
+        std::fs::write(&cpp, text).unwrap();
+
+        let mut src = Sources::default();
+        let mut pp = Pp::new_cxx();
+        let toks = pp.run(&cpp, &mut src).expect("should preprocess");
+        let primary = pp.primary.unwrap_or(crate::cc::lex::FileId(0));
+        let unit = crate::cxx::parse::parse(toks, &src, primary).expect("should parse");
+        let mut low = crate::cxx::lower::Lower::new(&src);
+        low.run(&unit).expect("should lower");
+
+        // A REFUSAL COMES FROM ONE OF TWO PLACES. The lowering collects
+        // several and carries on, so a work list is worth more than a stop;
+        // the code generator refuses the first thing it cannot emit and
+        // returns. Both are refusals and a test should not have to know
+        // which layer caught what.
+        let out = work.0.join("t.s");
+        let args = vec![
+            "-S".to_string(),
+            cpp.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        let driver = run(&args).expect_err("this must be refused, not compiled");
+        assert!(!out.exists(), "refused and wrote assembly anyway");
+        let mut all = low.errors.clone();
+        all.push(driver);
+        all
+    }
+
+    fn refused_because(name: &str, text: &str, want: &str) {
+        let all = refusals(name, text);
+        assert!(
+            all.iter().any(|e| e.contains(want)),
+            "refused, but not for `{want}`: {all:?}"
+        );
+    }
+
+    const PUTS: &str = "extern \"C\" int puts(const char*);\n";
+
+    /// The lines between two labels, which is how a table is read.
+    fn between<'a>(text: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut inside = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with(from) && t.ends_with(':') {
+                inside = true;
+                continue;
+            }
+            if t.starts_with(to) && t.ends_with(':') {
+                inside = false;
+            }
+            if inside {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------- CFI
+
+    #[test]
+    fn every_function_describes_its_own_prologue_to_the_unwinder() {
+        // NOT ONLY THE ONES THAT CATCH. The unwinder walks the stack by
+        // reading these, so a function in the middle that knows nothing about
+        // exceptions still has to describe its prologue or a throw below it
+        // can never reach a handler above it.
+        let text = asm("cfi-plain", "extern \"C\" int f(int x) { return x + 1; }\n");
+        for want in [
+            "  .cfi_startproc",
+            "  .cfi_def_cfa_offset 16",
+            "  .cfi_offset %rbp, -16",
+            "  .cfi_def_cfa_register %rbp",
+            "  .cfi_endproc",
+        ] {
+            assert!(text.contains(want), "no `{want}`:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_cannot_catch_carries_no_table() {
+        let text = asm("cfi-notable", "extern \"C\" int f(int x) { return x + 1; }\n");
+        assert!(!text.contains(".gcc_except_table"), "a table for nothing:\n{text}");
+        assert!(!text.contains(".cfi_personality"), "a personality for nothing");
+    }
+
+    #[test]
+    fn a_function_that_catches_names_a_personality_and_a_table() {
+        let text = asm(
+            "lsda-named",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }} catch (int e) {{ puts(\"c\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(
+            text.contains("  .cfi_personality 0x9b, DW.ref.__gxx_personality_v0"),
+            "{text}"
+        );
+        assert!(text.contains("  .cfi_lsda 0x1b, .LLSDA"), "{text}");
+        assert!(text.contains(".gcc_except_table"), "{text}");
+        // The typeinfo for a built-in lives in libstdc++, so it is reached
+        // through an indirection cell this object defines.
+        assert!(text.contains("DW.ref._ZTIi:"), "{text}");
+        assert!(text.contains("  .quad _ZTIi"), "{text}");
+    }
+
+    // ------------------------------------------------------- the call sites
+
+    #[test]
+    fn the_handler_range_is_in_the_call_site_table_too() {
+        // THE DEFECT THIS EXISTS FOR. The personality routine does not read
+        // an address missing from this table as "nothing to do here" - it
+        // reads it as the compiler having lost track, and calls `terminate`.
+        // A re-throw runs inside a handler, which is exactly that position,
+        // so `throw;` aborted the program rather than reaching the frame
+        // above. One `try` therefore contributes TWO ranges: the body, with a
+        // landing pad, and the handlers, with none.
+        let text = asm(
+            "lsda-ranges",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }} catch (int e) {{ puts(\"c\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        let rows: Vec<&str> = between(&text, ".LCSB", ".LCSE")
+            .into_iter()
+            .filter(|l| l.trim().starts_with(".uleb128"))
+            .collect();
+        // Four fields per range: start, length, pad, action.
+        assert_eq!(rows.len(), 8, "one try is two ranges of four fields: {rows:?}");
+        // The second range has no landing pad, which is written as zero, and
+        // no action, so the unwinder passes through it.
+        assert_eq!(rows[6].trim(), ".uleb128 0", "the handler range has a pad: {rows:?}");
+        assert_eq!(rows[7].trim(), ".uleb128 0", "the handler range acts: {rows:?}");
+    }
+
+    // ------------------------------------------------------- the types table
+
+    #[test]
+    fn the_types_table_is_written_backwards() {
+        // It is indexed from its END: index 1 is the entry immediately before
+        // the base. So the handlers' typeinfos are emitted in reverse, and a
+        // table written forwards would send every exception to the wrong
+        // handler rather than failing to compile.
+        let text = asm(
+            "lsda-order",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }}\n  catch (int e) {{ puts(\"i\"); }}\n  catch (double d) {{ puts(\"d\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        let d = text.find("DW.ref._ZTId-.").expect("no double entry");
+        let i = text.find("DW.ref._ZTIi-.").expect("no int entry");
+        assert!(d < i, "the second handler's type must come first:\n{text}");
+    }
+
+    #[test]
+    fn a_catch_all_is_a_null_entry() {
+        let text = asm(
+            "lsda-ellipsis",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }} catch (...) {{ puts(\"any\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(text.contains("  .long 0"), "no null types entry:\n{text}");
+        assert!(!text.contains("DW.ref._ZTI"), "a catch-all names a type:\n{text}");
+    }
+
+    // ---------------------------------------------------------- the typeinfo
+
+    #[test]
+    fn a_class_thrown_here_has_its_typeinfo_defined_here() {
+        // Every unit that needs one defines it, weakly and in a group of its
+        // own. Were it emitted in one unit only, a `catch` in another would
+        // compare against a different address and never match.
+        let text = asm(
+            "ti-class",
+            &format!(
+                "{PUTS}struct E {{ int code; }};\nint main() {{\n  try {{ E e; e.code = 1; throw e; }} catch (E x) {{ puts(\"e\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(text.contains("_ZTI1E:"), "{text}");
+        assert!(text.contains("_ZTS1E:"), "{text}");
+        assert!(text.contains("  .asciz \"1E\""), "{text}");
+        assert!(text.contains("_ZTVN10__cxxabiv117__class_type_infoE+16"), "{text}");
+        assert!(text.contains("  .weak _ZTI1E"), "a strong definition collides: {text}");
+    }
+
+    #[test]
+    fn a_base_class_is_named_inside_its_derived_typeinfo() {
+        // What lets `catch (Base&)` match a thrown `Derived`.
+        let text = asm(
+            "ti-derived",
+            &format!(
+                "{PUTS}struct Base {{ int a; }};\nstruct Derived : Base {{ int b; }};\nint main() {{\n  try {{ Derived d; d.a = 1; d.b = 2; throw d; }} catch (const Base& b) {{ puts(\"b\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(text.contains("_ZTVN10__cxxabiv120__si_class_type_infoE+16"), "{text}");
+        assert!(text.contains("_ZTI7Derived:"), "{text}");
+        assert!(text.contains("  .quad _ZTI4Base"), "the base is not named: {text}");
+    }
+
+    #[test]
+    fn a_standard_library_class_is_left_to_the_standard_library() {
+        // DELIBERATELY NOT DEFINED. libstdc++ exports these, and a second
+        // weak definition here would be preferred at link time, so a `catch`
+        // would compare against an address the thrower never used and never
+        // match. A silently wrong program, where a missing definition is a
+        // loud link error.
+        let text = asm(
+            "ti-std",
+            &format!(
+                "{PUTS}namespace std {{ struct logic_error {{ int n; }}; }}\nint main() {{\n  try {{ std::logic_error e; e.n = 1; throw e; }} catch (std::logic_error x) {{ puts(\"e\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        // The LABEL, not the substring: a `DW.ref._ZTISt11logic_error:`
+        // cell holds it, and that cell is exactly what we do want.
+        assert!(
+            !text.lines().any(|l| l.trim() == "_ZTISt11logic_error:"),
+            "we defined a standard typeinfo"
+        );
+        // And by the name the ABI gives it: `::std::` is written `St`,
+        // so `N3std11logic_errorE` would be a symbol nothing defines.
+        assert!(!text.contains("N3std"), "std was not abbreviated");
+        // It is still NAMED, through the indirection cell, so the link
+        // resolves it against the library.
+        assert!(text.contains("DW.ref._ZTISt11logic_error"), "{text}");
+    }
+
+    // ----------------------------------------------------------- the handler
+
+    /// The first instruction after the runtime hands the handler its object.
+    fn after_begin_catch(text: &str) -> String {
+        let mut lines = text.lines();
+        while let Some(l) = lines.next() {
+            if l.trim() == "call __cxa_begin_catch@PLT" {
+                return lines
+                    .next()
+                    .expect("a handler that does nothing with its object")
+                    .trim()
+                    .to_string();
+            }
+        }
+        panic!("no handler at all:\n{text}");
+    }
+
+    #[test]
+    fn a_pointer_is_caught_by_value_and_not_by_address() {
+        // THE SECOND DEFECT THIS EXISTS FOR. `__cxa_begin_catch` returns the
+        // "adjusted pointer", which for an exception of POINTER type is the
+        // thrown pointer itself rather than the address of a slot holding it.
+        // Copying eight bytes from that address read the first word of the
+        // string and used it as a pointer, and `throw "text"` segfaulted.
+        let text = asm(
+            "catch-ptr",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw \"text\"; }} catch (const char* s) {{ puts(s); }}\n  return 0;\n}}\n"
+            ),
+        );
+        let first = after_begin_catch(&text);
+        assert!(
+            first.starts_with("mov %rax, -"),
+            "a pointer handler must store the value it was given, not read through it: {first}"
+        );
+    }
+
+    #[test]
+    fn a_class_caught_by_value_is_copied_out_of_the_runtimes_buffer() {
+        let text = asm(
+            "catch-value",
+            &format!(
+                "{PUTS}struct E {{ int code; }};\nint main() {{\n  try {{ E e; e.code = 1; throw e; }} catch (E x) {{ puts(\"e\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert_eq!(after_begin_catch(&text), "mov (%rax), %ecx");
+    }
+
+    #[test]
+    fn a_reference_handler_keeps_the_address_rather_than_a_copy() {
+        let text = asm(
+            "catch-ref",
+            &format!(
+                "{PUTS}struct R {{ int n; }};\nint main() {{\n  try {{ R r; r.n = 1; throw r; }} catch (const R& x) {{ puts(\"r\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(after_begin_catch(&text).starts_with("mov %rax, -"), "{text}");
+    }
+
+    #[test]
+    fn a_handler_opens_and_closes_the_catch() {
+        // `__cxa_end_catch` is what releases the exception. Without the pair
+        // the program leaks every exception it handles.
+        let text = asm(
+            "catch-pair",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }} catch (int e) {{ puts(\"c\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(text.contains("call __cxa_begin_catch@PLT"), "{text}");
+        assert!(text.contains("call __cxa_end_catch@PLT"), "{text}");
+    }
+
+    #[test]
+    fn an_unclaimed_exception_goes_back_to_the_unwinder() {
+        let text = asm(
+            "resume",
+            &format!(
+                "{PUTS}int main() {{\n  try {{ throw 1; }} catch (int e) {{ puts(\"c\"); }}\n  return 0;\n}}\n"
+            ),
+        );
+        assert!(text.contains("call _Unwind_Resume@PLT"), "{text}");
+    }
+
+    // ------------------------------------------------------------- the throw
+
+    #[test]
+    fn a_throw_asks_the_runtime_for_the_exception_and_never_returns() {
+        let text = asm(
+            "throw-calls",
+            "extern \"C\" void f() { throw 1; }\n",
+        );
+        assert!(text.contains("call __cxa_allocate_exception@PLT"), "{text}");
+        assert!(text.contains("call __cxa_throw@PLT"), "{text}");
+        // Through the GOT, because a built-in's typeinfo is in libstdc++ and
+        // its address is not known until load time.
+        assert!(text.contains("mov _ZTIi@GOTPCREL(%rip), %rsi"), "{text}");
+    }
+
+    #[test]
+    fn a_bare_throw_inside_a_handler_is_a_rethrow() {
+        let text = asm(
+            "rethrow",
+            &format!(
+                "{PUTS}void f() {{\n  try {{ throw 1; }} catch (int e) {{ puts(\"i\"); throw; }}\n}}\n"
+            ),
+        );
+        assert!(text.contains("call __cxa_rethrow@PLT"), "{text}");
+    }
+
+    #[test]
+    fn a_thrown_string_literal_decays_to_a_pointer() {
+        // Its type is `const char[5]`, and the typeinfo of an array type is
+        // not something any library defines. Taking the type before the
+        // decay asked the linker for `_ZTIA5_Kc`.
+        let text = asm("throw-literal", "extern \"C\" void f() { throw \"text\"; }\n");
+        assert!(text.contains("_ZTIPKc@GOTPCREL"), "{text}");
+        assert!(!text.contains("_ZTIA5_"), "an array typeinfo: {text}");
+    }
+
+    // ------------------------------------------------- the holes, by name
+
+    #[test]
+    fn a_throw_past_a_destructor_is_refused_rather_than_skipped() {
+        // Unwinding past a local object has to run its destructor, which
+        // needs a cleanup landing pad this compiler does not emit. Compiling
+        // it anyway would produce a program that throws correctly and skips
+        // the destructor, and nothing would say so at any point.
+        refused_because(
+            "hole-dtor",
+            &format!(
+                "{PUTS}struct Guard {{ ~Guard() {{ puts(\"g\"); }} }};\nvoid f() {{ Guard g; throw 1; }}\n"
+            ),
+            "cleanup landing pads are not emitted yet",
+        );
+    }
+
+    #[test]
+    fn a_try_body_that_owns_a_destructor_is_refused_too() {
+        // The same hole from the other side: an exception reaching this
+        // handler from a function called in the body would leave the object
+        // the body declared undestroyed.
+        refused_because(
+            "hole-try-dtor",
+            &format!(
+                "{PUTS}struct Guard {{ ~Guard() {{ puts(\"g\"); }} }};\nextern \"C\" void g();\nvoid f() {{\n  try {{ Guard a; g(); }} catch (int e) {{ puts(\"c\"); }}\n}}\n"
+            ),
+            "cleanup landing pads are not emitted yet",
+        );
+    }
+
+    #[test]
+    fn a_try_inside_a_try_is_refused() {
+        // The call-site table has to be sorted and non-overlapping, so a
+        // nested region means splitting the enclosing one. A region the
+        // unwinder reads past is a handler that silently never runs.
+        refused_because(
+            "hole-nested",
+            &format!(
+                "{PUTS}void f() {{\n  try {{\n    try {{ throw 1; }} catch (int e) {{ puts(\"i\"); }}\n  }} catch (int e) {{ puts(\"o\"); }}\n}}\n"
+            ),
+            "inside another",
+        );
+    }
+
+    #[test]
+    fn a_try_inside_a_handler_is_allowed() {
+        // The outer region ends before the handlers begin, so this one does
+        // not overlap and needs no splitting.
+        let text = asm(
+            "nested-in-handler",
+            &format!(
+                "{PUTS}void f() {{\n  try {{ throw 1; }}\n  catch (int e) {{\n    try {{ throw 2; }} catch (int i) {{ puts(\"i\"); }}\n  }}\n}}\n"
+            ),
+        );
+        assert!(text.contains(".gcc_except_table"), "{text}");
+    }
+}

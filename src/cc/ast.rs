@@ -702,8 +702,74 @@ pub enum Stmt {
     /// assignments would be one statement per byte, so this is a statement of
     /// its own that lowers to a block fill.
     Zero(usize),
+    /// `try { ... } catch (T x) { ... }`. See `x86::try_stmt`.
+    Try(Box<Try>),
+    /// `throw e`, or a bare `throw`. See `x86::throw_stmt`.
+    Throw(Box<Throw>),
     /// A declaration with an initialiser becomes assignments.
     Nothing,
+}
+
+/// A class's `type_info` object, which the unwinder compares by address.
+///
+/// EVERY UNIT THAT NEEDS ONE DEFINES IT, weakly and in a group of its own, and
+/// the linker keeps a single copy - the same mechanism an inline function
+/// uses. Were it emitted in one unit only, a `catch` in another would compare
+/// against a different address and never match.
+#[derive(Clone, Debug)]
+pub struct TypeInfo {
+    /// `_ZTI1E`.
+    pub symbol: String,
+    /// The mangled type name the object points at, `1E`, emitted as `_ZTS1E`.
+    pub mangled: String,
+    /// The base class's typeinfo symbol, for a class with one base. A class
+    /// with none is a `__class_type_info`; a class with one at offset zero is
+    /// a `__si_class_type_info`, and that is the only other shape this
+    /// compiler's single inheritance can produce.
+    pub base: Option<String>,
+}
+
+/// A `try` block and its handlers.
+///
+/// THIS IS A NODE RATHER THAN A LOWERING INTO CALLS, which every other C++
+/// construct in this compiler is. A handler is not reached by a jump: the
+/// unwinder finds it by reading a TABLE that says which instruction ranges
+/// are protected and where their landing pad is, and only the code generator
+/// knows those addresses. See `x86::try_stmt`.
+#[derive(Clone, Debug)]
+pub struct Try {
+    pub body: Vec<Stmt>,
+    pub catches: Vec<Catch>,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Debug)]
+pub struct Catch {
+    /// The typeinfo symbol this handler names, or `None` for `catch (...)`.
+    pub info: Option<String>,
+    /// The local the caught object is copied into, if the handler named one.
+    pub slot: Option<usize>,
+    /// How many bytes to copy into that local.
+    pub size: u64,
+    /// The handler catches by REFERENCE, so its local receives the address
+    /// `__cxa_begin_catch` hands back rather than a copy of the object. A
+    /// handler for a POINTER is not this: there the object thrown IS a
+    /// pointer, and copying its eight bytes is right.
+    pub by_ref: bool,
+    pub body: Vec<Stmt>,
+}
+
+/// `throw e`, or a bare `throw` re-throwing the exception being handled.
+#[derive(Clone, Debug)]
+pub struct Throw {
+    /// The value, already converted to the thrown type. `None` is a re-throw.
+    pub value: Option<Expr>,
+    pub size: u64,
+    pub ty: TypeId,
+    /// The typeinfo symbol for the thrown type, which the unwinder matches
+    /// against each handler's.
+    pub info: String,
+    pub loc: Loc,
 }
 
 #[derive(Clone, Debug)]
@@ -862,6 +928,10 @@ pub struct DeclRow {
 pub struct Unit {
     pub functions: Vec<Function>,
     pub globals: Vec<Global>,
+    /// The typeinfo objects this unit has to define, because a `throw` or a
+    /// `catch` here names a class and the unwinder compares typeinfo
+    /// ADDRESSES. See `x86::typeinfo`.
+    pub typeinfos: Vec<TypeInfo>,
     /// String literals, by the label they will be emitted under.
     pub strings: Vec<(String, Vec<u8>)>,
     /// The published surface, in the order the declarations were first seen.

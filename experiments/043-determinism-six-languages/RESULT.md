@@ -106,6 +106,15 @@ the experiment that found it.
 
 ## The Collection
 
+> **Go's fixture changed on 2026-11-14 and this arm was re-run.** It declared
+> `add`, `helper` and `table`, all lowercase, so it exported nothing - the one
+> property the shape below calls for. `tools/ten.sh` found it: a unit that
+> publishes nothing has a constant surface, so a surface gate over it cannot
+> answer. `Add` and `Table` are exported now. The determinism verdict is
+> unchanged, flag and all: `go1.27.3` as it ships FAILS, 164811 bytes differ,
+> and PASSES under `-trimpath`. See
+> [the Collection's own record](../../collection/README-determinism.md#changes).
+
 Six new fixtures in [`collection/`](../../collection/README-determinism.md),
 one program in six languages: a public function calling a private one, a map
 literal, and a second file. Small, and deliberately not trivial — 015's gate

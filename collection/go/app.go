@@ -3,5 +3,5 @@ package main
 import "fmt"
 
 func main() {
-	fmt.Println(add(1, 2) + len(table()))
+	fmt.Println(Add(1, 2) + len(Table()))
 }

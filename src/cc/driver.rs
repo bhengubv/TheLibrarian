@@ -512,3 +512,166 @@ fn diag(src: &Sources, e: &super::pp::Error) -> String {
         caret
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // THE C PATH, END TO END, WITH NOTHING INSTALLED.
+    //
+    // `-S` stops before the assembler. These exist because the C path is the
+    // one every replay in this repository rests on, and it had no test of its
+    // own at any level: `cc/parse.rs` and `cc/x86.rs` are 7,000 lines between
+    // them and the only gates over either were shell harnesses needing WSL,
+    // clang and a libuv checkout.
+    //
+    // The CFI directives are here rather than only beside the C++ exception
+    // tests for a reason worth keeping: a C function is where an exception
+    // thrown by C++ code UNWINDS THROUGH, and a frame the unwinder cannot
+    // describe stops the walk. So C pays three directives for a feature C
+    // does not have, and if they were ever removed as dead weight, the
+    // failure would appear in a C++ program three frames away.
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!("librarian-test-cc-{name}"));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn asm(name: &str, src: &str) -> String {
+        let work = Scratch::new(name);
+        let c = work.0.join("t.c");
+        let out = work.0.join("t.s");
+        std::fs::write(&c, src).unwrap();
+        let args = vec![
+            "-S".to_string(),
+            c.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        run(&args).expect("our compiler should accept this");
+        std::fs::read_to_string(&out).unwrap()
+    }
+
+    #[test]
+    fn a_c_function_describes_its_prologue_so_an_exception_can_pass_through_it() {
+        let text = asm("cfi", "int add(int a, int b) { return a + b; }\n");
+        for want in [
+            "  .cfi_startproc",
+            "  .cfi_def_cfa_offset 16",
+            "  .cfi_offset %rbp, -16",
+            "  .cfi_def_cfa_register %rbp",
+            "  .cfi_endproc",
+        ] {
+            assert!(text.contains(want), "no `{want}`:\n{text}");
+        }
+    }
+
+    #[test]
+    fn c_pays_for_no_exception_machinery_it_does_not_use() {
+        // Three directives, and nothing else. A personality routine or an
+        // exception table in a C object would be bytes for a feature the
+        // language has not got.
+        let text = asm("cfi-only", "int add(int a, int b) { return a + b; }\n");
+        assert!(!text.contains(".cfi_personality"), "{text}");
+        assert!(!text.contains(".cfi_lsda"), "{text}");
+        assert!(!text.contains(".gcc_except_table"), "{text}");
+    }
+
+    #[test]
+    fn a_static_function_is_not_global_and_a_plain_one_is() {
+        let text = asm("linkage", "static int hidden(void) { return 1; }\nint seen(void) { return hidden(); }\n");
+        assert!(text.contains("  .globl seen"), "{text}");
+        assert!(!text.contains("  .globl hidden"), "a static function escaped:\n{text}");
+    }
+
+    #[test]
+    fn the_stack_is_announced_as_non_executable() {
+        // Its absence is a warning the linker prints while producing an
+        // object with weaker memory protection than everything else in the
+        // link asked for - which is a warning nobody reads and a real loss.
+        let text = asm("gnustack", "int f(void) { return 0; }\n");
+        assert!(text.contains(".note.GNU-stack"), "{text}");
+    }
+
+    #[test]
+    fn a_comment_on_an_include_line_is_not_part_of_the_header_name() {
+        // The same defect `cc::pp` tests directly, asked through the driver,
+        // because this is the path every real build takes and the error a
+        // person sees comes from here.
+        let work = Scratch::new("include-comment");
+        let c = work.0.join("t.c");
+        std::fs::write(&c, "#include <nowhere/x.h>   // for operators >>, <<\nint f(void) { return 0; }\n")
+            .unwrap();
+        let args = vec!["-S".to_string(), c.display().to_string()];
+        let e = run(&args).expect_err("a missing header is an error");
+        // The diagnostic quotes the source line under it, comment and all,
+        // so what is checked is the NAME it looked for: with the defect it
+        // read `nowhere/x.h>   // for operators >`.
+        assert!(e.contains("nowhere/x.h: no such file"), "{e}");
+        assert!(!e.contains(">: no such file"), "the comment reached the name: {e}");
+    }
+
+    #[test]
+    fn a_header_the_unit_opens_is_reported_as_opened() {
+        // What the join rests on: the file list comes from the parse that
+        // compiles, so the fingerprint covers what was really read.
+        let work = Scratch::new("opened");
+        let h = work.0.join("own.h");
+        let c = work.0.join("t.c");
+        std::fs::write(&h, "int shared(void);\n").unwrap();
+        std::fs::write(&c, "#include \"own.h\"\nint f(void) { return shared(); }\n").unwrap();
+        let out = work.0.join("t.s");
+        let args = vec![
+            "-S".to_string(),
+            c.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        let produced = run_capturing(&args).expect("should compile");
+        assert!(
+            produced.opened.iter().any(|p| p.ends_with("own.h")),
+            "the header it read is not in the list: {:?}",
+            produced.opened
+        );
+    }
+
+    #[test]
+    fn our_target_is_accepted_by_name_and_any_other_is_refused() {
+        // A target we do not emit for has to be refused rather than ignored.
+        // Silently accepting `--target=aarch64-...` and emitting x86 is an
+        // object that links and crashes.
+        let work = Scratch::new("target");
+        let c = work.0.join("t.c");
+        std::fs::write(&c, "int f(void) { return 0; }\n").unwrap();
+        let out = work.0.join("t.s");
+        let ok = vec![
+            "-S".to_string(),
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            c.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        run(&ok).expect("the one target we emit");
+        let bad = vec![
+            "-S".to_string(),
+            "--target=aarch64-unknown-linux-gnu".to_string(),
+            c.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ];
+        let e = run(&bad).expect_err("another target must be refused");
+        assert!(e.contains("aarch64"), "the refusal must name it: {e}");
+    }
+}

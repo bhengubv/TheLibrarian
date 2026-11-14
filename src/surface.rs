@@ -2160,6 +2160,112 @@ mod tests {
         ]
     }
 
+    // ---- the product's own claim, ten times ------------------------------
+    //
+    // The tests above ask what the scanner PUBLISHES. These ask what the
+    // product DOES with it: a unit whose surface is already held is
+    // recognised, and one whose surface moved is not. That is the whole
+    // mechanism, and until now it was tested once, language-agnostically, in
+    // `catalogue.rs` - so no test said it holds for Kotlin.
+    //
+    // No toolchain is involved. The scanner route reads source text, which is
+    // why this can run for all ten on any machine; the declared routes each
+    // need their language's compiler and are measured in their own
+    // experiments.
+
+    struct Shelf(std::path::PathBuf);
+
+    impl Shelf {
+        fn new(name: &str) -> Shelf {
+            let p = std::env::temp_dir().join(format!("librarian-test-ten-{name}"));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Shelf(p)
+        }
+    }
+
+    impl Drop for Shelf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What a dependent of this unit would cite.
+    fn cited(language: Language, src: &str) -> crate::identity::Identity {
+        surface(language, src).published()
+    }
+
+    #[test]
+    fn a_unit_already_held_is_recognised_in_every_language() {
+        use crate::catalogue::{Catalogue, Recall};
+        for case in cases() {
+            let shelf = Shelf::new(case.language.name().replace(['+', '#'], "p").as_str());
+            let c = Catalogue::open(shelf.0.join("catalogue"));
+            let before = cited(case.language, case.before);
+
+            // Nothing is on the shelf, so the first question is a miss. A
+            // catalogue that answered here would be answering about work it
+            // has never seen.
+            assert_eq!(c.recall(&before), Recall::Unknown, "{}", case.language.name());
+
+            std::fs::write(shelf.0.join("out"), b"pretend artifact").unwrap();
+            c.remember(&before, &shelf.0, &["out".to_string()], None).unwrap();
+
+            // The same source, asked again.
+            assert!(
+                matches!(c.recall(&cited(case.language, case.before)), Recall::Recalled(_)),
+                "{} was not recognised",
+                case.language.name()
+            );
+
+            // A comment is not a change to what dependents see, so it is
+            // STILL recognised. This is the row the whole project exists for.
+            assert!(
+                matches!(c.recall(&cited(case.language, case.commented)), Recall::Recalled(_)),
+                "{}: a comment lost the shelf",
+                case.language.name()
+            );
+
+            // A signature change is, so it is not. Principle 7, and the one
+            // that must never fail.
+            assert_eq!(
+                c.recall(&cited(case.language, case.signature_changed)),
+                Recall::Unknown,
+                "{}: a signature change was served from the shelf",
+                case.language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn the_range_is_ten_and_every_one_of_them_is_exercised() {
+        // A language added to `ALL` without a fixture would be covered by
+        // `every_language_in_the_range_has_a_route` - which only reads its
+        // rules string - and by nothing that asks it a question. This is the
+        // test that fails when that happens.
+        let covered: BTreeSet<Language> = cases().iter().map(|c| c.language).collect();
+        assert_eq!(covered.len(), ALL.len(), "a language has no fixture");
+        for l in ALL {
+            assert!(covered.contains(&l), "{} has no fixture", l.name());
+        }
+    }
+
+    #[test]
+    fn two_languages_never_answer_for_each_other() {
+        // One catalogue holds every language. Two of them producing the same
+        // identity for different source would let a Kotlin unit be served a
+        // Java artifact, and the rules string is what stops it - this is that
+        // guarantee asked as a question rather than asserted about strings.
+        let mut seen: std::collections::BTreeMap<crate::identity::Identity, &str> =
+            Default::default();
+        for case in cases() {
+            let id = cited(case.language, case.before);
+            if let Some(other) = seen.insert(id, case.language.name()) {
+                panic!("{} and {} publish the same identity", other, case.language.name());
+            }
+        }
+    }
+
     #[test]
     fn every_language_keys_its_own_fixture() {
         for c in cases() {

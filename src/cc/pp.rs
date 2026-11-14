@@ -905,13 +905,22 @@ impl Pp {
             let Some(last) = last else {
                 return Err(err(first.loc, "unterminated <header> name"));
             };
+            // WHERE THE BRACKETS ARE IS THE TOKENS' ANSWER, NOT THE LINE'S.
+            // Reading the raw line and taking its last `>` read the comment
+            // too, and libstdc++'s `<string>` carries
+            //
+            //   #include <bits/localefwd.h>    // For operators >>, and getline.
+            //
+            // so the header name came out as `bits/localefwd.h>    // For
+            // operators >` and `<string>` could not be opened at all - every
+            // standard header that reaches it, `<stdexcept>` included.
+            // Comments are gone from the token stream, so the closing
+            // bracket's own column is the one place that cannot be fooled.
             let text = src.line_text(first.loc);
-            let open = text.find('<');
-            let close = text.rfind('>');
-            if let (Some(a), Some(b)) = (open, close) {
-                if b > a {
-                    return Ok(Some((text[a + 1..b].to_string(), true)));
-                }
+            let a = first.loc.col.saturating_sub(1) as usize;
+            let b = line[last].loc.col.saturating_sub(1) as usize;
+            if b > a && b <= text.len() && text[a..].starts_with('<') {
+                return Ok(Some((text[a + 1..b].to_string(), true)));
             }
             // Fall back to joining tokens, which is right for a single-token
             // name and wrong only for one with spaces in it.
@@ -2531,6 +2540,32 @@ mod tests {
         let mut src = Sources::default();
         let mut p = Pp::new();
         p.run_text("t.c", text, &mut src).err().expect("should fail").message
+    }
+
+    #[test]
+    fn a_comment_after_an_include_is_not_part_of_the_header_name() {
+        // The header name used to be read off the raw source line, up to its
+        // LAST `>`. libstdc++'s `<string>` carries
+        //
+        //   #include <bits/localefwd.h>    // For operators >>, <<, and getline.
+        //
+        // so the name came out as `bits/localefwd.h>    // For operators >`,
+        // and `<string>` could not be opened at all - nor `<stdexcept>`, nor
+        // anything else that includes it. The closing bracket's own token
+        // column is what decides now, and comments are gone from the token
+        // stream by the time this runs.
+        let e = pp_err("#include <nowhere/x.h>    // For operators >>, <<, and getline.\n");
+        assert!(e.starts_with("nowhere/x.h:"), "the name is not the header's: {e}");
+        assert!(!e.contains("operators"), "the comment reached the name: {e}");
+    }
+
+    #[test]
+    fn a_header_name_may_hold_the_characters_a_token_stream_would_lose() {
+        // `< a / b >` is one header name whose spacing matters, which is why
+        // the name comes from the line's characters between the brackets
+        // rather than from the tokens joined back together. C11 6.4.7.
+        let e = pp_err("#include <no such/dir/x.h>\n");
+        assert!(e.starts_with("no such/dir/x.h:"), "{e}");
     }
 
     #[test]

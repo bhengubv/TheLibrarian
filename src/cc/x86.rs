@@ -106,6 +106,79 @@ pub struct Gen<'a> {
     /// through the GOT, because the address is not known until load time.
     /// See `addr`.
     defined: std::collections::HashSet<String>,
+    /// The protected instruction ranges of the function being emitted, as
+    /// (start, end, landing pad, action index), and the typeinfo symbols its
+    /// handlers name. Both become the function's exception table; see `lsda`.
+    eh: Vec<(String, String, String, usize)>,
+    ehtypes: Vec<Option<String>>,
+    /// The action records, as (types-table index, is the last of its chain).
+    actions: Vec<(usize, bool)>,
+    /// Frame offset of the three words a landing pad and a throw need. See
+    /// where it is reserved in `function`.
+    eh_slot: i64,
+    /// Emitting a `try`'s body, so that a nested one can be refused rather
+    /// than written into a table the unwinder would read wrongly.
+    in_try: bool,
+    /// Every symbol that needs a `DW.ref` cell. A pc-relative exception table
+    /// cannot name a typeinfo that lives in another object directly - the
+    /// address is not known until load time - so it names a pointer to it in
+    /// this object's own data, and the loader fills that in.
+    dwrefs: std::collections::BTreeSet<String>,
+    /// The typeinfo objects this unit defines, emitted after the code.
+    unit_typeinfos: Vec<super::ast::TypeInfo>,
+}
+
+/// Whether a function's body contains a `try`, and whether it contains a
+/// `throw`, anywhere at any depth.
+///
+/// Both answers are needed before the frame is laid out, because either one
+/// costs the three words a landing pad and a throw store to, and the frame is
+/// fixed by the time a statement is reached.
+fn eh_in(body: &[Stmt]) -> (bool, bool) {
+    let mut t = false;
+    let mut h = false;
+    fn walk(s: &Stmt, t: &mut bool, h: &mut bool) {
+        match s {
+            Stmt::Try(x) => {
+                *t = true;
+                for s in &x.body {
+                    walk(s, t, h);
+                }
+                for c in &x.catches {
+                    for s in &c.body {
+                        walk(s, t, h);
+                    }
+                }
+            }
+            Stmt::Throw(_) => *h = true,
+            Stmt::Block(b) => {
+                for s in b {
+                    walk(s, t, h);
+                }
+            }
+            Stmt::If(_, a, b) => {
+                walk(a, t, h);
+                if let Some(b) = b {
+                    walk(b, t, h);
+                }
+            }
+            Stmt::While(_, b) => walk(b, t, h),
+            Stmt::DoWhile(b, _) => walk(b, t, h),
+            Stmt::For(i, _, _, b) => {
+                if let Some(i) = i {
+                    walk(i, t, h);
+                }
+                walk(b, t, h);
+            }
+            Stmt::Switch(_, b, _, _) => walk(b, t, h),
+            Stmt::Case(_, b) | Stmt::Default(_, b) | Stmt::Label(_, b) => walk(b, t, h),
+            _ => {}
+        }
+    }
+    for s in body {
+        walk(s, &mut t, &mut h);
+    }
+    (t, h)
 }
 
 /// Which definitions this object has to contain.
@@ -180,6 +253,13 @@ pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Err
         breaks: Vec::new(),
         depth: 0,
         fconsts: Vec::new(),
+        eh: Vec::new(),
+        ehtypes: Vec::new(),
+        actions: Vec::new(),
+        eh_slot: 0,
+        in_try: false,
+        dwrefs: std::collections::BTreeSet::new(),
+        unit_typeinfos: unit.typeinfos.clone(),
         defined: unit
             .functions
             .iter()
@@ -452,6 +532,35 @@ impl<'a> Gen<'a> {
         // - and a warning is all it would ever have been, while the program it
         // produced ran with a weaker memory protection than every other object
         // in the link asked for.
+        let infos = std::mem::take(&mut self.unit_typeinfos);
+        for t in &infos {
+            self.typeinfo(t);
+        }
+        // THE INDIRECTION CELLS THE EXCEPTION TABLES NAME. One per symbol,
+        // weak and in a group of its own, so that the many objects that
+        // throw an `int` do not each contribute a different cell for
+        // `_ZTIi`; hidden, so the cell is never the one another shared object
+        // resolves to.
+        let refs: Vec<String> = self.dwrefs.iter().cloned().collect();
+        for s in refs {
+            let d = format!("  .hidden DW.ref.{s}");
+            self.raw(&d);
+            let d = format!("  .weak DW.ref.{s}");
+            self.raw(&d);
+            let d = format!(
+                "  .section .data.rel.ro.local.DW.ref.{s},\"awG\",@progbits,DW.ref.{s},comdat"
+            );
+            self.raw(&d);
+            self.raw("  .align 8");
+            let d = format!("  .type DW.ref.{s}, @object");
+            self.raw(&d);
+            let d = format!("  .size DW.ref.{s}, 8");
+            self.raw(&d);
+            let d = format!("DW.ref.{s}:");
+            self.raw(&d);
+            let d = format!("  .quad {s}");
+            self.raw(&d);
+        }
         self.raw("  .section .note.GNU-stack,\"\",@progbits");
         Ok(())
     }
@@ -563,6 +672,21 @@ impl<'a> Gen<'a> {
             off = (off + align - 1) / align * align;
             offsets[i] = -off;
         }
+        // THREE WORDS FOR THE UNWINDER, in any function that throws or
+        // catches. A landing pad is entered from the unwinder rather than
+        // from a jump in this function's own code, with the exception object
+        // in %rax and the matched handler's index in %rdx, so nothing has had
+        // the chance to make room: the pad's first act has to be a store to a
+        // slot that already exists. The third word holds the buffer
+        // `__cxa_allocate_exception` returns while the thrown value is
+        // evaluated into it.
+        let (has_try, has_throw) = eh_in(&f.body);
+        let mut eh_slot: i64 = 0;
+        if has_try || has_throw {
+            off = (off + 7) / 8 * 8;
+            off += 24;
+            eh_slot = -off;
+        }
         // A VARIADIC FUNCTION NEEDS A REGISTER SAVE AREA: six integer
         // registers (48 bytes) then eight vector ones (128), which is where
         // `va_arg` reads the arguments that arrived in registers from. It is
@@ -624,8 +748,27 @@ impl<'a> Gen<'a> {
             let s = format!("  .set {a}, {}", f.name);
             self.raw(&s);
         }
+        // CFI IN EVERY FUNCTION, NOT ONLY THE ONES THAT CATCH. The unwinder
+        // walks the stack by reading these directives, so a function in the
+        // middle of the stack that knows nothing about exceptions still has
+        // to describe its own prologue, or a throw below it can never reach a
+        // handler above it. Three directives cover this prologue because it
+        // is the same prologue every time: the frame pointer is always set
+        // up, which costs an instruction and buys an unwind description that
+        // does not change as the body is emitted.
+        let lsda = self.next_label();
+        self.raw("  .cfi_startproc");
+        if has_try {
+            self.raw("  .cfi_personality 0x9b, DW.ref.__gxx_personality_v0");
+            let s = format!("  .cfi_lsda 0x1b, .LLSDA{lsda}");
+            self.raw(&s);
+            self.dwrefs.insert("__gxx_personality_v0".to_string());
+        }
         self.emit("push %rbp");
+        self.raw("  .cfi_def_cfa_offset 16");
+        self.raw("  .cfi_offset %rbp, -16");
         self.emit("mov %rsp, %rbp");
+        self.raw("  .cfi_def_cfa_register %rbp");
         if frame > 0 {
             let s = format!("sub ${frame}, %rsp");
             self.emit(&s);
@@ -762,6 +905,10 @@ impl<'a> Gen<'a> {
             named_gp,
             named_fp,
         };
+        self.eh_slot = eh_slot;
+        self.eh.clear();
+        self.ehtypes.clear();
+        self.actions.clear();
         for s in &f.body {
             self.stmt(s, &fctx)?;
         }
@@ -780,14 +927,328 @@ impl<'a> Gen<'a> {
         self.emit("mov %rbp, %rsp");
         self.emit("pop %rbp");
         self.emit("ret");
+        self.raw("  .cfi_endproc");
+        if has_try {
+            self.lsda(lsda, &f.name);
+        }
         self.raw("");
         Ok(())
+    }
+
+    // ------------------------------------------------------------ exceptions
+
+    /// `try { ... } catch (T x) { ... }`.
+    ///
+    /// THE HANDLER IS NOT REACHED BY A JUMP, and that is the whole difficulty.
+    /// The instructions between the two labels below are recorded in this
+    /// function's exception table; when a throw happens anywhere inside them,
+    /// including several frames down inside a function called from them, the
+    /// unwinder walks back to this frame, asks the personality routine whether
+    /// this region handles the thrown type, and resumes execution AT THE
+    /// LANDING PAD with the exception object in %rax and the matched handler's
+    /// index in %rdx. Everything after the pad label is working out which
+    /// handler that index means.
+    fn try_stmt(&mut self, t: &super::ast::Try, f: &Fn) -> Result<(), Error> {
+        if self.in_try {
+            return Err(err(
+                t.loc,
+                "a `try` inside another `try`'s body is not emitted yet: the call-site \
+                 table the unwinder reads has to be sorted and non-overlapping, so a \
+                 nested region would have to split the enclosing one into the part \
+                 before it and the part after, with the inner handlers tried first. \
+                 Refused rather than written wrongly, because a region the unwinder \
+                 reads past is a handler that silently never runs",
+            ));
+        }
+        let n = self.next_label();
+        let start = format!(".LTS{n}");
+        let end = format!(".LTE{n}");
+        let pad = format!(".LTP{n}");
+        let after = format!(".LTX{n}");
+
+        // EACH HANDLER GETS AN INDEX INTO THIS FUNCTION'S TYPES TABLE, and
+        // the indices are chained into one list of action records in the
+        // order the handlers were written, which is the order the standard
+        // says they are tried in.
+        let first = self.actions.len();
+        let mut filters = Vec::new();
+        for (k, c) in t.catches.iter().enumerate() {
+            self.ehtypes.push(c.info.clone());
+            if let Some(s) = &c.info {
+                self.dwrefs.insert(s.clone());
+            }
+            filters.push(self.ehtypes.len());
+            self.actions.push((self.ehtypes.len(), k + 1 == t.catches.len()));
+        }
+        // An action index in a call-site entry is a one-based byte offset
+        // into the action table, and each record here is two bytes.
+        self.eh.push((start.clone(), end.clone(), pad.clone(), 2 * first + 1));
+
+        let l = format!("{start}:");
+        self.raw(&l);
+        self.in_try = true;
+        let mut r = Ok(());
+        for s in &t.body {
+            r = self.stmt(s, f);
+            if r.is_err() {
+                break;
+            }
+        }
+        self.in_try = false;
+        r?;
+        let l = format!("{end}:");
+        self.raw(&l);
+        let j = format!("jmp {after}");
+        self.emit(&j);
+
+        // THE HANDLERS NEED A CALL-SITE ENTRY OF THEIR OWN, with no landing
+        // pad, and leaving it out cost an afternoon. The personality routine
+        // does not treat an address missing from this table as "nothing to do
+        // here": it treats it as the compiler having lost track, and calls
+        // `terminate`. A `throw` inside a handler - a re-throw - is in exactly
+        // that position, so `throw;` aborted the program instead of reaching
+        // the handler one frame up. The entry below says "unwind through".
+        self.eh.push((end.clone(), after.clone(), String::new(), 0));
+
+        let l = format!("{pad}:");
+        self.raw(&l);
+        let eh = self.eh_slot;
+        let s = format!("mov %rax, {eh}(%rbp)");
+        self.emit(&s);
+        let s = format!("mov %rdx, {}(%rbp)", eh + 8);
+        self.emit(&s);
+        for (k, filter) in filters.iter().enumerate() {
+            let s = format!("cmp ${filter}, %edx");
+            self.emit(&s);
+            let j = format!("je .LTH{n}.{k}");
+            self.emit(&j);
+        }
+        // NO HANDLER CLAIMED IT. This region is only ever entered for a catch
+        // at present, so reaching here would be the unwinder and this table
+        // disagreeing; handing the exception back is the one safe answer, and
+        // it is also what the frame will need once destructors run on the way
+        // out and a region is entered as a cleanup.
+        let s = format!("mov {eh}(%rbp), %rdi");
+        self.emit(&s);
+        self.emit("call _Unwind_Resume@PLT");
+
+        for (k, c) in t.catches.iter().enumerate() {
+            let l = format!(".LTH{n}.{k}:");
+            self.raw(&l);
+            let s = format!("mov {eh}(%rbp), %rdi");
+            self.emit(&s);
+            self.emit("call __cxa_begin_catch@PLT");
+            // %rax is now the address of the thrown object.
+            if let Some(slot) = c.slot {
+                let dst = f.offsets[slot];
+                if c.by_ref {
+                    let s = format!("mov %rax, {dst}(%rbp)");
+                    self.emit(&s);
+                } else if matches!(c.size, 1 | 2 | 4 | 8) {
+                    let (ld, st) = match c.size {
+                        1 => ("movzbl (%rax), %ecx", format!("mov %cl, {dst}(%rbp)")),
+                        2 => ("movzwl (%rax), %ecx", format!("mov %cx, {dst}(%rbp)")),
+                        4 => ("mov (%rax), %ecx", format!("mov %ecx, {dst}(%rbp)")),
+                        _ => ("mov (%rax), %rcx", format!("mov %rcx, {dst}(%rbp)")),
+                    };
+                    self.emit(ld);
+                    self.emit(&st);
+                } else if c.size > 0 {
+                    let s = format!("lea {dst}(%rbp), %rdi");
+                    self.emit(&s);
+                    self.emit("mov %rax, %rsi");
+                    let s = format!("mov ${}, %rcx", c.size);
+                    self.emit(&s);
+                    self.emit("rep movsb");
+                }
+            }
+            for s in &c.body {
+                self.stmt(s, f)?;
+            }
+            self.emit("call __cxa_end_catch@PLT");
+            let j = format!("jmp {after}");
+            self.emit(&j);
+        }
+        let l = format!("{after}:");
+        self.raw(&l);
+        Ok(())
+    }
+
+    /// `throw e`, and a bare `throw` inside a handler.
+    ///
+    /// The runtime allocates the exception, this writes the value into it, and
+    /// `__cxa_throw` never returns.
+    fn throw_stmt(&mut self, t: &super::ast::Throw, f: &Fn) -> Result<(), Error> {
+        let Some(v) = &t.value else {
+            self.emit("call __cxa_rethrow@PLT");
+            return Ok(());
+        };
+        let buf = self.eh_slot + 16;
+        let s = format!("mov ${}, %rdi", t.size.max(1));
+        self.emit(&s);
+        self.emit("call __cxa_allocate_exception@PLT");
+        let s = format!("mov %rax, {buf}(%rbp)");
+        self.emit(&s);
+        // THE VALUE GOES INTO THAT BUFFER. A record evaluates to the address
+        // of its own storage, so it is copied; anything else arrives in a
+        // register. The buffer is read back out of its frame slot each time
+        // because evaluating the value is free to clobber every register.
+        self.expr(v, f)?;
+        if matches!(self.types.kind(t.ty), TyKind::Record(_)) {
+            self.emit("mov %rax, %rsi");
+            let s = format!("mov {buf}(%rbp), %rdi");
+            self.emit(&s);
+            let s = format!("mov ${}, %rcx", t.size);
+            self.emit(&s);
+            self.emit("rep movsb");
+        } else if matches!(self.types.kind(t.ty), TyKind::Float(_)) {
+            let s = format!("mov {buf}(%rbp), %rax");
+            self.emit(&s);
+            let s = format!("mov{} %xmm0, (%rax)", self.fs(t.ty));
+            self.emit(&s);
+        } else {
+            let s = format!("mov {buf}(%rbp), %rcx");
+            self.emit(&s);
+            self.emit(match t.size {
+                1 => "mov %al, (%rcx)",
+                2 => "mov %ax, (%rcx)",
+                4 => "mov %eax, (%rcx)",
+                _ => "mov %rax, (%rcx)",
+            });
+        }
+        let s = format!("mov {buf}(%rbp), %rdi");
+        self.emit(&s);
+        // THROUGH THE GOT, ALWAYS. A typeinfo for a built-in type lives in
+        // libstdc++ and its address is not known until load time; one for a
+        // class defined here is in this object, and the indirection costs a
+        // load. Being right in both cases is worth the load.
+        let s = format!("mov {}@GOTPCREL(%rip), %rsi", t.info);
+        self.emit(&s);
+        self.emit("xor %edx, %edx");
+        self.emit("call __cxa_throw@PLT");
+        Ok(())
+    }
+
+    /// A class's `type_info` object and the name string it points at.
+    fn typeinfo(&mut self, t: &super::ast::TypeInfo) {
+        let name = format!("_ZTS{}", t.mangled);
+        let d = format!("  .weak {name}");
+        self.raw(&d);
+        let d = format!("  .section .rodata.{name},\"aG\",@progbits,{name},comdat");
+        self.raw(&d);
+        let d = format!("  .type {name}, @object");
+        self.raw(&d);
+        let d = format!("  .size {name}, {}", t.mangled.len() + 1);
+        self.raw(&d);
+        let d = format!("{name}:");
+        self.raw(&d);
+        let d = format!("  .asciz \"{}\"", t.mangled);
+        self.raw(&d);
+
+        let d = format!("  .weak {}", t.symbol);
+        self.raw(&d);
+        let d = format!(
+            "  .section .data.rel.ro.{},\"awG\",@progbits,{},comdat",
+            t.symbol, t.symbol
+        );
+        self.raw(&d);
+        self.raw("  .align 8");
+        let d = format!("  .type {}, @object", t.symbol);
+        self.raw(&d);
+        let words = if t.base.is_some() { 3 } else { 2 };
+        let d = format!("  .size {}, {}", t.symbol, 8 * words);
+        self.raw(&d);
+        let d = format!("{}:", t.symbol);
+        self.raw(&d);
+        // THE FIRST WORD IS THE VTABLE OF THE type_info SUBCLASS, past its two
+        // leading words, which is how the runtime tells one shape from the
+        // other. `__si_class_type_info` is the shape with one base at offset
+        // zero, and single inheritance is the only kind this compiler has.
+        match &t.base {
+            None => self.raw("  .quad _ZTVN10__cxxabiv117__class_type_infoE+16"),
+            Some(_) => self.raw("  .quad _ZTVN10__cxxabiv120__si_class_type_infoE+16"),
+        }
+        let d = format!("  .quad {name}");
+        self.raw(&d);
+        if let Some(b) = &t.base {
+            let d = format!("  .quad {b}");
+            self.raw(&d);
+        }
+    }
+
+    /// The function's exception table: which ranges are protected, where each
+    /// one's landing pad is, and which typeinfos its handlers name.
+    fn lsda(&mut self, n: usize, func: &str) {
+        self.raw("  .section .gcc_except_table,\"a\",@progbits");
+        self.raw("  .align 4");
+        let l = format!(".LLSDA{n}:");
+        self.raw(&l);
+        // @LPStart omitted, so a landing pad is an offset from the function
+        // itself. @TType indirect, pc-relative and four bytes, which is what
+        // naming a typeinfo in another object requires.
+        self.raw("  .byte 0xff");
+        self.raw("  .byte 0x9b");
+        let s = format!("  .uleb128 .LTTB{n}-.LTTR{n}");
+        self.raw(&s);
+        let l = format!(".LTTR{n}:");
+        self.raw(&l);
+        self.raw("  .byte 0x01");
+        let s = format!("  .uleb128 .LCSE{n}-.LCSB{n}");
+        self.raw(&s);
+        let l = format!(".LCSB{n}:");
+        self.raw(&l);
+        for (start, end, pad, action) in std::mem::take(&mut self.eh) {
+            let s = format!("  .uleb128 {start}-{func}");
+            self.raw(&s);
+            let s = format!("  .uleb128 {end}-{start}");
+            self.raw(&s);
+            // A range with no landing pad is written as offset zero, which is
+            // never a real pad because a function's first instruction cannot
+            // be one.
+            if pad.is_empty() {
+                self.raw("  .uleb128 0");
+            } else {
+                let s = format!("  .uleb128 {pad}-{func}");
+                self.raw(&s);
+            }
+            let s = format!("  .uleb128 {action}");
+            self.raw(&s);
+        }
+        let l = format!(".LCSE{n}:");
+        self.raw(&l);
+        // Two bytes each: the types-table index this record matches, and how
+        // far on the next record of the chain is, zero ending it.
+        for (filter, last) in std::mem::take(&mut self.actions) {
+            let s = format!("  .sleb128 {filter}");
+            self.raw(&s);
+            let s = format!("  .sleb128 {}", i32::from(!last));
+            self.raw(&s);
+        }
+        // THE TYPES TABLE IS INDEXED BACKWARDS FROM ITS END, so it is written
+        // in reverse: index 1 is the entry immediately before the base.
+        self.raw("  .align 4");
+        let types = std::mem::take(&mut self.ehtypes);
+        for t in types.iter().rev() {
+            match t {
+                Some(s) => {
+                    let d = format!("  .long DW.ref.{s}-.");
+                    self.raw(&d);
+                }
+                // `catch (...)`, which the ABI spells as a null entry.
+                None => self.raw("  .long 0"),
+            }
+        }
+        let l = format!(".LTTB{n}:");
+        self.raw(&l);
+        self.raw("  .text");
     }
 
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self, s: &Stmt, f: &Fn) -> Result<(), Error> {
         match s {
+            Stmt::Try(t) => self.try_stmt(t, f),
+            Stmt::Throw(t) => self.throw_stmt(t, f),
             Stmt::Nothing => Ok(()),
             Stmt::Asm(a) => self.asm(a, f),
             Stmt::Zero(i) => {

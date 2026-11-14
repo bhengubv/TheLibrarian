@@ -530,6 +530,14 @@ impl<'a> Lower<'a> {
                 Vec::new()
             }
             x::Stmt::Expr(e) => {
+                // `throw e;` IS A STATEMENT HERE, not an expression that
+                // happens to be discarded. The code generator has to emit a
+                // call that never returns and a store into a buffer the
+                // runtime owns, neither of which is a value; see
+                // `exprs.rs` for what a `throw` in a value position gets.
+                if let x::ExprKind::Throw(v) = &e.kind {
+                    return vec![self.throw(v.as_deref(), e.loc)];
+                }
                 let v = self.expr(e);
                 let v = self.discard(v);
                 vec![c::Stmt::Expr(v)]
@@ -699,17 +707,82 @@ impl<'a> Lower<'a> {
                 let b = self.stmt(body);
                 vec![c::Stmt::Label(n.clone(), Box::new(c::Stmt::Block(b)))]
             }
-            x::Stmt::Try { body, .. } => {
-                self.fail(
-                    body.first()
-                        .map(stmt_loc)
-                        .unwrap_or(Loc::new(crate::cc::lex::FileId(0), 0, 0)),
-                    "try and catch need stack unwinding, which this compiler's code generator \
-                     does not emit: there are no CFI directives, no exception table and no \
-                     personality routine, and a `try` that quietly caught nothing would be a \
-                     wrong program rather than a missing feature",
-                );
-                Vec::new()
+            x::Stmt::Try { body, catches } => {
+                let loc = body
+                    .first()
+                    .map(stmt_loc)
+                    .unwrap_or(Loc::new(crate::cc::lex::FileId(0), 0, 0));
+                self.push();
+                let mut inner = Vec::new();
+                for s in body {
+                    inner.extend(self.stmt(s));
+                }
+                let ending = self.pop();
+                // THE SAME HOLE, FROM THE OTHER SIDE. An object declared in
+                // the try body has to be destroyed when an exception from a
+                // CALLEE unwinds into this handler, and that is a cleanup
+                // landing pad this compiler does not emit. The ordinary exit
+                // from the body runs them, which is the line below; the
+                // unwinding exit would not.
+                if !ending.is_empty() {
+                    self.fail(
+                        loc,
+                        "this `try` body declares an object with a destructor, and cleanup landing pads are not emitted yet: an exception reaching the handler from a function called here would leave that destructor unrun. Refused rather than compiled",
+                    );
+                }
+                inner.extend(self.run_dtors(&ending));
+
+                let mut arms = Vec::new();
+                for c in catches {
+                    // `catch (...)` names no type and matches everything, which
+                    // the ABI spells as a null entry in the types table.
+                    let (info, size, by_ref, slot) = match &c.ty {
+                        None => (None, 0, false, None),
+                        Some(tyx) => {
+                            let declared = self.resolve(tyx, loc);
+                            // THE TYPE THAT IS MATCHED is the one underneath the
+                            // reference and the const: `catch (const E&)` and
+                            // `catch (E)` both match a thrown `E`, and the
+                            // unwinder is told about `E` either way. A POINTER is
+                            // not stripped - `catch (E*)` matches a thrown `E*`
+                            // and nothing else.
+                            let matched = declared.deref_ref().bare().clone();
+                            self.want_typeinfo(&matched);
+                            let mut m = Mangler::new(&self.classes);
+                            m.ty(&matched);
+                            let info = format!("_ZTI{}", m.out);
+                            let cty = self.to_c(&matched, loc);
+                            let size = self.types.size_of(cty);
+                            // A POINTER IS HANDED OVER BY VALUE, NOT BY
+                            // ADDRESS. `__cxa_begin_catch` returns the
+                            // "adjusted pointer", which for an exception of
+                            // pointer type is the thrown pointer ITSELF
+                            // rather than the address of a slot holding it.
+                            // Copying eight bytes from that address instead
+                            // read the first word of whatever the pointer
+                            // pointed at and used it as a pointer, which
+                            // segfaulted on `throw "text"`.
+                            let by_ref = declared.is_ref() || matches!(matched, Ty::Ptr(_));
+                            let slot = c.name.as_ref().map(|n| {
+                                let s = self.add_local(n, &declared, false);
+                                self.declare_name(n, Sym::Local(s));
+                                s
+                            });
+                            (Some(info), size, by_ref, slot)
+                        }
+                    };
+                    // The handler's own scope, so that a local it declares and
+                    // a destructor it owes belong to it and not to the `try`.
+                    self.push();
+                    let mut hbody = Vec::new();
+                    for s in &c.body {
+                        hbody.extend(self.stmt(s));
+                    }
+                    let ending = self.pop();
+                    hbody.extend(self.run_dtors(&ending));
+                    arms.push(c::Catch { info, slot, size, by_ref, body: hbody });
+                }
+                vec![c::Stmt::Try(Box::new(c::Try { body: inner, catches: arms, loc }))]
             }
         }
     }
@@ -861,6 +934,95 @@ impl<'a> Lower<'a> {
         });
         self.declare_name(name, Sym::Global(sym, t));
         Vec::new()
+    }
+
+    /// `throw e`, and a bare `throw` inside a handler.
+    ///
+    /// The thrown type is the value's own, with the reference and the const
+    /// taken off: `throw e` where `e` is a `const E&` throws an `E`, because
+    /// the exception is a COPY that outlives this frame.
+    fn throw(&mut self, value: Option<&x::Expr>, loc: Loc) -> c::Stmt {
+        let Some(e) = value else {
+            return c::Stmt::Throw(Box::new(c::Throw {
+                value: None,
+                size: 0,
+                ty: crate::cc::ast::VOID,
+                info: String::new(),
+                loc,
+            }));
+        };
+        // A DESTRUCTOR THAT WOULD BE SKIPPED IS REFUSED, NOT SKIPPED QUIETLY.
+        //
+        // Unwinding past a local object has to run its destructor, and that
+        // needs a CLEANUP landing pad - a region whose action is zero, which
+        // the personality routine enters on the way past rather than to
+        // handle anything. None is emitted yet. Compiling this anyway would
+        // produce a program that throws correctly and leaks, or worse: a
+        // `Guard` whose destructor releases a lock would simply not release
+        // it, and nothing would say so at any point.
+        let pending: usize = self.dtors.iter().map(|s| s.len()).sum();
+        if pending > 0 {
+            self.fail(
+                loc,
+                "a `throw` here would unwind past a local object with a destructor, and cleanup landing pads are not emitted yet: the destructor would silently not run. Refused rather than compiled, because the program would be wrong in a way nothing reports",
+            );
+        }
+        // THE VALUE IS READ FIRST, AND ITS TYPE TAKEN AFTERWARDS. A reference
+        // reads as the thing it refers to, and an ARRAY decays to a pointer -
+        // `throw "text"` throws a `const char*`, not a `const char[5]`, and
+        // taking the type before the decay asked the linker for the typeinfo
+        // of an array type, which no library defines.
+        let v = self.expr(e);
+        let v = self.rvalue(v);
+        let thrown = v.ty.deref_ref().bare().clone();
+        self.want_typeinfo(&thrown);
+        let mut m = Mangler::new(&self.classes);
+        m.ty(&thrown);
+        let info = format!("_ZTI{}", m.out);
+        let ty = self.to_c(&thrown, loc);
+        let size = self.types.size_of(ty);
+        c::Stmt::Throw(Box::new(c::Throw { value: Some(v.e), size, ty, info, loc }))
+    }
+
+    /// Record that this unit has to define a class's `type_info`, because a
+    /// `throw` or a `catch` here names it.
+    ///
+    /// NOT FOR A CLASS THE STANDARD LIBRARY OWNS. libstdc++ exports the
+    /// typeinfo for everything in `std`, and defining a second one here - even
+    /// weakly - would be preferred over the shared library's at link time, so
+    /// a `catch (const std::exception&)` would compare against an address the
+    /// throwing code never used and never match. That is a silently wrong
+    /// program, which is worse than the link error a missing one gives.
+    fn want_typeinfo(&mut self, t: &Ty) {
+        let Ty::Class(ci) = t.bare() else { return };
+        let ci = *ci;
+        let owner = self.classes.list[ci]
+            .scope
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if matches!(owner.as_str(), "std" | "__gnu_cxx" | "__cxxabiv1") {
+            return;
+        }
+        let mut m = Mangler::new(&self.classes);
+        m.ty(&Ty::Class(ci));
+        let mangled = m.out;
+        let symbol = format!("_ZTI{mangled}");
+        if self.unit.typeinfos.iter().any(|x| x.symbol == symbol) {
+            return;
+        }
+        // THE BASE'S TYPEINFO IS PART OF THIS ONE, and it is what lets a
+        // `catch` on the base match a thrown derived class. It is recorded
+        // first, so that a chain of three classes produces three objects.
+        let bases = self.classes.list[ci].bases.clone();
+        let base = bases.first().map(|b| {
+            let bt = Ty::Class(*b);
+            self.want_typeinfo(&bt);
+            let mut m = Mangler::new(&self.classes);
+            m.ty(&bt);
+            format!("_ZTI{}", m.out)
+        });
+        self.unit.typeinfos.push(crate::cc::ast::TypeInfo { symbol, mangled, base });
     }
 
     fn local(&mut self, tyx: &x::TypeExpr, name: &str, init: Option<&Init>) -> Vec<c::Stmt> {
