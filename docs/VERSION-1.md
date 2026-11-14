@@ -76,12 +76,19 @@ strings that make that true, and changing any of them is a new version:
 
 | | |
 | --- | --- |
-| machine description | `librarian-description-v2` |
+| machine description | `librarian-description-v4` |
 | unit fingerprint | `librarian-unit-fingerprint-v2` |
 | the JSON route's rules | `declarations-v5-typedef-tags-enum-constants-anonymous-positions-macro-locations` |
 | the own-parse route's rules | `own-parse-v2-publish-rows-macros-tested-bodies` |
 | the libclang route's rules | `libclang-v1-cursor-subtree-typedef-tags-enum-constants` |
 | the fingerprint index kinds | `unit-fingerprints`, `unit-fingerprints-libclang` |
+
+The machine description moved twice inside version 1, from v2 to v3 to v4, as
+the inventory grew to cover the graphics unit, the panel, the links and then
+the cache hierarchy. Each move was deliberate and each one cost every catalogue
+written before it: a description that omits a resource is not a smaller version
+of one that includes it, so nothing recorded against the old one is allowed to
+answer for the new.
 
 A route's rules string and its index kind are both in the key space, so three
 routes share one catalogue without any of them answering for another. That is
