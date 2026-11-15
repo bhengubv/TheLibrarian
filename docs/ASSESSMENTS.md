@@ -198,10 +198,55 @@ back at **49 µs against 51 µs** for an existing file and was *slower* for a
 missing one. The cost is charged below both calls, by a filter driver or the
 volume, and no choice of call in our source avoids it.
 
-That is a finding, and it is also the end of what this module may do about it.
-The lever is a real-time scanning exclusion or a volume that does its scanning
-asynchronously — both of them settings on somebody's machine, which this
-module reports and never changes.
+Real-time scanning was the next suspicion, and an exclusion was added for the
+tree to test it. **The test was void: the tree was already excluded.** The
+machine's exclusion list turned out to hold `C:\Development` and
+`C:\Deployment` from long before any of this, so the new entry was nested
+inside an existing one and changed nothing because nothing was being scanned
+there in the first place.
+
+That accident supplied a better experiment than the one intended. One
+directory on the volume is excluded and another is not, so they can simply be
+compared, paired and alternating, with the same binary:
+
+| path | scanned? | cached `GetFileAttributesW` |
+| --- | --- | --- |
+| `C:\Development\repos\TheLibrarian` | no, excluded | 19.6 µs, 24.5 µs |
+| `C:\Users\...\Temp` | yes | 20.7 µs, 22.9 µs |
+
+Identical within noise, with the ordering flipping between passes.
+**Real-time scanning costs nothing measurable on a cached metadata query
+here**, shown by comparison rather than by intervention.
+
+The third suspicion was that the floor was not about files at all — that every
+kernel transition on the machine is expensive, which virtualisation-based
+security can do. Measured against `GetProcessTimes`, a real syscall that
+touches no filesystem: **0.3 µs against 40 µs for the stat in the same run.**
+The transition is not the cost. Over 98% of it is inside the filesystem path.
+
+So three causes have been proposed and all three are rejected by measurement:
+the call we make, real-time scanning of the path, and the cost of a syscall.
+What is left is the filter stack on the volume — eight filters attached to
+`C:`, none of them third-party — together with 8.3 short-name creation and
+last-access-time updates, both of which are enabled. Separating those needs
+kernel tracing, so the cause stays recorded as not established rather than
+guessed at a fourth time.
+
+Three lessons are worth more than the answer would have been:
+
+- **Check that an intervention happened before crediting it.** The exclusion
+  was reported as applied and was genuinely redundant; a before-and-after on
+  that path alone would have produced a 45% improvement attributed to a
+  setting that did nothing.
+- **An intervention has to be measured against a control that did not receive
+  it.** The control is what showed the improvement was the machine going
+  quiet — the earlier 40–53 µs figures were taken while a build of this
+  project was running.
+- **These readings move by a factor of two with machine load**, the same way
+  the core rate does. The core rate has a row that says when it was taken on a
+  busy machine. The filesystem rows do not, and until they do, a `slow`
+  classification sitting near the threshold says as much about what the
+  machine was doing as about what the disk can do.
 
 ## A measurement the tool spoiled itself
 
