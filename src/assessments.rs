@@ -413,13 +413,17 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
     memory_bandwidth(&mut resources);
     platform(&mut resources);
     power_policy(&mut resources);
+    // ONCE, BEFORE THE PROBES, AND SHARED BY ALL OF THEM. What it qualifies is
+    // every filesystem reading below, and measuring it per directory would pay
+    // for the same answer twice.
+    let available = processor_availability();
     let mut seen: Vec<PathBuf> = Vec::new();
     for p in paths {
         if p.as_os_str().is_empty() || seen.contains(p) {
             continue;
         }
         seen.push(p.clone());
-        filesystem(&mut resources, p);
+        filesystem(&mut resources, p, available);
     }
     accelerators(&mut resources);
     display(&mut resources);
@@ -827,7 +831,7 @@ fn bucket_2x(v: f64) -> String {
 /// This is the row 039 needed and nobody had. The numbers are what a
 /// preprocessor pays per `#include`: one `is_file` per include directory, and
 /// one open-and-read for the file it finds.
-fn filesystem(out: &mut Vec<Resource>, dir: &Path) {
+fn filesystem(out: &mut Vec<Resource>, dir: &Path, available: Option<f64>) {
     let name = dir.display().to_string().replace('\t', " ");
     // The name carries a counter as well as the process id, because two
     // probes of two directories - or two tests - must not collide on one file.
@@ -846,14 +850,30 @@ fn filesystem(out: &mut Vec<Resource>, dir: &Path) {
     }
     let missing = dir.join(format!("librarian-fs-absent-{}-{}", std::process::id(), serial));
 
+    // A HUNDRED MILLISECONDS OF SAMPLES RATHER THAN A FIXED COUNT, so that a
+    // machine where a stat costs 2 microseconds and one where it costs 200
+    // both produce a median worth having.
+    let window = std::time::Duration::from_millis(100);
+    let started = std::time::Instant::now();
+
     let mut stat_us = Vec::new();
-    for _ in 0..200 {
+    while started.elapsed() < window {
         let t = std::time::Instant::now();
         // Both answers, because an include search spends most of its stats
         // being told no.
         let _ = probe.is_file();
         let _ = missing.is_file();
         stat_us.push(t.elapsed().as_secs_f64() * 1e6 / 2.0);
+    }
+    if stat_us.is_empty() {
+        out.push(Resource::reading(
+            &format!("fs.{name}.stat_us"),
+            "?",
+            "unmeasured",
+            Limit::Unmeasured("the clock reported no elapsed time".into()),
+        ));
+        let _ = std::fs::remove_file(&probe);
+        return;
     }
     stat_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let stat = stat_us[stat_us.len() / 2];
@@ -871,38 +891,34 @@ fn filesystem(out: &mut Vec<Resource>, dir: &Path) {
     let read = read_us[read_us.len() / 2];
     let _ = std::fs::remove_file(&probe);
 
-    // THE CLASSIFICATION, and it is the whole point of the row. A local
-    // filesystem answers a cached stat in single-digit microseconds. A
-    // translation layer between two operating systems charges hundreds for the
-    // same answer, and the hardware underneath is not what is slow.
-    let (class, limit) = if stat < 20.0 {
-        ("local", Limit::Unrestricted)
-    } else if stat < 150.0 {
-        (
-            "slow",
-            Limit::Physical("stats cost more than a local disk, cause not established".into()),
-        )
-    } else {
-        (
-            "translated",
-            Limit::Imposed(format!(
-                "a stat costs {stat:.0} us against single digits on a local disk: \
-something between this process and the hardware is charging for it, and moving \
-the work to a local path lifts it"
-            )),
-        )
-    };
+    let contended = available.filter(|f| *f < 0.7);
+    let (class, limit) = fs_class(stat, available);
     out.push(Resource::reading(
         &format!("fs.{name}.stat_us"),
         format!("{stat:.0}"),
         class,
         limit,
     ));
+    // The read pays the same inflation, so it is withheld on the same grounds
+    // rather than classified as though the machine had been quiet.
+    let (rclass, rlimit) = match contended {
+        Some(f) => (
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "this machine would give a busy thread only {:.0}% of a processor when \
+this was measured, so what it says about the device is withheld for the same \
+reason as the stat row above",
+                f * 100.0
+            )),
+        ),
+        None if read < 200.0 => ("fast", Limit::Physical("device and page cache".into())),
+        None => ("slow", Limit::Physical("device and page cache".into())),
+    };
     out.push(Resource::reading(
         &format!("fs.{name}.read64k_us"),
         format!("{read:.0}"),
-        if read < 200.0 { "fast" } else { "slow" },
-        Limit::Physical("device and page cache".into()),
+        rclass,
+        rlimit,
     ));
 }
 
@@ -1824,6 +1840,162 @@ datasheet is the next place to look rather than this row"
     }
 }
 
+// ------------------------------------------- was the machine quiet enough?
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn GetThreadTimes(h: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+
+/// This thread's own CPU time in nanoseconds, kernel and user together.
+/// Accounted on the scheduler tick, so only a window of many tens of
+/// milliseconds gives a fraction worth having.
+#[cfg(windows)]
+fn thread_cpu_nanos() -> Option<u128> {
+    let mut c = 0u64;
+    let mut e = 0u64;
+    let mut k = 0u64;
+    let mut u = 0u64;
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return None;
+    }
+    // FILETIME units are 100 ns.
+    Some((k as u128 + u as u128) * 100)
+}
+
+#[cfg(not(windows))]
+fn thread_cpu_nanos() -> Option<u128> {
+    // Fields 14 and 15 of this thread's stat line are its user and system
+    // time in clock ticks. USER_HZ is 100 for /proc on every Linux this will
+    // meet, so a tick is 10 ms - coarse, which is why the probe below runs
+    // for a fixed stretch of time rather than a fixed number of iterations.
+    let text = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+    // The second field is the command name in brackets and may contain
+    // spaces, so the fields after it are counted from the closing bracket.
+    let rest = &text[text.rfind(')')? + 1..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let utime: u128 = f.get(11)?.parse().ok()?;
+    let stime: u128 = f.get(12)?.parse().ok()?;
+    Some((utime + stime) * 10_000_000)
+}
+
+/// HOW MUCH OF THE PROBE'S OWN WALL TIME IT ACTUALLY SPENT RUNNING.
+///
+/// The filesystem readings move by a factor of two with load. Measured on the
+/// machine this was written for: a stat read 40-53 microseconds while a build
+/// of this project was running and 19-25 at rest, same directory, same disk.
+/// Those fall on opposite sides of this module's own `local` threshold, so the
+/// classification depended on what else the machine happened to be doing - and
+/// at the far end that produces an IMPOSED proposal to move somebody's tree
+/// off a disk that was never slow.
+///
+/// TWO OBVIOUS SIGNALS WERE TRIED AND BOTH MEASURED USELESS, which is why the
+/// one here looks indirect.
+///
+/// The spread of the timings themselves does not separate the cases. A loaded
+/// run measured 48.0 us median against 69.2 at p90, a ratio of 1.44; a quiet
+/// run measured 20.7 against 33.1, a ratio of 1.60. The busier machine had the
+/// tighter spread.
+///
+/// The system's idle counter does not work on this machine. `GetSystemTimes`
+/// reported an idle delta of exactly zero over windows from 10 ms to 600 ms
+/// while its total advanced correctly, and WMI's
+/// `Win32_PerfRawData_PerfOS_Processor` reported an idle delta of exactly zero
+/// over three one-second samples - both claiming 100% busy while per-process
+/// accounting put the machine at about half that. A guard built on either
+/// would have fired on every run on every machine, which is worse than no
+/// guard: it would withhold every verdict and look like caution.
+///
+/// So the question is asked locally instead. **A loop of pure arithmetic is run
+/// for a fifth of a second, and what fraction of its own wall time it spent on
+/// a processor is the signal.** A machine with nothing else to do gives a busy
+/// thread almost all of a core; a contended one does not, and the shortfall is
+/// the thing that inflates a stat.
+///
+/// THE STAT LOOP ITSELF WAS THE FIRST CHOICE FOR THIS AND IS THE WRONG ONE.
+/// Measured on the same machine in the same moment: the arithmetic loop was on
+/// a processor 75-87% of its wall time while a loop of cached stats managed
+/// 60-62%. Stats are partly off-processor by nature, so a threshold set on
+/// them fires on a machine that is merely ordinarily busy - the idle
+/// counter's failure again, in a different disguise. Arithmetic has no such
+/// excuse: when it is off a processor, something else is on one.
+///
+/// It is read once per assessment rather than per directory, and immediately
+/// before the probes rather than during them. A load that comes and goes
+/// inside one assessment will not be caught, and that is a limit of this
+/// check rather than a claim about the machine.
+/// Returns the share of a processor, from 0 to 1, or `None` where the thread
+/// clock cannot be read.
+fn processor_availability() -> Option<f64> {
+    use std::time::{Duration, Instant};
+    let before = thread_cpu_nanos()?;
+    let t = Instant::now();
+    // A fifth of a second, because thread CPU time is accounted on the
+    // scheduler tick - about 15 ms here - so a shorter window could not tell
+    // a thread that ran throughout from one that got half the processor.
+    while t.elapsed() < Duration::from_millis(200) {
+        std::hint::black_box(chain(20_000, 11));
+    }
+    let wall = t.elapsed();
+    let used = thread_cpu_nanos()?.saturating_sub(before);
+    if wall.as_nanos() == 0 {
+        return None;
+    }
+    Some(used as f64 / wall.as_nanos() as f64)
+}
+
+/// WHAT A STAT LATENCY MEANS, AND WHEN IT MEANS NOTHING.
+///
+/// The thresholds are the ones 039 and 040 measured against: a local
+/// filesystem answers a cached stat in single digits, and a translation layer
+/// between two operating systems charges hundreds for the same answer.
+///
+/// THE FIRST BRANCH IS THE ONE THAT MATTERS, and it is the same lesson the
+/// core rate taught: a reading taken while something else owned the machine is
+/// not evidence about a disk. The 0.7 line is a judgment and not a
+/// measurement, and it is stated as one.
+fn fs_class(stat_us: f64, on_cpu: Option<f64>) -> (&'static str, Limit) {
+    if let Some(f) = on_cpu.filter(|f| *f < 0.7) {
+        return (
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "this machine would give a busy thread only {:.0}% of a processor when \
+this was measured, so the figure is other people's work as much as the disk's. \
+These readings move by a factor of two with load - 40 to 53 microseconds under \
+a build of this project against 19 to 25 at rest, same directory, same disk. \
+The number is reported and the classification is withheld, because a contended \
+machine must not produce a proposal to move somebody's tree off a disk that was \
+never slow",
+                f * 100.0
+            )),
+        );
+    }
+    if stat_us < 20.0 {
+        return ("local", Limit::Unrestricted);
+    }
+    if stat_us < 150.0 {
+        return (
+            "slow",
+            Limit::Physical(
+                "stats cost more than a local disk, cause not established. Three have \
+been proposed and all three measured and rejected: the call we make, real-time \
+scanning of the path, and the cost of a syscall"
+                    .into(),
+            ),
+        );
+    }
+    (
+        "translated",
+        Limit::Imposed(format!(
+            "a stat costs {stat_us:.0} us against single digits on a local disk: \
+something between this process and the hardware is charging for it, and moving \
+the work to a local path lifts it"
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1923,6 +2095,61 @@ catalogue would miss on every unit. The rows that moved:\n{}",
             faster.identity(),
             "a cost reading must not move a work identity"
         );
+    }
+
+    #[test]
+    fn a_reading_taken_on_a_contended_machine_gets_no_verdict() {
+        // THE GUARD. A stat at 46 us is `slow` on a quiet machine and means
+        // nothing on a contended one, and this module measured both for one
+        // directory on one disk within an hour. The number is still reported;
+        // the verdict is not.
+        let (class, limit) = fs_class(46.0, Some(0.35));
+        assert_eq!(class, "unmeasured");
+        assert!(matches!(limit, Limit::Unmeasured(_)));
+        assert!(limit.note().contains("only 35% of a processor"), "{}", limit.note());
+
+        // AND THE CASE THAT MATTERS MOST: a contended machine must never
+        // produce a proposal to move somebody's tree.
+        let (class, limit) = fs_class(400.0, Some(0.35));
+        assert_eq!(class, "unmeasured");
+        assert!(
+            !matches!(limit, Limit::Imposed(_)),
+            "a contended machine proposed moving a tree off a disk that may be fine"
+        );
+
+        // Running nearly all the time, and the thresholds do their original
+        // job.
+        assert_eq!(fs_class(4.0, Some(0.98)).0, "local");
+        assert_eq!(fs_class(46.0, Some(0.98)).0, "slow");
+        assert_eq!(fs_class(400.0, Some(0.98)).0, "translated");
+        assert!(matches!(fs_class(400.0, Some(0.98)).1, Limit::Imposed(_)));
+
+        // AND NO READING AT ALL IS NOT A REASON TO WITHHOLD. That is the state
+        // of every platform where the thread clock cannot be read, and a
+        // module that reported nothing there would be useless rather than
+        // careful.
+        assert_eq!(fs_class(46.0, None).0, "slow");
+        assert_eq!(fs_class(400.0, None).0, "translated");
+    }
+
+    #[test]
+    fn what_share_of_a_processor_the_machine_offers_is_readable() {
+        // The guard is worth nothing if the platform will not answer, and the
+        // two system-wide idle counters on the machine this was written for
+        // both answered zero forever. What is asserted is only that this one
+        // answers, and answers something possible.
+        //
+        // NOT THAT IT ANSWERS A HIGH NUMBER. Thread CPU time is sampled on the
+        // scheduler tick, so a thread competing with the rest of this suite
+        // can legitimately record nothing at all - and an earlier version of
+        // this test demanded otherwise and failed on a busy machine, which is
+        // the very thing the guard exists to notice.
+        if let Some(f) = processor_availability() {
+            assert!(
+                (0.0..=1.5).contains(&f),
+                "an impossible share of a processor: {f}"
+            );
+        }
     }
 
     #[test]

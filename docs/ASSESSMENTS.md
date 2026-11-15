@@ -243,10 +243,55 @@ Three lessons are worth more than the answer would have been:
   quiet — the earlier 40–53 µs figures were taken while a build of this
   project was running.
 - **These readings move by a factor of two with machine load**, the same way
-  the core rate does. The core rate has a row that says when it was taken on a
-  busy machine. The filesystem rows do not, and until they do, a `slow`
-  classification sitting near the threshold says as much about what the
-  machine was doing as about what the disk can do.
+  the core rate does — which is why they now carry the same kind of guard,
+  described below.
+
+## Withholding a filesystem verdict, and two signals that could not do it
+
+The thresholds that separate `local` from `slow` from `translated` are fixed
+numbers — 20 µs and 150 µs — applied to a reading that moves by a factor of
+two with load. The same directory on the same disk measured 40–53 µs under a
+build of this project and 19–25 µs at rest, which lands on both sides of the
+first threshold. At the far end the consequence is worse than a mislabel: a
+`translated` classification is an **imposed** limit, so a contended machine
+would propose moving somebody's tree off a disk that was never slow.
+
+So the filesystem rows now withhold their classification when the machine was
+not free enough for the reading to mean anything, exactly as the core rate
+does. Finding a signal for that took three attempts and two of them are worth
+recording, because both looked obviously right.
+
+**The spread of the timings themselves does not separate the cases.** A loaded
+run measured 48.0 µs median against 69.2 at p90, a ratio of 1.44; a quiet run
+measured 20.7 against 33.1, a ratio of 1.60. The busier machine had the
+tighter spread.
+
+**The system's idle counter does not work on this machine.**
+`GetSystemTimes` reported an idle delta of exactly zero over windows from
+10 ms to 600 ms while its total advanced correctly, and WMI's
+`Win32_PerfRawData_PerfOS_Processor` reported an idle delta of exactly zero
+over three one-second samples. Both therefore claimed 100% busy while
+per-process accounting put the machine at about half that. A guard built on
+either would have fired on every run on every machine — which is worse than
+no guard, because withholding every verdict looks like caution.
+
+**What works is a loop of pure arithmetic**, run for a fifth of a second
+before the probes, measured by how much of its own wall time it spent on a
+processor. A free machine gives a busy thread almost all of a core; a
+contended one does not, and the shortfall is the thing that inflates a stat.
+Under eight spinners it reads 8%; free, it reads 75–87%.
+
+The stat loop was the first candidate for that measurement and is the wrong
+one. In the same moment, the arithmetic loop was on a processor 75–87% of its
+wall time while a loop of cached stats managed 60–62%: **stats are partly
+off-processor by nature**, so a threshold set on them fires on a machine that
+is merely ordinarily busy. Arithmetic has no such excuse — when it is off a
+processor, something else is on one.
+
+Two honest limits. The 70% line is a judgment, not a measurement. And the
+figure is read once per assessment, just before the probes rather than during
+them, so a load that comes and goes inside one assessment will not be caught;
+that is a limit of the check and not a claim about the machine.
 
 ## A measurement the tool spoiled itself
 
