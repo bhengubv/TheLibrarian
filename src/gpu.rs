@@ -1,0 +1,1079 @@
+//! A dispatch path to the graphics unit, so that it can be measured rather
+//! than enumerated.
+//!
+//! # Why this module exists
+//!
+//! [`crate::assessments`] described the graphics unit by reading what the
+//! platform said about it: a model name, a dedicated-memory figure, a
+//! driver's own ceiling where one is published. Every one of those is a
+//! declaration, and that module's first principle is that a declaration is
+//! not a measurement. Its `gpu.compute` row said so out loud and stayed
+//! `unmeasured`, with the reason attached: *there is no dispatch path in this
+//! tool, so no work has been run on the unit.*
+//!
+//! This is that path. It loads an OpenCL runtime if the machine has one,
+//! builds a small kernel, runs it, and times it. What comes back is a rate in
+//! floating-point operations per second that something actually performed.
+//!
+//! # The three ways a measurement like this lies, and what is done about each
+//!
+//! **The compiler deletes the work.** An arithmetic loop whose result nobody
+//! inspects is a loop an optimiser is entitled to remove, and a benchmark of
+//! nothing reports a spectacular rate. On the CPU side this module's
+//! neighbour uses `black_box` and `inline(never)`. Neither exists on a device
+//! compiler we do not control, so the kernel is run at **two loop lengths and
+//! the rate is taken from the difference**. If the extra work added no time,
+//! the extra work was not done, and the reading is withheld rather than
+//! reported. That check is this module's `black_box`, and it is the reason
+//! the measurement is structured the way it is.
+//!
+//! **Fixed overhead is counted as work.** Queueing a kernel, launching it and
+//! waiting on it costs the same whatever the kernel does, and on a short
+//! dispatch that cost is most of the elapsed time. Taking the rate from the
+//! difference between two runs cancels it, because both paid it once.
+//!
+//! **The wrong device answers.** This machine enumerates two OpenCL platforms
+//! for one piece of silicon: the vendor's own runtime, which declares 96
+//! compute units at 1300 MHz, and a Direct3D translation layer, which
+//! declares one unit at 12 MHz for the same chip. Picking the first device
+//! enumerated would have been a coin toss between a measurement and a
+//! translation layer. So every device is given a short timed probe and the
+//! fastest is measured properly - **chosen by measurement, which is the only
+//! tie-break this project trusts.**
+//!
+//! # What it deliberately does not produce
+//!
+//! A percentage of the part's peak. That needs the architecture's
+//! floating-point lanes per compute unit, and nothing here measures it -
+//! inventing one would be the same sin as believing the firmware's 1690 MHz.
+//! The measured rate is reported beside the device's own declared unit count
+//! and clock, the arithmetic between them is shown, and the verdict is left
+//! to somebody holding a datasheet.
+
+use std::os::raw::{c_char, c_void};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------- ffi
+
+type Handle = *mut c_void;
+
+/// The slice of the OpenCL C API this module needs, loaded at run time.
+///
+/// Loaded rather than linked, for the reason [`crate::libclang`] gives for
+/// the same choice: linking would make an OpenCL runtime a build-time
+/// requirement of a program that works perfectly without one, and the error a
+/// person on such a machine gets would be a link failure rather than a
+/// sentence saying their machine has no dispatch path.
+///
+/// `extern "system"` and not `extern "C"`, because OpenCL's own headers
+/// declare the API `__stdcall` on Windows. The two conventions coincide on
+/// x86-64 and do not on 32-bit x86, and a calling convention that is right by
+/// accident is a crash waiting for a different target.
+#[allow(non_snake_case)]
+struct Lib {
+    clGetPlatformIDs: extern "system" fn(u32, *mut Handle, *mut u32) -> i32,
+    clGetPlatformInfo: extern "system" fn(Handle, u32, usize, *mut c_void, *mut usize) -> i32,
+    clGetDeviceIDs: extern "system" fn(Handle, u64, u32, *mut Handle, *mut u32) -> i32,
+    clGetDeviceInfo: extern "system" fn(Handle, u32, usize, *mut c_void, *mut usize) -> i32,
+    clCreateContext: extern "system" fn(
+        *const isize,
+        u32,
+        *const Handle,
+        *mut c_void,
+        *mut c_void,
+        *mut i32,
+    ) -> Handle,
+    clCreateCommandQueue: extern "system" fn(Handle, Handle, u64, *mut i32) -> Handle,
+    clCreateProgramWithSource:
+        extern "system" fn(Handle, u32, *const *const c_char, *const usize, *mut i32) -> Handle,
+    clBuildProgram: extern "system" fn(
+        Handle,
+        u32,
+        *const Handle,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+    ) -> i32,
+    clGetProgramBuildInfo:
+        extern "system" fn(Handle, Handle, u32, usize, *mut c_void, *mut usize) -> i32,
+    clCreateKernel: extern "system" fn(Handle, *const c_char, *mut i32) -> Handle,
+    clCreateBuffer: extern "system" fn(Handle, u64, usize, *mut c_void, *mut i32) -> Handle,
+    clSetKernelArg: extern "system" fn(Handle, u32, usize, *const c_void) -> i32,
+    clEnqueueNDRangeKernel: extern "system" fn(
+        Handle,
+        Handle,
+        u32,
+        *const usize,
+        *const usize,
+        *const usize,
+        u32,
+        *const Handle,
+        *mut Handle,
+    ) -> i32,
+    clEnqueueReadBuffer: extern "system" fn(
+        Handle,
+        Handle,
+        u32,
+        usize,
+        usize,
+        *mut c_void,
+        u32,
+        *const Handle,
+        *mut Handle,
+    ) -> i32,
+    clFinish: extern "system" fn(Handle) -> i32,
+    clReleaseMemObject: extern "system" fn(Handle) -> i32,
+    clReleaseKernel: extern "system" fn(Handle) -> i32,
+    clReleaseProgram: extern "system" fn(Handle) -> i32,
+    clReleaseCommandQueue: extern "system" fn(Handle) -> i32,
+    clReleaseContext: extern "system" fn(Handle) -> i32,
+}
+
+#[cfg(windows)]
+mod plat {
+    use std::os::raw::{c_char, c_void};
+    extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    /// # Safety
+    /// `name` must be a NUL-terminated byte string.
+    pub unsafe fn open(name: &[u8]) -> *mut c_void {
+        LoadLibraryA(name.as_ptr() as *const c_char)
+    }
+    /// # Safety
+    /// `lib` must come from `open` and `name` must be NUL-terminated.
+    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
+        GetProcAddress(lib, name.as_ptr() as *const c_char)
+    }
+    pub const NAMES: &[&[u8]] = &[b"OpenCL.dll\0"];
+}
+
+#[cfg(not(windows))]
+mod plat {
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: c_int = 2;
+    /// # Safety
+    /// `name` must be a NUL-terminated byte string.
+    pub unsafe fn open(name: &[u8]) -> *mut c_void {
+        dlopen(name.as_ptr() as *const c_char, RTLD_NOW)
+    }
+    /// # Safety
+    /// `lib` must come from `open` and `name` must be NUL-terminated.
+    pub unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
+        dlsym(lib, name.as_ptr() as *const c_char)
+    }
+    /// The versioned name first, because the unversioned one belongs to a
+    /// development package that a machine with a perfectly good runtime has
+    /// no reason to have installed.
+    pub const NAMES: &[&[u8]] = &[
+        b"libOpenCL.so.1\0",
+        b"libOpenCL.so\0",
+        b"/system/vendor/lib64/libOpenCL.so\0",
+    ];
+}
+
+macro_rules! entry {
+    ($handle:expr, $name:ident) => {{
+        let sym = unsafe { plat::sym($handle, concat!(stringify!($name), "\0").as_bytes()) };
+        if sym.is_null() {
+            return Err(format!(
+                "an OpenCL loader was found but exports no {}, so it is not a usable \
+                 runtime",
+                stringify!($name)
+            ));
+        }
+        #[allow(clippy::missing_transmute_annotations)]
+        unsafe {
+            std::mem::transmute(sym)
+        }
+    }};
+}
+
+impl Lib {
+    /// Load an OpenCL runtime, or say what was tried.
+    ///
+    /// `LIBRARIAN_OPENCL` names one directly, for the same reason
+    /// `LIBRARIAN_LIBCLANG` exists: a runtime that is present but not on the
+    /// loader's path is a runtime this module should still be able to reach.
+    fn load() -> Result<Lib, String> {
+        let mut tried: Vec<String> = Vec::new();
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        if let Ok(named) = std::env::var("LIBRARIAN_OPENCL") {
+            if !named.is_empty() {
+                let mut b = named.into_bytes();
+                b.push(0);
+                candidates.push(b);
+            }
+        }
+        for n in plat::NAMES {
+            candidates.push(n.to_vec());
+        }
+        for name in candidates {
+            let handle = unsafe { plat::open(&name) };
+            if !handle.is_null() {
+                return Lib::bind(handle);
+            }
+            tried.push(String::from_utf8_lossy(&name[..name.len() - 1]).to_string());
+        }
+        Err(format!(
+            "no OpenCL runtime could be loaded, so there is no dispatch path to the \
+graphics unit on this machine and nothing has been run on it (tried {}). Name one \
+with LIBRARIAN_OPENCL",
+            tried.join(", ")
+        ))
+    }
+
+    #[allow(non_snake_case)]
+    fn bind(h: Handle) -> Result<Lib, String> {
+        Ok(Lib {
+            clGetPlatformIDs: entry!(h, clGetPlatformIDs),
+            clGetPlatformInfo: entry!(h, clGetPlatformInfo),
+            clGetDeviceIDs: entry!(h, clGetDeviceIDs),
+            clGetDeviceInfo: entry!(h, clGetDeviceInfo),
+            clCreateContext: entry!(h, clCreateContext),
+            clCreateCommandQueue: entry!(h, clCreateCommandQueue),
+            clCreateProgramWithSource: entry!(h, clCreateProgramWithSource),
+            clBuildProgram: entry!(h, clBuildProgram),
+            clGetProgramBuildInfo: entry!(h, clGetProgramBuildInfo),
+            clCreateKernel: entry!(h, clCreateKernel),
+            clCreateBuffer: entry!(h, clCreateBuffer),
+            clSetKernelArg: entry!(h, clSetKernelArg),
+            clEnqueueNDRangeKernel: entry!(h, clEnqueueNDRangeKernel),
+            clEnqueueReadBuffer: entry!(h, clEnqueueReadBuffer),
+            clFinish: entry!(h, clFinish),
+            clReleaseMemObject: entry!(h, clReleaseMemObject),
+            clReleaseKernel: entry!(h, clReleaseKernel),
+            clReleaseProgram: entry!(h, clReleaseProgram),
+            clReleaseCommandQueue: entry!(h, clReleaseCommandQueue),
+            clReleaseContext: entry!(h, clReleaseContext),
+        })
+    }
+
+    /// A string the runtime owns, sized by asking first. Never a fixed buffer:
+    /// a device name is as long as the vendor made it.
+    fn text(&self, h: Handle, param: u32, platform: bool) -> String {
+        let mut need: usize = 0;
+        let probe = if platform {
+            (self.clGetPlatformInfo)(h, param, 0, std::ptr::null_mut(), &mut need)
+        } else {
+            (self.clGetDeviceInfo)(h, param, 0, std::ptr::null_mut(), &mut need)
+        };
+        if probe != 0 || need == 0 {
+            return "?".into();
+        }
+        let mut buf = vec![0u8; need];
+        let got = if platform {
+            (self.clGetPlatformInfo)(h, param, need, buf.as_mut_ptr() as *mut c_void, &mut need)
+        } else {
+            (self.clGetDeviceInfo)(h, param, need, buf.as_mut_ptr() as *mut c_void, &mut need)
+        };
+        if got != 0 {
+            return "?".into();
+        }
+        String::from_utf8_lossy(&buf)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string()
+    }
+
+    fn device_u32(&self, d: Handle, param: u32) -> u32 {
+        let mut v: u32 = 0;
+        let mut got: usize = 0;
+        if (self.clGetDeviceInfo)(d, param, 4, &mut v as *mut u32 as *mut c_void, &mut got) != 0 {
+            return 0;
+        }
+        v
+    }
+
+    fn device_u64(&self, d: Handle, param: u32) -> u64 {
+        let mut v: u64 = 0;
+        let mut got: usize = 0;
+        if (self.clGetDeviceInfo)(d, param, 8, &mut v as *mut u64 as *mut c_void, &mut got) != 0 {
+            return 0;
+        }
+        v
+    }
+
+    fn device_usize(&self, d: Handle, param: u32) -> usize {
+        let mut v: usize = 0;
+        let mut got: usize = 0;
+        if (self.clGetDeviceInfo)(
+            d,
+            param,
+            std::mem::size_of::<usize>(),
+            &mut v as *mut usize as *mut c_void,
+            &mut got,
+        ) != 0
+        {
+            return 0;
+        }
+        v
+    }
+
+    /// Why the device compiler refused the kernel, in its own words. A build
+    /// failure with no log is a dead end for whoever has to fix it.
+    fn build_log(&self, program: Handle, device: Handle) -> String {
+        let mut need: usize = 0;
+        if (self.clGetProgramBuildInfo)(
+            program,
+            device,
+            CL_PROGRAM_BUILD_LOG,
+            0,
+            std::ptr::null_mut(),
+            &mut need,
+        ) != 0
+            || need == 0
+        {
+            return "the runtime offered no build log".into();
+        }
+        let mut buf = vec![0u8; need];
+        if (self.clGetProgramBuildInfo)(
+            program,
+            device,
+            CL_PROGRAM_BUILD_LOG,
+            need,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut need,
+        ) != 0
+        {
+            return "the build log could not be read".into();
+        }
+        String::from_utf8_lossy(&buf)
+            .trim_end_matches('\0')
+            .trim()
+            .replace('\n', " ")
+    }
+}
+
+const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
+const CL_DEVICE_TYPE_ALL: u64 = 0xFFFF_FFFF;
+const CL_PLATFORM_NAME: u32 = 0x0902;
+const CL_DEVICE_TYPE: u32 = 0x1000;
+const CL_DEVICE_MAX_COMPUTE_UNITS: u32 = 0x1002;
+const CL_DEVICE_MAX_WORK_GROUP_SIZE: u32 = 0x1004;
+const CL_DEVICE_MAX_CLOCK_FREQUENCY: u32 = 0x100C;
+const CL_DEVICE_NAME: u32 = 0x102B;
+const CL_DRIVER_VERSION: u32 = 0x102D;
+const CL_DEVICE_VERSION: u32 = 0x102F;
+const CL_PROGRAM_BUILD_LOG: u32 = 0x1183;
+const CL_MEM_WRITE_ONLY: u64 = 1 << 1;
+
+/// EIGHT INDEPENDENT CHAINS, BECAUSE ONE WOULD MEASURE LATENCY INSTEAD.
+///
+/// Each accumulator depends only on itself, so the device may have all eight
+/// in flight at once and what is measured is throughput. A single chain would
+/// stall on its own result and report the latency of one unit, which is a
+/// different number about a different thing - the same distinction
+/// `assessments::chain` makes deliberately in the other direction on the CPU,
+/// where a dependent chain is exactly what was wanted.
+///
+/// `iters` arrives as an argument rather than a constant so that the device
+/// compiler cannot unroll the loop into a closed form. The recurrence
+/// `a = a*m + c` has one, and a compiler that found it would return an
+/// enormous rate for arithmetic it never did. That is also what the
+/// two-length check downstream is for: belt and braces, because this is the
+/// failure mode that produces a confident lie rather than an error.
+const KERNEL: &[u8] = b"__kernel void fma_rate(__global float *out, const int iters) {
+    const int i = get_global_id(0);
+    const float s = (float)i * 1e-7f;
+    float a0 = s + 1.0f, a1 = s + 1.1f, a2 = s + 1.2f, a3 = s + 1.3f;
+    float a4 = s + 1.4f, a5 = s + 1.5f, a6 = s + 1.6f, a7 = s + 1.7f;
+    const float m = 1.0000001f;
+    const float c = 1e-8f;
+    for (int k = 0; k < iters; k++) {
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c);
+        a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c);
+        a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+    }
+    out[i] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}\0";
+
+/// Fused multiply-adds per work item per iteration of the loop above.
+const FMA_PER_ITER: f64 = 8.0;
+/// A fused multiply-add is a multiply and an add, counted the way every
+/// vendor counts it when printing a peak figure on a datasheet.
+const FLOPS_PER_FMA: f64 = 2.0;
+
+/// One device that was probed, and what it managed.
+struct Probed {
+    device: Handle,
+    name: String,
+    platform: String,
+    /// `None` where the device refused the work, with the reason in `why`.
+    rate: Option<f64>,
+    why: String,
+}
+
+/// What one graphics device did when work was run on it.
+pub struct Measured {
+    pub platform: String,
+    pub device: String,
+    pub driver: String,
+    pub version: String,
+    /// `true` where the device declares itself a graphics unit rather than a
+    /// processor fallback, so a report never calls a CPU the graphics unit.
+    pub is_gpu: bool,
+    /// The device's own declaration, not a measurement.
+    pub units: u32,
+    /// The device's own declaration, not a measurement.
+    pub declared_mhz: u32,
+    pub work_items: usize,
+    /// The loop length the calibration settled on.
+    pub iters: i32,
+    /// Single-precision operations per second, from the difference between two
+    /// loop lengths.
+    pub flops: f64,
+    /// The same measurement repeated after a stretch of continuous load.
+    pub closing_flops: f64,
+    /// THE CONTROL. `(t(2n) - t(n)) / t(n)`, which is 1.0 when doubling the
+    /// loop doubled the time. Far from 1.0 means the arithmetic did not
+    /// happen, and no rate may be reported from this run.
+    pub work_ratio: f64,
+    /// Every other device that was probed, named, with what it managed - so a
+    /// report can say what was passed over rather than just what won.
+    pub passed_over: Vec<String>,
+}
+
+impl Measured {
+    /// Did the extra work added by doubling the loop actually get done?
+    ///
+    /// The band is wide on purpose. A dispatch of a few tens of milliseconds
+    /// carries real jitter from the queue, the driver and whatever else the
+    /// machine is doing, and this check is not trying to measure anything - it
+    /// is trying to catch a loop that was deleted, which shows up as a ratio
+    /// near zero rather than as a ratio near 0.8.
+    pub fn work_was_done(&self) -> bool {
+        (0.7..=1.4).contains(&self.work_ratio)
+    }
+
+    /// What fraction of its opening rate the unit still had at the end of a
+    /// stretch of continuous load. The same question the cores are asked.
+    pub fn held_pct(&self) -> Option<f64> {
+        if !(self.flops > 0.0) || !(self.closing_flops > 0.0) {
+            return None;
+        }
+        Some(self.closing_flops / self.flops * 100.0)
+    }
+
+    /// Fused multiply-adds per declared compute unit per declared megahertz.
+    ///
+    /// Derived from one measurement and two declarations, and therefore
+    /// reported without a verdict. Turning it into a fraction of the part's
+    /// peak needs the architecture's floating-point lanes per compute unit,
+    /// which nothing here measured.
+    pub fn fma_per_unit_per_mhz(&self) -> Option<f64> {
+        if self.units == 0 || self.declared_mhz == 0 {
+            return None;
+        }
+        let fma_per_s = self.flops / FLOPS_PER_FMA;
+        Some(fma_per_s / (self.units as f64 * self.declared_mhz as f64 * 1e6))
+    }
+
+    /// Whether what answered was the vendor's own runtime or something
+    /// pretending, which decides how much the declarations are worth.
+    pub fn runtime_kind(&self) -> &'static str {
+        if self.version.contains("D3D12") || self.platform.contains("On12") {
+            "a translation layer over Direct3D rather than the vendor's own runtime"
+        } else {
+            "the vendor's own runtime"
+        }
+    }
+}
+
+/// Everything that must be handed back to the runtime, in the order it must be
+/// handed back.
+///
+/// A `Drop` rather than a release at each exit, because there are a dozen ways
+/// out of the measurement below and a leaked context holds a device open for
+/// the life of the process.
+struct Session<'a> {
+    lib: &'a Lib,
+    buffer: Handle,
+    kernel: Handle,
+    program: Handle,
+    queue: Handle,
+    context: Handle,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if !self.buffer.is_null() {
+            (self.lib.clReleaseMemObject)(self.buffer);
+        }
+        if !self.kernel.is_null() {
+            (self.lib.clReleaseKernel)(self.kernel);
+        }
+        if !self.program.is_null() {
+            (self.lib.clReleaseProgram)(self.program);
+        }
+        if !self.queue.is_null() {
+            (self.lib.clReleaseCommandQueue)(self.queue);
+        }
+        if !self.context.is_null() {
+            (self.lib.clReleaseContext)(self.context);
+        }
+    }
+}
+
+/// One device, prepared to the point where a kernel can be launched on it.
+struct Ready<'a> {
+    session: Session<'a>,
+    global: usize,
+    local: usize,
+}
+
+impl<'a> Ready<'a> {
+    fn prepare(lib: &'a Lib, device: Handle) -> Result<Ready<'a>, String> {
+        let mut session = Session {
+            lib,
+            buffer: std::ptr::null_mut(),
+            kernel: std::ptr::null_mut(),
+            program: std::ptr::null_mut(),
+            queue: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+        };
+        let mut err: i32 = 0;
+        session.context = (lib.clCreateContext)(
+            std::ptr::null(),
+            1,
+            &device,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut err,
+        );
+        if session.context.is_null() || err != 0 {
+            return Err(format!("a context could not be created on this device (rc {err})"));
+        }
+        session.queue = (lib.clCreateCommandQueue)(session.context, device, 0, &mut err);
+        if session.queue.is_null() || err != 0 {
+            return Err(format!("a command queue could not be created (rc {err})"));
+        }
+
+        let src = KERNEL.as_ptr() as *const c_char;
+        session.program =
+            (lib.clCreateProgramWithSource)(session.context, 1, &src, std::ptr::null(), &mut err);
+        if session.program.is_null() || err != 0 {
+            return Err(format!("the kernel source was rejected (rc {err})"));
+        }
+        let rc = (lib.clBuildProgram)(
+            session.program,
+            1,
+            &device,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!(
+                "the device compiler would not build the kernel (rc {rc}): {}",
+                lib.build_log(session.program, device)
+            ));
+        }
+        session.kernel = (lib.clCreateKernel)(
+            session.program,
+            b"fma_rate\0".as_ptr() as *const c_char,
+            &mut err,
+        );
+        if session.kernel.is_null() || err != 0 {
+            return Err(format!("the built program has no fma_rate kernel (rc {err})"));
+        }
+
+        // A work group the device will accept, and enough groups to give every
+        // unit something to do. The floor is there because a device declaring
+        // one compute unit - which the translation layer on this machine does -
+        // would otherwise be measured on a single group and look slower than it
+        // is for a reason that has nothing to do with silicon.
+        let max_group = lib.device_usize(device, CL_DEVICE_MAX_WORK_GROUP_SIZE).max(1);
+        let local = max_group.min(256);
+        let units = lib.device_u32(device, CL_DEVICE_MAX_COMPUTE_UNITS).max(1) as usize;
+        let want = (units * local * 4).max(16_384);
+        let global = want.div_ceil(local) * local;
+
+        session.buffer = (lib.clCreateBuffer)(
+            session.context,
+            CL_MEM_WRITE_ONLY,
+            global * 4,
+            std::ptr::null_mut(),
+            &mut err,
+        );
+        if session.buffer.is_null() || err != 0 {
+            return Err(format!(
+                "a {global}-float output buffer could not be allocated (rc {err})"
+            ));
+        }
+        let rc = (lib.clSetKernelArg)(
+            session.kernel,
+            0,
+            std::mem::size_of::<Handle>(),
+            &session.buffer as *const Handle as *const c_void,
+        );
+        if rc != 0 {
+            return Err(format!(
+                "the output buffer was not accepted as an argument (rc {rc})"
+            ));
+        }
+
+        Ok(Ready { session, global, local })
+    }
+
+    /// Run the kernel once with the given loop length and return the wall time
+    /// it took, waiting for the device to finish before stopping the clock.
+    fn run(&self, iters: i32) -> Result<Duration, String> {
+        let lib = self.session.lib;
+        let rc =
+            (lib.clSetKernelArg)(self.session.kernel, 1, 4, &iters as *const i32 as *const c_void);
+        if rc != 0 {
+            return Err(format!(
+                "the loop length was not accepted as an argument (rc {rc})"
+            ));
+        }
+        let t = Instant::now();
+        let rc = (lib.clEnqueueNDRangeKernel)(
+            self.session.queue,
+            self.session.kernel,
+            1,
+            std::ptr::null(),
+            &self.global,
+            &self.local,
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            return Err(format!("the kernel would not enqueue (rc {rc})"));
+        }
+        let rc = (lib.clFinish)(self.session.queue);
+        if rc != 0 {
+            return Err(format!("the device did not finish the work (rc {rc})"));
+        }
+        Ok(t.elapsed())
+    }
+
+    /// The fastest of several runs at one loop length.
+    ///
+    /// The minimum rather than the mean, because every source of error here
+    /// adds time: a preemption, the driver's own bookkeeping, another process
+    /// on the same unit. The fastest run is the one least contaminated, which
+    /// is the same reason `assessments::memory_bandwidth` keeps the best of
+    /// three.
+    fn best(&self, iters: i32, tries: usize) -> Result<Duration, String> {
+        let mut best = Duration::MAX;
+        for _ in 0..tries.max(1) {
+            let d = self.run(iters)?;
+            if d < best {
+                best = d;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Read the output back and check the device wrote something real.
+    ///
+    /// A kernel that silently did not run leaves the buffer as it was, and a
+    /// timing harness cannot tell that from a kernel that ran. The first
+    /// elements are read and required to be finite and non-zero, which is a
+    /// weak check deliberately: its job is to catch *nothing happened*, not to
+    /// verify the arithmetic.
+    fn wrote_something(&self) -> bool {
+        let lib = self.session.lib;
+        let n = self.global.min(64);
+        let mut host = vec![0f32; n];
+        let rc = (lib.clEnqueueReadBuffer)(
+            self.session.queue,
+            self.session.buffer,
+            1,
+            0,
+            n * 4,
+            host.as_mut_ptr() as *mut c_void,
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            return false;
+        }
+        host.iter().all(|v| v.is_finite()) && host.iter().any(|v| *v != 0.0)
+    }
+}
+
+/// Operations per second implied by two runs of different lengths.
+///
+/// The subtraction is the whole point: both runs paid the same launch,
+/// queueing and teardown cost, so the difference is the arithmetic and nothing
+/// else. `None` where the longer run was not longer, which is the signature of
+/// a loop that was never executed.
+fn rate_from_pair(global: usize, n: i32, t_n: Duration, t_2n: Duration) -> Option<f64> {
+    let dt = t_2n.checked_sub(t_n)?.as_secs_f64();
+    if !(dt > 0.0) {
+        return None;
+    }
+    let flops = global as f64 * n as f64 * FMA_PER_ITER * FLOPS_PER_FMA;
+    Some(flops / dt)
+}
+
+/// A loop length that puts one dispatch near `target` seconds, from a
+/// calibration run.
+///
+/// Clamped at both ends. Too short and the measurement is all launch overhead;
+/// too long and the operating system's own watchdog decides the driver has
+/// hung and resets it underneath us, which is a far worse outcome than a
+/// coarse number.
+fn calibrated_iters(calib: Duration, at_iters: i32, target: f64) -> i32 {
+    let per_iter = calib.as_secs_f64() / at_iters as f64;
+    if !(per_iter > 0.0) {
+        return at_iters;
+    }
+    ((target / per_iter) as i64).clamp(256, 4_000_000) as i32
+}
+
+/// Measure the graphics unit, or say why it could not be measured.
+pub fn measure() -> Result<Measured, String> {
+    let lib = Lib::load()?;
+
+    let mut count: u32 = 0;
+    if (lib.clGetPlatformIDs)(0, std::ptr::null_mut(), &mut count) != 0 || count == 0 {
+        return Err(
+            "an OpenCL runtime loaded and enumerated no platforms, so there is a \
+loader on this machine and nothing behind it"
+                .into(),
+        );
+    }
+    let mut platforms = vec![std::ptr::null_mut(); count as usize];
+    if (lib.clGetPlatformIDs)(count, platforms.as_mut_ptr(), &mut count) != 0 {
+        return Err("the OpenCL platforms could not be listed".into());
+    }
+
+    // Every platform, and every graphics device on each. Two platforms on this
+    // machine expose the same silicon and one of them is a translation layer,
+    // so the list is gathered first and judged by measurement second.
+    let mut found: Vec<(Handle, String)> = Vec::new();
+    for p in platforms.into_iter().take(count as usize) {
+        let pname = lib.text(p, CL_PLATFORM_NAME, true);
+        let mut dn: u32 = 0;
+        // Graphics devices first; where a platform offers none, ask for
+        // anything it has. A runtime exposing only a processor device is still
+        // a dispatch path, and measuring it beats reading a datasheet - the
+        // row it produces simply names what answered.
+        let mut kind = CL_DEVICE_TYPE_GPU;
+        if (lib.clGetDeviceIDs)(p, kind, 0, std::ptr::null_mut(), &mut dn) != 0 || dn == 0 {
+            kind = CL_DEVICE_TYPE_ALL;
+            if (lib.clGetDeviceIDs)(p, kind, 0, std::ptr::null_mut(), &mut dn) != 0 || dn == 0 {
+                continue;
+            }
+        }
+        let mut ds = vec![std::ptr::null_mut(); dn as usize];
+        if (lib.clGetDeviceIDs)(p, kind, dn, ds.as_mut_ptr(), &mut dn) != 0 {
+            continue;
+        }
+        for d in ds.into_iter().take(dn as usize) {
+            found.push((d, pname.clone()));
+        }
+    }
+    if found.is_empty() {
+        return Err(
+            "an OpenCL runtime loaded and offered no device to run work on, so \
+nothing has been run on the graphics unit"
+                .into(),
+        );
+    }
+
+    // THE DEVICE IS CHOSEN BY A TIMED PROBE, NOT BY ITS DECLARATIONS. The
+    // translation layer on this machine declares one compute unit at 12 MHz
+    // for the same chip the vendor's runtime declares 96 units at 1300, and
+    // believing either figure would be reading a datasheet all over again.
+    const PROBE_ITERS: i32 = 2_048;
+    let mut probed: Vec<Probed> = Vec::new();
+    for (d, platform) in found {
+        let name = lib.text(d, CL_DEVICE_NAME, false);
+        let outcome = Ready::prepare(&lib, d).and_then(|r| {
+            // One throwaway dispatch first: the device compiler finishes its
+            // work and the buffer is faulted in, so neither is charged to the
+            // measurement.
+            r.run(64)?;
+            let t = r.best(PROBE_ITERS, 2)?;
+            if !(t.as_secs_f64() > 0.0) {
+                return Err("the clock reported no elapsed time".into());
+            }
+            Ok(r.global as f64 * PROBE_ITERS as f64 / t.as_secs_f64())
+        });
+        match outcome {
+            Ok(rate) => probed.push(Probed {
+                device: d,
+                name,
+                platform,
+                rate: Some(rate),
+                why: String::new(),
+            }),
+            Err(why) => probed.push(Probed {
+                device: d,
+                name,
+                platform,
+                rate: None,
+                why,
+            }),
+        }
+    }
+
+    let best_rate = probed.iter().filter_map(|p| p.rate).fold(0.0f64, f64::max);
+    if !(best_rate > 0.0) {
+        return Err(format!(
+            "every device an OpenCL runtime offered refused the work: {}",
+            probed
+                .iter()
+                .map(|p| format!("{} on {} ({})", p.name, p.platform, p.why))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    // A NEAR TIE IS BROKEN BY NAME, SO THAT ONE MACHINE KEEPS ONE IDENTITY.
+    //
+    // Both OpenCL platforms on this machine drive the same silicon - the
+    // vendor's runtime and a Direct3D translation layer over the same chip -
+    // so the two probes can land close together and which one wins becomes a
+    // matter of noise. The device that was measured goes into the machine's
+    // identity as a fact, and an identity that flips between two assessments
+    // means the catalogue misses on every unit. So measurement chooses, and
+    // where measurement cannot tell two devices apart a stated rule does
+    // rather than chance.
+    let mut contenders: Vec<usize> = probed
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.rate.map(|r| r >= best_rate * 0.8).unwrap_or(false))
+        .map(|(i, _)| i)
+        .collect();
+    contenders.sort_by(|a, b| {
+        (&probed[*a].platform, &probed[*a].name).cmp(&(&probed[*b].platform, &probed[*b].name))
+    });
+    let winner = contenders[0];
+
+    let passed_over: Vec<String> = probed
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != winner)
+        .map(|(_, p)| match p.rate {
+            Some(r) => format!(
+                "{} on {} at {:.1} million work-iterations a second",
+                p.name,
+                p.platform,
+                r / 1e6
+            ),
+            None => format!("{} on {} refused the work: {}", p.name, p.platform, p.why),
+        })
+        .collect();
+
+    let device = probed[winner].device;
+    let platform = probed[winner].platform.clone();
+    let ready = Ready::prepare(&lib, device)?;
+
+    // CALIBRATED, SO THAT ONE WINDOW FITS EVERY DEVICE. A loop length that
+    // gives the vendor's runtime a useful forty milliseconds would keep a
+    // translation layer busy for a minute, and a dispatch long enough to look
+    // like a hang is one the driver is reset out from under.
+    ready.run(64)?;
+    let calib = ready.best(PROBE_ITERS, 2)?;
+    let n = calibrated_iters(calib, PROBE_ITERS, 0.040);
+
+    // THE UNIT IS BROUGHT TO ITS WORKING CLOCK BEFORE THE OPENING MEASUREMENT.
+    //
+    // A graphics unit at rest sits in a low power state and ramps up when work
+    // arrives, so an opening reading taken cold and a closing one taken hot are
+    // not readings of the same device. The first version of this skipped the
+    // warm-up and reported the unit closing at 103-105% of its opening rate
+    // across three runs - which, borrowed into the processor's classifier,
+    // reads as a failed control, when all it was was a clock that had not woken
+    // up yet. The decay row is only worth having if both ends of it measure a
+    // working device.
+    let warm = Instant::now();
+    while warm.elapsed() < Duration::from_millis(200) {
+        ready.run(n)?;
+    }
+
+    let t_n = ready.best(n, 2)?;
+    let t_2n = ready.best(n * 2, 2)?;
+    if !ready.wrote_something() {
+        return Err(
+            "the kernel reported success and left the output buffer empty, so \
+nothing it claims to have computed can be believed"
+                .into(),
+        );
+    }
+    let Some(flops) = rate_from_pair(ready.global, n, t_n, t_2n) else {
+        return Err(format!(
+            "doubling the loop from {n} iterations to {} added no measurable time \
+({:.3} ms against {:.3} ms), so the arithmetic was not done and there is no rate \
+to report",
+            n * 2,
+            t_n.as_secs_f64() * 1e3,
+            t_2n.as_secs_f64() * 1e3
+        ));
+    };
+    let work_ratio = (t_2n.as_secs_f64() - t_n.as_secs_f64()) / t_n.as_secs_f64();
+
+    // THE SAME QUESTION THE CORES ARE ASKED: does it hold the rate? A unit
+    // that opens fast and closes slow is a unit inside a power or thermal
+    // envelope, which is respected rather than proposed for lifting.
+    let load_for = Duration::from_millis(500);
+    let started = Instant::now();
+    while started.elapsed() < load_for {
+        ready.run(n)?;
+    }
+    let t_n_late = ready.best(n, 2)?;
+    let t_2n_late = ready.best(n * 2, 2)?;
+    let closing_flops = rate_from_pair(ready.global, n, t_n_late, t_2n_late).unwrap_or(0.0);
+
+    Ok(Measured {
+        platform,
+        device: lib.text(device, CL_DEVICE_NAME, false),
+        driver: lib.text(device, CL_DRIVER_VERSION, false),
+        version: lib.text(device, CL_DEVICE_VERSION, false),
+        is_gpu: lib.device_u64(device, CL_DEVICE_TYPE) & CL_DEVICE_TYPE_GPU != 0,
+        units: lib.device_u32(device, CL_DEVICE_MAX_COMPUTE_UNITS),
+        declared_mhz: lib.device_u32(device, CL_DEVICE_MAX_CLOCK_FREQUENCY),
+        work_items: ready.global,
+        iters: n,
+        flops,
+        closing_flops,
+        work_ratio,
+        passed_over,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(work_ratio: f64, flops: f64, closing: f64) -> Measured {
+        Measured {
+            platform: "Intel(R) OpenCL Graphics".into(),
+            device: "Intel(R) Iris(R) Xe Graphics".into(),
+            driver: "32.0.101.7088".into(),
+            version: "OpenCL 3.0 NEO".into(),
+            is_gpu: true,
+            units: 96,
+            declared_mhz: 1300,
+            work_items: 98_304,
+            iters: 4096,
+            flops,
+            closing_flops: closing,
+            work_ratio,
+            passed_over: vec![],
+        }
+    }
+
+    #[test]
+    fn a_rate_comes_from_the_difference_between_two_runs() {
+        // 1000 work items, 100 iterations: 1000 * 100 * 8 fma * 2 flops. The
+        // second run takes twice as long, so the difference is exactly one
+        // run's worth of arithmetic over one run's worth of time - and every
+        // fixed cost both runs paid has cancelled.
+        let r = rate_from_pair(1000, 100, Duration::from_millis(10), Duration::from_millis(20))
+            .expect("two different times must produce a rate");
+        assert!((r - 1000.0 * 100.0 * 16.0 / 0.010).abs() < 1.0, "{r}");
+    }
+
+    #[test]
+    fn two_runs_of_the_same_length_produce_no_rate() {
+        // THE CONTROL, AS A UNIT TEST. A loop the device compiler deleted takes
+        // the same time whatever its length, and the honest answer to that is
+        // no number at all rather than an enormous one.
+        assert!(
+            rate_from_pair(1000, 100, Duration::from_millis(10), Duration::from_millis(10))
+                .is_none()
+        );
+        // And a doubled run that somehow came back faster is the same
+        // nonsense, not a negative rate.
+        assert!(
+            rate_from_pair(1000, 100, Duration::from_millis(20), Duration::from_millis(10))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_work_ratio_decides_whether_a_reading_is_allowed() {
+        // Doubling the loop doubled the time: the work was done.
+        assert!(sample(1.0, 1e12, 1e12).work_was_done());
+        assert!(sample(0.85, 1e12, 1e12).work_was_done());
+        assert!(sample(1.3, 1e12, 1e12).work_was_done());
+        // A loop that was folded away adds no time at all, which is the
+        // failure this check exists for.
+        assert!(!sample(0.02, 1e12, 1e12).work_was_done());
+        // And one that added far more time than the work it added has not
+        // measured arithmetic either.
+        assert!(!sample(3.0, 1e12, 1e12).work_was_done());
+    }
+
+    #[test]
+    fn a_derived_figure_needs_both_declarations_and_withholds_itself_without_them() {
+        // 2 TFLOP/s is 1e12 fused multiply-adds, and 1e12 / (96 * 1.3e9) is
+        // about 8 per declared unit per declared clock.
+        let per = sample(1.0, 2e12, 2e12)
+            .fma_per_unit_per_mhz()
+            .expect("both declarations are present");
+        assert!((per - 8.0).abs() < 0.1, "{per}");
+        // A device that declares neither gets no derived figure rather than a
+        // division by zero dressed up as one.
+        let mut blind = sample(1.0, 2e12, 2e12);
+        blind.units = 0;
+        assert!(blind.fma_per_unit_per_mhz().is_none());
+        blind.units = 96;
+        blind.declared_mhz = 0;
+        assert!(blind.fma_per_unit_per_mhz().is_none());
+    }
+
+    #[test]
+    fn a_unit_that_closed_slower_than_it_opened_reports_the_shortfall() {
+        assert_eq!(sample(1.0, 2e12, 2e12).held_pct().map(|p| p.round()), Some(100.0));
+        assert_eq!(sample(1.0, 2e12, 1e12).held_pct().map(|p| p.round()), Some(50.0));
+        // No closing measurement is no percentage, not a 0% collapse.
+        assert!(sample(1.0, 2e12, 0.0).held_pct().is_none());
+    }
+
+    #[test]
+    fn a_translation_layer_is_not_reported_as_the_vendors_runtime() {
+        let mut m = sample(1.0, 1e9, 1e9);
+        assert_eq!(m.runtime_kind(), "the vendor's own runtime");
+        m.version = "OpenCL 3.0 D3D12 Implementation".into();
+        m.platform = "OpenCLOn12".into();
+        assert!(m.runtime_kind().contains("translation layer"));
+    }
+
+    #[test]
+    fn a_calibration_lands_between_its_two_guards() {
+        // 2048 iterations in 2 ms, so 40 ms wants about 40960.
+        let n = calibrated_iters(Duration::from_millis(2), 2048, 0.040);
+        assert!((40_000..42_000).contains(&n), "{n}");
+        // A device so fast the target implies an absurd loop is clamped, and
+        // so is one so slow the target implies none at all.
+        assert_eq!(calibrated_iters(Duration::from_nanos(1), 2048, 0.040), 4_000_000);
+        assert_eq!(calibrated_iters(Duration::from_secs(10), 2048, 0.040), 256);
+        // A calibration that measured nothing falls back rather than dividing
+        // by zero.
+        assert_eq!(calibrated_iters(Duration::ZERO, 2048, 0.040), 2048);
+    }
+
+    #[test]
+    fn the_runtime_is_either_measured_or_the_reason_is_given() {
+        // THE WHOLE POINT OF THE MODULE, ASSERTED WITHOUT REQUIRING A GPU. A
+        // machine with no OpenCL runtime must produce a sentence a person can
+        // act on, and a machine with one must produce a rate. Neither is
+        // allowed to produce silence, and neither is allowed to produce a
+        // number with nothing behind it.
+        match measure() {
+            Ok(m) => {
+                assert!(m.flops > 0.0, "a measurement of zero is not a measurement");
+                assert!(m.work_items > 0, "no work items is no measurement");
+                assert!(m.iters > 0);
+                assert!(!m.device.is_empty(), "the device that answered must be named");
+            }
+            Err(why) => {
+                assert!(why.len() > 20, "a refusal has to say what was tried: {why}");
+            }
+        }
+    }
+}

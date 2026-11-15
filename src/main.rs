@@ -23,6 +23,7 @@ mod cs;
 mod cxx;
 mod declared;
 mod citations;
+mod gpu;
 mod identity;
 mod interface;
 mod json;

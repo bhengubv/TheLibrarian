@@ -179,7 +179,36 @@ impl Description {
         // different claim about what the machine is. A catalogue recorded
         // under v2 must not quietly answer a v3 question, so every machine
         // identity moves once, here, on purpose.
-        let mut s = String::from("librarian-description-v4\n");
+        // v5 CARRIES TWO CHANGES, AND IS ONE VERSION BECAUSE IT WAS NEVER
+        // COMMITTED BETWEEN THEM. No catalogue anywhere was recorded against
+        // the first of them, so minting a v6 would put a version in this
+        // history that never described a machine.
+        //
+        // v5, SECOND PART: EVERY PROBE NOW PRODUCES ITS ROW WHETHER OR NOT IT
+        // FOUND ANYTHING. Ten row sites used to vanish when their probe came
+        // back empty - six of them facts - so a platform that publishes no
+        // memory ceiling, no storage model or no display mode recorded fewer
+        // rows rather than unanswered ones. Those machines gain rows reading
+        // `?` and their identities move once. See `unlooked` for why that is
+        // the identity bug rather than a tidiness one.
+        //
+        // v5, FIRST PART: THE GRAPHICS DISPATCH ROW LEFT THE CANONICAL FORM
+        // ALTOGETHER.
+        //
+        // Under v4 `gpu.compute` was a fact reading `?` and `unmeasured` on
+        // every machine, because there was no dispatch path in this tool.
+        // There is one now - and the row it produces is a READING, so this
+        // line no longer appears here at all. Every machine's identity moves
+        // once, by one row leaving rather than by any row changing value.
+        //
+        // Why it leaves is worth the paragraph, because the first attempt kept
+        // it as a fact and the stability test above caught that within two
+        // runs: a dispatch that a loaded machine is entitled to refuse made
+        // the row flicker between `?` and `96 units`, and the machine's
+        // identity flickered with it. An identity is over what can change an
+        // output; a graphics throughput changes no byte of any artifact this
+        // tool produces. See `gpu_compute` for the whole argument.
+        let mut s = String::from("librarian-description-v5\n");
         for r in rows {
             if !r.is_fact() {
                 continue;
@@ -565,6 +594,43 @@ fn win(key: &str) -> Option<&'static str> {
     windows_facts().get(key).map(|s| s.as_str())
 }
 
+/// THE VERDICT FOR A ROW WHOSE PROBE FOUND NOTHING, AND THE REASON IT IS A ROW
+/// AT ALL RATHER THAN A GAP.
+///
+/// This module's own header has said from the beginning that a fact which
+/// cannot be measured is *recorded as unmeasured - never guessed, never
+/// quietly omitted*. In ten places it was quietly omitted: a `if let Some`
+/// with no else, a `match` with a `_ => {}`, an early `return`. Six of those
+/// ten were facts.
+///
+/// THAT IS NOT A TIDINESS PROBLEM, IT IS THE IDENTITY BUG AGAIN. All six came
+/// from the single memoised platform probe, so a machine where that probe
+/// fails - a slow shell, a locked-down host, no PowerShell at all - did not
+/// report those rows as unknown. It dropped them, the canonical form lost six
+/// lines, and the same machine hashed to a different identity. The stability
+/// test two hundred lines down cannot catch it, because `windows_facts` is a
+/// `OnceLock`: two assessments in one process read the same map and always
+/// agree. It only ever appears across runs, which is exactly where a catalogue
+/// lives.
+///
+/// So every probe now produces its row whether or not it found anything, and
+/// the row builders are pure functions over `Option`s so that absence can be
+/// tested without making a probe fail.
+///
+/// The boundary is worth stating, because "a row for what we might not have"
+/// has no natural end: there is no row here for a device this module has no
+/// check for. **A probe implies a row, present or absent. No probe implies no
+/// row** - and that is honest, because a row asserting the absence of something
+/// never looked for would be the datasheet problem with its sign flipped.
+fn unlooked(what: &str) -> Limit {
+    Limit::Unmeasured(format!(
+        "{what}. The row is present and unanswered rather than missing: a \
+description that leaves a resource out is not a smaller description of the same \
+machine but a different claim about what that machine is, and a probe that fails \
+must never be able to move a machine identity"
+    ))
+}
+
 // ---------------------------------------------------------------- CPU
 
 fn cpu(out: &mut Vec<Resource>) {
@@ -604,12 +670,26 @@ fn cpu(out: &mut Vec<Resource>) {
                 }),
             });
         }
-        None => out.push(Resource {
-            class: None,
-            name: "cpu.physical".into(),
-            value: "?".into(),
-            limit: Limit::Unmeasured("no topology source on this platform".into()),
-        }),
+        None => {
+            out.push(Resource {
+                class: None,
+                name: "cpu.physical".into(),
+                value: "?".into(),
+                limit: Limit::Unmeasured("no topology source on this platform".into()),
+            });
+            // AND THE SMT ROW, WHICH USED TO VANISH WITH IT. Whether sibling
+            // threads share execution ports is unanswerable without a physical
+            // core count - but unanswerable is a verdict, and dropping the row
+            // instead took a line out of the canonical form.
+            out.push(Resource::fact(
+                "cpu.smt",
+                "?",
+                unlooked(
+                    "whether sibling threads share execution ports cannot be told \
+without a physical core count, and this platform published none",
+                ),
+            ));
+        }
     }
 
     frequency_cap(out);
@@ -1155,6 +1235,19 @@ fn cpu_rate(out: &mut Vec<Resource>) {
             "unmeasured",
             Limit::Unmeasured("the load window completed no chunks".into()),
         ));
+        // The decay row goes with it rather than disappearing: a reading that
+        // could not be taken is still a row, and this one qualifies every
+        // other reading in the report.
+        out.push(Resource::reading(
+            "cpu.sustained_pct",
+            "?",
+            "unmeasured",
+            Limit::Unmeasured(
+                "there was no opening rate to compare a closing one against, so \
+nothing in this report is qualified by a decay figure"
+                    .into(),
+            ),
+        ));
         return;
     }
     out.push(Resource::reading(
@@ -1254,32 +1347,68 @@ back"
 /// table, and whether the controller would take more is only answerable by
 /// fitting more.
 fn memory_ceiling(out: &mut Vec<Resource>) {
-    let fitted = win("memory.total_mb").and_then(|v| v.parse::<u64>().ok());
-    let declared = win("memory.declared_max_mb").and_then(|v| v.parse::<u64>().ok());
-    if let (Some(fit), Some(max)) = (fitted, declared) {
-        let full = fit + fit / 20 >= max;
-        out.push(Resource::fact(
-            "memory.declared_max_mb",
-            max.to_string(),
-            Limit::Unmeasured(if full {
-                "the firmware names this as the maximum and the slots are full, so the \
-machine is at its declared ceiling. Whether the controller would take more is \
+    out.extend(memory_ceiling_rows(
+        win("memory.total_mb").and_then(|v| v.parse::<u64>().ok()),
+        win("memory.declared_max_mb").and_then(|v| v.parse::<u64>().ok()),
+        win("memory.slots"),
+        win("memory.modules"),
+        win("memory.rated_mhz").and_then(|v| v.parse::<u64>().ok()),
+        win("memory.configured_mhz").and_then(|v| v.parse::<u64>().ok()),
+    ));
+}
+
+/// The three memory-ceiling rows, as a function of what the probe found.
+///
+/// Pure, and taking `Option`s rather than reading the probe itself, because
+/// this is the seam that makes [`unlooked`]'s case testable: the probe is
+/// memoised for the life of the process and cannot be made to fail from a
+/// test, so the only way to prove these rows survive a probe that found
+/// nothing is to hand them nothing.
+fn memory_ceiling_rows(
+    fitted: Option<u64>,
+    declared: Option<u64>,
+    slots: Option<&str>,
+    modules: Option<&str>,
+    rated: Option<u64>,
+    running: Option<u64>,
+) -> Vec<Resource> {
+    let mut out = Vec::new();
+    match (fitted, declared) {
+        (Some(fit), Some(max)) => {
+            let full = fit + fit / 20 >= max;
+            out.push(Resource::fact(
+                "memory.declared_max_mb",
+                max.to_string(),
+                Limit::Unmeasured(if full {
+                    "the firmware names this as the maximum and the slots are full, so \
+the machine is at its declared ceiling. Whether the controller would take more is \
 a number in a firmware table, and only modules would settle it"
-                    .into()
-            } else {
-                format!("{fit} MB fitted against a declared maximum of {max} MB")
-            }),
-        ));
+                        .into()
+                } else {
+                    format!("{fit} MB fitted against a declared maximum of {max} MB")
+                }),
+            ));
+        }
+        _ => out.push(Resource::fact(
+            "memory.declared_max_mb",
+            "?",
+            unlooked("no firmware memory ceiling is published on this platform"),
+        )),
     }
-    if let Some(slots) = win("memory.slots") {
-        out.push(Resource::fact(
+
+    match slots {
+        Some(slots) => out.push(Resource::fact(
             "memory.slots",
-            format!("{} of {slots} filled", win("memory.modules").unwrap_or("?")),
+            format!("{} of {slots} filled", modules.unwrap_or("?")),
             Limit::Physical("board".into()),
-        ));
+        )),
+        None => out.push(Resource::fact(
+            "memory.slots",
+            "?",
+            unlooked("nothing here publishes how many memory slots the board has"),
+        )),
     }
-    let rated = win("memory.rated_mhz").and_then(|v| v.parse::<u64>().ok());
-    let running = win("memory.configured_mhz").and_then(|v| v.parse::<u64>().ok());
+
     match (rated, running) {
         (Some(r), Some(c)) if c < r => out.push(Resource::fact(
             "memory.clock_mhz",
@@ -1295,8 +1424,17 @@ at {c}, {:.0}% low. A profile nobody enabled, not a property of the parts",
             r.to_string(),
             Limit::Unrestricted,
         )),
-        _ => {}
+        _ => out.push(Resource::fact(
+            "memory.clock_mhz",
+            "?",
+            unlooked(
+                "the modules' rated speed and the speed the controller is running them \
+at are not both readable here, so the one imposed limit this row exists to catch - \
+parts rated faster than the profile in force - cannot be checked",
+            ),
+        )),
     }
+    out
 }
 
 /// A vendor power and thermal policy agent, recorded because it is there.
@@ -1382,18 +1520,43 @@ the unit at {s}, {:.0}% below what it says the silicon will do",
                     h.to_string(),
                     Limit::Unrestricted,
                 )),
-                _ => {}
+                // A card whose driver publishes no frequency pair still gets
+                // the row. Dropping it made the fact count depend on which
+                // driver was loaded, which is the same defect as a fact count
+                // that depends on whether a shell answered.
+                _ => out.push(Resource::fact(
+                    &format!("gpu.{name}.max_freq_mhz"),
+                    "?",
+                    unlooked(
+                        "this driver publishes no hardware ceiling beside the ceiling \
+in force, so the one cap this row exists to catch cannot be checked",
+                    ),
+                )),
             }
         }
     }
 
-    if let Some(model) = win("gpu.model") {
+    // THE GATE IS THE PLATFORM, NOT WHETHER THE PROBE ANSWERED. This read
+    // `if let Some(model) = win("gpu.model")`, so a Windows machine whose probe
+    // came back empty reported neither `gpu.model` nor `gpu.dedicated_mb` and
+    // got the `gpu` catch-all below instead - two facts replaced by one with a
+    // different name, which moves the canonical form exactly as a dropped row
+    // does. Windows is where this probe exists, so Windows is where these rows
+    // exist, answered or not.
+    if cfg!(windows) {
         found = true;
-        out.push(Resource::fact(
-            "gpu.model",
-            model,
-            Limit::Physical("silicon".into()),
-        ));
+        match win("gpu.model") {
+            Some(model) => out.push(Resource::fact(
+                "gpu.model",
+                model,
+                Limit::Physical("silicon".into()),
+            )),
+            None => out.push(Resource::fact(
+                "gpu.model",
+                "?",
+                unlooked("the platform probe named no graphics adapter"),
+            )),
+        }
         match win("gpu.dedicated_mb").and_then(|v| v.parse::<u64>().ok()) {
             Some(0) => out.push(Resource::fact(
                 "gpu.dedicated_mb",
@@ -1426,16 +1589,269 @@ two compete"
         ));
     }
 
-    out.push(Resource::fact(
+    gpu_compute(out);
+}
+
+/// THE GRAPHICS UNIT, WITH WORK ACTUALLY RUN ON IT.
+///
+/// This row said `unmeasured` for as long as that was the truth: the reason it
+/// carried was *there is no dispatch path in this tool*. There is one now -
+/// [`crate::gpu`] loads an OpenCL runtime, builds a kernel, runs it and times
+/// it - so the row reports what the unit did rather than what the driver says
+/// about it.
+///
+/// EVERY ROW HERE IS A READING, AND THE FIRST VERSION MADE `gpu.compute` A
+/// FACT. THAT WAS WRONG, AND THE MODULE'S OWN TEST CAUGHT IT.
+///
+/// The reasoning for the fact was that which unit a dispatch path reached, and
+/// how many compute units it declares, changes what the machine *is*. It
+/// survived one test run and failed the next: under the load of the rest of
+/// this suite, one assessment's dispatch was refused by a busy device and the
+/// next one's succeeded, so the row moved between `?` and `96 units` and **the
+/// machine identity moved with it** - which in a real catalogue means every
+/// unit misses because the graphics driver was briefly busy.
+///
+/// The precedent was already here and sitting two functions away.
+/// [`links`] makes `storage.link` a reading because a link can downshift
+/// between one assessment and the next; [`display`] does the same for a mode.
+/// The rule those two encode is **a row whose value can legitimately differ
+/// between two assessments of one machine belongs in the report and not in the
+/// identity**, and a dispatch a loaded machine is entitled to refuse is exactly
+/// such a row.
+///
+/// The deeper justification is the one [`Resource::class`] gives. An identity
+/// is over what can change an OUTPUT, not over what can change a cost. Nothing
+/// in this tool compiles anything on the graphics unit, so its throughput
+/// changes no byte of any artifact; and if a route through it is ever built,
+/// that route becomes part of the work's key the way `libclang`'s does, rather
+/// than part of the machine's description.
+///
+/// What the identity still carries is `gpu.model` and `gpu.dedicated_mb`, which
+/// come from enumeration and do not flicker. Which graphics unit is fitted is
+/// still a fact about this machine. What it managed this afternoon is not.
+fn gpu_compute(out: &mut Vec<Resource>) {
+    let m = match crate::gpu::measure() {
+        Ok(m) => m,
+        Err(why) => {
+            out.push(Resource::reading(
+                "gpu.compute",
+                "?",
+                "no-dispatch-path",
+                Limit::Unmeasured(why),
+            ));
+            // Both measurements that would have followed, as rows that say
+            // they were not taken. A machine with no dispatch path reports the
+            // same row names as one with it, which is what stops a report from
+            // being read as a machine with no graphics throughput at all.
+            out.push(Resource::reading(
+                "gpu.fma_flops_per_s",
+                "?",
+                "unmeasured",
+                unlooked("no work could be dispatched to the graphics unit, so there \
+is no throughput figure for it"),
+            ));
+            out.push(Resource::reading(
+                "gpu.sustained_pct",
+                "?",
+                "unmeasured",
+                unlooked("no work could be dispatched to the graphics unit, so there \
+is no decay figure for it"),
+            ));
+            return;
+        }
+    };
+
+    out.push(Resource::reading(
         "gpu.compute",
-        "?",
-        Limit::Unmeasured(
-            "enumerated, not measured. There is no dispatch path in this tool, so no \
-work has been run on the unit and nothing in these rows is evidence of what it \
-can do"
-                .into(),
-        ),
+        format!("{} units via {}", m.units, m.platform),
+        "dispatched",
+        Limit::Physical(format!(
+            "a dispatch path reached {} and ran work on it through {} - {}, driver \
+{}. It declares {} compute units at {} MHz, and those are its own declarations: \
+the rate below is not",
+            m.device,
+            m.runtime_kind(),
+            m.version,
+            m.driver,
+            m.units,
+            m.declared_mhz
+        )),
     ));
+
+    let (class, limit) = gpu_rate_class(&m);
+    out.push(Resource::reading(
+        "gpu.fma_flops_per_s",
+        format!("{:.0}", m.flops),
+        class,
+        limit,
+    ));
+
+    // The decay row, on the same terms as the cores': a unit that opens fast
+    // and closes slow is inside a power or thermal envelope, which this module
+    // respects rather than proposes lifting.
+    match m.held_pct().filter(|_| m.work_was_done()) {
+        Some(held) => {
+            let (class, limit) = gpu_sustained_class(held);
+            out.push(Resource::reading(
+                "gpu.sustained_pct",
+                format!("{held:.0}"),
+                class,
+                limit,
+            ));
+        }
+        None => out.push(Resource::reading(
+            "gpu.sustained_pct",
+            "?",
+            "unmeasured",
+            Limit::Unmeasured(
+                "the closing measurement did not produce a rate, so there is no decay \
+figure from this run".into(),
+            ),
+        )),
+    }
+}
+
+/// WHETHER THE GRAPHICS UNIT HELD ITS RATE - WHICH IS NOT THE SAME QUESTION AS
+/// WHETHER THE CORES DID, AND THE FIRST VERSION OF THIS GOT THAT WRONG.
+///
+/// [`sustained_class`] treats a closing window faster than its opening one as
+/// proof that no measurement happened, and on the cores that is exactly right:
+/// a processor pulling itself back cannot finish faster than it started, so a
+/// ratio above 100% means something else owned the machine when the window
+/// opened. This function existed as a call to that one for about an hour, and
+/// the machine it was written for reported 103%, 104% and 105% across three
+/// runs - a hair from being declared a failed test.
+///
+/// IT WAS NOT A FAILED TEST. A graphics unit at rest sits in a low power state
+/// and ramps up when work arrives, so a cold opening reading against a warm
+/// closing one shows a gain, and the gain is the power manager doing its job.
+/// [`crate::gpu`] now warms the unit before the opening pair so that both ends
+/// measure a working device, and this classifier says what a residual gain
+/// means instead of calling it a lie.
+///
+/// A real shortfall is still `Physical` and still respected. A unit inside a
+/// power or thermal envelope is not a unit being held back for a price tier,
+/// and this module proposes lifting nothing it has not understood.
+fn gpu_sustained_class(held: f64) -> (&'static str, Limit) {
+    if !(held > 0.0) {
+        return (
+            "unmeasured",
+            Limit::Unmeasured(
+                "the closing window produced no rate, so there is no decay figure from \
+this run"
+                    .into(),
+            ),
+        );
+    }
+    if held > 115.0 {
+        return (
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "the closing window ran at {held:.0}% of the opening one. A clock \
+waking up explains a few per cent and not this, so the opening reading was not \
+of a working device and there is no decay figure from this run"
+            )),
+        );
+    }
+    // THE BAND IS SET FROM THE MEASURED SPREAD, NOT FROM A ROUND NUMBER.
+    //
+    // Four consecutive assessments of the machine this was written for
+    // reported 101%, 100%, 105% and 95% - a spread of ten points on a unit
+    // that was doing the same work each time. A threshold at 95 therefore sits
+    // exactly on the noise, and one run in four would have reported `decays`
+    // with a note about thermal protection that nothing had measured. The line
+    // is at 90 so that a verdict of decay means a shortfall larger than this
+    // measurement's own scatter.
+    if held >= 90.0 {
+        return ("holds", Limit::Unrestricted);
+    }
+    (
+        "decays",
+        Limit::Physical(format!(
+            "the rate falls to {held:.0}% of its opening value over half a second of \
+continuous dispatch. Power or thermal protection on a unit with no private \
+memory and no private power budget - it shares both with the cores - which is \
+respected rather than proposed for lifting"
+        )),
+    )
+}
+
+/// WHAT A MEASURED GRAPHICS THROUGHPUT MEANS, AND WHAT IT DELIBERATELY DOES
+/// NOT MEAN.
+///
+/// The first branch is the one that matters, and it is the same shape as the
+/// guard on the cores and the one on the filesystem. An arithmetic benchmark's
+/// characteristic failure is that the compiler deletes the arithmetic, and the
+/// rate then reported is enormous and meaningless. [`crate::gpu`] runs the
+/// kernel at two loop lengths for exactly this reason: if doubling the work did
+/// not change the time, the work was not done, and there is no reading here to
+/// classify.
+///
+/// WHERE IT IS MEASURED, THE VERDICT IS `Physical` AND NOT `Unrestricted`.
+/// `Unrestricted` is a claim that the part is running at what the hardware
+/// offers, and establishing that needs a peak to compare against. A peak needs
+/// the architecture's floating-point lanes per compute unit, which nothing here
+/// measured - inventing one would be the same sin as believing the firmware's
+/// 1690 MHz. So the measured figure, the device's own two declarations and the
+/// arithmetic between them all go in the note, and the verdict is left to
+/// somebody holding a datasheet. That is a smaller claim than this module would
+/// like to make and it is the one the evidence supports.
+fn gpu_rate_class(m: &crate::gpu::Measured) -> (String, Limit) {
+    if !m.work_was_done() {
+        return (
+            "unmeasured".into(),
+            Limit::Unmeasured(format!(
+                "doubling the kernel's inner loop changed the time by {:.0}% when it \
+should have changed it by about 100%, so the arithmetic was folded away rather \
+than performed and the rate this run produced is not evidence of anything. A \
+device compiler is entitled to delete a loop nobody inspects, which is why the \
+kernel is run at two lengths at all",
+                m.work_ratio * 100.0
+            )),
+        );
+    }
+    let mut note = format!(
+        "measured by dispatch and not read off a driver: {:.1} GFLOP/s of \
+single-precision fused multiply-add across {} work items. Doubling the inner \
+loop changed the time by {:.0}%, so the arithmetic was performed, and the rate \
+is taken from the DIFFERENCE between the two runs so that queueing, launch and \
+teardown - which both runs paid once - cancel out",
+        m.flops / 1e9,
+        m.work_items,
+        m.work_ratio * 100.0
+    );
+    if let Some(per) = m.fma_per_unit_per_mhz() {
+        note.push_str(&format!(
+            ". That works out at {per:.1} fused multiply-adds per declared compute \
+unit per declared megahertz, against the device's own declarations of {} units at \
+{} MHz. NO VERDICT IS DRAWN FROM THAT FIGURE: turning it into a fraction of the \
+part's peak needs a floating-point lanes-per-unit constant for this architecture \
+that nothing here measured, and a percentage invented from a datasheet is what \
+this module exists to refuse",
+            m.units, m.declared_mhz
+        ));
+    }
+    if !m.is_gpu {
+        note.push_str(
+            ". AND WHAT ANSWERED WAS NOT A GRAPHICS UNIT: the fastest device the \
+runtime offered declares itself a processor, so this figure describes the cores \
+again and the graphics unit remains unmeasured",
+        );
+    }
+    if !m.passed_over.is_empty() {
+        // WHAT ELSE WAS OFFERED AND WHY IT DID NOT ANSWER. This machine
+        // enumerates the same silicon twice, through the vendor's runtime and
+        // through a Direct3D translation layer, and a report that named only
+        // the winner would hide the fact that there was a choice to get wrong.
+        note.push_str(&format!(
+            ". This device was chosen by a timed probe; also offered was {}",
+            m.passed_over.join("; and ")
+        ));
+    }
+    // The class is a bucket, because a throughput moves between runs and an
+    // identity must not. The bucket is the part a warm machine and a cool one
+    // both land in.
+    (bucket_2x(m.flops), Limit::Physical(note))
 }
 
 /// The panel, and whether the mode in use is the panel's ceiling or somebody's
@@ -1450,11 +1866,24 @@ can do"
 /// grid either has the subpixels or it does not; no setting mints them. Where
 /// the panel advertises nothing larger, that is the glass and it is respected.
 fn display(out: &mut Vec<Resource>) {
-    let Some(mode) = win("display.mode") else {
-        return;
+    out.push(display_row(
+        win("display.mode"),
+        win("display.panel_max_pixels").and_then(|v| v.parse::<u64>().ok()),
+    ));
+}
+
+/// The display row, as a function of what the probe found. Pure for the reason
+/// [`memory_ceiling_rows`] is pure.
+fn display_row(mode: Option<&str>, panel: Option<u64>) -> Resource {
+    let Some(mode) = mode else {
+        return Resource::reading(
+            "display.mode",
+            "?",
+            "unknown-panel-ceiling",
+            unlooked("no display mode is published on this platform"),
+        );
     };
     let current = pixels_in_mode(mode);
-    let panel = win("display.panel_max_pixels").and_then(|v| v.parse::<u64>().ok());
     let (class, limit) = match (current, panel) {
         (Some(c), Some(p)) if c + c / 100 < p => (
             "below-panel-ceiling",
@@ -1477,7 +1906,7 @@ could have fed a better panel"
             Limit::Unmeasured("the panel publishes no mode list here".into()),
         ),
     };
-    out.push(Resource::reading("display.mode", mode, class, limit));
+    Resource::reading("display.mode", mode, class, limit)
 }
 
 /// Pixels in a `WIDTHxHEIGHT@HZ` mode string.
@@ -1506,28 +1935,64 @@ fn pixels_in_mode(mode: &str) -> Option<u64> {
 /// assessment and the next, and a work identity that moved when the drive
 /// idled would miss on every unit in the catalogue.
 fn links(out: &mut Vec<Resource>) {
-    let gen = win("storage.link_gen").and_then(|v| v.parse::<u32>().ok());
-    let gen_max = win("storage.link_gen_max").and_then(|v| v.parse::<u32>().ok());
-    let width = win("storage.link_width").and_then(|v| v.parse::<u32>().ok());
-    let width_max = win("storage.link_width_max").and_then(|v| v.parse::<u32>().ok());
+    out.extend(links_rows(
+        win("storage.model"),
+        win("storage.bus"),
+        win("storage.link_gen").and_then(|v| v.parse::<u32>().ok()),
+        win("storage.link_gen_max").and_then(|v| v.parse::<u32>().ok()),
+        win("storage.link_width").and_then(|v| v.parse::<u32>().ok()),
+        win("storage.link_width_max").and_then(|v| v.parse::<u32>().ok()),
+    ));
+}
 
-    if let Some(model) = win("storage.model") {
-        out.push(Resource::fact(
+/// The three storage rows, as a function of what the probe found. Pure for the
+/// reason [`memory_ceiling_rows`] is pure.
+fn links_rows(
+    model: Option<&str>,
+    bus: Option<&str>,
+    gen: Option<u32>,
+    gen_max: Option<u32>,
+    width: Option<u32>,
+    width_max: Option<u32>,
+) -> Vec<Resource> {
+    let mut out = Vec::new();
+    match model {
+        Some(model) => out.push(Resource::fact(
             "storage.model",
             model,
             Limit::Physical("fitted".into()),
-        ));
+        )),
+        None => out.push(Resource::fact(
+            "storage.model",
+            "?",
+            unlooked("no storage device is enumerated on this platform"),
+        )),
     }
-    if let Some(bus) = win("storage.bus") {
-        out.push(Resource::fact(
+    match bus {
+        Some(bus) => out.push(Resource::fact(
             "storage.bus",
             bus,
             Limit::Physical("board".into()),
-        ));
+        )),
+        None => out.push(Resource::fact(
+            "storage.bus",
+            "?",
+            unlooked("nothing here names the bus the storage device is attached to"),
+        )),
     }
 
     let (Some(g), Some(gm)) = (gen, gen_max) else {
-        return;
+        out.push(Resource::reading(
+            "storage.link",
+            "?",
+            "unknown-capability",
+            unlooked(
+                "the link's trained speed and the device's advertised maximum are not \
+both readable here, so the gap this row exists to catch - a device at the end of a \
+path that cannot carry it - cannot be checked",
+            ),
+        ));
+        return out;
     };
     let w = width.unwrap_or(0);
     let wm = width_max.unwrap_or(0);
@@ -1552,6 +2017,7 @@ not guessed"
             Limit::Unrestricted,
         ));
     }
+    out
 }
 
 
@@ -2344,23 +2810,235 @@ catalogue would miss on every unit. The rows that moved:\n{}",
     }
 
     #[test]
-    fn the_graphics_unit_is_enumerated_and_says_it_was_not_measured() {
+    fn the_graphics_unit_is_either_measured_or_says_why_not() {
         // THE ROW THAT KEEPS AN INVENTORY FROM PASSING ITSELF OFF AS A
-        // MEASUREMENT. There is no dispatch path in this tool, so nothing has
-        // been run on the unit, and the report has to say that where somebody
-        // reading it will see it.
+        // MEASUREMENT. It asserted `Unmeasured` for as long as that was the
+        // truth - there was no dispatch path in this tool. There is one now,
+        // so the two honest outcomes are a unit that ran work, or a sentence
+        // saying why none could be run. What is NOT allowed is a verdict with
+        // no reasoning behind it, on either path.
         let d = assessed();
         let compute = d
             .resources
             .iter()
             .find(|r| r.name == "gpu.compute")
             .expect("a graphics row must exist on every platform");
-        assert!(matches!(compute.limit, Limit::Unmeasured(_)));
+        assert!(!compute.limit.note().is_empty(), "a verdict with no reasoning");
+        // AND IT IS A READING, NOT A FACT. A dispatch a busy machine may
+        // refuse must not be able to move a machine identity; this assertion
+        // is the one that failed when it was a fact.
         assert!(
-            compute.limit.note().contains("not measured"),
-            "the reason must name the gap: {}",
-            compute.limit.note()
+            !compute.is_fact(),
+            "a graphics dispatch that a loaded machine can refuse must not be in \
+the canonical form"
         );
+        match &compute.limit {
+            Limit::Unmeasured(_) => {
+                assert_eq!(compute.value, "?", "an unmeasured unit must not carry a figure");
+            }
+            Limit::Physical(_) => {
+                // Work ran, so there must be a rate beside it - and that rate
+                // must be a reading, because a throughput is a cost and the
+                // same kernel on a faster unit produces the same floats.
+                let rate = d
+                    .resources
+                    .iter()
+                    .find(|r| r.name == "gpu.fma_flops_per_s")
+                    .expect("a measured unit must report what it managed");
+                assert!(
+                    !rate.is_fact(),
+                    "a graphics throughput must not move a work identity"
+                );
+                assert!(!rate.limit.note().is_empty());
+            }
+            other => panic!(
+                "a graphics unit is measured or it is not; nothing else is honest: {}",
+                other.tag()
+            ),
+        }
+    }
+
+    #[test]
+    fn a_graphics_rate_from_a_loop_that_was_folded_away_gets_no_verdict() {
+        // THE GUARD, AND THE REASON THE KERNEL IS RUN AT TWO LENGTHS AT ALL.
+        // An arithmetic benchmark's characteristic failure is that the device
+        // compiler deletes the arithmetic, and what it then reports is not a
+        // slightly optimistic number - it is an enormous one for work that
+        // never happened. A ratio near zero means exactly that.
+        let folded = gpu_sample(0.01);
+        let (class, limit) = gpu_rate_class(&folded);
+        assert_eq!(class, "unmeasured");
+        assert!(matches!(limit, Limit::Unmeasured(_)), "a wrong test has no verdict");
+        assert!(limit.note().contains("folded away"), "{}", limit.note());
+
+        // And where the work was done, the rate is classified - but as
+        // PHYSICAL and never as unrestricted, because calling it unrestricted
+        // would claim the part is at its peak and no peak was measured.
+        let real = gpu_sample(1.0);
+        let (class, limit) = gpu_rate_class(&real);
+        assert_eq!(class, bucket_2x(real.flops));
+        assert!(matches!(limit, Limit::Physical(_)));
+        assert!(
+            limit.note().contains("NO VERDICT IS DRAWN"),
+            "the derived per-unit figure must refuse to become a percentage: {}",
+            limit.note()
+        );
+        // The measured figure is cited, and the two declarations it is set
+        // against are named as declarations.
+        assert!(limit.note().contains("measured by dispatch"), "{}", limit.note());
+        assert!(limit.note().contains("declared compute unit"), "{}", limit.note());
+    }
+
+    #[test]
+    fn a_probe_that_found_nothing_still_produces_every_row() {
+        // THE BLIND SPOT THIS CLOSES, AND WHY IT HAD TO BE CLOSED THIS WAY.
+        //
+        // Six facts in the canonical form came from the single platform probe
+        // through `if let Some` with no else, or a `match` with `_ => {}`. On a
+        // machine where that probe fails they were not reported as unknown -
+        // they were dropped, the canonical form lost six lines, and the same
+        // machine hashed to a different identity.
+        //
+        // `description_is_stable_across_calls` cannot catch it. `windows_facts`
+        // is a `OnceLock`, so two assessments in one process read the same map
+        // and always agree; the fault only appears across runs, which is
+        // exactly where a catalogue lives. The probe cannot be made to fail
+        // from a test, so the row builders were made pure and are handed
+        // nothing here instead.
+        //
+        // What is asserted is that the row NAMES do not depend on what was
+        // found. The values may and must.
+        let names = |rows: &[Resource]| -> Vec<String> {
+            let mut n: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            n.sort();
+            n
+        };
+
+        let found = memory_ceiling_rows(
+            Some(32511),
+            Some(32768),
+            Some("2"),
+            Some("2"),
+            Some(3200),
+            Some(3200),
+        );
+        let nothing = memory_ceiling_rows(None, None, None, None, None, None);
+        assert_eq!(names(&found), names(&nothing), "the memory rows moved");
+        assert_eq!(found.len(), 3);
+
+        let found = links_rows(
+            Some("PM9A1 NVMe Samsung 2048GB"),
+            Some("NVMe"),
+            Some(3),
+            Some(4),
+            Some(4),
+            Some(4),
+        );
+        let nothing = links_rows(None, None, None, None, None, None);
+        assert_eq!(names(&found), names(&nothing), "the storage rows moved");
+        assert_eq!(found.len(), 3);
+
+        assert_eq!(
+            display_row(Some("1366x768@60"), Some(1049088)).name,
+            display_row(None, None).name
+        );
+
+        // EVERY ONE OF THEM CARRIES ITS REASONING. A row reading `?` with no
+        // sentence attached is the omission again in a thinner disguise: it
+        // tells somebody the machine was asked and nothing about what was
+        // asked or why there is no answer.
+        for row in memory_ceiling_rows(None, None, None, None, None, None)
+            .iter()
+            .chain(links_rows(None, None, None, None, None, None).iter())
+            .chain(std::iter::once(&display_row(None, None)))
+        {
+            assert_eq!(row.value, "?", "{}", row.name);
+            assert!(matches!(row.limit, Limit::Unmeasured(_)), "{}", row.name);
+            assert!(
+                row.limit.note().contains("move a machine identity"),
+                "the reason an absent row is still a row must be in it: {} = {}",
+                row.name,
+                row.limit.note()
+            );
+        }
+
+        // AND THE ONE THAT MATTERS MOST: a probe that found nothing must never
+        // produce a proposal to lift something. `memory.clock_mhz` is the row
+        // that catches modules running below their rating, and with nothing
+        // read there is nothing to propose.
+        let blind = Description {
+            resources: memory_ceiling_rows(None, None, None, None, None, None),
+        };
+        assert!(
+            blind.imposed().is_empty() && blind.misdeclared().is_empty(),
+            "an unread probe must not become a finding"
+        );
+    }
+
+    #[test]
+    fn a_graphics_unit_that_woke_up_mid_measurement_is_not_a_failed_test() {
+        // THE DEFECT THIS PINS, WHICH WAS REAL AND WAS MINE. This classifier
+        // started life as a call to `sustained_class`, the cores' one, whose
+        // rule is that a closing window faster than its opening one proves no
+        // measurement happened. On three consecutive runs this machine
+        // reported 103%, 104% and 105% - a hair from having a perfectly good
+        // reading declared a lie. A graphics unit at rest sits in a low power
+        // state and ramps up when work arrives; that is the power manager
+        // working, not a failed control.
+        assert_eq!(gpu_sustained_class(103.0).0, "holds");
+        assert_eq!(gpu_sustained_class(105.0).0, "holds");
+        assert_eq!(gpu_sustained_class(112.0).0, "holds");
+        // The cores' classifier draws its line at 105%, so the 105% run was a
+        // single point from being thrown away and the next run up would have
+        // been. That is the margin this function exists to remove.
+        assert_eq!(sustained_class(105.0, 500).0, "holds");
+        assert_eq!(sustained_class(106.0, 500).0, "unmeasured");
+        assert_eq!(gpu_sustained_class(106.0).0, "holds");
+
+        // A ramp explains a few per cent and not a doubling, so the far end is
+        // still a wrong test with no verdict to give.
+        let (class, limit) = gpu_sustained_class(140.0);
+        assert_eq!(class, "unmeasured");
+        assert!(matches!(limit, Limit::Unmeasured(_)));
+
+        // And a real shortfall is respected rather than proposed for lifting:
+        // a shared power budget is physics, not a price tier.
+        assert_eq!(gpu_sustained_class(100.0).0, "holds");
+        // THE WHOLE MEASURED SPREAD IS INSIDE THE BAND. Four runs on this
+        // machine gave 101, 100, 105 and 95, and a classifier whose line fell
+        // inside that would have called one run in four a thermal event.
+        for held in [95.0, 96.0, 99.0, 101.0, 105.0] {
+            assert_eq!(gpu_sustained_class(held).0, "holds", "{held}");
+        }
+        let (class, limit) = gpu_sustained_class(70.0);
+        assert_eq!(class, "decays");
+        assert!(
+            matches!(limit, Limit::Physical(_)),
+            "a thermal or power envelope is never an imposed limit"
+        );
+        // Nothing at all is still not a pass.
+        assert_eq!(gpu_sustained_class(0.0).0, "unmeasured");
+    }
+
+    /// A measurement with the shape this machine produces, for the
+    /// classification tests. The numbers are the real ones where they are
+    /// known: 96 compute units declared at 1300 MHz.
+    fn gpu_sample(work_ratio: f64) -> crate::gpu::Measured {
+        crate::gpu::Measured {
+            platform: "Intel(R) OpenCL Graphics".into(),
+            device: "Intel(R) Iris(R) Xe Graphics".into(),
+            driver: "32.0.101.7088".into(),
+            version: "OpenCL 3.0 NEO".into(),
+            is_gpu: true,
+            units: 96,
+            declared_mhz: 1300,
+            work_items: 98_304,
+            iters: 4096,
+            flops: 1.5e12,
+            closing_flops: 1.4e12,
+            work_ratio,
+            passed_over: vec![],
+        }
     }
 
     #[test]
@@ -2406,9 +3084,10 @@ that was cool"
     fn the_canonical_form_says_which_version_it_is() {
         // v2 described a machine with no graphics unit, no display and no
         // links; v3 described one with no cache hierarchy and no verdict on
-        // its accelerator. A catalogue recorded then must not quietly answer
+        // its accelerator; v4 described one whose graphics unit had never had
+        // work run on it. A catalogue recorded then must not quietly answer
         // now.
-        assert!(assessed().canonical().starts_with("librarian-description-v4\n"));
+        assert!(assessed().canonical().starts_with("librarian-description-v5\n"));
     }
 
     #[test]

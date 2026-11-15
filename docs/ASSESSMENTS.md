@@ -139,11 +139,12 @@ The approach that worked on the graphics unlock, generalised:
 
 ## Enumeration is not measurement
 
-Step 2 says measure by running work, and some units cannot be reached. There is
-no dispatch path to a graphics unit in this tool — no queue, no kernel to
-submit — so the graphics rows are an inventory and `gpu.compute` stays
-**unmeasured with the reason attached**. The same holds for an inference unit
-that is present and driven.
+Step 2 says measure by running work, and for a long time one unit could not be
+reached: there was no dispatch path to a graphics unit in this tool — no queue,
+no kernel to submit — so the graphics rows were an inventory and `gpu.compute`
+stayed **unmeasured with the reason attached**. There is a dispatch path now,
+and what it found is below. An inference unit that is present and driven is
+still in the old position, and its row still says so.
 
 Absence is the same problem pointing the other way. Where nothing enumerates as
 an inference unit, the row records *that nothing was enumerated* — not that the
@@ -156,6 +157,137 @@ measurement is exactly how a machine ends up described by its datasheet again,
 which is the thing this module exists to prevent. A long list of correctly
 named hardware is not a measured machine, and the report has to say so where
 somebody reading it will see it.
+
+## The graphics unit, measured
+
+`src/gpu.rs` loads an OpenCL runtime if the machine has one, builds a kernel of
+eight independent fused-multiply-add chains, runs it and times it. On the machine
+this was written for it measures **1.26–1.34 TFLOP/s** of single-precision
+arithmetic across four runs, against the device's own declarations of 96 compute
+units at 1300 MHz.
+
+**No percentage of peak is reported, and that is deliberate.** A fraction needs
+the architecture's floating-point lanes per compute unit, and nothing here
+measures it. What the row does instead is show the arithmetic: the measured rate
+works out at about **5.3 fused multiply-adds per declared compute unit per
+declared megahertz**, the two declarations are named as declarations, and the
+verdict is left to somebody holding a datasheet. Inventing the constant would be
+the same sin as believing the firmware's 1690 MHz.
+
+### Three ways a measurement like this lies
+
+**The compiler deletes the work.** An arithmetic loop whose result nobody
+inspects is one an optimiser may remove, and a benchmark of nothing reports a
+spectacular rate. `black_box` and `inline(never)` guard the CPU rows; neither
+exists on a device compiler we do not control. So the kernel runs at **two loop
+lengths and the rate comes from the difference** — if the extra work added no
+time, the extra work was not done, and the reading is withheld. On this machine
+doubling the loop adds 108–111% of the time, so the work is being done. That
+check is this module's `black_box`.
+
+**Fixed overhead is counted as work.** Queueing, launching and waiting cost the
+same whatever the kernel does, and on a short dispatch that is most of the
+elapsed time. Taking the rate from the difference cancels it, because both runs
+paid it once.
+
+**The wrong device answers.** This machine enumerates *two* OpenCL platforms for
+one piece of silicon: the vendor's runtime, declaring 96 units at 1300 MHz, and a
+Direct3D translation layer, declaring **one unit at 12 MHz** for the same chip.
+Picking the first device enumerated would have been a coin toss between a
+measurement and a translation layer. Every device gets a timed probe and the
+fastest is measured properly — chosen by measurement, which is the only tie-break
+this project trusts. A near tie is broken by name rather than by chance, because
+the choice must not vary between two assessments of one machine.
+
+### Two thresholds that were wrong, and how the module found out
+
+The decay row started as a call to the CPU's `sustained_class`, whose rule is
+that a closing window faster than its opening one proves no measurement
+happened. On a processor that is right — a part pulling itself back cannot finish
+faster than it started. **On a graphics unit it is wrong.** A unit at rest sits in
+a low power state and ramps up when work arrives, so three consecutive runs
+reported 103%, 104% and 105% against that classifier's limit of 105. The unit is
+now warmed before the opening reading, so both ends measure a working device, and
+the graphics rows have their own classifier that names a ramp instead of calling
+it a lie.
+
+The lower edge was wrong for the same reason in the other direction. Four
+assessments gave 101%, 100%, 105% and 95% for the same work, so a `decays`
+threshold at 95 would have reported thermal protection on one run in four from
+nothing but scatter. The line is at 90, which is outside the measurement's own
+spread — and a real shortfall is `Physical` and respected, because a unit sharing
+its power budget with the cores is physics and not a price tier.
+
+### Why none of it is in the identity
+
+`gpu.compute` was a fact for about an hour. It survived one test run and failed
+the next: under the load of the rest of the suite one assessment's dispatch was
+refused by a busy device and the next one's succeeded, so the row moved between
+`?` and `96 units` and **the machine identity moved with it**. In a real
+catalogue that means every unit misses because the graphics driver was briefly
+busy.
+
+The precedent was already in the module two functions away. `storage.link` is a
+reading because a link can downshift between assessments; `display.mode` is one
+for the same reason. **A row whose value can legitimately differ between two
+assessments of one machine belongs in the report, not in the identity** — and a
+dispatch a loaded machine may refuse is such a row. The deeper reason is the
+module's own: an identity is over what can change an *output*, and nothing here
+compiles anything on the graphics unit, so its throughput changes no byte of any
+artifact. If a route through it is ever built, that route joins the work's key the
+way `libclang`'s does.
+
+So the canonical form carries `gpu.model` and `gpu.dedicated_mb`, which come from
+enumeration and do not flicker. **Which** graphics unit is fitted is a fact about
+the machine. What it managed this afternoon is not. The dispatch row leaving is
+what moved the canonical form to `librarian-description-v5`.
+
+## A probe implies a row
+
+The module's own header has said from the start that a fact which cannot be
+measured is *recorded as unmeasured — never guessed, never quietly omitted*. It
+was quietly omitted in **twelve places**: an `if let Some` with no else, a
+`match` with a `_ => {}`, an early `return`. Seven of the twelve were facts.
+
+That is not untidiness, it is the identity bug wearing a different hat. Six of
+those facts came from the single memoised platform probe, so on a machine where
+that probe fails — a slow shell, a locked-down host, no PowerShell at all — they
+were not reported as unknown. They were dropped, the canonical form lost six
+lines, and **the same machine hashed to a different identity**. A seventh,
+`gpu.model`, was worse: an empty probe replaced two facts with one differently
+named row.
+
+### Why the existing test could not catch it
+
+`description_is_stable_across_calls` compares two assessments and names any row
+that moved. It is blind to this by construction: `windows_facts` is a
+`OnceLock`, so two assessments **in one process** read the same map and always
+agree. The fault appears only across runs — which is exactly where a catalogue
+lives.
+
+The probe cannot be made to fail from a test, so the row builders were made pure
+functions over `Option`s — `memory_ceiling_rows`, `links_rows`, `display_row` —
+and the test hands them nothing. What it asserts is that **the row names do not
+depend on what was found**, that every unanswered row carries its reasoning, and
+that an unread probe never becomes a proposal to lift something.
+
+### Where the line is
+
+"A row for what we might not have" has no natural end: no NPU, no discrete GPU,
+no InfiniBand, no TPU, forever. The boundary is **a probe implies a row, present
+or absent; no probe implies no row**. If the module has a check for a resource,
+that resource gets a row whether or not the check answered. If it has no check,
+there is no row — and that is honest, because a row asserting the absence of
+something never looked for would be the datasheet problem with its sign flipped.
+
+This is also why the gate on the Windows graphics rows is `cfg!(windows)` and
+not `win("gpu.model").is_some()`. Windows is where that probe exists, so Windows
+is where those rows exist, answered or not.
+
+On the machine this was written for nothing changed: 33 rows, 21 facts,
+`b62135c16766` across repeated runs, because every one of those probes answers
+here. The fix only bites where one does not — which is the only place it was
+ever broken.
 
 ## Measuring has to be cheap enough to be run
 
