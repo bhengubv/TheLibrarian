@@ -429,7 +429,7 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
 
 // ------------------------------------------- what the platform says it is
 //
-// ONE PROBE, CACHED, FOR THE WHOLE MODULE.
+// ONE PROBE, CACHED, FOR THE WHOLE MODULE - AND EVERY SOURCE IN IT TIMED.
 //
 // Reading the platform means launching a shell on Windows, and doing that
 // once per fact is the four-second mistake this module already made and wrote
@@ -437,18 +437,42 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
 // invocation, parsed once into `key=value` pairs and memoised for the life of
 // the process.
 //
+// The first version of this took about fifty seconds, which is its own kind of
+// dishonesty: a tool that charges a minute to tell you what your machine is
+// does not get run. Each source was timed rather than guessed at, and three
+// were replaced by something measured to be faster for the same answer:
+//
+//   Win32_Processor            9.3 s  -> the registry and the kernel, free
+//   Get-PhysicalDisk          18.4 s  -> Win32_DiskDrive, 0.4 s
+//   Get-PnpDevice + Property  20.6 s  -> Win32_PnPEntity's own CIM method, 2.3 s
+//
+// The link speeds are the interesting one. The data was never expensive; the
+// `PnpDevice` PowerShell module was. `Win32_PnPEntity.GetDeviceProperties`
+// returns the same DEVPKEY values through plain CIM, and names them, so they
+// are read by name here instead of by index.
+//
+// Two things were left alone because measuring said so. `Get-Service` takes
+// 0.8 s and the obvious CIM replacement for it took 7.1 s - nine times worse.
+// And the registry does not persist the PCIe link properties at all, which
+// was checked before it was assumed.
+//
 // `volatile_state()` deliberately touches none of this. Gate 2 calls it twice
 // per run and it stays file reads only.
 const WINDOWS_PROBE: &str = r#"
 $ErrorActionPreference='SilentlyContinue'
 $o=New-Object Collections.ArrayList
-$p=Get-CimInstance Win32_Processor|Select-Object -First 1
-$null=$o.Add("cpu.model=$($p.Name)")
-$null=$o.Add("cpu.declared_max_mhz=$($p.MaxClockSpeed)")
-$null=$o.Add("cpu.cores=$($p.NumberOfCores)")
 $cpu0=Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
 $null=$o.Add("cpu.registry_mhz=$($cpu0.'~MHz')")
 $null=$o.Add("cpu.registry_model=$($cpu0.ProcessorNameString)")
+$rm=$cpu0.'~MHz'
+$printed=0
+if($cpu0.ProcessorNameString -match '@\s*([0-9.]+)\s*GHz'){ $printed=[int]([double]$matches[1]*1000) }
+elseif($cpu0.ProcessorNameString -match '@\s*([0-9.]+)\s*MHz'){ $printed=[int][double]$matches[1] }
+if($printed -gt 0 -and $rm -gt 0 -and $printed -gt $rm*1.02){
+  $pf=Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'"
+  $null=$o.Add("cpu.performance_pct=$($pf.PercentProcessorPerformance)")
+  $null=$o.Add("cpu.counter_mhz=$($pf.ProcessorFrequency)")
+}
 $cs=Get-CimInstance Win32_ComputerSystem
 $null=$o.Add("memory.total_mb=$([int]($cs.TotalPhysicalMemory/1MB))")
 $null=$o.Add("machine.model=$($cs.Manufacturer) $($cs.Model)")
@@ -475,19 +499,22 @@ foreach($x in Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorListedSup
   foreach($mm in $x.MonitorSourceModes){ $px+=($mm.HorizontalActivePixels*$mm.VerticalActivePixels) }
 }
 if($px.Count -gt 0){ $null=$o.Add("display.panel_max_pixels=$(($px|Measure-Object -Maximum).Maximum)") }
-$pd=Get-PhysicalDisk|Where-Object {$_.BusType -ne 'USB'}|Select-Object -First 1
-if($pd){
-  $null=$o.Add("storage.model=$($pd.FriendlyName)")
-  $null=$o.Add("storage.bus=$($pd.BusType)")
-  $dd=Get-PnpDevice -Class DiskDrive|Where-Object {$_.FriendlyName -eq $pd.FriendlyName}|Select-Object -First 1
-  if($dd){
-    $par=(Get-PnpDeviceProperty -InstanceId $dd.InstanceId -KeyName 'DEVPKEY_Device_Parent').Data
-    if($par){
-      $K='{3ab22e31-8264-4b4e-9af5-a8d2d8e33e62}'
-      $null=$o.Add("storage.link_gen=$((Get-PnpDeviceProperty -InstanceId $par -KeyName ($K+' 9')).Data)")
-      $null=$o.Add("storage.link_width=$((Get-PnpDeviceProperty -InstanceId $par -KeyName ($K+' 10')).Data)")
-      $null=$o.Add("storage.link_gen_max=$((Get-PnpDeviceProperty -InstanceId $par -KeyName ($K+' 11')).Data)")
-      $null=$o.Add("storage.link_width_max=$((Get-PnpDeviceProperty -InstanceId $par -KeyName ($K+' 12')).Data)")
+$dk=@(Get-CimInstance Win32_DiskDrive|Where-Object {$_.PNPDeviceID -notlike 'USBSTOR*'})|Select-Object -First 1
+if($dk){
+  $null=$o.Add("storage.model=$($dk.Model)")
+  if($dk.PNPDeviceID -match 'VEN_NVME'){ $null=$o.Add("storage.bus=NVMe") }
+  elseif($dk.InterfaceType){ $null=$o.Add("storage.bus=$($dk.InterfaceType)") }
+}
+$K='{3ab22e31-8264-4b4e-9af5-a8d2d8e33e62}'
+$ctl=@(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='SCSIAdapter'"|Where-Object {$_.DeviceID -like 'PCI\*'})|Select-Object -First 1
+if($ctl){
+  $lk=Invoke-CimMethod -InputObject $ctl -MethodName GetDeviceProperties -Arguments @{devicePropertyKeys=@("$K 9","$K 10","$K 11","$K 12")}
+  foreach($p in $lk.deviceProperties){
+    switch($p.KeyName){
+      'DEVPKEY_PciDevice_CurrentLinkSpeed' { $null=$o.Add("storage.link_gen=$($p.Data)") }
+      'DEVPKEY_PciDevice_CurrentLinkWidth' { $null=$o.Add("storage.link_width=$($p.Data)") }
+      'DEVPKEY_PciDevice_MaxLinkSpeed' { $null=$o.Add("storage.link_gen_max=$($p.Data)") }
+      'DEVPKEY_PciDevice_MaxLinkWidth' { $null=$o.Add("storage.link_width_max=$($p.Data)") }
     }
   }
 }
@@ -596,8 +623,10 @@ fn physical_cores() -> Option<usize> {
             return cores;
         }
     }
-    // One probe for the whole module, rather than a shell per fact.
-    win("cpu.cores").and_then(|v| v.parse().ok())
+    // THE KERNEL, NOT WMI. `Win32_Processor` answers this in 9.3 measured
+    // seconds and needs a shell to do it; the topology API answers it in
+    // microseconds and needs nothing.
+    windows_physical_cores()
 }
 
 /// A frequency ceiling below what the silicon reports is the clean example of
@@ -908,7 +937,12 @@ fn accelerators(out: &mut Vec<Resource>) {
 /// and in that same registry key it publishes the processor's model name, which
 /// carries the base clock as the vendor printed it on the part. Those two
 /// numbers were **1690 MHz and 2.80 GHz**: one platform, one key, a 40%
-/// disagreement. Nothing was throttled. The figure was simply wrong, and
+/// disagreement.
+///
+/// The check reads the registry pair, `~MHz` against `ProcessorNameString`,
+/// and no longer asks SMBIOS for its copy of the figure. Both said 1690, so
+/// the finding is unchanged - and reading SMBIOS through `Win32_Processor`
+/// cost 9.3 measured seconds for a second opinion that agreed. Nothing was throttled. The figure was simply wrong, and
 /// Windows' own scheduler, this module, and anything reading WMI for a cost
 /// model were all planning against a 1.69 GHz machine that does not exist.
 ///
@@ -929,13 +963,15 @@ fn declared_frequency(out: &mut Vec<Resource>) {
     match (declared.or(registry), printed) {
         (Some(d), Some(p)) if p > d + d / 50 => out.push(Resource::fact(
             "cpu.max_freq_mhz",
+            // THE VALUE STAYS THE TWO STABLE FACTS. The counter evidence goes
+            // in the note, because a percentage moves between runs and the
+            // value is in the identity while the note is not.
             format!("{d} declared, {p} printed on the part"),
-            Limit::Misdeclared(format!(
-                "the platform declares a maximum of {d} MHz while naming the part at \
-{p} MHz in the same registry key, {:.0}% low. Nothing is capped - the figure is \
-wrong, and a target description built from it plans for a machine that was \
-never shipped",
-                100.0 - (d as f64 / p as f64) * 100.0
+            Limit::Misdeclared(misdeclared_note(
+                d,
+                p,
+                win("cpu.performance_pct").and_then(|v| v.parse().ok()),
+                win("cpu.counter_mhz").and_then(|v| v.parse().ok()),
             )),
         )),
         (Some(d), _) => out.push(Resource::fact(
@@ -953,6 +989,59 @@ MSR access, so this figure is believed rather than checked"
             Limit::Unmeasured("cpufreq not exposed".into()),
         )),
     }
+}
+
+/// WHY THE DECLARED FIGURE IS NOT TO BE BELIEVED, IN WORDS, WITH WHATEVER
+/// EVIDENCE THERE IS.
+///
+/// Two declarations disagreeing is enough to distrust both. It is not enough
+/// to say which one is wrong, and the module said so for as long as that was
+/// all it had.
+///
+/// Where the platform publishes a performance counter against its own nominal
+/// clock, there is more. On the machine this was written for that counter
+/// reads 130-151% of the 1690 MHz it calls the maximum - so the cores are
+/// MEASURABLY running above the figure, which settles the direction: the low
+/// number is the wrong one and nothing is being held back. The ratio is
+/// established. The absolute clock still is not, because the percentage is
+/// relative to the same unverified nominal, and saying "2383 MHz" out of
+/// 141% of 1690 would be inventing a measurement out of two numbers we do
+/// not trust.
+///
+/// The frequency counter is worth naming too. It reported 1690, 1627 and 1565
+/// across samples and never once went above the declared maximum, while the
+/// performance counter beside it said 130-151% - so the platform contradicts
+/// itself a third time, and anything on this machine reading a current clock
+/// sees a figure the cores are measurably above.
+fn misdeclared_note(
+    declared: u64,
+    printed: u64,
+    performance_pct: Option<u64>,
+    counter_mhz: Option<u64>,
+) -> String {
+    let low = 100.0 - (declared as f64 / printed as f64) * 100.0;
+    let mut note = format!(
+        "the platform declares a maximum of {declared} MHz while naming the part at \
+{printed} MHz in the same registry key, {low:.0}% low. Nothing is capped - the \
+figure is wrong, and a target description built from it plans for a machine \
+that was never shipped"
+    );
+    if let Some(pct) = performance_pct.filter(|p| *p > 105) {
+        note.push_str(&format!(
+            ". Measured, not just disagreed with: the platform's own performance \
+counter reads {pct}% of that nominal, so the cores run above the figure it \
+calls a maximum. The ratio is established and the absolute clock is not, \
+because the percentage is relative to the same unverified number"
+        ));
+        if let Some(mhz) = counter_mhz.filter(|m| *m <= declared) {
+            note.push_str(&format!(
+                ", and the frequency counter beside it reports {mhz} MHz, at or below \
+that same declared maximum, so anything here reading a current clock sees a \
+figure the cores are measurably above"
+            ));
+        }
+    }
+    note
 }
 
 /// The clock the vendor printed in the part's own name - `... @ 2.80GHz`.
@@ -1483,25 +1572,69 @@ extern "system" {
 ///
 /// Only the caches cpu 0 belongs to are reported, which is what the sysfs path
 /// above does as well - it reads `cpu0/cache` and no other core's.
+/// The kernel's own answer about processor topology, as raw bytes.
+///
+/// Two callers want it - the cache hierarchy and the physical core count -
+/// and asking twice costs nothing next to asking WMI once. `Win32_Processor`
+/// took 9.3 measured seconds to report a core count this returns in
+/// microseconds, and it needed a shell to do it.
 #[cfg(windows)]
-fn windows_caches(out: &mut Vec<Resource>) -> bool {
-    const RELATION_CACHE: u32 = 2;
+fn logical_processor_info(relationship: u32) -> Option<(Vec<u8>, usize)> {
     // The first call is meant to fail. It is how the kernel is asked how much
     // room its answer needs.
     let mut len: u32 = 0;
     unsafe {
-        GetLogicalProcessorInformationEx(RELATION_CACHE, std::ptr::null_mut(), &mut len);
+        GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut len);
     }
     if len == 0 {
-        return false;
+        return None;
     }
     let mut buf = vec![0u8; len as usize];
-    let ok =
-        unsafe { GetLogicalProcessorInformationEx(RELATION_CACHE, buf.as_mut_ptr(), &mut len) };
+    let ok = unsafe { GetLogicalProcessorInformationEx(relationship, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
-        return false;
+        return None;
     }
     let end = (len as usize).min(buf.len());
+    Some((buf, end))
+}
+
+/// Physical cores, counted off the kernel's topology. One
+/// `RelationProcessorCore` record is one physical core.
+#[cfg(windows)]
+fn windows_physical_cores() -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let (buf, end) = logical_processor_info(RELATION_PROCESSOR_CORE)?;
+    let at = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+    let mut cores = 0usize;
+    let mut p = 0usize;
+    while p + 8 <= end {
+        let size = at(p + 4) as usize;
+        if size < 8 || p + size > end {
+            break;
+        }
+        if at(p) == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        p += size;
+    }
+    if cores == 0 {
+        None
+    } else {
+        Some(cores)
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_physical_cores() -> Option<usize> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_caches(out: &mut Vec<Resource>) -> bool {
+    const RELATION_CACHE: u32 = 2;
+    let Some((buf, end)) = logical_processor_info(RELATION_CACHE) else {
+        return false;
+    };
 
     // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship at 0, Size at 4,
     // and the union at 8. CACHE_RELATIONSHIP within it: Level at 0,
@@ -1867,6 +2000,33 @@ catalogue would miss on every unit. The rows that moved:\n{}",
         assert_eq!(mhz_in_model_name("AMD Ryzen 7 5800X 8-Core Processor"), None);
         assert_eq!(mhz_in_model_name("Apple M2"), None);
         assert_eq!(mhz_in_model_name("Some CPU @ fast"), None);
+    }
+
+    #[test]
+    fn the_reason_cites_a_measurement_when_there_is_one_and_claims_none_when_there_is_not() {
+        // With no counter to read, two declarations disagreeing is all there
+        // is, and the note must not imply more.
+        let bare = misdeclared_note(1690, 2800, None, None);
+        assert!(bare.contains("1690"), "{bare}");
+        assert!(bare.contains("40% low"), "{bare}");
+        assert!(!bare.contains("Measured"), "nothing was measured here: {bare}");
+
+        // With one, the direction is settled: the cores run above the figure
+        // the platform calls a maximum, so the low number is the wrong one.
+        let measured = misdeclared_note(1690, 2800, Some(141), Some(1690));
+        assert!(measured.contains("141%"), "{measured}");
+        assert!(measured.contains("run above the figure"), "{measured}");
+        assert!(measured.contains("reports 1690 MHz"), "{measured}");
+        // AND IT STILL REFUSES TO NAME AN ABSOLUTE CLOCK. 141% of 1690 is
+        // 2383, and printing that would be inventing a measurement out of two
+        // numbers we do not trust.
+        assert!(!measured.contains("2383"), "a derived clock is not a measured one");
+        assert!(measured.contains("absolute clock is not"), "{measured}");
+
+        // A counter that agrees with the declaration proves nothing either
+        // way, so it is not cited.
+        let quiet = misdeclared_note(1690, 2800, Some(99), Some(1670));
+        assert!(!quiet.contains("Measured"), "{quiet}");
     }
 
     #[test]

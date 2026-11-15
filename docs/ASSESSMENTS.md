@@ -82,6 +82,28 @@ counter, which is why the check compares them rather than measuring a clock.
 The real frequency needs MSR access. Catching that the number on offer is not
 the part's needs only two reads and the willingness to distrust both.
 
+**And then it is measured.** Two declarations disagreeing says distrust both;
+it does not say which is wrong. Where the platform publishes a performance
+counter against its own nominal clock, it does. On the Latitude that counter
+reads **130–151%** of the 1690 MHz the platform calls its maximum, so the
+cores are measurably running above the figure — the low number is the wrong
+one and nothing is being held back.
+
+The ratio is established. **The absolute clock is not**, because the
+percentage is relative to the same unverified nominal, and printing "2383 MHz"
+out of 141% of 1690 would be inventing a measurement from two numbers neither
+of which is trusted. The report says that in the row.
+
+The frequency counter beside it is worth naming as the third contradiction: it
+reported 1690, 1627 and 1565 across samples and never once went above the
+declared maximum, while the performance counter said the cores were 38% past
+it. Anything on that machine reading a current clock sees a figure the cores
+are measurably above.
+
+Reading the counter costs four seconds, so **it is only read where the two
+declarations already disagree.** A machine whose platform tells a consistent
+story does not pay for the confirmation.
+
 ## Method
 
 The approach that worked on the graphics unlock, generalised:
@@ -134,6 +156,52 @@ measurement is exactly how a machine ends up described by its datasheet again,
 which is the thing this module exists to prevent. A long list of correctly
 named hardware is not a measured machine, and the report has to say so where
 somebody reading it will see it.
+
+## Measuring has to be cheap enough to be run
+
+A tool that charges a minute to say what a machine is does not get run, and an
+inventory nobody runs is worth nothing. The first version of the platform
+probe took about **fifty seconds**. Every source in it was then timed rather
+than reasoned about, and three were replaced by something measured to be
+faster for the same answer:
+
+| source | was | now |
+| --- | --- | --- |
+| CPU model, clock and core count | `Win32_Processor`, 9.3 s | the registry and the kernel's topology API, free |
+| drive model and bus | `Get-PhysicalDisk`, 18.4 s | `Win32_DiskDrive`, 0.4 s |
+| PCIe link speed and width | `Get-PnpDevice` + `Get-PnpDeviceProperty`, 20.6 s | `Win32_PnPEntity`'s own CIM method, 2.3 s |
+
+**Eight seconds, from about a hundred and seventy on a loaded machine** — and
+the description's identity is byte-identical before and after, which is the
+proof that what changed was the cost and not the machine.
+
+The link speeds are the instructive one. The data was never expensive; the
+PowerShell module wrapping it was. The same values come back through plain
+CIM, named rather than numbered.
+
+Two things were left exactly as they were, because measuring said so.
+`Get-Service` takes 0.8 s and the obvious replacement for it took 7.1 s, nine
+times worse. And the registry turned out not to persist the PCIe link
+properties at all — which was checked before it was believed, and is the only
+reason the CIM route was looked for.
+
+## What is charged below our own code
+
+The filesystem rows report a stat at **40–50 microseconds** on a local NVMe
+drive, where a local disk should answer in single digits. The obvious
+suspicion was ours to fix: `Path::is_file()` opens a file handle on Windows,
+and every filesystem filter driver on the machine sits on the open path, so a
+call that only reads attributes should have been far cheaper.
+
+It was measured and it is not. `GetFileAttributesW`, which opens nothing, came
+back at **49 µs against 51 µs** for an existing file and was *slower* for a
+missing one. The cost is charged below both calls, by a filter driver or the
+volume, and no choice of call in our source avoids it.
+
+That is a finding, and it is also the end of what this module may do about it.
+The lever is a real-time scanning exclusion or a volume that does its scanning
+asynchronously — both of them settings on somebody's machine, which this
+module reports and never changes.
 
 ## A measurement the tool spoiled itself
 
