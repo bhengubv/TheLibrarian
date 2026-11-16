@@ -134,7 +134,13 @@ reject() {
 names() {
   local name=$1 src=$2 want=$3
   printf '%s' "$src" > "$W/$name.c"
-  if "$L" cc "${SYS[@]}" -fsyntax-only "$W/$name.c" 2>"$W/$name.lberr"; then
+  # -S RATHER THAN -fsyntax-only, and the difference is three cases. Half of
+  # these refusals come from the CODE GENERATOR - a bit-field written to, an
+  # assembly constraint, a floating-point operand - and a syntax-only run never
+  # reaches it, so three features this list was written to cover were reported
+  # as accepted. Assembly is as far as this compiler's own work goes, so it is
+  # the right end to ask at and it needs no assembler.
+  if "$L" cc "${SYS[@]}" -S -o "$W/$name.s" "$W/$name.c" 2>"$W/$name.lberr"; then
     fail=$((fail + 1))
     printf '  TOOK %-28s but this is not implemented\n' "$name"
     printf '%s\taccepted an unimplemented feature\n' "$name" >> "$W/failures.txt"
@@ -824,6 +830,11 @@ names attribute_mode 'typedef int qi __attribute__((mode(QI))); int main(void) {
 names attribute_vector_size 'typedef int v4 __attribute__((vector_size(16))); int main(void) { return sizeof(v4); }' 'vector_size'
 names implicit_declaration 'int main(void) { return nope(1); }' 'has not been declared'
 names variable_length_array 'int main(void) { int n = 4; char p[n]; return p[0]; }' 'variable-length array is not implemented'
+names asm_goto 'int main(void) { __asm__ goto ("jmp %l0" : : : : lab); lab: return 0; }' 'asm goto'
+names chained_designator 'struct q { int a; }; struct p { struct q b; }; int main(void) { struct p x = { .b.a = 3 }; return x.b.a; }' 'chained designator'
+names bitfield_write 'struct s { int a : 3; }; int main(void) { struct s v; v.a = 2; return v.a; }' 'assigning to, a bit-field is not implemented'
+names asm_unknown_constraint 'int main(void) { int x = 1; __asm__ ("" : : "X"(x)); return x; }' 'refused rather than guessed at'
+names asm_float_operand 'int main(void) { double d = 1.5; __asm__ ("" : "+r"(d)); return (int)d; }' 'floating-point operand needs an SSE constraint'
 # THE PARAMETER CASE IS NOT ONE OF THESE, and it was written here first.
 # `void f(int n, char p[n])` looks like a variable-length array and is not
 # one: 6.7.6.3p7 adjusts a parameter of array type to a pointer, so the

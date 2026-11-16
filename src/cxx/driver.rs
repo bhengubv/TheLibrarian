@@ -481,7 +481,15 @@ mod tests {
         let mut pp = Pp::new_cxx();
         let toks = pp.run(&cpp, &mut src).expect("should preprocess");
         let primary = pp.primary.unwrap_or(crate::cc::lex::FileId(0));
-        let unit = crate::cxx::parse::parse(toks, &src, primary).expect("should parse");
+        // A PARSE REFUSAL IS A REFUSAL, and this used to say `should parse`.
+        // Four of this front end's fourteen named refusals come from the
+        // parser - an explicit specialisation, a `using` in a class, a class
+        // inside a function, a conversion operator - and a helper that panics
+        // before reading the reason cannot test any of them.
+        let unit = match crate::cxx::parse::parse(toks, &src, primary) {
+            Ok(unit) => unit,
+            Err(e) => return vec![e.message],
+        };
         let mut low = crate::cxx::lower::Lower::new(&src);
         low.run(&unit).expect("should lower");
 
@@ -502,6 +510,152 @@ mod tests {
         let mut all = low.errors.clone();
         all.push(driver);
         all
+    }
+
+    // ---------------------------------------------------- the declared gaps
+    //
+    // One case per entry in `crate::cxx::UNIMPLEMENTED`, and the register's own
+    // test asserts that each entry names a function defined here. Before this
+    // block, three of the fourteen refusals in this front end had a test and
+    // they were all about exceptions; the other eleven were a message nobody
+    // ran. Every trigger below was run against the built compiler first - six
+    // of my first attempts refused for an unrelated reason, which is exactly
+    // the way a case comes to test nothing.
+
+    #[test]
+    fn an_attribute_that_changes_a_type_is_refused() {
+        refused_because(
+            "gap-attr-type",
+            "typedef int qi __attribute__((mode(QI)));\nint main() { return sizeof(qi); }\n",
+            "changes the type and is not implemented",
+        );
+    }
+
+    #[test]
+    fn an_explicit_specialisation_is_refused() {
+        refused_because(
+            "gap-explicit-spec",
+            "template<class T> T f(T x) { return x; }\ntemplate<> int f<int>(int x) { return x + 1; }\nint main() { return f<int>(1); }\n",
+            "an explicit specialisation of a function is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_using_declaration_in_a_class_is_refused() {
+        refused_because(
+            "gap-using-in-class",
+            "struct A { int g() { return 1; } };\nstruct B : A { using A::g; };\nint main() { B b; return b.g(); }\n",
+            "in a class is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_class_inside_a_function_is_refused() {
+        refused_because(
+            "gap-class-in-fn",
+            "int main() { struct S { int x; }; S s; s.x = 1; return s.x; }\n",
+            "a class defined inside a function is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_range_for_over_a_non_array_is_refused() {
+        refused_because(
+            "gap-range-for",
+            "int main() { int n = 3; for (int x : n) { (void)x; } return 0; }\n",
+            "only an array of known length",
+        );
+    }
+
+    #[test]
+    fn multiple_inheritance_is_refused() {
+        refused_because(
+            "gap-multiple-inheritance",
+            "struct A { int a; };\nstruct B { int b; };\nstruct C : A, B { };\nint main() { C c; c.a = 1; return c.a; }\n",
+            "multiple inheritance is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_partial_specialisation_is_refused() {
+        refused_because(
+            "gap-partial-spec",
+            "template<class T> struct S { int v; };\ntemplate<class T> struct S<T*> { int v; };\nint main() { S<int> s; s.v = 1; return s.v; }\n",
+            "the primary template is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_pointer_to_a_member_function_is_refused() {
+        // Naming a non-static member bare INSIDE its own class is the value
+        // form; called, it would be a call on `this`, which works.
+        refused_because(
+            "gap-ptr-to-member",
+            "struct A { int g() { return 1; } int h() { return (int)(long)g; } };\nint main() { A a; return a.h(); }\n",
+            "a pointer to a member function is not implemented",
+        );
+    }
+
+    #[test]
+    fn va_arg_is_refused() {
+        refused_because(
+            "gap-va-arg",
+            "int sum(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); int s = __builtin_va_arg(ap); __builtin_va_end(ap); return s; }\nint main() { return sum(1, 5); }\n",
+            "its second argument is a TYPE",
+        );
+    }
+
+    #[test]
+    fn a_placement_new_array_is_refused() {
+        refused_because(
+            "gap-placement-new-array",
+            "struct A { int x; };\nint main() { static char buf[64]; A *p = new (buf) A[2]; (void)p; return 0; }\n",
+            "a placement `new T[n]` is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_new_array_with_a_constructor_is_refused() {
+        refused_because(
+            "gap-new-array-ctor",
+            "struct A { A() { } int x; };\nint main() { A *p = new A[2]; (void)p; return 0; }\n",
+            "where T has a constructor is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_conversion_operator_is_refused_only_when_malformed() {
+        // THE CASE THAT RECORDS A DEFECT RATHER THAN A FEATURE, and the
+        // register says so in full. `struct A { operator int(); };` - the real
+        // syntax, whose whole point is that it has no return type - is refused
+        // by the member parser with `expected a type, found `operator``, which
+        // blames a correct program. The message written for this feature is
+        // only reached through `int operator int();`, which is not C++.
+        //
+        // So the assertion is deliberately about the malformed shape: it pins
+        // the refusal that exists, and this comment and the register carry what
+        // is wrong with it. A case asserting the well-formed shape would fail,
+        // and a case that quietly asserted the wrong message would hide it.
+        refused_because(
+            "gap-conversion-operator",
+            "struct A { int operator int(); };\nint main() { return 0; }\n",
+            "a conversion operator is not implemented",
+        );
+
+        let all = refusals(
+            "gap-conversion-operator-wellformed",
+            "struct A { operator int(); };\nint main() { return 0; }\n",
+        );
+        assert!(
+            all.iter().any(|e| e.contains("expected a type")),
+            "a well-formed conversion operator is refused differently now, so the \
+             defect recorded in `crate::cxx::UNIMPLEMENTED` has changed: {all:?}"
+        );
+        assert!(
+            !all.iter().any(|e| e.contains("a conversion operator is not implemented")),
+            "the well-formed shape now reaches its own refusal, which is the fix. \
+             Move this entry to Trigger::Reachable and assert the real syntax: {all:?}"
+        );
     }
 
     fn refused_because(name: &str, text: &str, want: &str) {

@@ -170,3 +170,178 @@ pub mod parse;
 pub mod publish;
 pub mod pp;
 pub mod x86;
+
+/// WHAT THIS FRONT END DOES NOT IMPLEMENT, DECLARED WHERE A TEST CAN READ IT.
+///
+/// Each of these refuses a program BY NAME so that none can be dropped
+/// silently, and until now that was the whole of the arrangement: the refusal
+/// existed and nothing checked it. `src/cc/check.sh` compiles and runs every
+/// case against `cc`, and `reject` asks whether we refuse what cc refuses and
+/// SKIPS when cc accepts - so a feature cc implements and we do not falls
+/// through both. Nine refusal sites in this front end were covered by no case
+/// at all.
+///
+/// The `names` mechanism in check.sh is the one that fits them, and this table
+/// is what makes the set complete rather than whichever ones somebody
+/// remembered. [`tests`] holds three assertions:
+///
+/// - every entry's message is really in the source, so renaming a refusal
+///   without renaming it here fails;
+/// - every entry has a `names` case in check.sh, so a declared gap that
+///   nothing exercises fails;
+/// - and **every `is not implemented` in this front end's source is
+///   attributable to an entry**, so a new refusal added tomorrow fails until it
+///   is declared and given a case.
+///
+/// The implicit-declaration rule is deliberately NOT here. It is not an
+/// unimplemented feature but a place where this compiler is STRICTER than the
+/// control - C99 removed implicit function declarations and gcc 13 only warns -
+/// so it has a `names` case of its own and no entry in a list of things missing.
+pub struct Unimplemented {
+    /// A short name for the feature.
+    pub feature: &'static str,
+    /// Enough of what the refusal prints to find it in the source and in a
+    /// case's expectation.
+    pub says: &'static str,
+    /// How many places in this front end refuse it. Two for the ones reachable
+    /// from two syntaxes, and the count is here so the completeness arithmetic
+    /// below has something to add up.
+    pub sites: usize,
+    /// The `names` case in check.sh that proves it refuses and says which.
+    pub case: &'static str,
+}
+
+/// Every feature this front end refuses by name. Each one was triggered against
+/// the built compiler before it was written down.
+pub const UNIMPLEMENTED: &[Unimplemented] = &[
+    Unimplemented {
+        feature: "an attribute that changes the type",
+        says: "changes the type and is not implemented",
+        sites: 1,
+        case: "attribute_mode",
+    },
+    Unimplemented {
+        feature: "a variable-length array",
+        says: "a variable-length array is not implemented",
+        sites: 1,
+        case: "variable_length_array",
+    },
+    Unimplemented {
+        feature: "asm goto",
+        says: "`asm goto` is not implemented",
+        sites: 2,
+        case: "asm_goto",
+    },
+    Unimplemented {
+        feature: "a chained designator",
+        says: "chained designator",
+        sites: 2,
+        case: "chained_designator",
+    },
+    Unimplemented {
+        feature: "writing to a bit-field",
+        says: "taking the address of, or assigning to, a bit-field is not implemented",
+        sites: 1,
+        case: "bitfield_write",
+    },
+    Unimplemented {
+        feature: "an assembly constraint this code generator does not know",
+        says: "is not implemented; it is refused rather than guessed at",
+        sites: 1,
+        case: "asm_unknown_constraint",
+    },
+    Unimplemented {
+        feature: "a floating-point assembly operand",
+        says: "a floating-point operand needs an SSE constraint, which is not implemented",
+        sites: 1,
+        case: "asm_float_operand",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sources a refusal can come from. `lex` and `pp` are not here because
+    /// neither refuses a feature - they refuse malformed input, which is a
+    /// different thing and belongs to `check` and `reject`.
+    const SOURCES: &[(&str, &str)] = &[
+        ("parse.rs", include_str!("parse.rs")),
+        ("x86.rs", include_str!("x86.rs")),
+        ("publish.rs", include_str!("publish.rs")),
+        ("driver.rs", include_str!("driver.rs")),
+    ];
+    const CHECK: &str = include_str!("check.sh");
+
+    #[test]
+    fn every_declared_gap_is_in_the_source_and_has_a_case() {
+        for u in UNIMPLEMENTED {
+            assert!(
+                SOURCES.iter().any(|(_, src)| src.contains(u.says)),
+                "the register says `{}` prints {:?}, and no source in this front end \
+                 does. A renamed refusal is a case testing nothing",
+                u.feature,
+                u.says
+            );
+            assert!(
+                CHECK.contains(&format!("names {} ", u.case)),
+                "`{}` is declared unimplemented and check.sh has no `names {}` case, \
+                 so nothing checks that it still refuses or still says which feature",
+                u.feature,
+                u.case
+            );
+        }
+    }
+
+    #[test]
+    fn every_refusal_in_the_source_is_declared() {
+        // THE DIRECTION THAT MAKES THIS COMPLETE RATHER THAN DECORATIVE.
+        //
+        // Counting is crude and it is the crudeness that works: every
+        // `is not implemented` in the front end's own code has to be
+        // attributable to an entry above, so a refusal added tomorrow raises
+        // the total, matches nothing, and fails here until it is declared and
+        // given a case.
+        //
+        // Comment lines are excluded because this module's doc comments discuss
+        // the subject, and a doc comment is not a refusal. The phrase is the
+        // full `is not implemented` rather than `not implemented` for the same
+        // reason - prose says "are not implemented" and a refusal says "is".
+        let code: String = SOURCES
+            .iter()
+            .flat_map(|(_, src)| src.lines())
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<&str>>()
+            .join("\n");
+
+        let found = code.matches("is not implemented").count();
+        let declared: usize = UNIMPLEMENTED.iter().map(|u| u.sites).sum();
+        assert_eq!(
+            found, declared,
+            "this front end refuses {found} things by name and the register declares \
+             {declared}. Every refusal needs an entry in `UNIMPLEMENTED` and a `names` \
+             case in check.sh - a feature nothing exercises is a feature that can be \
+             dropped silently"
+        );
+
+        // And each entry's own count has to be right, or the total can be made
+        // to add up by two mistakes cancelling.
+        for u in UNIMPLEMENTED {
+            let n = code.matches(u.says).count();
+            assert_eq!(
+                n, u.sites,
+                "`{}` is declared at {} site(s) and appears at {n}",
+                u.feature, u.sites
+            );
+        }
+    }
+
+    #[test]
+    fn the_register_names_each_feature_once() {
+        let mut seen: Vec<&str> = UNIMPLEMENTED.iter().map(|u| u.case).collect();
+        let before = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(before, seen.len(), "two entries share one case");
+    }
+}
