@@ -111,6 +111,47 @@ reject() {
     "$(head -1 "$W/$name.lberr" | sed 's/^error: //' | cut -c1-58)"
 }
 
+# names <name> <source> <what the refusal has to say>
+#
+# THE CASES NO CONTROL CAN JUDGE, AND THERE WERE FOUR OF THEM UNTESTED.
+#
+# `check` compiles and runs against `cc`, and `reject` asks whether we refuse
+# what `cc` refuses - and SKIPS when cc accepts, because then there is nothing
+# to refuse. A feature this compiler does not implement and cc does falls
+# through both: `check` fails it and `reject` skips it. So four deliberate
+# differences were carried by a comment at the bottom of this file and tested
+# by nothing - `mode`, `vector_size`, the implicit-declaration rule, and
+# variable-length arrays, which the compiler refused as "expected a constant
+# expression" until a run over libuv found it.
+#
+# The expectation here is OURS rather than the control's, deliberately, and it
+# is not that the compile fails. It is that the refusal NAMES THE FEATURE. A
+# message saying "expected a constant expression" sends whoever reads it
+# hunting for a typo in a program that is correct C99; the whole point of these
+# four is that none of them can ever be dropped silently, and a refusal that
+# does not name one is the same as dropping it. So a vague refusal fails here
+# just as an accepted program does.
+names() {
+  local name=$1 src=$2 want=$3
+  printf '%s' "$src" > "$W/$name.c"
+  if "$L" cc "${SYS[@]}" -fsyntax-only "$W/$name.c" 2>"$W/$name.lberr"; then
+    fail=$((fail + 1))
+    printf '  TOOK %-28s but this is not implemented\n' "$name"
+    printf '%s\taccepted an unimplemented feature\n' "$name" >> "$W/failures.txt"
+    return
+  fi
+  if ! grep -q -- "$want" "$W/$name.lberr"; then
+    fail=$((fail + 1))
+    printf '  VAGUE %-27s refused without naming it: %s\n' "$name" \
+      "$(head -1 "$W/$name.lberr" | cut -c1-54)"
+    printf '%s\trefused without naming the feature: %s\n' "$name" \
+      "$(head -1 "$W/$name.lberr")" >> "$W/failures.txt"
+    return
+  fi
+  pass=$((pass + 1))
+  printf '  ok   %-28s names it: %s\n' "$name" "$want"
+}
+
 # cross <name> <callee source> <caller source>
 #
 # THE ONLY TEST HERE THAT CAN CATCH A WRONG ABI.
@@ -247,6 +288,24 @@ check modulo 'int main(void) { return 17 % 5; }'
 check string_literal 'int puts(const char *s); int main(void) { puts("hello from librarian"); return 0; }'
 check printf_call 'int printf(const char *f, int v); int main(void) { printf("%d\n", 1234); return 0; }'
 check string_index 'int main(void) { char *s = "abc"; return s[1]; }'
+
+# ADJACENT STRING LITERALS, WHICH ARE ONE LITERAL SPELLED IN PIECES.
+#
+# Translation phase 6, and the three shapes a real tree actually writes. The
+# expression path always joined a run of them; the two INITIALISER paths read
+# one literal and then demanded a `;`, which refused the whole translation
+# unit. Found by compiling every C file in libuv: three of its files, each one
+# a different shape, and none of them exotic.
+#
+# `sizeof` is in every case on purpose. A fix that joined the bytes but left
+# the array's length at the first piece would pass a test that only printed
+# the string, because printing stops at the NUL either way.
+check concat_pointer 'int printf(const char *f, ...); int main(void) { const char *p = "a" "b" "c"; printf("%s\n", p); return 0; }'
+check concat_local 'int printf(const char *f, ...); int main(void) { char m[] = "wrapped " "across lines"; printf("%zu %s\n", sizeof m, m); return 0; }'
+check concat_global 'int printf(const char *f, ...); char g[] = "wrapped " "across lines"; int main(void) { printf("%zu %s\n", sizeof g, g); return 0; }'
+check concat_macro_forced 'int printf(const char *f, ...); static const char s[] = "" "\xC0\x80" ""; int main(void) { printf("%zu %02x %02x\n", sizeof s, (unsigned char) s[0], (unsigned char) s[1]); return 0; }'
+check concat_around_nul 'int printf(const char *f, ...); int main(void) { const char e[] = "\0" "uv-test-sock" "\0"; printf("%zu %02x %02x\n", sizeof e, (unsigned char) e[0], (unsigned char) e[1]); return 0; }'
+check concat_sizeof_only 'int main(void) { char m[] = "ab" "cd"; return sizeof m; }'
 check char_array_init 'int main(void) { char s[4] = "abc"; return s[0] + s[3]; }'
 check bool_type 'int main(void) { _Bool b = 5; int i = b; return i; }'
 check comma_operator 'int main(void) { int a = (1, 2, 3); return a; }'
@@ -331,6 +390,17 @@ check va_vprintf 'int vprintf(const char *f, __builtin_va_list ap); int say(cons
 # array local into the pointer the offset arithmetic wanted.
 check local_struct_init 'struct p { int x; int y; }; int main(void) { struct p a = { 3, 4 }; return a.x * a.y; }'
 check local_struct_init_partial 'struct p { int x; int y; int z; }; int main(void) { struct p a = { 7 }; return a.x + a.y + a.z; }'
+# AND THE OTHER SIDE OF THE VARIABLE-LENGTH ARRAY GUARD. A bound that is a
+# constant expression must still fold rather than be mistaken for a VLA, and a
+# malformed bound must still be a parse error rather than be blamed on a
+# feature. The guard parses the expression before folding it for that reason.
+check array_bound_arithmetic 'int main(void) { char q[3 + 4]; return sizeof q; }'
+check array_param_bound_names_a_parameter 'int f(int n, char p[n]) { return p[0] + n; } int main(void) { char b[4] = {7,2,3,4}; return f(4, b); }'
+check array_param_bound_nested 'int g(int n, int (*h)(int, char [n])) { (void)h; return n; } int main(void) { return g(3, 0); }'
+check array_param_bound_constant 'int f(char p[4]) { return p[1]; } int main(void) { char b[4] = {1,9,3,4}; return f(b); }'
+check array_bound_enum 'enum E { A = 2 }; int main(void) { char c[A * 2]; return sizeof c; }'
+check array_bound_sizeof 'int main(void) { char c[sizeof(long) * 2]; return sizeof c; }'
+check array_bound_const_folded 'int main(void) { char c[(1 << 3) - 2]; return sizeof c; }'
 check local_array_init_partial 'int main(void) { int a[6] = { 1, 2 }; int s = 0; for (int i = 0; i < 6; i++) s += a[i]; return s; }'
 check local_array_init_partial_big 'int main(void) { int a[64] = { 5 }; int s = 0; for (int i = 0; i < 64; i++) s += a[i]; return s; }'
 check local_char_array_partial 'int main(void) { char s[8] = "ab"; int n = 0; for (int i = 0; i < 8; i++) n += s[i]; return n; }'
@@ -739,13 +809,28 @@ check attribute_with_arguments 'extern int p(const char *, ...) __attribute__((f
 check attribute_several_in_one 'struct s { int a; } __attribute__((packed, aligned(8))); int main(void) { return printf("%d %d\n", (int)sizeof(struct s), (int)_Alignof(struct s)); }' stdio
 check attribute_empty_list 'int f(void) __attribute__(()); int f(void) { return 6; } int main(void) { return f(); }'
 check attribute_on_typedef 'typedef struct { int a; long b; } __attribute__((packed)) t; int main(void) { return printf("%d\n", (int)sizeof(t)); }' stdio
-# `mode` AND `vector_size` ARE NOT TESTED HERE, and the reason belongs on the
-# page rather than as a gap. They change a type, this compiler does not
-# implement them, and it refuses them BY NAME so that neither can ever be
-# dropped silently - but `cc` implements both, so `reject` finds nothing to
-# refuse and skips, and a skipped case measures nothing. It is a DELIBERATE
-# difference, like the implicit-declaration rule, and it is recorded in the
-# compiler's own documentation instead.
+# THE FOUR DELIBERATE DIFFERENCES, EACH ONE NOW A CASE RATHER THAN A COMMENT.
+#
+# This block used to be a paragraph explaining that `mode` and `vector_size`
+# could not be tested: they change a type, this compiler does not implement
+# them, and `cc` implements both - so `check` would fail them and `reject`
+# would skip them, and the difference lived in prose. `names` is the mechanism
+# that was missing, and the same hole had swallowed two more.
+#
+# Each of these refuses on purpose. What is asserted is that the refusal says
+# WHICH feature, because that sentence is the only thing standing between a
+# missing feature and a reader who thinks their program is wrong.
+names attribute_mode 'typedef int qi __attribute__((mode(QI))); int main(void) { return sizeof(qi); }' 'mode'
+names attribute_vector_size 'typedef int v4 __attribute__((vector_size(16))); int main(void) { return sizeof(v4); }' 'vector_size'
+names implicit_declaration 'int main(void) { return nope(1); }' 'has not been declared'
+names variable_length_array 'int main(void) { int n = 4; char p[n]; return p[0]; }' 'variable-length array is not implemented'
+# THE PARAMETER CASE IS NOT ONE OF THESE, and it was written here first.
+# `void f(int n, char p[n])` looks like a variable-length array and is not
+# one: 6.7.6.3p7 adjusts a parameter of array type to a pointer, so the
+# bound never reaches the type. This parser evaluated it anyway and refused
+# the function with "`n` has not been declared" - blaming the program for
+# naming its own argument. It is ordinary C, so it belongs with the cases
+# that compile and run, above.
 # `__asm__` after a declarator RENAMES THE SYMBOL. glibc redirects its
 # large-file functions this way, and it only became visible once `__GNUC__`
 # was defined - a skipped label links to whatever happens to share the name.

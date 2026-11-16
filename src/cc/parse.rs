@@ -96,6 +96,17 @@ pub struct Parser<'a> {
     /// object with an initialiser. A second definition of either is an error,
     /// and nothing else in the parser would notice.
     defined: std::collections::HashSet<String>,
+    /// HOW DEEP INSIDE A PARAMETER LIST THE DECLARATOR IS.
+    ///
+    /// A parameter of array type is adjusted to a pointer - 6.7.6.3p7 - so its
+    /// bound does not reach the type at all, and `void f(int n, char p[n])` is
+    /// ordinary C that every real compiler takes. This parser evaluated that
+    /// bound like any other and refused the function with "`n` has not been
+    /// declared", blaming the program for naming its own parameter.
+    ///
+    /// A depth rather than a flag, because a parameter list can contain a
+    /// function pointer whose own parameters contain another array.
+    in_parameters: usize,
     /// Whether a function body is being parsed. A compound literal needs
     /// somewhere to put its object, and inside a function that is a frame
     /// slot; at file scope it would need a static, which is a different
@@ -176,6 +187,7 @@ impl<'a> Parser<'a> {
             switch_cases: Vec::new(),
             switch_default: Vec::new(),
             labels: 0,
+            in_parameters: 0,
             in_func: false,
             asm_label: None,
             last_attrs: Attrs::default(),
@@ -244,6 +256,26 @@ impl<'a> Parser<'a> {
 
     fn here(&self) -> Loc {
         self.peek().loc
+    }
+
+    /// Forward to the `]` that closes the bracket already consumed, leaving it
+    /// unconsumed for the caller to expect.
+    ///
+    /// Nested brackets are counted, because a parameter may be an array of
+    /// arrays and a bound may itself subscript something.
+    fn skip_to_bracket_close(&mut self) {
+        let mut depth = 0i32;
+        while !self.done() {
+            if self.peek().is_punct("[") {
+                depth += 1;
+            } else if self.peek().is_punct("]") {
+                if depth == 0 {
+                    return;
+                }
+                depth -= 1;
+            }
+            self.bump();
+        }
     }
 
     fn done(&self) -> bool {
@@ -1618,8 +1650,50 @@ impl<'a> Parser<'a> {
             {}
             let n = if self.peek().is_punct("]") {
                 None
+            } else if self.in_parameters > 0 {
+                // A PARAMETER'S BOUND NEVER REACHES ITS TYPE - 6.7.6.3p7
+                // adjusts the parameter to a pointer - so a bound that does
+                // not fold is skipped rather than evaluated. `char p[n]` names
+                // the preceding PARAMETER, which is not a value in any scope
+                // this expression can see, so evaluating it refused the
+                // function with "`n` has not been declared" and blamed the
+                // program for naming its own argument.
+                //
+                // A bound that DOES fold is kept, so `char p[4]` is still the
+                // type it always was and nothing that compiled before changes.
+                let save = self.i;
+                match self.conditional().ok().and_then(|e| fold(&e)) {
+                    Some(v) => Some(v as u64),
+                    None => {
+                        self.i = save;
+                        self.skip_to_bracket_close();
+                        None
+                    }
+                }
             } else {
-                Some(self.const_expr()? as u64)
+                // A BOUND THAT IS NOT CONSTANT IS A VARIABLE-LENGTH ARRAY, and
+                // "expected a constant expression" sends whoever reads it
+                // hunting for a typo in a program that is correct C99. The size
+                // is known only while the program runs, so the frame the array
+                // lives in has to be adjusted at run time and `sizeof` becomes
+                // an expression rather than a number. Neither is implemented
+                // here, and the refusal says which feature is missing - the way
+                // `asm goto` does three hundred lines up - rather than blaming
+                // the source. A malformed bound is still a parse error, because
+                // the expression is parsed before it is folded.
+                let loc = self.here();
+                let e = self.conditional()?;
+                match fold(&e) {
+                    Some(v) => Some(v as u64),
+                    None => {
+                        return Err(err(
+                            loc,
+                            "a variable-length array is not implemented: this array's \
+size is not a constant expression, so its storage would have to be sized while the \
+program runs",
+                        ))
+                    }
+                }
             };
             self.expect("]")?;
             let of = self.declarator_suffixes(ty)?;
@@ -1646,19 +1720,24 @@ impl<'a> Parser<'a> {
         }
         let mut params = Vec::new();
         let mut variadic = false;
-        loop {
-            if self.eat("...") {
-                variadic = true;
-                break;
+        self.in_parameters += 1;
+        let result = (|| -> Result<(), Error> {
+            loop {
+                if self.eat("...") {
+                    variadic = true;
+                    return Ok(());
+                }
+                let specs = self.declaration_specifiers()?;
+                let base = specs.ty.unwrap_or_else(|| self.types.int_t());
+                let (name, ty) = self.declarator(base)?;
+                params.push(Param { name, ty });
+                if !self.eat(",") {
+                    return Ok(());
+                }
             }
-            let specs = self.declaration_specifiers()?;
-            let base = specs.ty.unwrap_or_else(|| self.types.int_t());
-            let (name, ty) = self.declarator(base)?;
-            params.push(Param { name, ty });
-            if !self.eat(",") {
-                break;
-            }
-        }
+        })();
+        self.in_parameters -= 1;
+        result?;
         Ok((params, variadic, true))
     }
 
@@ -3353,6 +3432,29 @@ implemented",
 
     // ------------------------------------------------------- initialisers
 
+    /// EVERY ADJACENT STRING LITERAL, JOINED, WHICH IS WHAT C MEANS BY THEM.
+    ///
+    /// Translation phase 6: `\"a\" \"b\"` is one literal spelled in two pieces,
+    /// and a C program that wraps a long message across two lines is the common
+    /// case rather than a curiosity. The expression path has always read a run
+    /// of them; the two initialiser paths read exactly one and then demanded a
+    /// `;`, so the whole translation unit was refused.
+    ///
+    /// Measured over every C file in libuv: three of its files, and all three
+    /// of the shapes a real tree uses - a message continued across two lines in
+    /// `test-spawn.c`, a macro argument wrapped as `\"\" input \"\"` so that it
+    /// must be a literal in `test-idna.c`, and `\"\\0\" NAME \"\\0\"` building an
+    /// abstract-socket name in `test-pipe-getsockname.c`. None of them is
+    /// exotic and none of them compiled.
+    fn string_run(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while self.peek().kind == Kind::Str {
+            let t = self.bump();
+            bytes.extend(string_bytes(&t.text));
+        }
+        bytes
+    }
+
     fn local_initialiser(
         &mut self,
         idx: usize,
@@ -3385,8 +3487,7 @@ implemented",
         if self.peek().kind == Kind::Str {
             if let TyKind::Array(elem, n) = *self.types.kind(ty) {
                 if self.types.size_of(elem) == 1 {
-                    let s = self.bump();
-                    let mut bytes = string_bytes(&s.text);
+                    let mut bytes = self.string_run();
                     bytes.push(0);
                     if n.is_none() {
                         let len = bytes.len() as u64;
@@ -3587,8 +3688,7 @@ implemented",
             return Ok(Init::Parts(parts));
         }
         if self.peek().kind == Kind::Str {
-            let s = self.bump();
-            let mut bytes = string_bytes(&s.text);
+            let mut bytes = self.string_run();
             bytes.push(0);
             if matches!(self.types.kind(ty), TyKind::Array(..)) {
                 return Ok(Init::Bytes(bytes));
