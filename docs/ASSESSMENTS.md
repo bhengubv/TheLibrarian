@@ -29,7 +29,9 @@ in firmware about what you bought. Removing it takes nothing from anyone.
   disabled in firmware so that a more expensive part can be sold. The
   half-precision and brain-float caps on consumer graphics parts are the clean
   example: present in the silicon, switched off for five years, lifted without
-  touching the hardware.
+  touching the hardware. Where there is a dispatch path, this module now
+  measures that precision rather than citing it —
+  [see what it found](#the-precisions-a-model-actually-runs-in).
 - **Access walls.** A unit that works but is reachable only through a vendor
   software stack, often behind signing. Nothing is throttled; you simply are not
   given the door.
@@ -123,7 +125,10 @@ The approach that worked on the graphics unlock, generalised:
    gen 4 on a link trained at gen 3 is a measured fact, and whether the port
    is gen 3 in silicon or held there by firmware decides physical against
    imposed. Guessing would put a proposal in front of somebody with no lever
-   to pull.
+   to pull. And where a declaration cannot settle a cause, a transfer can
+   sometimes settle whether the cause matters — which is what
+   [the storage row](#the-storage-path-measured-by-transfer) does to that very
+   example.
 6. **Report.** The module proposes lifting only imposed limits, and reports
    physical ones as context.
 
@@ -162,15 +167,16 @@ somebody reading it will see it.
 
 `src/gpu.rs` loads an OpenCL runtime if the machine has one, builds a kernel of
 eight independent fused-multiply-add chains, runs it and times it. On the machine
-this was written for it measures **1.26–1.34 TFLOP/s** of single-precision
-arithmetic across four runs, against the device's own declarations of 96 compute
-units at 1300 MHz.
+this was written for it measures **1.10–1.34 TFLOP/s** of single-precision
+arithmetic across a dozen runs, against the device's own declarations of 96
+compute units at 1300 MHz. The low end of that is a busy machine, not a
+different unit.
 
 **No percentage of peak is reported, and that is deliberate.** A fraction needs
 the architecture's floating-point lanes per compute unit, and nothing here
 measures it. What the row does instead is show the arithmetic: the measured rate
-works out at about **5.3 fused multiply-adds per declared compute unit per
-declared megahertz**, the two declarations are named as declarations, and the
+works out at about **4.4 to 5.4 fused multiply-adds per declared compute unit
+per declared megahertz**, the two declarations are named as declarations, and the
 verdict is left to somebody holding a datasheet. Inventing the constant would be
 the same sin as believing the firmware's 1690 MHz.
 
@@ -198,6 +204,76 @@ measurement and a translation layer. Every device gets a timed probe and the
 fastest is measured properly — chosen by measurement, which is the only tie-break
 this project trusts. A near tie is broken by name rather than by chance, because
 the choice must not vary between two assessments of one machine.
+
+### The precisions a model actually runs in
+
+Single precision is the figure every datasheet quotes and very nearly the figure
+nothing runs. A model's weights are half-precision or eight-bit, so two more
+kernels were written, and all three rows count two operations per fused
+multiply-add the way a vendor counts them — which is the only reason they are
+comparable at all.
+
+| row | measured here | against single precision |
+| --- | --- | --- |
+| `gpu.fma_flops_per_s` | 1102–1306 GFLOP/s | — |
+| `gpu.half_flops_per_s` | 920–1004 G ops/s | **0.77–0.84×** |
+| `gpu.int8_ops_per_s` | 4247–5116 G ops/s | **3.6–3.9×** |
+
+**The ratios are steadier than the figures they come from**, and that is the
+column to read. The absolutes move by a sixth across those runs — the lowest of
+them is the assessment whose processor control failed at 177%, a machine busy
+enough to change under its own measurement — while the two ratios move by a
+twelfth, because a disturbed machine slows all three precisions at once and a
+ratio of two readings from one run divides the disturbance out. Every figure
+above is a reading that passed its own two-length control; none is a refused one.
+
+The eight-bit kernel is `dot_acc_sat` on a `char4` pair — the primitive every
+vendor calls DP4A, and the reason an eight-bit model is faster than a sixteen-bit
+one by more than its memory saving. It is deliberately not named FLOP/s, because
+those are not floating-point operations and the name would make the figure look
+comparable in a way it is not. `gpu.fp64` reads `absent`: the device does not
+advertise `cl_khr_fp64`, so it has no double precision to measure — a capability
+the silicon lacks, not a measurement this module skipped.
+
+**Half precision measuring below single is the interesting row, and no verdict is
+drawn from it.** The taxonomy above names the half-precision cap on consumer
+graphics parts as the clean example of a price-tier limit, and this is the first
+machine where this module can measure that precision at all. It is slower here
+than single. At least three things produce that same reading — a part with no
+separate half pipeline, which converts to single and back; a cap of exactly the
+kind the taxonomy describes; and a kernel of the wrong shape for this
+architecture — and nothing here separates them. So the figure is reported and the
+cause is not guessed, for the reason step 5 of the method gives.
+
+That is not a theoretical worry, because the first version of the kernel *was* the
+wrong shape and said so in the numbers. Eight `half8` accumulators is 128 bytes
+of live vector register per work item, and it measured **173 billion** operations
+a second against **735 billion** for four accumulators — four times slower for
+twice the nominal parallelism, which is the signature of a register file spilling
+to memory. Both widths are run now and the faster is reported, because peak
+throughput is the maximum over sensible configurations and measuring one
+configuration measures the configuration.
+
+### What the unit can read, which is the ceiling on a token
+
+An arithmetic rate says what a unit could do if the data were already in its
+registers. Producing one token reads every weight in a model once, so the figure
+that decides how fast that goes is bandwidth and not arithmetic.
+
+`gpu.read_gb_s` streams a 256 MB buffer past every cache on the unit at two pass
+counts and takes the difference, so launch cost cancels. It reads **43.4–50.8
+GB/s**. Set beside the TFLOP/s above, that is the constraint and the arithmetic
+is not. Generating a token reads every weight once, so a model of N gigabytes
+cannot be read more than about 43/N to 50/N times a second however fast the unit
+multiplies: a 2 GB model has a ceiling near **22 to 25 tokens a second** on this
+unit, before a single multiply is counted.
+
+This unit has no private memory, which makes the row the system's own bus being
+measured, shared with the cores. So it gets the same falsifier the processor's
+bandwidth row gets, and for a better reason: it is reading the very modules whose
+rated speed sets the ceiling. **It read 54.1 GB/s against a 51.2 ceiling before
+that check was there** — which is not a fast unit but part of the buffer being
+served from a cache.
 
 ### Two thresholds that were wrong, and how the module found out
 
@@ -242,6 +318,143 @@ enumeration and do not flicker. **Which** graphics unit is fitted is a fact abou
 the machine. What it managed this afternoon is not. The dispatch row leaving is
 what moved the canonical form to `librarian-description-v5`.
 
+## Making the two units comparable
+
+The obvious thing to do with a graphics unit's throughput is to compare it
+against the processor's, and for a while those two numbers were not comparable.
+`cpu.chain_ops_per_s` measures a *dependent* chain of integer arithmetic on
+purpose — it answers "how fast is one thing after another", which is what a
+compiler's inner loops mostly are — and it is not a floating-point rate.
+
+Two rows make the comparison possible. `cpu.vector_bits` reads **512** here, from
+the processor's own feature bits rather than from a model name, and it is a fact:
+how wide the vector units are is a property of the silicon.
+`cpu.fp32_flops_per_s` measures fused multiply-add across every core with the
+same two-length control the graphics kernels use, because an FMA loop is exactly
+the loop an optimiser is entitled to delete.
+
+**It read 4.3 GFLOP/s the first time it ran**, against the roughly 380 that four
+cores of sixteen single-precision lanes imply. Neither the silicon nor the
+kernel was at fault: `cargo build` is a debug build at `opt-level = 0`, where
+eight 256-bit accumulators in an array never reach registers and every iteration
+round-trips through memory. An unoptimised build measures the build.
+
+The consequence is why that became a guard rather than a footnote. The whole
+purpose of the row is to make the graphics figure mean something, and 4.3 against
+the unit's 890 at the time would have claimed a **two-hundred-fold advantage for
+offloading that does not exist** — and somebody would have acted on it. An
+unoptimised binary now withholds the row outright and names the reason.
+
+**And on this machine the control refuses the row more often than it accepts
+it**, which is the interesting part rather than a footnote. Six assessments of
+one unchanging part gave these:
+
+| control ratio | row |
+| --- | --- |
+| 18% | refused, would have printed 1358 GFLOP/s |
+| 31% | refused, would have printed 862 GFLOP/s |
+| 98% | **measured: 288 GFLOP/s** |
+| 138% | **measured: 229 GFLOP/s** |
+| 219% | refused, would have printed 237 GFLOP/s |
+| the doubled loop was not slower at all | no figure |
+
+Two things in that table are worth more than the measurement. **The lower the
+ratio, the higher the number refused** — which is arithmetic and not
+coincidence, since the rate is operations divided by the *difference* between
+the two times, and a difference that collapses sends the quotient to the moon.
+A guard that let those through would publish 1358 GFLOP/s for this part. And
+**the two accepted runs agree to within 25%** at 229 and 288, against the
+roughly 380 the topology implies, while the four refused ones span a factor of
+six. The control is separating the cases it exists to separate.
+
+So the ratio this row exists to supply is available on the runs where the
+control passes and withheld on the runs where it does not, which is the honest
+shape for it to have. Those two runs read 229 and 288 GFLOP/s against the unit's
+1102 to 1306, so single precision on the graphics unit is worth **between about
+four and six times** the cores here. It is given as a span rather than a figure
+on purpose: no assessment yet holds an accepted processor rate and a graphics
+rate from the same run, and a ratio across two runs of one machine is two
+measurements of two moments.
+
+### Two defects in how the row explained itself
+
+Both were found by reading the refused rows rather than by a test failing, and
+both are fixed.
+
+**It named one cause for two edges.** All three sites that report a failed
+two-length control — this row, and the graphics unit's two — said the
+arithmetic had been *folded away*, whichever way the ratio went. That is the
+diagnosis for the low edge only. An optimiser that deletes a loop makes the
+extra work free, so the ratio collapses toward zero; it cannot make the extra
+work cost **more** than proportionally. A ratio above the band is the machine
+changing between the two runs, and somebody told their optimiser ate a loop
+when the truth is a busy machine goes and reads disassembly instead of running
+it again on a quiet box. All three sites now share one function that names the
+edge that fired, and a test pins both.
+
+**And it denied that the part has the instruction.** The row had a third
+branch, for when no rate could be computed at all, whose sentence read *this
+build has no fused-multiply-add path for this architecture*. Three different
+things reached it. The processor may genuinely lack the feature bits the loop is
+built from; this build may measure no such rate for the architecture at all;
+or — the sixth run in the table above — the doubled loop finishes no slower than
+the single one, so there is no difference to divide the work by. That third
+route printed a sentence denying this part has FMA **two rows under a
+`cpu.vector_bits` of 512 that says it has AVX-512**. A module whose purpose is
+to stop a machine being described by a wrong declaration had issued one itself,
+and it is the worse of the two defects on this page: the first misnamed a
+cause, this one asserted an absent capability.
+
+The cause now travels with the refusal, and the distinction it carries is the
+one this module draws everywhere else. Two of the three causes mean *nothing was
+timed*, and those keep the wording for [a row that is present and
+unanswered](#a-probe-implies-a-row). The third means *a probe ran and came back
+with nothing usable*, which is a different claim about the machine and must not
+borrow the first's words. Its sentence now says what the timings did, and says
+outright that the part advertises the instruction and both loops ran — leaving
+a folded loop and a clock too coarse to separate two runs as the two candidates
+it cannot choose between.
+
+**It could not have been caught on a machine**, which is why the row is now
+built by a pure function over the cause. The only one of the three reproducible
+here is the feature-bit case, whose sentence was the one that happened to be
+right; a test that exercises the real probe can never reach the branch that was
+wrong. Both branches are now constructed directly in a test instead, which also
+holds them against each other — the defect was two causes sharing one sentence,
+so the test asserts they do not.
+
+## The two figures a bandwidth number is not
+
+`memory.copy_mb_s` is one thread copying, and the row calls itself a floor
+because a single core cannot keep enough requests outstanding to saturate a
+controller several can. Two rows now fill the gap it names.
+
+**Peak** is every core copying at once, which is what a parallel build and the
+graphics unit actually compete for. Here `memory.threads_copy_mb_s` reads
+**31,163–31,511 MB/s** against the single thread's **30,261–31,125** — a
+ratio of about **1.0**, so on this machine one core reaches essentially all of
+the copy bandwidth, and that floor is measured to be nearly tight. Both figures
+are **62% of the 51,200 MB/s** the fitted modules allow at their rated speed,
+so the shortfall is not a lack of threads. What it is, this module does not say.
+
+Getting there needed a correction that only an impossible number made visible.
+The first version let each thread time its own best-of-three copy and took the
+slowest, and nothing in that made the copies concurrent: a thread's fastest
+attempt could land in a moment when the others had finished, so the figure mixed
+contended and uncontended copies. **It reported 61,985 MB/s on a machine whose
+two channels cannot carry 51,200** — caught by the falsifier and not by
+inspection, which is the whole argument for having one. Every thread now waits at
+a barrier and one clock covers the set, so "at once" is made true rather than
+assumed.
+
+**Latency** is the figure no bandwidth number predicts. `memory.latency_ns` reads
+**19.1–22.4 ns**: a dependent chase through a random permutation of a 64 MB
+buffer, five times this part's last level, so every load misses and nothing can
+run ahead. A random permutation rather than a stride, because a stride is what a
+prefetcher exists to defeat and a prefetched chase measures bandwidth wearing
+latency's clothes. A machine with ample bandwidth still stalls on every load in
+pointer-heavy code, which is most of a compiler.
+
 ## A probe implies a row
 
 The module's own header has said from the start that a fact which cannot be
@@ -284,10 +497,11 @@ This is also why the gate on the Windows graphics rows is `cfg!(windows)` and
 not `win("gpu.model").is_some()`. Windows is where that probe exists, so Windows
 is where those rows exist, answered or not.
 
-On the machine this was written for nothing changed: 33 rows, 21 facts,
-`b62135c16766` across repeated runs, because every one of those probes answers
-here. The fix only bites where one does not — which is the only place it was
-ever broken.
+On the machine this was written for nothing changed: **33 rows and 21 facts as
+the inventory then stood**, `b62135c16766` across repeated runs, because every
+one of those probes answers here. The fix only bites where one does not — which
+is the only place it was ever broken. What the same machine reports now is at
+[the description version](#the-description-version).
 
 ## Measuring has to be cheap enough to be run
 
@@ -425,6 +639,116 @@ figure is read once per assessment, just before the probes rather than during
 them, so a load that comes and goes inside one assessment will not be caught;
 that is a limit of the check and not a claim about the machine.
 
+## The storage path, measured by transfer
+
+`storage.link` compares two declarations with each other — the generation the
+link trained at against the generation the device advertises — and on this
+machine that comparison finds a real gap: **gen 3 x4 where the drive offers gen 4
+x4**, which reads as bandwidth withheld. It is still two registers agreeing about
+a third, and this module's own history says what that is worth.
+
+So `storage.write_mb_s` writes 64 MB into the directory being assessed, flushes
+it to the device, and times it. It reads **909–920 MB/s** on a quiet machine and
+**240–473 MB/s** while this project's own test suite was running — one figure
+moving by a factor of four with load, which is why the row reports its spread
+beside it.
+
+**And it inverts the row above it.** 920 MB/s down a link that carries 3940 is
+23% of it, so the generation `storage.link` reports as withheld cannot be what is
+costing anything here: raising a link nothing is filling speeds up nothing. The
+row says so — *at under half the link, the link is not the constraint* — and the
+clause is suppressed where the transfer is near the ceiling, which is the case
+where that capability gap would be the lever. Only a transfer measurement tells
+those two machines apart.
+
+### The control this module uses everywhere is invalid for a write
+
+The first version took the rate from the difference between a 32 MB write and a
+64 MB one, the way every other rate here is taken, and the leftover intercept
+gave a per-file cost for free. It produced **84, 231 and 210 MB/s** on three
+consecutive assessments of one machine, and per-file costs of **-146.76, +2150.94
+and -12.64 ms**: three answers for one unchanging machine, two of them negative.
+
+The control assumes the part that is not proportional to the work is *fixed*. For
+a write it is not, and the phases were timed separately rather than reasoned
+about: flushing a 32 MB file took **29–313 ms** against **48–123 ms** for a
+64 MB one, because `FlushFileBuffers` flushes what the whole volume has dirty
+and not only this file. The variation is the size of the signal.
+
+What replaced it is best-of-three at one length. The fastest pass is the one least
+disturbed; the slow ones are measuring the rest of the machine, and the spread is
+reported so that a best-of never makes a noisy machine look quiet.
+
+**The per-file row went with the probe that could not measure it.** A probe
+implies a row and no probe implies no row, so a row whose only instrument has
+been measured invalid is removed rather than left reading `?` — and a test pins
+that it must not come back on two points. Measuring it honestly needs its own
+probe over many small files.
+
+### A floor and a burst, and both words were measured
+
+The figure goes through the page cache and the volume flush the way a compiler's
+own writes do, rather than around them, so it is a floor on what the device can do
+and never a ceiling. The size of that was measured rather than asserted: the same
+writes without the flush read about **1300 MB/s**, and across six passes the
+writing process itself accounted for **41% of the wall clock** in its own CPU
+time, copying bytes into the page cache. A little under half of this row is the
+software path rather than the device.
+
+**The scanner was the obvious suspect and it is innocent**, which is worth
+recording because the next person will suspect it too. Real-time protection is on
+here and the exclusion list needs an administrator to read, so it looked like the
+whole explanation. Its service spent **0.00 CPU seconds** across six timed 64 MB
+writes. What is left is the software path above and a volume that is **85% full**
+— a consumer part shrinks its fast write region as it fills — and neither of
+those is this module's to fix or to guess between, so the row reports the figure
+and says where the constraint is *not*.
+
+It is a burst as well as a floor: 64 MB fits inside that fast write region, so the
+sustained figure is lower and is not measured here. There is no
+`storage.read_mb_s` row for the matching reason — a read cannot be timed honestly
+while the page cache still holds what was just written, and this module cannot
+evict it.
+
+### The falsifier, and the one thing it cannot catch
+
+`declared_link_ceiling_mb_s` multiplies the trained generation's per-lane rate by
+the trained width, *after* the link's own coding overhead: gen 3 is 985 MB/s a
+lane and not 1000. A ceiling that ignored the encoding would sit too high to
+falsify anything. A figure above it is a wrong measurement and not a fast machine,
+and the row names the two causes that produce one — bytes that never left RAM, or
+a directory that is not on the device being described.
+
+What it cannot catch is the one that matters most. On a link this fast an
+unflushed write would read about 1300 MB/s and pass the ceiling comfortably, so
+nothing in the falsifier stands behind the flush. Only `sync_all` returning
+success does, which is worth stating where somebody might otherwise read the
+check as covering more than it does.
+
+### What it costs, measured
+
+**192 MB and 0.22–0.61 s** per assessment. The test suite went from **34 to 42
+seconds** and writes about **2.9 GB** per run across its assessments. Whether that
+matters for wear is a question about the part's rated endurance, which nothing
+here reads — the bytes are stated so that somebody holding the datasheet can
+answer it.
+
+Three independent implementations agree on the figure — this module's, a
+buffered-and-flushed .NET write, and a write-through one — which is the control
+that says the flush strategy is not what is being measured.
+
+The probe runs **last** in the assessment, for the opposite reason the core rate
+runs first: it makes the machine busy with device traffic rather than with
+arithmetic, and it is the only row here that writes to the disk at all. The cost
+of that ordering is that two assessments back to back can leave the second one's
+core rate disturbed by the first one's writes, which is a limit of the ordering
+and not a claim about the machine.
+
+And it is a reading rather than a fact, so **the machine identity did not move**.
+What a drive managed this afternoon is not what the machine is — the same argument
+the graphics rows get, applied to the row most likely to be quoted as a drive's
+speed.
+
 ## A measurement the tool spoiled itself
 
 Step 4 says a measurement taken while throttling is not evidence of a cap. The
@@ -447,6 +771,31 @@ Two things came out of it, and both are in the module:
   unmeasured, with the reason. No measurement is a wrong test, and a wrong
   test has no verdict to give.
 
+## The heat this machine will not show
+
+Every decay figure in this report — the core rate's, the graphics unit's, the
+filesystem's spread — would be explained by temperature if temperature could be
+read. Gate 2 wants the thermal state recorded at both ends of every run, and on
+Linux `volatile_state` reads it from sysfs. On Windows it returned `unreadable`
+and the module left it there, which reads as *we did not look*.
+
+Four sources were tried and all four are empty here.
+`MSAcpi_ThermalZoneTemperature` returns no instances; the thermal-zone
+performance counter has no instance; its WMI equivalent returns none; and
+`Win32_TemperatureProbe` returns five "Numeric Sensor" entries with every reading
+blank — the classic stub.
+
+So `thermal.max_millicelsius` names what was tried and stays unmeasured, which is
+a different and far more useful statement than silence: it tells the next person
+a kernel driver is the only remaining route, rather than sending them to look for
+an easier source that is not there. It is the platform's limit, not this
+module's. A reading and not a fact, because installing such a driver would change
+the answer without changing the machine.
+
+**The consequence is carried through every other row.** Nothing in this report may
+call a shortfall thermal, because nothing here can see the heat. They are stated
+as decay, and the word is never upgraded.
+
 ## The description version
 
 The canonical form carries its own version, and adding a resource moves it. A
@@ -465,6 +814,22 @@ it — it is a different claim about what the machine is.
   of an unread row. **Every machine identity moved on purpose at v3 and again
   here**: a catalogue recorded against a machine with no known cache
   hierarchy must not answer for one with a known hierarchy.
+- **v5** — two changes in one version, because nothing was committed between them
+  and minting a version that never described a machine would put a line in this
+  history that never existed. The graphics dispatch row **left** the canonical
+  form, since it is a reading rather than a fact; and every probe now produces
+  its row whether or not it found anything, which touched ten sites, six of them
+  facts. Identities move by one row leaving and by unanswered rows arriving, not
+  by any row changing value.
+- **v6** — the processor's power policy on Windows, and the vector width.
+  `cpu.governor` was `?` on every Windows machine — true and useless, since the
+  platform publishes an active power scheme, a boost mode and a throttle
+  ceiling — so that row gains a value; `cpu.max_freq_pct` arrives beside it as
+  the Windows counterpart of a cpufreq ceiling below the silicon's own maximum,
+  which is the one genuine imposed limit that was going unchecked here; and
+  `cpu.vector_bits` joins as a fact. **A second invalidation in two commits**,
+  taken deliberately rather than smuggled: v5 is committed, so a catalogue
+  recorded against it exists and must not answer a v6 question.
 
 Where the cache hierarchy comes from is itself a decision. WMI was the obvious
 source and is the wrong one: its sizes are widely wrong, it publishes no L1 at
@@ -475,6 +840,20 @@ each, and a scheduler told the total without the sharing has been told
 nothing. The figures come from where the operating system itself gets them,
 and every field is range-checked before it is believed, because a wrong cache
 fact would be inherited by every identity in the catalogue.
+
+On the machine this was written for, v6 reports **44 rows, 23 of them facts**,
+hashing to `cd4296766d00` across repeated runs. On a quiet run that is 30
+physical, 6 unrestricted, 7 unmeasured and one misdeclared, with **nothing
+imposed found by the checks that ran**. Those class counts shift slightly between
+runs as the sustained rows withhold a verdict or give one; the identity does not
+shift at all, which is the entire point of keeping them out of it.
+
+The seven rows withholding a verdict are the useful part of the report rather
+than its gaps: an inference unit nothing enumerated, a sustained rate the machine
+was too busy to give, a memory ceiling that lives in a firmware table, a vendor
+policy agent whose tables are not readable, a link whose cause is not
+established, a temperature the platform will not publish, and the processor's own
+floating-point rate, whose control refuses it here.
 
 ## Why this runs before anything else
 

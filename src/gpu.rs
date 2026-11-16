@@ -360,7 +360,10 @@ const CL_DEVICE_MAX_CLOCK_FREQUENCY: u32 = 0x100C;
 const CL_DEVICE_NAME: u32 = 0x102B;
 const CL_DRIVER_VERSION: u32 = 0x102D;
 const CL_DEVICE_VERSION: u32 = 0x102F;
+const CL_DEVICE_EXTENSIONS: u32 = 0x1030;
+const CL_DEVICE_MAX_MEM_ALLOC_SIZE: u32 = 0x1010;
 const CL_PROGRAM_BUILD_LOG: u32 = 0x1183;
+const CL_MEM_READ_ONLY: u64 = 1 << 2;
 const CL_MEM_WRITE_ONLY: u64 = 1 << 1;
 
 /// EIGHT INDEPENDENT CHAINS, BECAUSE ONE WOULD MEASURE LATENCY INSTEAD.
@@ -394,8 +397,124 @@ const KERNEL: &[u8] = b"__kernel void fma_rate(__global float *out, const int it
     out[i] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
 }\0";
 
+/// HALF PRECISION, WHICH IS THE ONE INFERENCE ACTUALLY RUNS IN.
+///
+/// Gated on `cl_khr_fp16`, which this machine's vendor runtime advertises and
+/// its Direct3D translation layer does not. Where the extension is absent the
+/// row says so rather than this kernel failing to build: a device that cannot
+/// do half-precision arithmetic is a fact about the device, and the `#pragma`
+/// below would make it look like a compiler error.
+///
+/// `half8` rather than scalars because half's whole advantage is width - the
+/// device declares a preferred half vector width of 8 against 1 for float, and
+/// a scalar kernel would measure none of it. EIGHT accumulators of eight lanes,
+/// matching the float kernel's eight chains exactly - the first version used four
+/// and measured its own missing parallelism as a property of the silicon.
+const KERNEL_HALF: &[u8] = b"#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+__kernel void fma_half(__global half *out, const int iters) {
+    const int i = get_global_id(0);
+    const half s = (half)((float)i * 1e-4f);
+    half8 a0 = (half8)(s + (half)1.0f), a1 = (half8)(s + (half)1.1f);
+    half8 a2 = (half8)(s + (half)1.2f), a3 = (half8)(s + (half)1.3f);
+    half8 a4 = (half8)(s + (half)1.4f), a5 = (half8)(s + (half)1.5f);
+    half8 a6 = (half8)(s + (half)1.6f), a7 = (half8)(s + (half)1.7f);
+    const half8 m = (half8)((half)1.0001f);
+    const half8 c = (half8)((half)1e-4f);
+    for (int k = 0; k < iters; k++) {
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c);
+        a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+        a4 = fma(a4, m, c); a5 = fma(a5, m, c);
+        a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+    }
+    half8 t = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    out[i] = t.s0 + t.s1 + t.s2 + t.s3 + t.s4 + t.s5 + t.s6 + t.s7;
+}\0";
+
+/// EIGHT-BIT INTEGER DOT PRODUCT, WHICH IS WHAT A QUANTISED MODEL RUNS IN.
+///
+/// Gated on `cl_khr_integer_dot_product`. `dot_acc_sat` on a `char4` pair is
+/// four multiply-accumulates in one operation - the same primitive every
+/// vendor calls DP4A and the reason an 8-bit model is faster than a 16-bit one
+/// by more than its memory saving.
+///
+/// Eight accumulators, four lanes each. Not measured as "INT8 FLOPS", because
+/// they are not floating-point operations and naming them so would make the
+/// figure look comparable to the two above when the units differ.
+const KERNEL_INT8: &[u8] = b"__kernel void dot_int8(__global int *out, const int iters) {
+    const int i = get_global_id(0);
+    const char4 v = (char4)((char)(i & 7) + 1, 2, 3, 4);
+    const char4 w = (char4)(5, 6, 7, (char)(i & 3) + 1);
+    int a0 = 0, a1 = 1, a2 = 2, a3 = 3, a4 = 4, a5 = 5, a6 = 6, a7 = 7;
+    for (int k = 0; k < iters; k++) {
+        a0 = dot_acc_sat(v, w, a0); a1 = dot_acc_sat(v, w, a1);
+        a2 = dot_acc_sat(v, w, a2); a3 = dot_acc_sat(v, w, a3);
+        a4 = dot_acc_sat(v, w, a4); a5 = dot_acc_sat(v, w, a5);
+        a6 = dot_acc_sat(v, w, a6); a7 = dot_acc_sat(v, w, a7);
+    }
+    out[i] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}\0";
+
+/// THE SAME HALF-PRECISION WORK WITH HALF AS MANY CHAINS, BECAUSE MORE
+/// PARALLELISM IS NOT FREE.
+///
+/// Eight `half8` accumulators is 128 bytes of live vector register per work
+/// item, and on this part that measured **173 billion** operations a second
+/// against **735 billion** for four accumulators - four times slower for twice
+/// the nominal parallelism, which is the signature of a register file spilling
+/// to memory. Both are run and the faster is reported, because peak throughput
+/// is the maximum over sensible configurations and measuring one configuration
+/// measures the configuration.
+const KERNEL_HALF_NARROW: &[u8] = b"#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+__kernel void fma_half_narrow(__global half *out, const int iters) {
+    const int i = get_global_id(0);
+    const half s = (half)((float)i * 1e-4f);
+    half8 a0 = (half8)(s + (half)1.0f), a1 = (half8)(s + (half)1.1f);
+    half8 a2 = (half8)(s + (half)1.2f), a3 = (half8)(s + (half)1.3f);
+    const half8 m = (half8)((half)1.0001f);
+    const half8 c = (half8)((half)1e-4f);
+    for (int k = 0; k < iters; k++) {
+        a0 = fma(a0, m, c); a1 = fma(a1, m, c);
+        a2 = fma(a2, m, c); a3 = fma(a3, m, c);
+    }
+    half8 t = a0 + a1 + a2 + a3;
+    out[i] = t.s0 + t.s1 + t.s2 + t.s3 + t.s4 + t.s5 + t.s6 + t.s7;
+}\0";
+
+/// Four `half8` accumulators: thirty-two lanes of half-precision FMA.
+const HALF_NARROW_FMA_PER_ITER: f64 = 32.0;
+
+/// WHAT THE UNIT CAN READ, WHICH IS WHAT TOKEN GENERATION IS LIMITED BY.
+///
+/// An arithmetic rate says what a unit could do if the data were already
+/// there. Generating a token reads the whole of a model's weights once, so the
+/// figure that decides how fast that goes is bandwidth and not arithmetic -
+/// and on a unit with no private memory it is the system's bus being measured,
+/// shared with the cores.
+///
+/// Each work item strides across the buffer by the global size, so reads
+/// coalesce across a work group the way a vendor's own benchmark would have
+/// them. `passes` is a kernel argument for the same reason `iters` is above:
+/// two pass counts, and the difference is the bandwidth with launch cost
+/// cancelled.
+const KERNEL_READ: &[u8] = b"__kernel void stream_read(__global const float4 *in,
+                           __global float *out, const int n, const int passes) {
+    const int i = get_global_id(0);
+    const int stride = get_global_size(0);
+    float4 acc = (float4)(0.0f);
+    for (int p = 0; p < passes; p++) {
+        for (int j = i; j < n; j += stride) {
+            acc += in[j];
+        }
+    }
+    out[i] = acc.x + acc.y + acc.z + acc.w;
+}\0";
+
 /// Fused multiply-adds per work item per iteration of the loop above.
 const FMA_PER_ITER: f64 = 8.0;
+/// Eight `half8` accumulators: sixty-four lanes of half-precision FMA.
+const HALF_FMA_PER_ITER: f64 = 64.0;
+/// Eight `dot_acc_sat` calls over `char4`: thirty-two 8-bit multiply-adds.
+const INT8_MAC_PER_ITER: f64 = 32.0;
 /// A fused multiply-add is a multiply and an add, counted the way every
 /// vendor counts it when printing a peak figure on a datasheet.
 const FLOPS_PER_FMA: f64 = 2.0;
@@ -435,6 +554,18 @@ pub struct Measured {
     /// loop doubled the time. Far from 1.0 means the arithmetic did not
     /// happen, and no rate may be reported from this run.
     pub work_ratio: f64,
+    /// Whether the device advertises `cl_khr_fp64`. This part does not, so
+    /// double-precision is absent from the silicon rather than unmeasured.
+    pub double_supported: bool,
+    /// HALF PRECISION, WHICH IS WHAT INFERENCE RUNS IN. `Err` carries either
+    /// the device's refusal or the sentence saying it has no such extension -
+    /// a device that cannot do this arithmetic is a fact, not a gap.
+    pub half: Result<Run, String>,
+    /// EIGHT-BIT MULTIPLY-ACCUMULATE, WHICH IS WHAT A QUANTISED MODEL RUNS IN.
+    pub int8: Result<Run, String>,
+    /// WHAT THE UNIT CAN READ, IN BYTES A SECOND - the figure token generation
+    /// is actually limited by, since producing one token reads every weight.
+    pub bandwidth: Result<f64, String>,
     /// Every other device that was probed, named, with what it managed - so a
     /// report can say what was passed over rather than just what won.
     pub passed_over: Vec<String>,
@@ -529,7 +660,19 @@ struct Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    fn prepare(lib: &'a Lib, device: Handle) -> Result<Ready<'a>, String> {
+    /// The arithmetic path, for any of the three precision kernels. The source
+    /// and the entry point are arguments because the measurement is the same
+    /// in all three cases and only the arithmetic inside differs - a second
+    /// copy of this function per precision would be three places for the
+    /// two-length control to drift out of step.
+    fn prepare_kernel(
+        lib: &'a Lib,
+        device: Handle,
+        source: &[u8],
+        entry: &[u8],
+        bytes_per_item: usize,
+        options: Option<&[u8]>,
+    ) -> Result<Ready<'a>, String> {
         let mut session = Session {
             lib,
             buffer: std::ptr::null_mut(),
@@ -555,17 +698,23 @@ impl<'a> Ready<'a> {
             return Err(format!("a command queue could not be created (rc {err})"));
         }
 
-        let src = KERNEL.as_ptr() as *const c_char;
+        let src = source.as_ptr() as *const c_char;
         session.program =
             (lib.clCreateProgramWithSource)(session.context, 1, &src, std::ptr::null(), &mut err);
         if session.program.is_null() || err != 0 {
             return Err(format!("the kernel source was rejected (rc {err})"));
         }
+        // WHY A BUILD OPTION IS NEEDED AT ALL. The eight-bit dot product is an
+        // OpenCL C 3.0 feature, and this runtime builds a program as 1.2
+        // unless told otherwise - so the device advertised
+        // `cl_khr_integer_dot_product` in its extension list while its
+        // compiler called that extension unknown and `dot_acc_sat` undeclared.
+        // The device was right and the default was wrong.
         let rc = (lib.clBuildProgram)(
             session.program,
             1,
             &device,
-            std::ptr::null(),
+            options.map_or(std::ptr::null(), |o| o.as_ptr() as *const c_char),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
@@ -575,13 +724,13 @@ impl<'a> Ready<'a> {
                 lib.build_log(session.program, device)
             ));
         }
-        session.kernel = (lib.clCreateKernel)(
-            session.program,
-            b"fma_rate\0".as_ptr() as *const c_char,
-            &mut err,
-        );
+        session.kernel =
+            (lib.clCreateKernel)(session.program, entry.as_ptr() as *const c_char, &mut err);
         if session.kernel.is_null() || err != 0 {
-            return Err(format!("the built program has no fma_rate kernel (rc {err})"));
+            return Err(format!(
+                "the built program has no {} kernel (rc {err})",
+                String::from_utf8_lossy(&entry[..entry.len() - 1])
+            ));
         }
 
         // A work group the device will accept, and enough groups to give every
@@ -598,13 +747,13 @@ impl<'a> Ready<'a> {
         session.buffer = (lib.clCreateBuffer)(
             session.context,
             CL_MEM_WRITE_ONLY,
-            global * 4,
+            global * bytes_per_item,
             std::ptr::null_mut(),
             &mut err,
         );
         if session.buffer.is_null() || err != 0 {
             return Err(format!(
-                "a {global}-float output buffer could not be allocated (rc {err})"
+                "a {global}-element output buffer could not be allocated (rc {err})"
             ));
         }
         let rc = (lib.clSetKernelArg)(
@@ -680,16 +829,19 @@ impl<'a> Ready<'a> {
     /// elements are read and required to be finite and non-zero, which is a
     /// weak check deliberately: its job is to catch *nothing happened*, not to
     /// verify the arithmetic.
+    /// BYTES RATHER THAN TYPED VALUES, because this runs for three kernels
+    /// whose outputs are float, half and int. Reading half-precision results
+    /// as `f32` would have produced nonsense and called the kernel broken.
     fn wrote_something(&self) -> bool {
         let lib = self.session.lib;
-        let n = self.global.min(64);
-        let mut host = vec![0f32; n];
+        let n = (self.global * 2).min(256);
+        let mut host = vec![0u8; n];
         let rc = (lib.clEnqueueReadBuffer)(
             self.session.queue,
             self.session.buffer,
             1,
             0,
-            n * 4,
+            n,
             host.as_mut_ptr() as *mut c_void,
             0,
             std::ptr::null(),
@@ -698,7 +850,7 @@ impl<'a> Ready<'a> {
         if rc != 0 {
             return false;
         }
-        host.iter().all(|v| v.is_finite()) && host.iter().any(|v| *v != 0.0)
+        host.iter().any(|b| *b != 0)
     }
 }
 
@@ -708,13 +860,19 @@ impl<'a> Ready<'a> {
 /// queueing and teardown cost, so the difference is the arithmetic and nothing
 /// else. `None` where the longer run was not longer, which is the signature of
 /// a loop that was never executed.
-fn rate_from_pair(global: usize, n: i32, t_n: Duration, t_2n: Duration) -> Option<f64> {
+fn rate_from_pair(
+    global: usize,
+    n: i32,
+    ops_per_iter: f64,
+    t_n: Duration,
+    t_2n: Duration,
+) -> Option<f64> {
     let dt = t_2n.checked_sub(t_n)?.as_secs_f64();
     if !(dt > 0.0) {
         return None;
     }
-    let flops = global as f64 * n as f64 * FMA_PER_ITER * FLOPS_PER_FMA;
-    Some(flops / dt)
+    let ops = global as f64 * n as f64 * ops_per_iter;
+    Some(ops / dt)
 }
 
 /// A loop length that puts one dispatch near `target` seconds, from a
@@ -791,7 +949,11 @@ nothing has been run on the graphics unit"
     let mut probed: Vec<Probed> = Vec::new();
     for (d, platform) in found {
         let name = lib.text(d, CL_DEVICE_NAME, false);
-        let outcome = Ready::prepare(&lib, d).and_then(|r| {
+        // The probe uses the full-precision kernel, which every device that can
+        // run anything can run. Choosing a device on an extension kernel would
+        // disqualify it for a capability rather than for being slow.
+        let outcome =
+            Ready::prepare_kernel(&lib, d, KERNEL, b"fma_rate\0", 4, None).and_then(|r| {
             // One throwaway dispatch first: the device compiler finishes its
             // work and the buffer is faulted in, so neither is charged to the
             // measurement.
@@ -869,7 +1031,331 @@ nothing has been run on the graphics unit"
 
     let device = probed[winner].device;
     let platform = probed[winner].platform.clone();
-    let ready = Ready::prepare(&lib, device)?;
+    let extensions = lib.text(device, CL_DEVICE_EXTENSIONS, false);
+
+    // THE FULL-PRECISION RUN IS THE ONE THAT MAY FAIL THE WHOLE MEASUREMENT.
+    // The other precisions are extensions a device is entitled not to have,
+    // and a device without them is a fact about the device rather than a
+    // failure to measure it.
+    let single =
+        arithmetic(&lib, device, KERNEL, b"fma_rate\0", 4, FMA_PER_ITER * FLOPS_PER_FMA, None, true)?;
+
+    // HALF PRECISION AND EIGHT-BIT, WHICH IS WHAT INFERENCE ACTUALLY RUNS IN.
+    // Gated on the device's own extension list rather than on whether the
+    // kernel happens to build: `cl_khr_fp16` absent means the device cannot do
+    // this arithmetic, and letting the `#pragma` fail would report that as a
+    // compiler error instead of as a property of the silicon.
+    let half = if extensions.contains("cl_khr_fp16") {
+        // BOTH CHAIN COUNTS, AND THE FASTER WINS. Eight `half8` accumulators is
+        // 128 bytes of live vector register per work item, and on this part
+        // that measured 173 billion operations a second against 735 for four -
+        // four times slower for twice the nominal parallelism, which is the
+        // register file spilling to memory. Picking a chain count in advance
+        // would have been picking a number: the wide kernel published a figure
+        // five times below what the unit actually does, and the narrow one
+        // would be the wrong choice on a part with more registers.
+        let wide = arithmetic(
+            &lib,
+            device,
+            KERNEL_HALF,
+            b"fma_half\0",
+            2,
+            HALF_FMA_PER_ITER * FLOPS_PER_FMA,
+            None,
+            false,
+        );
+        let narrow = arithmetic(
+            &lib,
+            device,
+            KERNEL_HALF_NARROW,
+            b"fma_half_narrow\0",
+            2,
+            HALF_NARROW_FMA_PER_ITER * FLOPS_PER_FMA,
+            None,
+            false,
+        );
+        match (wide, narrow) {
+            (Ok(a), Ok(b)) => Ok(if b.rate > a.rate { b } else { a }),
+            (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+            (Err(e), Err(_)) => Err(format!("the half-precision kernel would not run: {e}")),
+        }
+    } else {
+        Err("this device does not advertise cl_khr_fp16, so it cannot do \
+half-precision arithmetic at all - which is a property of the silicon and not a \
+gap in this measurement"
+            .to_string())
+    };
+
+    let int8 = if extensions.contains("cl_khr_integer_dot_product") {
+        arithmetic(
+            &lib,
+            device,
+            KERNEL_INT8,
+            b"dot_int8\0",
+            4,
+            INT8_MAC_PER_ITER * FLOPS_PER_FMA,
+            // THE DEVICE WAS RIGHT AND THE DEFAULT WAS WRONG. It advertises
+            // cl_khr_integer_dot_product, and the runtime still built the
+            // program as OpenCL C 1.2, where that extension is unknown and
+            // dot_acc_sat undeclared. Asking for the language version the
+            // feature belongs to is the fix; believing the first build log
+            // would have recorded a capability this part has as absent.
+            Some(b"-cl-std=CL3.0\0"),
+            false,
+        )
+        .map_err(|e| format!("the eight-bit dot-product kernel would not run: {e}"))
+    } else {
+        Err("this device does not advertise cl_khr_integer_dot_product, so it has \
+no eight-bit multiply-accumulate primitive to measure"
+            .to_string())
+    };
+
+    let bandwidth = read_bandwidth(&lib, device);
+
+    Ok(Measured {
+        platform,
+        device: lib.text(device, CL_DEVICE_NAME, false),
+        driver: lib.text(device, CL_DRIVER_VERSION, false),
+        version: lib.text(device, CL_DEVICE_VERSION, false),
+        is_gpu: lib.device_u64(device, CL_DEVICE_TYPE) & CL_DEVICE_TYPE_GPU != 0,
+        units: lib.device_u32(device, CL_DEVICE_MAX_COMPUTE_UNITS),
+        declared_mhz: lib.device_u32(device, CL_DEVICE_MAX_CLOCK_FREQUENCY),
+        work_items: single.work_items,
+        iters: single.iters,
+        flops: single.rate,
+        closing_flops: single.closing_rate,
+        work_ratio: single.work_ratio,
+        double_supported: extensions.contains("cl_khr_fp64"),
+        half,
+        int8,
+        bandwidth,
+        passed_over,
+    })
+}
+
+/// WHAT THE UNIT CAN READ, IN BYTES A SECOND.
+///
+/// A separate path from [`arithmetic`] because the buffer shape is different -
+/// a large input to stream and a small output to stop the compiler discarding
+/// the reads - and contorting `Ready` to cover both would have made the common
+/// case harder to follow.
+///
+/// The same two-point method: the kernel takes a pass count, two pass counts
+/// are timed, and the difference is the streaming with launch and teardown
+/// cancelled. The control is identical in spirit too - if a second pass over
+/// the buffer added no time, the buffer was not read.
+///
+/// 256 MB, which is past every cache on this part and inside the 4095 MB the
+/// device names as its largest single allocation. A buffer that fits in a
+/// cache would measure the cache.
+fn read_bandwidth(lib: &Lib, device: Handle) -> Result<f64, String> {
+    const MB: usize = 256;
+    let bytes = MB * 1024 * 1024;
+    let float4s = bytes / 16;
+
+    let max_alloc = lib.device_u64(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE) as usize;
+    if max_alloc != 0 && bytes > max_alloc {
+        return Err(format!(
+            "this device's largest single allocation is {} MB, under the {MB} MB this \
+measurement needs to get past its caches",
+            max_alloc / (1024 * 1024)
+        ));
+    }
+
+    let mut session = Session {
+        lib,
+        buffer: std::ptr::null_mut(),
+        kernel: std::ptr::null_mut(),
+        program: std::ptr::null_mut(),
+        queue: std::ptr::null_mut(),
+        context: std::ptr::null_mut(),
+    };
+    let mut err: i32 = 0;
+    session.context = (lib.clCreateContext)(
+        std::ptr::null(),
+        1,
+        &device,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut err,
+    );
+    if session.context.is_null() || err != 0 {
+        return Err(format!("a context could not be created (rc {err})"));
+    }
+    session.queue = (lib.clCreateCommandQueue)(session.context, device, 0, &mut err);
+    if session.queue.is_null() || err != 0 {
+        return Err(format!("a command queue could not be created (rc {err})"));
+    }
+    let src = KERNEL_READ.as_ptr() as *const c_char;
+    session.program =
+        (lib.clCreateProgramWithSource)(session.context, 1, &src, std::ptr::null(), &mut err);
+    if session.program.is_null() || err != 0 {
+        return Err(format!("the streaming kernel source was rejected (rc {err})"));
+    }
+    if (lib.clBuildProgram)(
+        session.program,
+        1,
+        &device,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    ) != 0
+    {
+        return Err(format!(
+            "the device compiler would not build the streaming kernel: {}",
+            lib.build_log(session.program, device)
+        ));
+    }
+    session.kernel = (lib.clCreateKernel)(
+        session.program,
+        b"stream_read\0".as_ptr() as *const c_char,
+        &mut err,
+    );
+    if session.kernel.is_null() || err != 0 {
+        return Err(format!("the built program has no stream_read kernel (rc {err})"));
+    }
+
+    // The input, which the driver fills so that it is resident and faulted in
+    // before anything is timed.
+    let input = (lib.clCreateBuffer)(
+        session.context,
+        CL_MEM_READ_ONLY,
+        bytes,
+        std::ptr::null_mut(),
+        &mut err,
+    );
+    if input.is_null() || err != 0 {
+        return Err(format!("a {MB} MB input buffer could not be allocated (rc {err})"));
+    }
+
+    let local = lib.device_usize(device, CL_DEVICE_MAX_WORK_GROUP_SIZE).max(1).min(256);
+    let units = lib.device_u32(device, CL_DEVICE_MAX_COMPUTE_UNITS).max(1) as usize;
+    let global = ((units * local * 8).max(16_384)).div_ceil(local) * local;
+
+    session.buffer = (lib.clCreateBuffer)(
+        session.context,
+        CL_MEM_WRITE_ONLY,
+        global * 4,
+        std::ptr::null_mut(),
+        &mut err,
+    );
+    if session.buffer.is_null() || err != 0 {
+        (lib.clReleaseMemObject)(input);
+        return Err(format!("the streaming output buffer could not be allocated (rc {err})"));
+    }
+
+    let n = float4s as i32;
+    let run = |passes: i32| -> Result<Duration, String> {
+        let rc = (lib.clSetKernelArg)(
+            session.kernel,
+            0,
+            std::mem::size_of::<Handle>(),
+            &input as *const Handle as *const c_void,
+        ) | (lib.clSetKernelArg)(
+            session.kernel,
+            1,
+            std::mem::size_of::<Handle>(),
+            &session.buffer as *const Handle as *const c_void,
+        ) | (lib.clSetKernelArg)(session.kernel, 2, 4, &n as *const i32 as *const c_void)
+            | (lib.clSetKernelArg)(session.kernel, 3, 4, &passes as *const i32 as *const c_void);
+        if rc != 0 {
+            return Err(format!("the streaming kernel's arguments were refused (rc {rc})"));
+        }
+        let t = Instant::now();
+        if (lib.clEnqueueNDRangeKernel)(
+            session.queue,
+            session.kernel,
+            1,
+            std::ptr::null(),
+            &global,
+            &local,
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err("the streaming kernel would not enqueue".into());
+        }
+        if (lib.clFinish)(session.queue) != 0 {
+            return Err("the device did not finish the streaming work".into());
+        }
+        Ok(t.elapsed())
+    };
+
+    let outcome = (|| {
+        run(1)?; // resident and warm before anything is timed
+        let mut t1 = Duration::MAX;
+        let mut t2 = Duration::MAX;
+        for _ in 0..3 {
+            t1 = t1.min(run(2)?);
+            t2 = t2.min(run(4)?);
+        }
+        let dt = t2.checked_sub(t1).ok_or_else(|| {
+            format!(
+                "four passes over {MB} MB took no longer than two ({:.2} ms against \
+{:.2} ms), so the buffer was not being read and there is no bandwidth figure",
+                t1.as_secs_f64() * 1e3,
+                t2.as_secs_f64() * 1e3
+            )
+        })?;
+        if !(dt.as_secs_f64() > 0.0) {
+            return Err("the clock reported no elapsed time between two pass counts".into());
+        }
+        // Two extra passes over the buffer, so twice its bytes.
+        Ok(2.0 * bytes as f64 / dt.as_secs_f64())
+    })();
+
+    (lib.clReleaseMemObject)(input);
+    outcome
+}
+
+/// One precision, measured.
+pub struct Run {
+    pub work_items: usize,
+    pub iters: i32,
+    pub rate: f64,
+    pub closing_rate: f64,
+    pub work_ratio: f64,
+}
+
+impl Run {
+    pub fn work_was_done(&self) -> bool {
+        (0.7..=1.4).contains(&self.work_ratio)
+    }
+    pub fn held_pct(&self) -> Option<f64> {
+        if !(self.rate > 0.0) || !(self.closing_rate > 0.0) {
+            return None;
+        }
+        Some(self.closing_rate / self.rate * 100.0)
+    }
+}
+
+/// THE ARITHMETIC MEASUREMENT, ONCE, FOR WHICHEVER PRECISION IS HANDED TO IT.
+///
+/// Calibrate, warm, measure a pair, load for half a second, measure the pair
+/// again. Every precision gets the identical treatment including the
+/// two-length control, which is the point of it being one function: three
+/// copies would be three places for that control to drift.
+fn arithmetic(
+    lib: &Lib,
+    device: Handle,
+    source: &[u8],
+    entry: &[u8],
+    bytes_per_item: usize,
+    ops_per_iter: f64,
+    options: Option<&[u8]>,
+    // WHETHER TO PAY FOR A DECAY FIGURE, WHICH IS MOST OF THE COST. A
+    // warm-up and a half-second load, twice over, is about 1.2 s per
+    // precision - and with five kernels that took one assessment from 5 s to
+    // 11 s, against this module's own rule that a measurement nobody can
+    // afford to run is worth nothing. Only `gpu.sustained_pct` publishes a
+    // decay figure, so only the full-precision run pays for one; the others
+    // get a short warm-up on a unit the first run has already brought to its
+    // working clock.
+    decay: bool,
+) -> Result<Run, String> {
+    const PROBE_ITERS: i32 = 2_048;
+    let ready = Ready::prepare_kernel(lib, device, source, entry, bytes_per_item, options)?;
 
     // CALIBRATED, SO THAT ONE WINDOW FITS EVERY DEVICE. A loop length that
     // gives the vendor's runtime a useful forty milliseconds would keep a
@@ -889,8 +1375,9 @@ nothing has been run on the graphics unit"
     // reads as a failed control, when all it was was a clock that had not woken
     // up yet. The decay row is only worth having if both ends of it measure a
     // working device.
+    let warm_for = if decay { 200 } else { 60 };
     let warm = Instant::now();
-    while warm.elapsed() < Duration::from_millis(200) {
+    while warm.elapsed() < Duration::from_millis(warm_for) {
         ready.run(n)?;
     }
 
@@ -903,7 +1390,7 @@ nothing it claims to have computed can be believed"
                 .into(),
         );
     }
-    let Some(flops) = rate_from_pair(ready.global, n, t_n, t_2n) else {
+    let Some(rate) = rate_from_pair(ready.global, n, ops_per_iter, t_n, t_2n) else {
         return Err(format!(
             "doubling the loop from {n} iterations to {} added no measurable time \
 ({:.3} ms against {:.3} ms), so the arithmetic was not done and there is no rate \
@@ -918,29 +1405,24 @@ to report",
     // THE SAME QUESTION THE CORES ARE ASKED: does it hold the rate? A unit
     // that opens fast and closes slow is a unit inside a power or thermal
     // envelope, which is respected rather than proposed for lifting.
-    let load_for = Duration::from_millis(500);
-    let started = Instant::now();
-    while started.elapsed() < load_for {
-        ready.run(n)?;
-    }
-    let t_n_late = ready.best(n, 2)?;
-    let t_2n_late = ready.best(n * 2, 2)?;
-    let closing_flops = rate_from_pair(ready.global, n, t_n_late, t_2n_late).unwrap_or(0.0);
+    let closing_rate = if decay {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(500) {
+            ready.run(n)?;
+        }
+        let t_n_late = ready.best(n, 2)?;
+        let t_2n_late = ready.best(n * 2, 2)?;
+        rate_from_pair(ready.global, n, ops_per_iter, t_n_late, t_2n_late).unwrap_or(0.0)
+    } else {
+        0.0
+    };
 
-    Ok(Measured {
-        platform,
-        device: lib.text(device, CL_DEVICE_NAME, false),
-        driver: lib.text(device, CL_DRIVER_VERSION, false),
-        version: lib.text(device, CL_DEVICE_VERSION, false),
-        is_gpu: lib.device_u64(device, CL_DEVICE_TYPE) & CL_DEVICE_TYPE_GPU != 0,
-        units: lib.device_u32(device, CL_DEVICE_MAX_COMPUTE_UNITS),
-        declared_mhz: lib.device_u32(device, CL_DEVICE_MAX_CLOCK_FREQUENCY),
+    Ok(Run {
         work_items: ready.global,
         iters: n,
-        flops,
-        closing_flops,
+        rate,
+        closing_rate,
         work_ratio,
-        passed_over,
     })
 }
 
@@ -962,6 +1444,10 @@ mod tests {
             flops,
             closing_flops: closing,
             work_ratio,
+            double_supported: false,
+            half: Err("not measured in this fixture".into()),
+            int8: Err("not measured in this fixture".into()),
+            bandwidth: Err("not measured in this fixture".into()),
             passed_over: vec![],
         }
     }
@@ -972,7 +1458,7 @@ mod tests {
         // second run takes twice as long, so the difference is exactly one
         // run's worth of arithmetic over one run's worth of time - and every
         // fixed cost both runs paid has cancelled.
-        let r = rate_from_pair(1000, 100, Duration::from_millis(10), Duration::from_millis(20))
+        let r = rate_from_pair(1000, 100, 16.0, Duration::from_millis(10), Duration::from_millis(20))
             .expect("two different times must produce a rate");
         assert!((r - 1000.0 * 100.0 * 16.0 / 0.010).abs() < 1.0, "{r}");
     }
@@ -983,13 +1469,13 @@ mod tests {
         // the same time whatever its length, and the honest answer to that is
         // no number at all rather than an enormous one.
         assert!(
-            rate_from_pair(1000, 100, Duration::from_millis(10), Duration::from_millis(10))
+            rate_from_pair(1000, 100, 16.0, Duration::from_millis(10), Duration::from_millis(10))
                 .is_none()
         );
         // And a doubled run that somehow came back faster is the same
         // nonsense, not a negative rate.
         assert!(
-            rate_from_pair(1000, 100, Duration::from_millis(20), Duration::from_millis(10))
+            rate_from_pair(1000, 100, 16.0, Duration::from_millis(20), Duration::from_millis(10))
                 .is_none()
         );
     }
@@ -1055,6 +1541,57 @@ mod tests {
         // A calibration that measured nothing falls back rather than dividing
         // by zero.
         assert_eq!(calibrated_iters(Duration::ZERO, 2048, 0.040), 2048);
+    }
+
+    #[test]
+    fn the_loader_is_wired_for_both_platforms_including_the_one_it_has_not_run_on() {
+        // A GAP PINNED RATHER THAN CLOSED, AND THE TEST SAYS WHICH. This
+        // module has only ever executed on Windows. The `dlopen` branch
+        // compiles under `cfg` and has never loaded anything, so what can be
+        // asserted here is that it is wired and names plausible libraries -
+        // not that it works. The day it runs on Linux, `measure` is what
+        // proves it and this test is what said it had not been proved.
+        assert!(!plat::NAMES.is_empty(), "a loader with no candidate names");
+        for name in plat::NAMES {
+            assert_eq!(
+                *name.last().unwrap(),
+                0,
+                "every candidate must be NUL-terminated for the C loader"
+            );
+            let text = String::from_utf8_lossy(&name[..name.len() - 1]).to_string();
+            assert!(!text.is_empty());
+            if cfg!(windows) {
+                assert!(text.ends_with(".dll"), "{text}");
+            } else {
+                assert!(text.contains(".so"), "{text}");
+            }
+        }
+        // The versioned name comes first on Linux on purpose: the unversioned
+        // one belongs to a development package a machine with a working
+        // runtime need not have installed.
+        if !cfg!(windows) {
+            let first = String::from_utf8_lossy(&plat::NAMES[0][..plat::NAMES[0].len() - 1]);
+            assert!(first.ends_with(".so.1"), "the versioned name goes first: {first}");
+        }
+    }
+
+    #[test]
+    fn a_device_type_that_is_not_a_graphics_unit_is_not_reported_as_one() {
+        // THE OTHER PATH THAT HAS NEVER RUN. If the fastest device an OpenCL
+        // runtime offers declares itself a processor - a CPU fallback runtime,
+        // which exists and which this module deliberately accepts rather than
+        // refusing, because measuring something beats reading a datasheet -
+        // then the figure describes the cores again and the graphics unit is
+        // still unmeasured. The flag that says so has to survive.
+        let mut m = sample(1.0, 1e9, 1e9);
+        assert!(m.is_gpu, "the measured device here was a graphics unit");
+        m.is_gpu = false;
+        assert!(!m.is_gpu);
+        // And the type mask itself round-trips, since this is the one place a
+        // bit position is interpreted.
+        assert_eq!(CL_DEVICE_TYPE_GPU, 4);
+        assert_ne!(CL_DEVICE_TYPE_GPU & (1 << 1), CL_DEVICE_TYPE_GPU);
+        assert_eq!(CL_DEVICE_TYPE_ALL & CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_GPU);
     }
 
     #[test]

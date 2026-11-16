@@ -208,7 +208,31 @@ impl Description {
         // identity flickered with it. An identity is over what can change an
         // output; a graphics throughput changes no byte of any artifact this
         // tool produces. See `gpu_compute` for the whole argument.
-        let mut s = String::from("librarian-description-v5\n");
+        // v6: WINDOWS HAS A PROCESSOR POWER POLICY AND THIS MODULE NOW READS
+        // IT. `cpu.governor` was `?` on every Windows machine - true, and
+        // useless, because the platform publishes an active power scheme and a
+        // boost mode and a throttle ceiling, and a shell could read all three.
+        // So that row gains a value and `cpu.max_freq_pct` arrives beside it,
+        // which is the Windows counterpart of a cpufreq ceiling below the
+        // silicon's own maximum and the one genuine imposed limit that was
+        // going unchecked here.
+        //
+        // v6 CARRIES A THIRD FACT, AND THIS LIST HAD NOT SAID SO. `cpu.vector_bits`
+        // joins the canonical form with them - how wide the vector units are, read
+        // from the processor's own feature bits. It belongs to this bump for the
+        // reason v5 covered two changes: nothing was committed between them, so one
+        // version describes all three and minting a v7 would put a line in this
+        // history that never described a machine. A version list that names two of
+        // the three facts it moved is the same fault as a probe that drops its row -
+        // the reader is told less than happened.
+        //
+        // THE COST IS A SECOND INVALIDATION IN TWO COMMITS, and it is taken
+        // deliberately rather than smuggled: v5 is committed and pushed, so a
+        // catalogue recorded against it exists and must not answer a v6
+        // question. A machine that reported `cpu.governor = ?` and a machine
+        // that reports its scheme are not the same description, and the whole
+        // point of this line is that nobody finds that out by accident.
+        let mut s = String::from("librarian-description-v6\n");
         for r in rows {
             if !r.is_fact() {
                 continue;
@@ -316,6 +340,25 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
+
+/// WHOSE CACHE HIERARCHY THIS IS, WHICH IS NOT THE WHOLE MACHINE'S.
+///
+/// Both platforms report the caches **cpu 0** belongs to and no other core's -
+/// the sysfs path reads `cpu0/cache`, and the kernel path filters on the
+/// mask's first bit. That was a fair simplification while every core on a
+/// machine was the same core. It is not one on a hybrid part, where a
+/// performance core and an efficiency core have different L2s and often
+/// different L2 sharing, so these rows describe one core type while the report
+/// reads as though they described the machine.
+///
+/// The ROW says so rather than this comment saying it, because `schedule.rs`
+/// divides the last level by the number of compilers it plans to run, and a
+/// figure that is only cpu 0's over-plans the other kind of core.
+const CACHE_IS_CPU_ZEROS_VIEW: &str =
+    "silicon - but this is the hierarchy CPU 0 SEES AND NOT THE MACHINE'S. \
+Both platforms read one core's caches here, which is the same answer for every \
+core on a uniform part and the wrong one on a hybrid part, where performance \
+and efficiency cores differ in their L2 and in what shares it";
 
 /// Where a saved Description lives, beside the catalogue it qualifies.
 pub fn description_path(catalogue_root: &Path) -> PathBuf {
@@ -435,11 +478,16 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
     // finished faster than it started, which nothing thermal can do. The
     // measurement has to come before the shell.
     cpu_rate(&mut resources);
+    // The floating-point side goes here, beside the integer rate and for the
+    // same reason: before the platform probe makes the machine busy.
+    cpu_float(&mut resources);
     cpu(&mut resources);
     caches(&mut resources);
     memory(&mut resources);
     memory_ceiling(&mut resources);
     memory_bandwidth(&mut resources);
+    memory_depth(&mut resources);
+    thermal(&mut resources);
     platform(&mut resources);
     power_policy(&mut resources);
     // ONCE, BEFORE THE PROBES, AND SHARED BY ALL OF THEM. What it qualifies is
@@ -457,6 +505,13 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
     accelerators(&mut resources);
     display(&mut resources);
     links(&mut resources);
+    // LAST, AND FOR THE OPPOSITE REASON THE CORES ARE FIRST. This one
+    // makes the machine busy with device traffic rather than with
+    // arithmetic, and it is the only row that writes to the disk, so
+    // nothing above it is measured on a machine this module has just
+    // given 96 MB of work to. It is handed the deduplicated list so a
+    // directory named twice is not written to twice.
+    storage_transfer(&mut resources, &seen);
     Description { resources }
 }
 
@@ -549,6 +604,24 @@ if($ctl){
       'DEVPKEY_PciDevice_MaxLinkSpeed' { $null=$o.Add("storage.link_gen_max=$($p.Data)") }
       'DEVPKEY_PciDevice_MaxLinkWidth' { $null=$o.Add("storage.link_width_max=$($p.Data)") }
     }
+  }
+}
+$ps='HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
+$act=(Get-ItemProperty $ps).ActivePowerScheme
+if($act){
+  $null=$o.Add("power.scheme_guid=$act")
+  $sub='54533251-82be-4824-96c1-47b60b740d00'
+  $settings=@(@('throttle_min','893dee8e-2bef-41e0-89c6-b55d0929964c'),@('throttle_max','bc5038f7-23e0-4960-96da-33abaf5935ec'),@('boost_mode','be337238-0d82-4146-a960-4f3749d470c7'))
+  foreach($s in $settings){
+    $k="$ps\$act\$sub\$($s[1])"
+    $ac=$null;$dc=$null
+    if(Test-Path $k){ $r=Get-ItemProperty $k; $ac=$r.ACSettingIndex; $dc=$r.DCSettingIndex }
+    if($null -eq $ac){
+      $d="HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\$sub\$($s[1])\DefaultPowerSchemeValues\$act"
+      if(Test-Path $d){ $r=Get-ItemProperty $d; $ac=$r.ACSettingIndex; $dc=$r.DCSettingIndex }
+    }
+    if($null -ne $ac){ $null=$o.Add("power.$($s[0])_ac=$ac") }
+    if($null -ne $dc){ $null=$o.Add("power.$($s[0])_dc=$dc") }
   }
 }
 $svc=@(Get-Service|Where-Object {$_.Status -eq 'Running' -and $_.DisplayName -match 'Dynamic Tuning|Dynamic Platform|Thermal Framework'})
@@ -764,12 +837,154 @@ fn governor(out: &mut Vec<Resource>) {
                 },
             });
         }
-        Err(_) => out.push(Resource {
-            class: None,
-            name: "cpu.governor".into(),
-            value: "?".into(),
-            limit: Limit::Unmeasured("no cpufreq governor exposed".into()),
-        }),
+        // NOT "no cpufreq governor exposed" ANY MORE, WHICH WAS TRUE AND
+        // USELESS. A platform without cpufreq still has a processor power
+        // policy; Windows publishes one and this module reported `?` for it
+        // while a shell two directories away could read it. The row said
+        // nothing about the machine and everything about where we had looked.
+        Err(_) => out.extend(governor_rows(
+            win("power.scheme_guid"),
+            win("power.boost_mode_ac").and_then(|v| v.parse::<u32>().ok()),
+            win("power.throttle_max_ac").and_then(|v| v.parse::<u32>().ok()),
+            win("power.throttle_max_dc").and_then(|v| v.parse::<u32>().ok()),
+            win("power.throttle_min_ac").and_then(|v| v.parse::<u32>().ok()),
+        )),
+    }
+}
+
+/// WINDOWS' ANSWER TO A GOVERNOR, WHICH IS THREE SETTINGS RATHER THAN ONE
+/// WORD.
+///
+/// Linux hands over a single token - `powersave`, `performance`, `schedutil` -
+/// and the whole policy is in it. Windows splits the same question up:
+///
+/// - **the active power scheme**, which is the closest thing to the governor's
+///   name and the thing a person actually chooses;
+/// - **`PERFBOOSTMODE`**, which decides whether turbo happens at all and is
+///   therefore the setting with teeth;
+/// - **`PROCTHROTTLEMAX`**, a percentage ceiling on the processor, which is
+///   the exact counterpart of `scaling_max_freq` sitting below
+///   `cpuinfo_max_freq` - the clean imposed limit [`frequency_cap`] catches on
+///   Linux and nothing caught here.
+///
+/// So this produces two rows: the policy, and the ceiling. The ceiling is the
+/// one that can be a finding. On the machine this was written for it reads 100
+/// and is `Unrestricted`, which is the answer being right rather than the check
+/// being absent - and that distinction is the whole reason the row exists
+/// instead of a comment saying Windows has no governor.
+///
+/// THE AC VALUE DECIDES THE VERDICT AND THE DC VALUE IS RECORDED BESIDE IT. A
+/// lower ceiling on battery is power management doing its job and must not be
+/// reported as a cap; a lower ceiling on mains is somebody's policy. Reading
+/// which one is in force would cost another CIM call, so the row classifies the
+/// unconstrained state and says what the other one is.
+fn governor_rows(
+    scheme: Option<&str>,
+    boost: Option<u32>,
+    ceiling_ac: Option<u32>,
+    ceiling_dc: Option<u32>,
+    floor_ac: Option<u32>,
+) -> Vec<Resource> {
+    let mut out = Vec::new();
+
+    match scheme {
+        Some(guid) => {
+            let name = power_scheme_name(guid);
+            let boost_name = boost.map(boost_mode_name).unwrap_or("boost mode unread");
+            let value = format!("{name}, {boost_name}");
+            // Turbo switched off by policy is the strongest finding available
+            // here: the silicon's whole upper range withheld by a setting.
+            let limit = if boost == Some(0) {
+                Limit::Imposed(format!(
+                    "the power scheme is {name} and processor boost is DISABLED by \
+policy, so the part is held at its base clock and its entire turbo range is \
+withheld by a setting rather than by thermals"
+                ))
+            } else if name == "Power saver" {
+                Limit::Imposed(
+                    "a policy default, not a thermal limit - the same finding this \
+module reports for a `powersave` governor on Linux"
+                        .into(),
+                )
+            } else {
+                Limit::Unrestricted
+            };
+            out.push(Resource::fact("cpu.governor", value, limit));
+        }
+        None => out.push(Resource::fact(
+            "cpu.governor",
+            "?",
+            unlooked(
+                "neither a cpufreq governor nor a Windows power scheme could be read \
+here, so this machine's processor power policy is unknown",
+            ),
+        )),
+    }
+
+    match (ceiling_ac, ceiling_dc) {
+        (Some(ac), dc) if ac < 100 => out.push(Resource::fact(
+            "cpu.max_freq_pct",
+            format!("{ac} of 100"),
+            Limit::Imposed(format!(
+                "the processor is held at {ac}% of its range on mains by the active \
+power scheme, {}% below what the hardware offers. This is the same shape of limit \
+as a cpufreq ceiling below the silicon's own maximum: a setting, not a thermal \
+event, and the cheapest of all to lift{}",
+                100 - ac,
+                match dc {
+                    Some(d) if d != ac => format!(" (on battery it is {d}%)"),
+                    _ => String::new(),
+                }
+            )),
+        )),
+        (Some(ac), _) => out.push(Resource::fact(
+            "cpu.max_freq_pct",
+            ac.to_string(),
+            Limit::Unrestricted,
+        )),
+        (None, _) => out.push(Resource::fact(
+            "cpu.max_freq_pct",
+            "?",
+            unlooked("no processor throttle ceiling could be read on this platform"),
+        )),
+    }
+    // The floor is read and deliberately not a row of its own: a low minimum
+    // processor state is how a machine idles cheaply and is not a limit on what
+    // it can do when asked. It belongs in the note or nowhere.
+    let _ = floor_ac;
+    out
+}
+
+/// The schemes Windows ships, by the GUIDs it ships them under.
+///
+/// A custom scheme keeps the head of its GUID so that two different custom
+/// schemes do not hash to one machine. The friendly name is NOT read from the
+/// registry: the `(default)` value beside the scheme key is empty on this
+/// machine, so it would produce a blank for a row that is in the identity.
+fn power_scheme_name(guid: &str) -> String {
+    match guid.trim().to_ascii_lowercase().as_str() {
+        "381b4222-f694-41f0-9685-ff5bb260df2e" => "Balanced".into(),
+        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => "High performance".into(),
+        "a1841308-3541-4fab-bc81-f71556f20b4a" => "Power saver".into(),
+        "e9a42b02-d5df-448d-aa00-03f14749eb61" => "Ultimate performance".into(),
+        other => format!(
+            "a custom scheme {}",
+            other.split('-').next().unwrap_or("unknown")
+        ),
+    }
+}
+
+/// `PERFBOOSTMODE`, which is the setting that decides whether turbo happens.
+fn boost_mode_name(mode: u32) -> &'static str {
+    match mode {
+        0 => "boost disabled",
+        1 => "boost enabled",
+        2 => "boost aggressive",
+        3 => "boost efficient",
+        4 => "boost efficient aggressive",
+        5 => "boost aggressive at guaranteed",
+        6 => "boost efficient aggressive at guaranteed",
+        _ => "boost mode unrecognised",
     }
 }
 
@@ -829,7 +1044,7 @@ fn caches(out: &mut Vec<Resource>) {
         out.push(Resource::fact(
             &format!("cache.l{level}.{}", kind.to_lowercase()),
             format!("{size} shared by cpu {shared}"),
-            Limit::Physical("silicon".into()),
+            Limit::Physical(CACHE_IS_CPU_ZEROS_VIEW.into()),
         ));
     }
     if !found {
@@ -884,7 +1099,20 @@ fn memory_bandwidth(out: &mut Vec<Resource>) {
         "memory.copy_mb_s",
         format!("{mb_s:.0}"),
         bucket_2x(mb_s),
-        Limit::Physical("bus and controller".into()),
+        // THE ROW STATES WHAT IT IS NOT, because what it is not is the figure
+        // somebody will reach for. This is ONE THREAD copying, so it is a
+        // floor and not this machine's bandwidth: a memory controller is
+        // saturated by several cores at once and a single core cannot keep
+        // enough requests outstanding to do it. There is no latency figure
+        // here either, and no per-channel one. An integrated graphics unit's
+        // throughput depends on all three, and this row answers one of them.
+        Limit::Physical(
+            "bus and controller, measured by one thread copying a buffer past every \
+cache. A FLOOR RATHER THAN THIS MACHINE'S BANDWIDTH: one core cannot keep enough \
+requests in flight to saturate a controller that several can, and this row \
+carries no latency figure and no per-channel one"
+                .into(),
+        ),
     ));
     // The one check that costs nothing: a copy nobody else is competing for
     // tells us the floor, and a buffer this size is past every cache.
@@ -901,7 +1129,598 @@ fn bucket_2x(v: f64) -> String {
     while b * 2.0 <= v {
         b *= 2.0;
     }
-    format!(">={b:.0}")
+    // AND DOWNWARD, WHICH THE FIRST VERSION COULD NOT DO. It started at
+    // one and only ever doubled, so every value below one came back as
+    // ">=1" - a bucket that asserts the opposite of what was measured.
+    // No row needed it until a per-file write cost came in under a
+    // millisecond. Every existing reading here is above one, so this
+    // changes nothing any row already says.
+    while b > v {
+        b /= 2.0;
+    }
+    if b >= 1.0 {
+        format!(">={b:.0}")
+    } else {
+        format!(">={b}")
+    }
+}
+
+// ------------------------------------------- the cores' floating-point side
+
+/// HOW WIDE THIS PART'S VECTOR UNITS ARE, AND WHAT THEY ACHIEVE.
+///
+/// `cpu.chain_ops_per_s` measures a dependent chain of integer arithmetic on
+/// purpose: it answers "how fast is one thing after another", which is what a
+/// compiler's inner loops mostly are. It is not a floating-point rate and the
+/// row says so, because the obvious thing to do with a graphics unit's
+/// throughput is to compare it against the processor's and those two numbers
+/// were not comparable.
+///
+/// These two rows make them comparable. The width is a capability and a fact;
+/// the rate is measured with the same two-length control the graphics kernels
+/// use, because an FMA loop is exactly the loop an optimiser is entitled to
+/// delete.
+fn cpu_float(out: &mut Vec<Resource>) {
+    let (bits, name) = vector_width();
+    out.push(Resource::fact(
+        "cpu.vector_bits",
+        bits.to_string(),
+        Limit::Physical(format!(
+            "{name}, so one instruction operates on {} single-precision lanes. A \
+capability of the silicon, read from the processor's own feature bits rather than \
+from a model name",
+            bits / 32
+        )),
+    ));
+
+    // AN UNOPTIMISED BUILD MEASURES THE BUILD, NOT THE MACHINE.
+    //
+    // This row read **4.3 GFLOP/s** the first time it ran, against the roughly
+    // 380 that four cores of sixteen single-precision lanes imply. The cause
+    // was not the silicon and not the kernel: `cargo build` is a debug build at
+    // `opt-level = 0`, where eight 256-bit accumulators in an array never reach
+    // registers and every iteration round-trips through memory.
+    //
+    // THE CONSEQUENCE IS WHY THIS GUARD EXISTS RATHER THAN A FOOTNOTE. The
+    // whole purpose of this row is to make `gpu.fma_flops_per_s` comparable,
+    // and 4.3 against the graphics unit's 890 would have reported a 200-fold
+    // advantage for offloading that does not exist. A wrong ratio here is worse
+    // than no ratio, because somebody would act on it.
+    //
+    // It applies to `cpu.chain_ops_per_s` for the same reason, and that row's
+    // note now says so.
+    if cfg!(debug_assertions) {
+        out.push(Resource::reading(
+            "cpu.fp32_flops_per_s",
+            match fma_rate() {
+                Ok((rate, _)) => format!("{rate:.0}"),
+                Err(_) => "?".into(),
+            },
+            "unmeasured",
+            Limit::Unmeasured(
+                "THIS BINARY IS UNOPTIMISED, so an arithmetic rate measured by it \
+describes the build and not the machine. At opt-level 0 the accumulators never \
+reach registers and this row read 4.3 GFLOP/s against the roughly 380 that this \
+part's core count and vector width imply - a figure which, set beside the graphics \
+unit's, would have claimed a 200-fold advantage for offloading that does not \
+exist. Run a release build to measure the processor"
+                    .into(),
+            ),
+        ));
+        return;
+    }
+
+    match fma_rate() {
+        Ok((rate, ratio)) if (0.7..=1.4).contains(&ratio) => {
+            out.push(Resource::reading(
+                "cpu.fp32_flops_per_s",
+                format!("{rate:.0}"),
+                bucket_2x(rate),
+                Limit::Physical(format!(
+                    "{:.1} GFLOP/s of single-precision fused multiply-add across all \
+cores, measured with the same two-length control the graphics kernels use - \
+doubling the loop changed the time by {:.0}%, so the arithmetic was performed. \
+THIS IS THE ROW THAT MAKES gpu.fma_flops_per_s MEAN SOMETHING: the two are the \
+same unit of the same work, so the ratio between them is what offloading buys \
+before any memory traffic is counted",
+                    rate / 1e9,
+                    ratio * 100.0
+                )),
+            ));
+        }
+        Ok((rate, ratio)) => out.push(Resource::reading(
+            "cpu.fp32_flops_per_s",
+            format!("{rate:.0}"),
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "doubling the loop changed the time by {:.0}% when it should have \
+changed it by about 100%, {}",
+                ratio * 100.0,
+                control_failure(ratio)
+            )),
+        )),
+        // AND THE ARM THAT USED TO DENY THE PART HAS THE INSTRUCTION. It now
+        // reports whichever of the three causes fired; see [`NoFmaRate`].
+        Err(why) => out.push(fp32_unmeasured(&why)),
+    }
+}
+
+/// The widest vector unit the processor advertises, from its own feature bits.
+fn vector_width() -> (u32, &'static str) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return (512, "AVX-512 is present");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return (256, "AVX2 is present and AVX-512 is not");
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            return (128, "SSE2 only");
+        }
+        (0, "no vector unit detected, which on this architecture should be impossible")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Every aarch64 has Advanced SIMD; SVE's width is not fixed and is not
+        // read here, which the row's figure therefore understates.
+        (128, "Advanced SIMD (NEON); any SVE width is not read here")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        (0, "no vector width is read for this architecture")
+    }
+}
+
+/// WHY A TWO-LENGTH CONTROL FAILED, WHICH IS NOT ONE CAUSE BUT TWO.
+///
+/// Every arithmetic rate in this module is taken from the difference between a
+/// run and a doubled one, and the control is that the time roughly doubles
+/// with the work. Three sites report that control failing - this file's
+/// processor rate, [`gpu_precision_row`] and [`gpu_rate_class`] - and all
+/// three used to name the same cause: the arithmetic was folded away. THAT IS
+/// THE DIAGNOSIS FOR ONE EDGE ONLY.
+///
+/// A compiler that deleted the loop makes the extra work free, so the ratio
+/// collapses towards zero. It cannot make the extra work cost MORE than
+/// proportionally. A ratio above the band is the machine changing between the
+/// two runs - a clock ramping down, a thread descheduled, a device taken by
+/// something else - and telling somebody their optimiser ate a loop when the
+/// truth is a busy machine sends them to fix the wrong thing. Both readings
+/// are correctly refused either way; only the sentence was wrong.
+///
+/// Measured here rather than imagined: `cpu.fp32_flops_per_s` failed at 219%
+/// on one assessment of this machine and at 31% on another, so both edges are
+/// real on one unchanging part and neither sentence covers the other.
+///
+/// The split is at 1.0 rather than at a band edge on purpose. Below one the
+/// extra work cost less than proportionally and above one it cost more, which
+/// is the physical meaning of the two cases and stays correct if the band
+/// itself is ever widened.
+fn control_failure(ratio: f64) -> &'static str {
+    if ratio < 1.0 {
+        "so the arithmetic was folded away rather than performed"
+    } else {
+        "so the extra work cost MORE than proportionally - which no optimiser can \
+cause, so what changed between the two runs was the machine and not the \
+arithmetic"
+    }
+}
+
+/// WHY THERE IS NO PROCESSOR RATE, WHICH WAS THREE CAUSES WEARING ONE SENTENCE.
+///
+/// `fma_rate` returned an `Option`, so every way of failing arrived as `None`
+/// and the row printed the only sentence there was: *this build has no
+/// fused-multiply-add path for this architecture*. Two of the three causes are
+/// not that.
+///
+/// On this machine the third one fired. The doubled loop finished no slower
+/// than the single one, there was no interval to divide the work by, and the
+/// report denied this part has the instruction TWO ROWS BENEATH a
+/// `cpu.vector_bits` of 512 that says it has AVX-512. A module whose purpose is
+/// to stop a machine being described by a wrong declaration issued one itself,
+/// which is worse than the wording defect above it: that one misnamed a cause,
+/// this one asserted an absent capability.
+///
+/// So the cause now travels with the refusal, and the distinction it carries is
+/// the one this module draws everywhere else. `Unlooked` is no probe: this part
+/// does not advertise the instructions, or this build measures no rate for this
+/// architecture, and nothing was timed. `Failed` is a probe that ran and
+/// produced nothing usable. The first takes [`unlooked`]'s wording about a row
+/// that is present and unanswered; the second must not, because something was
+/// looked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoFmaRate {
+    /// Nothing was timed, because there was no path to time.
+    Unlooked(&'static str),
+    /// The loops ran and left no interval to divide by.
+    Failed(&'static str),
+}
+
+/// The part does not advertise what the loop is built from.
+const NO_FMA_BITS: &str = "this processor does not advertise both AVX2 and fused \
+multiply-add, which this probe's loop is built from, so no floating-point rate was \
+timed and there is none to compare the graphics unit against";
+
+/// No probe exists here at all, which is a property of this build.
+///
+/// Unused on x86-64 by construction - the arm that returns it is compiled out
+/// here, and only the test build reads it. Suppressed rather than deleted,
+/// because it is the row's answer on every other architecture and the point of
+/// this change is that each cause keeps its own sentence.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+const NO_FMA_ARCH: &str = "a fused-multiply-add rate is measured only on x86-64 \
+here, so none was timed for this architecture and there is none to compare the \
+graphics unit against";
+
+/// THE SENTENCE THE DEFECT WAS. A probe that ran and came back with nothing to
+/// divide by, saying so, and explicitly not saying the part lacks the
+/// instruction - because it advertises it, and the loop ran.
+const FMA_NO_INTERVAL: &str = "doubling the loop did not make it take any longer \
+at all, so there is no difference between the two runs to divide the work by. THIS \
+IS NOT THE PART LACKING THE INSTRUCTION - it advertises AVX2 and fused \
+multiply-add and both loops ran. Either the arithmetic was folded away or the clock \
+cannot separate the two runs, and nothing measured here distinguishes those";
+
+/// The shorter run took no measurable time, so there is no baseline either.
+const FMA_NO_BASELINE: &str = "the clock reported no elapsed time for the shorter \
+of the two loops, so there is no interval to measure a rate against";
+
+/// The row for a processor rate there is none of, with its cause.
+///
+/// Pure over the cause so that both branches can be tested without a machine
+/// that exhibits them - which is how the defect survived: the only cause anyone
+/// could reproduce was the one whose sentence was correct.
+fn fp32_unmeasured(why: &NoFmaRate) -> Resource {
+    Resource::reading(
+        "cpu.fp32_flops_per_s",
+        "?",
+        "unmeasured",
+        match why {
+            NoFmaRate::Unlooked(what) => unlooked(what),
+            NoFmaRate::Failed(what) => Limit::Unmeasured((*what).to_string()),
+        },
+    )
+}
+
+/// ALL CORES, FUSED MULTIPLY-ADD, TIMED AT TWO LOOP LENGTHS.
+///
+/// Returns the rate and the control ratio. The intrinsics are reached through
+/// runtime detection rather than through build flags, deliberately: a figure
+/// that depended on how this binary was compiled would describe the build and
+/// not the machine, and this module's whole job is the machine.
+fn fma_rate() -> Result<(f64, f64), NoFmaRate> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::arch::is_x86_feature_detected!("fma")
+            || !std::arch::is_x86_feature_detected!("avx2")
+        {
+            return Err(NoFmaRate::Unlooked(NO_FMA_BITS));
+        }
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        // Eight 256-bit accumulators: sixty-four single-precision lanes in
+        // flight per thread, which is enough to cover the FMA latency without
+        // the register pressure that cost the graphics unit four times its
+        // half-precision rate.
+        const LANES: f64 = 64.0;
+        const FLOPS_PER_FMA: f64 = 2.0;
+        let run = |iters: u64| -> f64 {
+            let mut handles = Vec::new();
+            for _ in 0..threads {
+                handles.push(std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    unsafe { avx_fma(iters) };
+                    t.elapsed().as_secs_f64()
+                }));
+            }
+            // The slowest thread, because the work is finished when they all
+            // are and an average would flatter a machine with one slow core.
+            handles.into_iter().filter_map(|h| h.join().ok()).fold(0.0, f64::max)
+        };
+        let n: u64 = 2_000_000;
+        let t1 = run(n);
+        let t2 = run(n * 2);
+        let dt = t2 - t1;
+        // TWO DISTINCT FAILURES, AND NEITHER IS A MISSING INSTRUCTION.
+        if !(t1 > 0.0) {
+            return Err(NoFmaRate::Failed(FMA_NO_BASELINE));
+        }
+        if !(dt > 0.0) {
+            return Err(NoFmaRate::Failed(FMA_NO_INTERVAL));
+        }
+        let ops = threads as f64 * n as f64 * LANES * FLOPS_PER_FMA;
+        Ok((ops / dt, dt / t1))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Err(NoFmaRate::Unlooked(NO_FMA_ARCH))
+    }
+}
+
+/// Eight independent 256-bit FMA chains.
+///
+/// `target_feature` rather than a build flag, so one binary measures whatever
+/// machine it is run on. Reached only after `is_x86_feature_detected`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx_fma(iters: u64) {
+    use std::arch::x86_64::*;
+    let m = _mm256_set1_ps(1.000_000_1);
+    let c = _mm256_set1_ps(1e-8);
+    let mut a = [
+        _mm256_set1_ps(1.0),
+        _mm256_set1_ps(1.1),
+        _mm256_set1_ps(1.2),
+        _mm256_set1_ps(1.3),
+        _mm256_set1_ps(1.4),
+        _mm256_set1_ps(1.5),
+        _mm256_set1_ps(1.6),
+        _mm256_set1_ps(1.7),
+    ];
+    for _ in 0..iters {
+        for slot in a.iter_mut() {
+            *slot = _mm256_fmadd_ps(*slot, m, c);
+        }
+    }
+    // The results are consumed, so none of the arithmetic is dead.
+    let mut sum = _mm256_setzero_ps();
+    for slot in a.iter() {
+        sum = _mm256_add_ps(sum, *slot);
+    }
+    let mut buf = [0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), sum);
+    std::hint::black_box(buf);
+}
+
+// --------------------------------------------- what the memory system costs
+
+/// THE TWO FIGURES `memory.copy_mb_s` IS NOT.
+///
+/// That row is one thread copying, which the row now says is a floor: a single
+/// core cannot keep enough requests outstanding to saturate a controller that
+/// several can. These two fill the gap it names.
+///
+/// **Peak** is every core copying at once, which is the figure a parallel build
+/// and a graphics unit both actually compete for. **Latency** is a dependent
+/// pointer chase past every cache, which is the figure that decides what a
+/// pointer-heavy workload costs and which no bandwidth number predicts - a
+/// machine can have ample bandwidth and still stall on every load.
+fn memory_depth(out: &mut Vec<Resource>) {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    const MB: usize = 32;
+    let per_thread = MB * 1024 * 1024;
+
+    // A BARRIER, BECAUSE "AT ONCE" HAS TO BE MADE TRUE RATHER THAN ASSUMED.
+    //
+    // The first version let each thread time its own best-of-three copy and
+    // took the slowest. Nothing in that made the copies CONCURRENT: a thread's
+    // fastest attempt could land in a moment when the others had finished, so
+    // the figure mixed contended and uncontended copies. It reported **61,985
+    // MB/s** on a machine whose two 3200 MT/s channels cannot carry more than
+    // 51,200 - an impossible number, which is the only reason the flaw was
+    // visible at all.
+    //
+    // Now every thread waits at a barrier, one clock covers the whole set, and
+    // the figure is bytes moved divided by the window in which all of them
+    // were moving.
+    use std::sync::{Arc, Barrier};
+    let gate = Arc::new(Barrier::new(threads + 1));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        handles.push(std::thread::spawn(move || {
+            let src = vec![1u8; per_thread];
+            let mut dst = vec![0u8; per_thread];
+            dst.copy_from_slice(&src); // fault both in before anything is timed
+            gate.wait();
+            for _ in 0..3 {
+                dst.copy_from_slice(&src);
+            }
+            std::hint::black_box(&dst);
+        }));
+    }
+    gate.wait();
+    let t = std::time::Instant::now();
+    for h in handles {
+        let _ = h.join();
+    }
+    let window = t.elapsed().as_secs_f64();
+
+    // Three copies each, read and written, so six times the buffer per thread
+    // crosses the bus.
+    let mb_s = if window > 0.0 {
+        6.0 * (MB * threads) as f64 / window
+    } else {
+        0.0
+    };
+    // THE CEILING THE PARTS THEMSELVES IMPLY, AS A FALSIFIER. A figure above
+    // what the fitted modules can carry is not a fast machine, it is a wrong
+    // measurement - the same shape of check as a sustained rate above 100%.
+    let ceiling = declared_memory_ceiling_mb_s();
+    match (mb_s, ceiling) {
+        (m, _) if !(m > 0.0) => out.push(Resource::reading(
+            "memory.threads_copy_mb_s",
+            "?",
+            "unmeasured",
+            unlooked("no thread completed a timed copy"),
+        )),
+        (m, Some(c)) if m > c * 1.05 => out.push(Resource::reading(
+            "memory.threads_copy_mb_s",
+            format!("{m:.0}"),
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "this reads {m:.0} MB/s against the {c:.0} MB/s the fitted modules can \
+carry at their rated speed, which is impossible - so some of it was served from \
+cache or the threads were not all copying at once, and the figure is reported \
+without a verdict rather than believed"
+            )),
+        )),
+        (m, c) => out.push(Resource::reading(
+            "memory.threads_copy_mb_s",
+            format!("{m:.0}"),
+            bucket_2x(m),
+            Limit::Physical(format!(
+                "{threads} threads copying simultaneously behind a barrier, which is \
+what a parallel build and the graphics unit actually compete for. The \
+single-threaded row is a floor; this is the controller's own ceiling, and the ratio \
+between the two is how much of this machine's bandwidth one core can reach alone{}",
+                match c {
+                    Some(c) => format!(
+                        ". The fitted modules allow {c:.0} MB/s at their rated speed, so \
+this is {:.0}% of what the parts can carry",
+                        m / c * 100.0
+                    ),
+                    None => String::new(),
+                }
+            )),
+        )),
+    }
+
+    match memory_latency_ns() {
+        Some(ns) => out.push(Resource::reading(
+            "memory.latency_ns",
+            format!("{ns:.1}"),
+            bucket_2x(ns),
+            Limit::Physical(
+                "a dependent pointer chase through a buffer four times the last-level \
+cache, so every load misses and waits. THE FIGURE NO BANDWIDTH NUMBER PREDICTS: a \
+machine with ample bandwidth still stalls on every load in pointer-heavy code, \
+which is most of a compiler"
+                    .into(),
+            ),
+        )),
+        None => out.push(Resource::reading(
+            "memory.latency_ns",
+            "?",
+            "unmeasured",
+            unlooked("the pointer chase completed no measurable steps"),
+        )),
+    }
+}
+
+/// WHAT THE FITTED MODULES COULD CARRY, FROM THEIR OWN RATED SPEED.
+///
+/// A transfer rate per module is its rated mega-transfers a second times eight
+/// bytes, and the modules run in parallel across channels. This assumes one
+/// channel per module, which is true for the common one- and two-module
+/// configurations and wrong on a board that gangs two modules onto a channel -
+/// so it is a CEILING and used only to falsify a measurement that exceeds it,
+/// never to classify one that does not.
+///
+/// `None` where the module speeds were not readable, in which case a measured
+/// figure has nothing to be checked against and says so.
+fn declared_memory_ceiling_mb_s() -> Option<f64> {
+    let rated = win("memory.rated_mhz").and_then(|v| v.parse::<f64>().ok())?;
+    let modules = win("memory.modules").and_then(|v| v.parse::<f64>().ok())?;
+    if !(rated > 0.0) || !(modules > 0.0) {
+        return None;
+    }
+    // MT/s * 8 bytes per transfer = MB/s per module.
+    Some(rated * 8.0 * modules)
+}
+
+/// One dependent load after another, through a random permutation.
+///
+/// A random permutation rather than a stride, because a stride is what a
+/// prefetcher exists to defeat and a prefetched chase measures bandwidth
+/// wearing latency's clothes. Each step's address depends on the previous
+/// step's loaded value, so nothing can run ahead.
+fn memory_latency_ns() -> Option<f64> {
+    // 64 MB, which is past this machine's 12 MB last level by a factor of
+    // five. Sized in cache lines so each step lands on its own line.
+    const LINE: usize = 64;
+    const BYTES: usize = 64 * 1024 * 1024;
+    let steps = BYTES / LINE;
+    let mut next: Vec<u32> = (0..steps as u32).collect();
+    // A deterministic shuffle: no dependency, and the same walk every run so
+    // two assessments of one machine measure the same chase.
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    for i in (1..steps).rev() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = (state >> 33) as usize % (i + 1);
+        next.swap(i, j);
+    }
+    // Turn the permutation into a single cycle of line offsets.
+    let mut chase: Vec<usize> = vec![0; steps];
+    for i in 0..steps {
+        chase[next[i] as usize] = next[(i + 1) % steps] as usize;
+    }
+    let mut p = 0usize;
+    // Walk it once to fault the pages in before the clock starts.
+    for _ in 0..steps {
+        p = chase[p];
+    }
+    let laps = 4;
+    let t = std::time::Instant::now();
+    for _ in 0..laps {
+        for _ in 0..steps {
+            p = chase[p];
+        }
+    }
+    let elapsed = t.elapsed().as_secs_f64();
+    std::hint::black_box(p);
+    if !(elapsed > 0.0) {
+        return None;
+    }
+    Some(elapsed * 1e9 / (laps * steps) as f64)
+}
+
+// ------------------------------------------------------- can we see the heat
+
+/// THE THERMAL STATE, WHICH THIS PLATFORM DOES NOT PUBLISH - AND THAT IS NOW A
+/// MEASUREMENT RATHER THAN AN ABSENCE.
+///
+/// Gate 2 wants the thermal state recorded at the start and end of every run,
+/// and [`volatile_state`] reads Linux sysfs for it. On Windows that returned
+/// `unreadable` and the module left it there, which reads as *we did not look*.
+///
+/// Four sources were then tried on the machine this was written for and all
+/// four came back empty: `MSAcpi_ThermalZoneTemperature` returned no
+/// instances, `Win32_PerfFormattedData_Counters_ThermalZoneInformation`
+/// returned none, the `\Thermal Zone Information(*)\Temperature` counter
+/// reported no such instance, and `Win32_TemperatureProbe` returned five
+/// "Numeric Sensor" entries with every reading blank - the classic stub.
+///
+/// So the row says the platform does not expose it, names what was tried, and
+/// stays `Unmeasured` because a temperature is not something this module can
+/// derive. That is a different and much more useful statement than silence: it
+/// tells the next person a kernel driver is the only route, rather than
+/// sending them to look for an easier source that is not there.
+///
+/// A reading, not a fact, because installing such a driver would change the
+/// answer without changing the machine's outputs.
+fn thermal(out: &mut Vec<Resource>) {
+    let hottest = hottest_zone();
+    if hottest != "unreadable" {
+        out.push(Resource::reading(
+            "thermal.max_millicelsius",
+            hottest,
+            "readable",
+            Limit::Physical(
+                "the hottest zone the host exposes. The figure that explains a slow \
+run, and the one Gate 2 records at both ends of one"
+                    .into(),
+            ),
+        ));
+        return;
+    }
+    out.push(Resource::reading(
+        "thermal.max_millicelsius",
+        "?",
+        "not-exposed",
+        Limit::Unmeasured(
+            "this platform publishes no temperature to user space. Four sources were \
+tried and all four are empty here: MSAcpi_ThermalZoneTemperature returns no \
+instances, the thermal-zone performance counter has no instance, and \
+Win32_TemperatureProbe returns sensor entries with blank readings. A kernel driver \
+is the only remaining route, so this is the platform's limit rather than this \
+module's - and every decay figure in this report is therefore unexplained by \
+temperature, which is why they are stated as decay and never as thermal"
+                .into(),
+        ),
+    ));
 }
 
 // ------------------------------------------------------------ filesystem
@@ -1255,9 +2074,20 @@ nothing in this report is qualified by a decay figure"
         format!("{f:.0}"),
         bucket_2x(f),
         Limit::Physical(
-            "issue width and clock, measured together - and whatever else was \
+            if cfg!(debug_assertions) {
+                "issue width and clock, measured together - and whatever else was \
+running at the time, which is what the sustained row below is for. AND THIS BINARY \
+IS UNOPTIMISED: at opt-level 0 the chain below is compiled without keeping its \
+state in a register, so this figure is a property of the build as much as of the \
+machine. The floating-point row measured 90 times low for exactly this reason and \
+withholds its verdict; this one reports its number because the chain is simple \
+enough to remain a chain, and says so rather than letting the figure pass for the \
+silicon's"
+            } else {
+                "issue width and clock, measured together - and whatever else was \
 running at the time, which is what the sustained row below is for"
-                .into(),
+            }
+            .into(),
         ),
     ));
 
@@ -1639,23 +2469,43 @@ fn gpu_compute(out: &mut Vec<Resource>) {
                 "no-dispatch-path",
                 Limit::Unmeasured(why),
             ));
-            // Both measurements that would have followed, as rows that say
-            // they were not taken. A machine with no dispatch path reports the
-            // same row names as one with it, which is what stops a report from
-            // being read as a machine with no graphics throughput at all.
+            // EVERY MEASUREMENT THAT WOULD HAVE FOLLOWED, AS A ROW SAYING IT
+            // WAS NOT TAKEN - AND GETTING THIS WRONG ONCE IS WHY THE LIST IS
+            // SPELT OUT RATHER THAN SUMMARISED.
+            //
+            // This branch pushed three rows while the measured path pushed
+            // seven, so a machine whose dispatch was refused under load lost
+            // four of them. The gap register caught it within one suite run,
+            // which is the whole point of that test: a machine with no
+            // dispatch path must report the same row NAMES as one with it, or
+            // the report reads as a machine with no graphics throughput rather
+            // than as one nobody could measure.
+            for (name, what) in [
+                ("gpu.fma_flops_per_s", "a single-precision throughput"),
+                ("gpu.half_flops_per_s", "a half-precision throughput"),
+                ("gpu.int8_ops_per_s", "an eight-bit throughput"),
+                ("gpu.read_gb_s", "a bandwidth figure"),
+                ("gpu.sustained_pct", "a decay figure"),
+            ] {
+                out.push(Resource::reading(
+                    name,
+                    "?",
+                    "unmeasured",
+                    unlooked(format!(
+                        "no work could be dispatched to the graphics unit, so there is \
+{what} for it"
+                    )
+                    .as_str()),
+                ));
+            }
             out.push(Resource::reading(
-                "gpu.fma_flops_per_s",
+                "gpu.fp64",
                 "?",
                 "unmeasured",
-                unlooked("no work could be dispatched to the graphics unit, so there \
-is no throughput figure for it"),
-            ));
-            out.push(Resource::reading(
-                "gpu.sustained_pct",
-                "?",
-                "unmeasured",
-                unlooked("no work could be dispatched to the graphics unit, so there \
-is no decay figure for it"),
+                unlooked(
+                    "no dispatch path reached the unit, so its extension list was not \
+read and whether it supports double precision is unknown",
+                ),
             ));
             return;
         }
@@ -1686,6 +2536,97 @@ the rate below is not",
         limit,
     ));
 
+    // THE PRECISIONS INFERENCE ACTUALLY USES. Single precision is the one
+    // every datasheet quotes and very nearly the one nothing runs: a model's
+    // weights are half-precision or eight-bit, so these two rows are the ones
+    // that say what this unit would do with one.
+    //
+    // An `Err` here is not always a gap. A device that does not advertise
+    // `cl_khr_fp16` cannot do half-precision arithmetic at all, and that is a
+    // property of the silicon - so the row carries the sentence the runtime
+    // or the extension list gave, and the reader can tell "this part cannot"
+    // from "we did not look".
+    gpu_precision_row(out, "gpu.half_flops_per_s", &m.half, "half-precision");
+    gpu_precision_row(out, "gpu.int8_ops_per_s", &m.int8, "eight-bit");
+
+    out.push(Resource::reading(
+        "gpu.fp64",
+        if m.double_supported { "supported" } else { "absent" },
+        if m.double_supported { "supported" } else { "absent" },
+        if m.double_supported {
+            Limit::Unmeasured(
+                "the device advertises cl_khr_fp64 and nothing here has measured it \
+yet, so double-precision throughput is an open gap on this machine rather than a \
+missing capability"
+                    .into(),
+            )
+        } else {
+            Limit::Physical(
+                "the device does not advertise cl_khr_fp64, so it has no \
+double-precision arithmetic to measure. A capability the silicon lacks, not a \
+measurement this module skipped"
+                    .into(),
+            )
+        },
+    ));
+
+    // WHAT THE UNIT CAN READ, WHICH IS WHAT GENERATING A TOKEN IS LIMITED BY.
+    //
+    // An arithmetic rate says what a unit could do if the data were already in
+    // its registers. Producing one token reads every weight in a model once,
+    // so the figure that decides how fast that goes is bandwidth - and on a
+    // unit with no private memory it is the system's own bus being measured,
+    // shared with the cores that are also running.
+    match &m.bandwidth {
+        // THE SAME FALSIFIER THE PROCESSOR'S BANDWIDTH ROW GETS, AND FOR A
+        // BETTER REASON: this unit has no private memory, so it is reading the
+        // very modules whose rated speed sets the ceiling. A figure above what
+        // they can carry is not a fast unit, it is some of the buffer being
+        // served from a cache - and this row read 54.1 GB/s against a 51.2
+        // ceiling before the check was here.
+        Ok(bytes)
+            if declared_memory_ceiling_mb_s()
+                .is_some_and(|c| bytes / 1e6 > c * 1.05) =>
+        {
+            let gb = bytes / 1e9;
+            let ceiling = declared_memory_ceiling_mb_s().unwrap_or_default() / 1000.0;
+            out.push(Resource::reading(
+                "gpu.read_gb_s",
+                format!("{gb:.1}"),
+                "unmeasured",
+                Limit::Unmeasured(format!(
+                    "this reads {gb:.1} GB/s against the {ceiling:.1} GB/s the fitted \
+modules can carry at their rated speed. The unit has no private memory, so it \
+cannot exceed them: some of the buffer was served from a cache rather than from \
+the bus, and the figure is reported without a verdict rather than believed"
+                )),
+            ));
+        }
+        Ok(bytes) => {
+            let gb = bytes / 1e9;
+            out.push(Resource::reading(
+                "gpu.read_gb_s",
+                format!("{gb:.1}"),
+                bucket_2x(gb),
+                Limit::Physical(format!(
+                    "{gb:.1} GB/s streaming a 256 MB buffer past every cache on the \
+unit, taken from the difference between two pass counts so that launch cost \
+cancels. THIS IS THE CEILING ON TOKEN GENERATION, not the arithmetic rate above: \
+producing one token reads every weight once, so a model of N gigabytes cannot be \
+read faster than {gb:.1} divided by N times a second however fast the unit can \
+multiply. The unit has no private memory, so this is the system bus and the cores \
+are competing for it"
+                )),
+            ));
+        }
+        Err(why) => out.push(Resource::reading(
+            "gpu.read_gb_s",
+            "?",
+            "unmeasured",
+            Limit::Unmeasured(why.clone()),
+        )),
+    }
+
     // The decay row, on the same terms as the cores': a unit that opens fast
     // and closes slow is inside a power or thermal envelope, which this module
     // respects rather than proposes lifting.
@@ -1707,6 +2648,56 @@ the rate below is not",
                 "the closing measurement did not produce a rate, so there is no decay \
 figure from this run".into(),
             ),
+        )),
+    }
+}
+
+/// ONE PRECISION'S ROW, WITH THE SAME CONTROL THE FULL-PRECISION ROW GETS.
+///
+/// The two-length check applies per precision, not once for the device: a
+/// device compiler may fold a half-precision loop and keep a single-precision
+/// one, and a rate that survived the control in one precision is no evidence
+/// about another.
+fn gpu_precision_row(
+    out: &mut Vec<Resource>,
+    name: &str,
+    run: &Result<crate::gpu::Run, String>,
+    what: &str,
+) {
+    match run {
+        Err(why) => out.push(Resource::reading(
+            name,
+            "?",
+            "unmeasured",
+            Limit::Unmeasured(why.clone()),
+        )),
+        Ok(r) if !r.work_was_done() => out.push(Resource::reading(
+            name,
+            format!("{:.0}", r.rate),
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "doubling the {what} loop changed the time by {:.0}% when it should \
+have changed it by about 100%, {} and the rate is not evidence of anything",
+                r.work_ratio * 100.0,
+                control_failure(r.work_ratio)
+            )),
+        )),
+        Ok(r) => out.push(Resource::reading(
+            name,
+            format!("{:.0}", r.rate),
+            bucket_2x(r.rate),
+            Limit::Physical(format!(
+                "{:.1} billion {what} operations a second, measured by dispatch across \
+{} work items. Doubling the loop changed the time by {:.0}%, so the arithmetic was \
+performed, and the rate comes from the difference between the two runs{}",
+                r.rate / 1e9,
+                r.work_items,
+                r.work_ratio * 100.0,
+                match r.held_pct() {
+                    Some(h) => format!(". It held {h:.0}% of that rate under continuous load"),
+                    None => String::new(),
+                }
+            )),
         )),
     }
 }
@@ -1802,11 +2793,11 @@ fn gpu_rate_class(m: &crate::gpu::Measured) -> (String, Limit) {
             "unmeasured".into(),
             Limit::Unmeasured(format!(
                 "doubling the kernel's inner loop changed the time by {:.0}% when it \
-should have changed it by about 100%, so the arithmetic was folded away rather \
-than performed and the rate this run produced is not evidence of anything. A \
-device compiler is entitled to delete a loop nobody inspects, which is why the \
-kernel is run at two lengths at all",
-                m.work_ratio * 100.0
+should have changed it by about 100%, {} and the rate this run produced is not \
+evidence of anything. A device compiler is entitled to delete a loop nobody \
+inspects, which is why the kernel is run at two lengths at all",
+                m.work_ratio * 100.0,
+                control_failure(m.work_ratio)
             )),
         );
     }
@@ -2021,6 +3012,368 @@ not guessed"
 }
 
 
+// --------------------------------- what the storage path carries, by transfer
+
+/// One transfer, in megabytes, and how many of them are timed.
+///
+/// THE COST IS STATED HERE RATHER THAN DISCOVERED LATER. Every assessment
+/// writes the product of these two - 192 MB - to the first directory it can
+/// write in, and this is the first row in this module that costs WEAR rather
+/// than only time. On the two-terabyte part this was written against that is
+/// about one and a half ten-millionths of the drive's rated endurance, so a
+/// million assessments spend under a fifth of one percent of it. Negligible is
+/// a judgment, so it is written down beside the arithmetic that justifies it.
+///
+/// The time is the price that shows, and it is MEASURED rather than estimated:
+/// the probe times itself whole and the row reports what it cost.
+const TRANSFER_MB: usize = 64;
+const TRANSFER_WRITES: usize = 3;
+
+/// WHAT THE STORAGE PATH CARRIES, FROM BYTES ACTUALLY SENT DOWN IT.
+///
+/// [`links_rows`] already catches the gap this machine has - a gen 4 drive
+/// trained at gen 3, half the lanes' worth of bandwidth left on the table -
+/// and it catches it by comparing **two declarations with each other**. This
+/// module's whole argument is that a declaration is not a measurement:
+/// `cpu.registry_mhz` says 1690 MHz where the part's own model name, in the
+/// same registry key, says 2800. Nothing makes a link-speed register more
+/// trustworthy than a clock register, and until something moves bytes,
+/// `gen3 x4` is a number Windows read out of configuration space.
+///
+/// THE FIRST VERSION OF THIS USED THE TWO-LENGTH CONTROL AND THAT WAS WRONG,
+/// WHICH MEASURING IT IS HOW I FOUND OUT.
+///
+/// Everywhere else in this module a fixed cost sitting beside a proportional
+/// one is removed by timing the work at `n` and at `2n` and taking the rate
+/// from the difference. That control assumes the non-proportional part is
+/// FIXED. For a write it is not. The phases were timed separately - create,
+/// buffered write, flush to device, close - and on five pairs the flush of a
+/// 32 MB file ranged from 29 to 313 milliseconds while the flush of a 64 MB
+/// file ranged from 48 to 123. It is not proportional to the bytes and its
+/// variation is the same size as the whole signal, because `FlushFileBuffers`
+/// on this filesystem flushes what the volume has dirty and not only this
+/// file. The intercept of two points through that noise produced per-file
+/// costs of -147 ms, +2151 ms and -13 ms on three consecutive assessments:
+/// three answers, two of them negative, for one unchanging machine.
+///
+/// So the control here is repetition instead. The same transfer is written
+/// [`TRANSFER_WRITES`] times and the FASTEST is reported, because the fastest
+/// is the one least disturbed by whatever else the machine was doing, and the
+/// slow ones are measuring the rest of the machine rather than the path. The
+/// spread between fastest and slowest is reported with it, so a reader can see
+/// how much of that there was.
+///
+/// THREE THINGS THIS DELIBERATELY IS NOT.
+///
+/// It is not an unbuffered measurement. The stronger instrument is to open
+/// with the platform's no-buffering flag and bypass the page cache
+/// altogether, which wants sector-aligned buffers, sector-aligned lengths and
+/// a different open path per operating system. What is here instead is the
+/// ORDINARY path - `File::create`, `write_all`, `sync_all` - which is the path
+/// a compiler writing an object file takes, so the figure is the one a build
+/// gets rather than the one a benchmark gets. It includes the copy into the
+/// page cache and the flush of the volume, which makes it a FLOOR on what the
+/// device can do and never a ceiling - and the size of that was measured
+/// rather than asserted. The same writes without the flush read about 1300
+/// MB/s against 400 to 600 with it; and across six passes the WRITING PROCESS
+/// ITSELF accounted for 41% of the wall clock in its own CPU time, copying
+/// bytes into the page cache. A little under half of this figure is therefore
+/// the software path rather than the device, which is the whole reason it may
+/// only ever be read as a floor.
+///
+/// THE SCANNER WAS THE OBVIOUS SUSPECT AND IT IS INNOCENT, which is worth
+/// recording because the next person will suspect it too. Real-time protection
+/// is on here and the exclusion list needs an administrator to read, so it
+/// looked like the explanation for a figure a tenth of what the part is rated
+/// for. Its service spent 0.00 CPU SECONDS across six timed 64 MB writes. What
+/// is left is the software path above and a volume that is 85% full - a
+/// consumer part shrinks its fast write region as it fills - and neither of
+/// those is this module's to fix or to guess between, so the row reports the
+/// figure and says where the constraint is NOT.
+///
+/// It is not a sustained figure. Sixty-four megabytes fits inside the fast
+/// write region of any modern solid-state part, so this is burst throughput.
+/// The number that collapses after tens of gigabytes is a different
+/// measurement and this one must not be read as it.
+///
+/// And it is not a read figure. The bytes just written are in the page cache,
+/// evicting it needs privileges this module does not have and will not ask
+/// for, and a read served out of RAM reported as a device read would be
+/// exactly the false reading this module exists not to produce. There is no
+/// `storage.read_mb_s` row, by the rule [`unlooked`] states: a probe implies a
+/// row, and no probe implies no row.
+///
+/// WHAT THE FALSIFIER BELOW CAN AND CANNOT CATCH, stated because an instrument
+/// that oversells itself is worse than none. A figure above what the trained
+/// link carries proves the bytes never reached the device. A figure below it
+/// proves nothing of the kind: on a link this fast, an unflushed write would
+/// read around 1300 MB/s and pass the check comfortably. What stands behind
+/// the flush having happened is `sync_all` returning success, and that is the
+/// whole of it.
+fn storage_transfer(out: &mut Vec<Resource>, paths: &[PathBuf]) {
+    let probe = std::time::Instant::now();
+    let mut dir = None;
+    let mut rates: Vec<f64> = Vec::new();
+    let mut why: Option<String> = None;
+    for p in paths {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        match time_transfers(p) {
+            Ok(found) => {
+                dir = Some(p.display().to_string().replace('\t', " "));
+                rates = found;
+                break;
+            }
+            // Keep looking: the next directory may be writable. A failure
+            // costs nothing, because it is the CREATE that fails and no bytes
+            // have been sent by then.
+            Err(e) => why = Some(e),
+        }
+    }
+    if dir.is_none() && why.is_none() {
+        why = Some("this assessment was given no directory to write a transfer into".into());
+    }
+    out.extend(transfer_rows(
+        dir.as_deref(),
+        &rates,
+        probe.elapsed().as_secs_f64(),
+        declared_link_ceiling_mb_s(),
+        why.as_deref(),
+    ));
+}
+
+/// [`TRANSFER_WRITES`] timed transfers through one path, with the probe file
+/// removed whether or not they finished.
+fn time_transfers(dir: &Path) -> Result<Vec<f64>, String> {
+    // A DETERMINISTIC PSEUDO-RANDOM FILL, NOT A RUN OF ZEROS. A controller
+    // that compresses transparently - and some generations of them did -
+    // squeezes zeros to nothing, and this row would then report the
+    // compressor's rate rather than the path's. Deterministic because two
+    // assessments of one machine must write the same bytes: a reading that
+    // moves with its own input is not a reading about the machine.
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let mut chunk = vec![0u8; CHUNK];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for b in chunk.iter_mut() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (state >> 33) as u8;
+    }
+    // The name carries the process id and a counter, so two probes - or two
+    // tests running at once - cannot collide on one file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!("librarian-xfer-{}-{}", std::process::id(), serial));
+    // ONE PATH, REWRITTEN, NOT THREE FILES. `File::create` truncates, so each
+    // pass is a full create-write-flush-close over the same name. Three
+    // different names would have added a fresh extent allocation to each pass
+    // and put a variable this row is not measuring inside the thing it is.
+    let mut rates = Vec::new();
+    let mut failed = None;
+    for _ in 0..TRANSFER_WRITES {
+        match time_one_write(&probe, TRANSFER_MB, &chunk) {
+            Ok(seconds) if seconds > 0.0 => rates.push(TRANSFER_MB as f64 / seconds),
+            // A clock that reported nothing is not a fast write.
+            Ok(_) => {}
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&probe);
+    match failed {
+        // A FAILURE PART WAY THROUGH IS STILL A FAILURE. The passes that did
+        // complete came off a path that then stopped working, and reporting
+        // their rate as the machine's would be reporting the state before
+        // whatever went wrong.
+        Some(e) => Err(e),
+        None if rates.is_empty() => Err("no timed write completed in this directory".into()),
+        None => Ok(rates),
+    }
+}
+
+/// One transfer, created, filled, flushed to the device and closed inside one
+/// clock.
+fn time_one_write(path: &Path, mb: usize, chunk: &[u8]) -> Result<f64, String> {
+    use std::io::Write as _;
+    let chunks = mb * 1024 * 1024 / chunk.len();
+    let t = std::time::Instant::now();
+    let mut f = std::fs::File::create(path)
+        .map_err(|e| format!("no probe file could be created in this directory: {e}"))?;
+    for _ in 0..chunks {
+        f.write_all(chunk)
+            .map_err(|e| format!("a {mb} MB probe write failed partway: {e}"))?;
+    }
+    // THE FLUSH IS INSIDE THE CLOCK ON PURPOSE. Without it this times a
+    // memory copy into the page cache and says nothing whatever about the
+    // device: measured on this machine, 1300 MB/s rather than 400 to 600.
+    f.sync_all()
+        .map_err(|e| format!("{mb} MB could not be flushed to the device: {e}"))?;
+    // The close is inside it too, because it is part of what the transfer
+    // costs the thing doing it.
+    drop(f);
+    Ok(t.elapsed().as_secs_f64())
+}
+
+/// WHAT THE TRAINED LINK COULD CARRY, FROM ITS OWN GENERATION AND WIDTH.
+///
+/// The falsifier, in the shape [`declared_memory_ceiling_mb_s`] established: a
+/// transfer figure above what the link can carry is not a fast drive, it is a
+/// wrong measurement - the flush did not reach the device, or the directory
+/// measured is not on the device these rows name.
+///
+/// It is built from the TRAINED speed and width, not the advertised maximum,
+/// because what the path can deliver now is bounded by what it actually
+/// negotiated. On this machine that is the whole finding: gen 3 x4 trained
+/// where the drive advertises gen 4 x4, so the ceiling this returns is half
+/// the one the device is capable of.
+fn declared_link_ceiling_mb_s() -> Option<f64> {
+    let gen = win("storage.link_gen").and_then(|v| v.parse::<u32>().ok())?;
+    let width = win("storage.link_width").and_then(|v| v.parse::<u32>().ok())?;
+    let per_lane = pcie_lane_mb_s(gen)?;
+    let total = per_lane * width as f64;
+    (total > 0.0).then_some(total)
+}
+
+/// Effective megabytes a second one PCIe lane carries, after the link's own
+/// encoding overhead.
+///
+/// The raw transfer rates are 2.5, 5, 8, 16, 32 and 64 giga-transfers a
+/// second. The first two generations spend a fifth of that on 8b/10b coding;
+/// the next three spend a sixty-fifth on 128b/130b; the sixth changes the
+/// scheme again. These are the figures AFTER that, because a ceiling that
+/// ignored encoding would sit too high to falsify anything.
+///
+/// `None` for a generation this table does not know, which is the honest
+/// answer rather than extrapolating: a future generation that doubled again
+/// would get a ceiling twice too low here and start falsifying correct
+/// measurements.
+fn pcie_lane_mb_s(generation: u32) -> Option<f64> {
+    Some(match generation {
+        1 => 250.0,
+        2 => 500.0,
+        3 => 985.0,
+        4 => 1969.0,
+        5 => 3938.0,
+        6 => 7563.0,
+        _ => return None,
+    })
+}
+
+/// The transfer row as a function of what the passes timed. Pure for the
+/// reason [`memory_ceiling_rows`] is pure: a probe cannot be made to fail from
+/// a test, so absence is tested here instead of there.
+fn transfer_rows(
+    dir: Option<&str>,
+    rates_mb_s: &[f64],
+    probe_s: f64,
+    ceiling_mb_s: Option<f64>,
+    why: Option<&str>,
+) -> Vec<Resource> {
+    let mut out = Vec::new();
+    let unanswered = |out: &mut Vec<Resource>, because: &str| {
+        out.push(Resource::reading(
+            "storage.write_mb_s",
+            "?",
+            "unmeasured",
+            unlooked(&format!(
+                "{because}, so there is no measured transfer rate for the storage path \
+and `storage.link` beside it is the comparison of two declarations it has always been"
+            )),
+        ));
+    };
+
+    let Some(dir) = dir else {
+        unanswered(
+            &mut out,
+            why.unwrap_or("no directory here would take a transfer probe"),
+        );
+        return out;
+    };
+    let mut sorted: Vec<f64> = rates_mb_s.iter().copied().filter(|r| *r > 0.0).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (Some(&slowest), Some(&best)) = (sorted.first(), sorted.last()) else {
+        unanswered(&mut out, "no pass of the transfer probe produced a rate");
+        return out;
+    };
+
+    // What it cost to learn this, measured rather than claimed.
+    let cost = format!(
+        ". The probe wrote {} MB in {TRANSFER_WRITES} passes of {TRANSFER_MB} MB and took \
+{probe_s:.2} s of this assessment to do it",
+        TRANSFER_MB * TRANSFER_WRITES
+    );
+    let spread = if sorted.len() > 1 && slowest > 0.0 {
+        format!(
+            ". The fastest of {} passes is reported: the slowest read {slowest:.0} MB/s, a \
+spread of {:.1}x, and the slow ones are measuring what else the machine was doing",
+            sorted.len(),
+            best / slowest
+        )
+    } else {
+        String::new()
+    };
+
+    match ceiling_mb_s {
+        // THE FALSIFIER, in the shape `memory.threads_copy_mb_s` established.
+        Some(c) if best > c * 1.05 => out.push(Resource::reading(
+            "storage.write_mb_s",
+            format!("{best:.0}"),
+            "unmeasured",
+            Limit::Unmeasured(format!(
+                "this reads {best:.0} MB/s against the {c:.0} MB/s the trained link can \
+carry, which is impossible - the bytes cannot have reached the device. Either the \
+flush returned before they did, or {dir} is not on the device these storage rows \
+name. The figure is reported without a verdict rather than believed{cost}"
+            )),
+        )),
+        _ => out.push(Resource::reading(
+            "storage.write_mb_s",
+            format!("{best:.0}"),
+            bucket_2x(best),
+            Limit::Physical(format!(
+                "{TRANSFER_MB} MB written in {dir} and flushed to the device. A FLOOR AND \
+A BURST, both: it goes through the page cache and the volume flush the way a \
+compiler's own writes do rather than around them, and {TRANSFER_MB} MB fits inside a \
+solid-state part's fast write region, so the sustained figure is lower and is not \
+measured here{}{spread}{cost}",
+                match ceiling_mb_s {
+                    Some(c) => format!(
+                        ". The link trained here could carry {c:.0} MB/s, so this reaches \
+{:.0}% of it{}",
+                        best / c * 100.0,
+                        if best < c * 0.5 {
+                            // THE FINDING THAT INVERTS THE ROW ABOVE, and the
+                            // reason this row had to exist. `storage.link`
+                            // reports a device held below its own capability,
+                            // which reads as bandwidth being withheld. It
+                            // cannot be what is costing anything here: raising
+                            // the link cannot speed up something not using
+                            // half of the link it already has, so the
+                            // constraint is above the link and lifting the
+                            // link would change nothing until that is found
+                            ". AT UNDER HALF THE LINK, THE LINK IS NOT THE CONSTRAINT: \
+whatever `storage.link` says about the generation this device was given, raising it \
+cannot speed up a path not using half of the one it already has, so the cost is \
+above the link and the capability gap is not what to spend effort on"
+                                .to_string()
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    None => ". The link's trained generation and width are not both \
+readable here, so there is nothing to compare this against and it is reported alone"
+                        .to_string(),
+                }
+            )),
+        )),
+    }
+    out
+}
+
 // --------------------------------------------- the cache hierarchy, on Windows
 
 #[cfg(windows)]
@@ -2163,9 +3516,29 @@ fn windows_caches(out: &mut Vec<Resource>) -> bool {
                 && (1..=1024 * 1024).contains(&kib)
                 && mask != 0
                 && kind != "unknown";
-            // cpu 0 only, to match what the sysfs path reports.
-            let ours = group == 0 && mask & 1 == 1;
-            if plausible && ours && !rows.iter().any(|(l, k, _, _)| *l == level && *k == kind) {
+            // EVERY DISTINCT CACHE, NOT JUST CPU 0'S.
+            //
+            // This filtered on `group == 0 && mask & 1 == 1` - cpu 0 only, to
+            // match the sysfs path. That is the same answer for every core on a
+            // uniform part and the wrong one on a hybrid part, where a
+            // performance core and an efficiency core differ in their L2 and in
+            // what shares it, so the report described one core type as though
+            // it were the machine.
+            //
+            // Now every cache is kept and the de-duplication is on the SHAPE -
+            // level, kind, size and how many processors share it - rather than
+            // on level and kind alone. Four identical L2s collapse to one row,
+            // which is what makes this the same output on a uniform part; two
+            // different L2s stay two rows, which is the point.
+            let sharing = mask.count_ones();
+            if plausible
+                && group == 0
+                && !rows
+                    .iter()
+                    .any(|(l, k, s, m): &(u8, &str, u64, u64)| {
+                        *l == level && *k == kind && *s == kib && m.count_ones() == sharing
+                    })
+            {
                 rows.push((level, kind, kib, mask));
             }
         }
@@ -2183,7 +3556,7 @@ fn windows_caches(out: &mut Vec<Resource>) -> bool {
         out.push(Resource::fact(
             &format!("cache.l{level}.{kind}"),
             format!("{kib}K shared by cpu {}", cpu_list(mask)),
-            Limit::Physical("silicon".into()),
+            Limit::Physical(CACHE_IS_CPU_ZEROS_VIEW.into()),
         ));
     }
     true
@@ -2890,6 +4263,803 @@ the canonical form"
     }
 
     #[test]
+    fn a_failed_control_names_the_edge_it_failed_on() {
+        // WHAT THIS PINS, AND WHY IT IS NOT A WORDING QUIBBLE. All three sites
+        // that report a failed two-length control said the same thing - the
+        // arithmetic was FOLDED AWAY - whichever edge fired. That is the
+        // diagnosis for one edge. An optimiser that deleted the loop makes the
+        // extra work free, so a failing ratio below one is that; it cannot
+        // make the extra work cost MORE than proportionally, so a ratio above
+        // one is the machine changing between the two runs. Somebody told
+        // their optimiser ate a loop when the truth is a busy machine goes and
+        // reads disassembly instead of running it again on a quiet box.
+        //
+        // BOTH EDGES ARE REAL ON ONE MACHINE, which is what makes this worth a
+        // test: `cpu.fp32_flops_per_s` failed at 31% on one assessment of this
+        // part and at 219% on another.
+        assert!(control_failure(0.31).contains("folded away"));
+        assert!(!control_failure(0.31).contains("MORE than"));
+        assert!(control_failure(2.19).contains("MORE than proportionally"));
+        assert!(
+            !control_failure(2.19).contains("folded away"),
+            "a ratio above the band is not an optimiser deleting work: {}",
+            control_failure(2.19)
+        );
+
+        // AND THE REFUSAL ITSELF WAS NEVER WRONG, only its explanation - so
+        // both edges still get no verdict, checked through a real row rather
+        // than through the helper alone.
+        for ratio in [0.01, 0.31, 2.19, 4.0] {
+            let (class, limit) = gpu_rate_class(&gpu_sample(ratio));
+            assert_eq!(class, "unmeasured", "ratio {ratio} was given a verdict");
+            assert!(matches!(limit, Limit::Unmeasured(_)));
+            assert!(
+                limit.note().contains(control_failure(ratio)),
+                "the row must carry the diagnosis for the edge that fired: {}",
+                limit.note()
+            );
+        }
+    }
+
+    #[test]
+    fn a_probe_that_ran_and_failed_does_not_deny_the_instruction() {
+        // THE DEFECT THIS PINS WAS NOT A WRONG NUMBER, IT WAS A WRONG
+        // CAPABILITY. Every way of having no processor rate arrived as one
+        // `None`, so the row printed the only sentence there was - this build
+        // has no fused-multiply-add path for this architecture - including on
+        // the run where the part advertises AVX-512, both loops ran, and all
+        // that was missing was a difference between their times.
+        //
+        // IT COULD NOT BE CAUGHT ON A MACHINE, which is why the row is built
+        // by a pure function over the cause: the only cause reproducible here
+        // is the one whose sentence was correct.
+        let ran = fp32_unmeasured(&NoFmaRate::Failed(FMA_NO_INTERVAL));
+        let never = fp32_unmeasured(&NoFmaRate::Unlooked(NO_FMA_ARCH));
+
+        assert_eq!(ran.name, "cpu.fp32_flops_per_s");
+        assert_eq!(ran.value, "?");
+        assert_eq!(ran.class.as_deref(), Some("unmeasured"));
+
+        // The row must not claim an absent capability, and must say so.
+        assert!(
+            !ran.limit.note().contains("no fused-multiply-add path"),
+            "a probe that ran denied the part has the instruction: {}",
+            ran.limit.note()
+        );
+        assert!(ran.limit.note().contains("NOT THE PART LACKING THE INSTRUCTION"));
+        assert!(ran.limit.note().contains("nothing measured here distinguishes"));
+
+        // AND IT MUST NOT BORROW THE WORDING FOR A ROW NOBODY LOOKED AT.
+        // `unlooked` explains a row that is present and unanswered because no
+        // probe ran. Something did run here.
+        assert!(!ran.limit.note().contains("a probe that fails"));
+        assert!(never.limit.note().contains("a probe that fails"));
+        assert_ne!(ran.limit.note(), never.limit.note());
+
+        // Both still refuse, which was never the part in question.
+        assert_eq!(ran.limit.tag(), "unmeasured");
+        assert_eq!(never.limit.tag(), "unmeasured");
+
+        // And whatever this machine does, the row it produces carries a cause.
+        match fma_rate() {
+            Ok((rate, ratio)) => {
+                assert!(rate > 0.0, "a rate was returned that is not a rate: {rate}");
+                assert!(ratio > 0.0 && ratio.is_finite(), "control ratio {ratio}");
+            }
+            Err(why) => {
+                let row = fp32_unmeasured(&why);
+                assert!(!row.limit.note().is_empty());
+                if matches!(why, NoFmaRate::Failed(_)) {
+                    assert!(!row.limit.note().contains("no fused-multiply-add path"));
+                }
+            }
+        }
+    }
+
+    // ============================================================= the gaps
+    //
+    // WHAT A TEST CAN AND CANNOT CLOSE, STATED ONCE HERE SO THAT NOTHING BELOW
+    // READS AS MORE THAN IT IS.
+    //
+    // This module's gaps fall into three kinds and only two of them can be
+    // closed by a test at all.
+    //
+    // A THRESHOLD THAT IS A JUDGMENT is genuinely closed. Pinning it to the
+    // measurement that set it means it cannot drift without a test failing,
+    // and the evidence stops living in a comment somebody can edit away.
+    //
+    // A PERMANENT LIMIT is genuinely closed too, and this is the valuable
+    // half. `storage.link` cannot say whether a gen 3 link is gen 3 in silicon
+    // or held there by firmware; a test that asserts it never becomes a
+    // PROPOSAL is what stops the next person filling that gap with a guess.
+    // The same for a clock we cannot read without MSR access and a memory
+    // ceiling only modules would settle. These tests do not remove the
+    // ignorance - they make the ignorance load-bearing.
+    //
+    // A MISSING MEASUREMENT CANNOT BE CLOSED BY A TEST, and no test below
+    // pretends otherwise. No assertion will make this module read a Windows
+    // thermal sensor or measure half-precision throughput. What the tests do
+    // is pin the gap as DECLARED: the row exists, it says it was not measured,
+    // and it says what was not measured. That is the "a probe implies a row"
+    // rule turned on the module's own ignorance, and it is the difference
+    // between a known hole and a silent one - but it is not the measurement,
+    // and the day somebody writes the measurement these tests are what tells
+    // them which rows were waiting for it.
+
+    #[test]
+    fn every_threshold_that_is_a_judgment_is_pinned_to_the_figure_that_set_it() {
+        // THE FILESYSTEM LINES, from 039 and 040. A local disk answers a
+        // cached stat in single digits; a translation layer between two
+        // operating systems charges hundreds. 039 measured 893 ms against
+        // 100 ms for one unit of libuv on either side of that.
+        assert_eq!(fs_class(4.0, Some(0.98)).0, "local", "single digits is local");
+        assert_eq!(fs_class(19.9, Some(0.98)).0, "local");
+        assert_eq!(fs_class(20.0, Some(0.98)).0, "slow", "the first line is at 20 us");
+        assert_eq!(fs_class(149.9, Some(0.98)).0, "slow");
+        assert_eq!(
+            fs_class(150.0, Some(0.98)).0,
+            "translated",
+            "the second line is at 150 us"
+        );
+
+        // THE AVAILABILITY LINE, which the module itself calls a judgment and
+        // not a measurement. The figures behind it: an arithmetic loop got
+        // 75-87% of a processor on a free machine and 8% under eight spinners,
+        // while the stat it qualifies doubled from 57 to 116 us.
+        assert_eq!(fs_class(400.0, Some(0.69)).0, "unmeasured", "below the line");
+        assert_eq!(fs_class(400.0, Some(0.70)).0, "translated", "at the line");
+        assert_eq!(fs_class(46.0, Some(0.08)).0, "unmeasured", "the eight-spinner case");
+
+        // THE CORES' DECAY BAND. 95% down, and 105% up because above that a
+        // machine finished faster than it started and the control failed.
+        assert_eq!(sustained_class(94.9, 900).0, "decays");
+        assert_eq!(sustained_class(95.0, 900).0, "holds");
+        assert_eq!(sustained_class(105.0, 900).0, "holds");
+        assert_eq!(sustained_class(105.1, 900).0, "unmeasured");
+
+        // THE GRAPHICS UNIT'S DECAY BAND, AND ITS EVIDENCE IS THE THINNEST IN
+        // THE MODULE - FOUR RUNS. 101%, 100%, 105% and 95% for the same work.
+        // The band is 90 to 115 so that the whole of that spread is inside it,
+        // and this assertion exists to make the next person widening or
+        // narrowing it say what they measured. n=4 is not much and the test
+        // says so rather than letting the numbers look established.
+        for held in [95.0, 100.0, 101.0, 105.0] {
+            assert_eq!(gpu_sustained_class(held).0, "holds", "the measured spread: {held}");
+        }
+        assert_eq!(gpu_sustained_class(89.9).0, "decays");
+        assert_eq!(gpu_sustained_class(90.0).0, "holds");
+        assert_eq!(gpu_sustained_class(115.0).0, "holds");
+        assert_eq!(gpu_sustained_class(115.1).0, "unmeasured");
+
+        // THE GRAPHICS WORK-RATIO BAND, also a judgment. Doubling the loop
+        // measured 104-111% on this machine; the band is 70 to 140 because the
+        // check is not trying to measure anything, only to catch a loop that
+        // was deleted - which shows up near zero, not near 0.8.
+        for ratio in [1.04, 1.06, 1.08, 1.09, 1.10, 1.11] {
+            assert!(gpu_sample(ratio).work_was_done(), "the measured spread: {ratio}");
+        }
+        assert!(!gpu_sample(0.69).work_was_done());
+        assert!(gpu_sample(0.70).work_was_done());
+        assert!(gpu_sample(1.40).work_was_done());
+        assert!(!gpu_sample(1.41).work_was_done());
+    }
+
+    #[test]
+    fn a_limit_this_module_cannot_reach_never_turns_into_a_verdict() {
+        // THE GAPS THAT ARE PERMANENT, ENFORCED. None of these can be measured
+        // from where this module stands, and the risk is not that they stay
+        // unknown - it is that somebody later fills one with a guess, because a
+        // guess reads exactly like a measurement once it is in a row.
+
+        // A CLOCK WITH NO COUNTER BEHIND IT. Two declarations disagreeing is
+        // enough to distrust both and never enough to name the real figure.
+        let bare = misdeclared_note(1690, 2800, None, None);
+        assert!(!bare.contains("Measured"), "nothing was measured: {bare}");
+        // Even WITH a counter, the absolute clock stays unnamed: 141% of 1690
+        // is 2383, and printing that is inventing a measurement from two
+        // numbers we do not trust.
+        let measured = misdeclared_note(1690, 2800, Some(141), Some(1690));
+        assert!(!measured.contains("2383"), "a derived clock is not a measured one");
+        assert!(measured.contains("absolute clock is not"));
+
+        // A MEMORY CEILING ONLY MODULES WOULD SETTLE. Full slots at the
+        // declared maximum is not evidence the controller would refuse more.
+        let full = memory_ceiling_rows(Some(32511), Some(32768), Some("2"), Some("2"), None, None);
+        let ceiling = full.iter().find(|r| r.name == "memory.declared_max_mb").unwrap();
+        assert!(
+            matches!(ceiling.limit, Limit::Unmeasured(_)),
+            "a firmware table is not a measurement"
+        );
+        assert!(ceiling.limit.note().contains("only modules would settle it"));
+
+        // A LINK BELOW ITS DEVICE'S CAPABILITY, CAUSE UNKNOWN. This is the one
+        // that matters most: silicon-versus-firmware decides physical against
+        // imposed, the operating system cannot say which, and a guess here puts
+        // a proposal in front of somebody with no lever to pull.
+        let rows = links_rows(Some("a drive"), Some("NVMe"), Some(3), Some(4), Some(4), Some(4));
+        let d = Description { resources: rows };
+        assert!(
+            d.imposed().is_empty() && d.misdeclared().is_empty(),
+            "an unestablished cause must never arrive as a proposal"
+        );
+
+        // A VENDOR POLICY AGENT WHOSE TABLES ARE NOT READABLE. Its presence is
+        // a fact; its severity is not, and must never become one.
+        let agent = assessed()
+            .resources
+            .into_iter()
+            .find(|r| r.name == "power.policy_agent")
+            .expect("the row exists whether or not an agent is found");
+        assert!(
+            !matches!(agent.limit, Limit::Imposed(_)),
+            "we have not measured what it does and cannot reach the tables it does \
+it from"
+        );
+
+        // AND A DEVICE THAT IS NOT A GRAPHICS UNIT MUST SAY SO. If the fastest
+        // device an OpenCL runtime offers declares itself a processor, the
+        // figure describes the cores a second time and the graphics unit is
+        // still unmeasured. This path has never run on a real machine, so the
+        // note is the only thing holding it.
+        let mut cpu_fallback = gpu_sample(1.09);
+        cpu_fallback.is_gpu = false;
+        let (_, limit) = gpu_rate_class(&cpu_fallback);
+        assert!(
+            limit.note().contains("NOT A GRAPHICS UNIT"),
+            "a processor device must not be reported as the graphics unit: {}",
+            limit.note()
+        );
+        assert!(limit.note().contains("remains unmeasured"), "{}", limit.note());
+
+        // AND THE GRAPHICS PEAK, WHICH NEEDS A CONSTANT NOBODY HERE MEASURED.
+        let (_, limit) = gpu_rate_class(&gpu_sample(1.09));
+        assert!(limit.note().contains("NO VERDICT IS DRAWN"));
+        assert!(
+            !limit.note().contains("% of peak") && !limit.note().contains("of its peak"),
+            "a percentage of peak needs lanes per compute unit: {}",
+            limit.note()
+        );
+    }
+
+    #[test]
+    fn every_measurement_this_module_does_not_take_is_a_row_that_says_so() {
+        // THE NINE GAPS A TEST CANNOT CLOSE, PINNED AS DECLARED RATHER THAN
+        // SILENT. Each assertion below says: this thing is not measured, the
+        // report admits it, and the admission names what is missing. When one
+        // of these starts failing it means somebody did the work, and the test
+        // is the list of what they should have updated.
+        let d = assessed();
+        let row = |name: &str| {
+            d.resources
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} must exist on every platform"))
+        };
+
+        // 1. THERMAL STATE: THE PLATFORM DOES NOT PUBLISH IT, WHICH IS NOW A
+        // MEASUREMENT AND NOT AN ABSENCE. Four sources were tried on this
+        // machine and all four are empty - no MSAcpi thermal zone instances,
+        // no thermal-zone performance counter instance, and a
+        // Win32_TemperatureProbe that returns sensors with blank readings. The
+        // row says so and names what was tried, which tells the next person a
+        // kernel driver is the only route rather than sending them looking.
+        let heat = row("thermal.max_millicelsius");
+        assert!(!heat.is_fact(), "installing a driver must not move an identity");
+        if heat.value == "?" {
+            let n = heat.limit.note();
+            assert!(matches!(heat.limit, Limit::Unmeasured(_)));
+            assert!(n.contains("Four sources were tried"), "{n}");
+            assert!(
+                n.contains("never as thermal"),
+                "every decay figure in the report must be marked unexplained by \
+temperature while this is unreadable: {n}"
+            );
+        }
+
+        // 1b. AND `volatile_state` STILL CANNOT SEE IT EITHER. Gate 2 calls
+        // that twice a run and it is file-reads-only by design, so what is
+        // pinned is that the key is PRESENT and says "unreadable" rather than
+        // being absent - a run whose thermal state we could not see belongs in
+        // the report, not in a footnote.
+        let volatile = volatile_state();
+        for key in ["thermal.max_millicelsius", "cpu.cur_freq_khz"] {
+            let found = volatile.iter().find(|(k, _)| k == key);
+            let (_, value) = found.unwrap_or_else(|| panic!("{key} must be reported"));
+            if !cfg!(target_os = "linux") {
+                assert_eq!(
+                    value, "unreadable",
+                    "{key} is a Linux-only source and must say so rather than vanish"
+                );
+            }
+        }
+
+        // 2. THE PRECISIONS ARE MEASURED NOW, AND THIS IS WHERE THAT STOPPED
+        // BEING A GAP. Single precision is the one every datasheet quotes and
+        // nearly the one nothing runs: a model's weights are half or eight-bit.
+        // All three rows must exist, each must name its own precision, and the
+        // single-precision one must not pass for the others.
+        let gpu = row("gpu.fma_flops_per_s");
+        if matches!(gpu.limit, Limit::Physical(_)) {
+            assert!(
+                gpu.limit.note().contains("single-precision"),
+                "the row must name which precision it measured: {}",
+                gpu.limit.note()
+            );
+        }
+        for (name, what) in [
+            ("gpu.half_flops_per_s", "half-precision"),
+            ("gpu.int8_ops_per_s", "eight-bit"),
+        ] {
+            let r = row(name);
+            assert!(!r.is_fact(), "{name} is a throughput and must not move an identity");
+            assert!(!r.limit.note().is_empty(), "{name} carries no reasoning");
+            // Either it was measured and names its precision, or it says why
+            // this device cannot do that arithmetic. Silence is not an option.
+            assert!(
+                r.limit.note().contains(what) || r.limit.note().contains("does not advertise"),
+                "{name} must name its precision or say the device lacks it: {}",
+                r.limit.note()
+            );
+        }
+        // Double precision is absent from this part rather than unmeasured, and
+        // the row has to tell those two apart.
+        let fp64 = row("gpu.fp64");
+        assert!(
+            // `?` is the third honest answer: no dispatch path reached the
+            // unit, so its extension list was never read.
+            matches!(fp64.value.as_str(), "supported" | "absent" | "?"),
+            "fp64 is in the silicon, absent from it, or unread: {}",
+            fp64.value
+        );
+
+        // 2b. AND THE FIGURE TOKEN GENERATION IS ACTUALLY LIMITED BY. An
+        // arithmetic rate says what the unit could do with data already in
+        // registers; producing one token reads every weight once, so bandwidth
+        // is the ceiling and the row must say so where somebody will see it.
+        let band = row("gpu.read_gb_s");
+        assert!(!band.is_fact());
+        if matches!(band.limit, Limit::Physical(_)) {
+            assert!(
+                band.limit.note().contains("CEILING ON TOKEN GENERATION"),
+                "the bandwidth row must not read as just another throughput: {}",
+                band.limit.note()
+            );
+        }
+
+        // 2c. THE PROCESSOR'S FLOATING-POINT SIDE, WHICH IS WHAT MAKES THE
+        // GRAPHICS FIGURE MEAN ANYTHING. Without it the only comparison
+        // available was a dependent integer chain against a parallel
+        // floating-point rate, which is no comparison at all.
+        let width = row("cpu.vector_bits");
+        assert!(width.is_fact(), "a vector width is a capability, not a cost");
+        let fp = row("cpu.fp32_flops_per_s");
+        assert!(!fp.is_fact());
+        // AND IN AN UNOPTIMISED BUILD IT MUST REFUSE TO CLASSIFY. This read 4.3
+        // GFLOP/s at opt-level 0 against the ~380 this part implies, and set
+        // beside the graphics unit that would have claimed a 200-fold
+        // advantage for offloading that does not exist.
+        if cfg!(debug_assertions) {
+            assert!(
+                matches!(fp.limit, Limit::Unmeasured(_)),
+                "an unoptimised binary must not publish a processor arithmetic verdict"
+            );
+            assert!(fp.limit.note().contains("UNOPTIMISED"), "{}", fp.limit.note());
+        }
+
+        // 2d. THE MEMORY SYSTEM'S OTHER TWO FIGURES, which the single-threaded
+        // copy row names as the ones it is not.
+        let many = row("memory.threads_copy_mb_s");
+        assert!(!many.is_fact());
+        let lat = row("memory.latency_ns");
+        assert!(!lat.is_fact());
+        if matches!(lat.limit, Limit::Physical(_)) {
+            assert!(
+                lat.limit.note().contains("NO BANDWIDTH NUMBER PREDICTS"),
+                "latency must not read as a bandwidth figure: {}",
+                lat.limit.note()
+            );
+        }
+
+        // 3. THE CORES' RATE IS INTEGER WORK AND MUST NOT LOOK LIKE FLOPS.
+        // This is the row somebody would otherwise compare against the
+        // graphics figure above, and they are not the same unit of anything.
+        let cpu = row("cpu.chain_ops_per_s");
+        let note = cpu.limit.note().to_lowercase();
+        assert!(
+            !note.contains("flop") && !cpu.name.contains("flop"),
+            "a dependent integer chain is not a floating-point rate: {} = {}",
+            cpu.name,
+            cpu.limit.note()
+        );
+
+        // 4. MEMORY BANDWIDTH IS ONE THREAD, SO IT IS A FLOOR. The row has to
+        // say so, because an integrated graphics unit's throughput depends on
+        // the figure this row is NOT.
+        let mem = row("memory.copy_mb_s");
+        if matches!(mem.limit, Limit::Physical(_)) {
+            let n = mem.limit.note();
+            assert!(n.contains("FLOOR"), "the row must not pass for peak: {n}");
+            assert!(n.contains("latency"), "the missing latency figure must be named: {n}");
+        }
+
+        // 5. THE PROCESSOR POWER POLICY IS NO LONGER A GAP, AND THIS IS WHERE
+        // IT STOPPED BEING ONE. On Windows the row used to read `?` while the
+        // platform published a scheme, a boost mode and a ceiling. It must
+        // never go back to being unread - so on Windows this asserts a value,
+        // and the volatile path below is what is still outstanding.
+        let gov = row("cpu.governor");
+        if cfg!(windows) {
+            assert_ne!(
+                gov.value, "?",
+                "Windows publishes a processor power policy and this row must read it"
+            );
+            let pct = row("cpu.max_freq_pct");
+            assert_ne!(pct.value, "?", "the throttle ceiling is readable on Windows");
+        }
+
+        // 5b. BUT `volatile_state` STILL CANNOT SEE IT. Gate 2 calls that
+        // twice a run and it is file-reads-only by design, so it reads sysfs
+        // and reports `unreadable` on Windows while the row above has a value.
+        // Two different answers to one question, and the honest state until
+        // somebody reads the registry without a shell.
+        if !cfg!(target_os = "linux") {
+            let v = volatile_state();
+            let (_, governor) = v.iter().find(|(k, _)| k == "cpu.governor").unwrap();
+            assert_eq!(
+                governor, "unreadable",
+                "the volatile path has no registry reader yet; when it gains one this \
+test is what says the two paths must agree"
+            );
+        }
+
+        // 6. THE CACHE HIERARCHY IS CPU 0'S VIEW, NOT THE MACHINE'S. On a
+        // hybrid part that is one core type described as though it were all of
+        // them, and `schedule.rs` divides this figure by a job count.
+        for level in d.resources.iter().filter(|r| r.name.starts_with("cache.l")) {
+            assert!(
+                level.limit.note().contains("CPU 0 SEES AND NOT THE MACHINE'S"),
+                "a cache row must say whose view it is: {} = {}",
+                level.name,
+                level.limit.note()
+            );
+        }
+
+        // 6. NO PACKAGE POWER, SO EVERY SUSTAINED VERDICT IS INFERRED FROM
+        // RATE DECAY RATHER THAN FROM WATTS. The policy agent row is where
+        // that admission lives.
+        assert!(
+            row("power.policy_agent").limit.note().contains("not readable")
+                || row("power.policy_agent").limit.note().is_empty(),
+            "the firmware envelope must be named as unreachable"
+        );
+
+        // 7. THE STORAGE LINK IS TWO DECLARATIONS, AND THE TRANSFER BESIDE
+        // IT IS THE MEASUREMENT. This entry used to read "read and never
+        // measured by transfer"; `storage.write_mb_s` is what stopped that
+        // being true. The division of labour has to hold in both
+        // directions: a link row may never claim to be a throughput, and a
+        // transfer row may never be mistaken for the link's capability.
+        let link = row("storage.link");
+        assert!(
+            !link.value.to_lowercase().contains("mb/s") && !link.value.contains("GB/s"),
+            "a negotiated link width is not a measured transfer rate: {}",
+            link.value
+        );
+        let moved = row("storage.write_mb_s");
+        assert!(!moved.is_fact(), "a drive that was busy must not move an identity");
+        assert!(!moved.limit.note().is_empty(), "the transfer row carries no reasoning");
+        if matches!(moved.limit, Limit::Physical(_)) {
+            // A BURST THROUGH THE PAGE CACHE IS WHAT IT IS, and the row has
+            // to say so where somebody reading it will see it, because this
+            // is the figure that otherwise gets quoted as the drive's speed.
+            let n = moved.limit.note();
+            assert!(n.contains("FLOOR AND A BURST"), "{n}");
+            assert!(
+                n.contains("sustained figure is lower"),
+                "the sustained rate is not measured here and must be named: {n}"
+            );
+        }
+        // AND THERE IS NO PER-FILE COST ROW, WHICH IS A REMOVAL AND NOT AN
+        // OMISSION. One was written: the intercept of a 32 MB write and a
+        // 64 MB one, which is what a build pays per artifact rather than
+        // per byte. It was wrong. The flush of a 32 MB file was timed from
+        // 29 to 313 ms against 48 to 123 for a 64 MB one, so the fixed part
+        // is not fixed and the intercept through it gave -147 ms, +2151 ms
+        // and -13 ms on three consecutive assessments of one machine. A
+        // probe implies a row and no probe implies no row, so when the
+        // probe went the row went with it. This is what says it must not
+        // come back on two points.
+        assert!(
+            !d.resources.iter().any(|r| r.name == "storage.write_file_ms"),
+            "a per-file write cost cannot be had from the intercept of two \
+lengths on this filesystem - the flush is neither fixed nor proportional. Measure \
+it with its own probe over many small files, or leave it out"
+        );
+
+        // 8. THE INFERENCE UNIT HAS NO DISPATCH PATH. Exactly where
+        // `gpu.compute` stood before src/gpu.rs existed, and the row carries
+        // the same admission in the same words.
+        let inf = row("accelerator.inference");
+        assert!(
+            matches!(inf.limit, Limit::Unmeasured(_) | Limit::Imposed(_)),
+            "an inference unit must never be reported as fine without being measured"
+        );
+        if matches!(inf.limit, Limit::Unmeasured(_)) {
+            let n = inf.limit.note();
+            assert!(
+                n.contains("no dispatch path") || n.contains("not about the silicon"),
+                "the gap or the absence must be named: {n}"
+            );
+        }
+
+        // 9. AND NO ROW ANYWHERE CARRIES A VERDICT WITH NO REASONING. The
+        // whole method rests on recording why, and `Unrestricted` is the one
+        // verdict that needs no sentence because it claims nothing beyond
+        // "running at what the hardware offers".
+        for r in &d.resources {
+            if !matches!(r.limit, Limit::Unrestricted) {
+                assert!(
+                    !r.limit.note().trim().is_empty(),
+                    "a verdict with no reasoning: {} = {} ({})",
+                    r.name,
+                    r.value,
+                    r.limit.tag()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_windows_power_policy_is_read_the_way_a_governor_is() {
+        // THE SCHEMES, BY THE GUIDS WINDOWS SHIPS THEM UNDER. The real GUID
+        // off this machine is the first one.
+        assert_eq!(power_scheme_name("381b4222-f694-41f0-9685-ff5bb260df2e"), "Balanced");
+        assert_eq!(
+            power_scheme_name("8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C"),
+            "High performance",
+            "the comparison must not care about case"
+        );
+        assert_eq!(power_scheme_name("a1841308-3541-4fab-bc81-f71556f20b4a"), "Power saver");
+        // A CUSTOM SCHEME KEEPS THE HEAD OF ITS GUID, because this row is in
+        // the identity and two different custom schemes must not hash alike.
+        let a = power_scheme_name("11111111-2222-3333-4444-555555555555");
+        let b = power_scheme_name("99999999-2222-3333-4444-555555555555");
+        assert_ne!(a, b, "two custom schemes collapsed to one machine");
+
+        // THE STATE OF THIS MACHINE: Balanced, boost aggressive, no ceiling.
+        // Nothing withheld, which is the check being right rather than absent.
+        let rows = governor_rows(
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+            Some(2),
+            Some(100),
+            Some(100),
+            Some(5),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].value, "Balanced, boost aggressive");
+        assert!(matches!(rows[0].limit, Limit::Unrestricted));
+        assert_eq!(rows[1].name, "cpu.max_freq_pct");
+        assert_eq!(rows[1].value, "100");
+        assert!(matches!(rows[1].limit, Limit::Unrestricted));
+
+        // BOOST SWITCHED OFF BY POLICY IS THE STRONGEST FINDING HERE: the
+        // part's whole turbo range withheld by a setting rather than by heat.
+        let off = governor_rows(
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+            Some(0),
+            Some(100),
+            Some(100),
+            Some(5),
+        );
+        assert!(matches!(off[0].limit, Limit::Imposed(_)));
+        assert!(off[0].limit.note().contains("entire turbo range"), "{}", off[0].limit.note());
+
+        // POWER SAVER IS THE SAME FINDING THIS MODULE ALREADY REPORTS FOR A
+        // `powersave` GOVERNOR ON LINUX, and it must read as that one.
+        let saver = governor_rows(
+            Some("a1841308-3541-4fab-bc81-f71556f20b4a"),
+            Some(2),
+            Some(100),
+            Some(100),
+            Some(5),
+        );
+        assert!(matches!(saver[0].limit, Limit::Imposed(_)));
+        assert!(saver[0].limit.note().contains("not a thermal limit"));
+
+        // A CEILING BELOW THE HARDWARE IS THE WINDOWS COUNTERPART OF A CPUFREQ
+        // CEILING, and it is the imposed limit that was going unchecked here.
+        let capped = governor_rows(
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+            Some(2),
+            Some(70),
+            Some(50),
+            Some(5),
+        );
+        let pct = &capped[1];
+        assert_eq!(pct.value, "70 of 100");
+        assert!(matches!(pct.limit, Limit::Imposed(_)));
+        assert!(pct.limit.note().contains("30% below"), "{}", pct.limit.note());
+        // THE BATTERY FIGURE IS RECORDED AND NEVER THE ONE JUDGED. A lower
+        // ceiling on battery is power management working, not a cap.
+        assert!(pct.limit.note().contains("on battery it is 50%"), "{}", pct.limit.note());
+        let battery_only = governor_rows(
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+            Some(2),
+            Some(100),
+            Some(40),
+            Some(5),
+        );
+        assert!(
+            matches!(battery_only[1].limit, Limit::Unrestricted),
+            "a ceiling that applies only on battery is not a finding"
+        );
+
+        // AND NOTHING READ IS STILL TWO ROWS, by the rule the rest of this
+        // module now follows.
+        let blind = governor_rows(None, None, None, None, None);
+        assert_eq!(blind.len(), 2);
+        for r in &blind {
+            assert_eq!(r.value, "?");
+            assert!(matches!(r.limit, Limit::Unmeasured(_)));
+            assert!(r.limit.note().contains("move a machine identity"));
+        }
+        let d = Description { resources: blind };
+        assert!(d.imposed().is_empty(), "an unread policy must not become a proposal");
+
+        // The boost modes, including one Windows may add later.
+        assert_eq!(boost_mode_name(0), "boost disabled");
+        assert_eq!(boost_mode_name(2), "boost aggressive");
+        assert_eq!(boost_mode_name(99), "boost mode unrecognised");
+    }
+
+    #[test]
+    fn the_storage_path_is_measured_by_transfer_and_not_only_declared() {
+        // WHAT THIS CLOSES. `storage.link` compares two declarations with each
+        // other - the generation the link trained at against the generation the
+        // device advertises - and on this machine that comparison finds a real
+        // gap: gen 3 x4 where the drive offers gen 4 x4. But it is still two
+        // registers agreeing about a third, and this module's own history says
+        // what that is worth: `cpu.registry_mhz` reads 1690 MHz where the
+        // part's model name in the same key reads 2800. So the path now gets a
+        // figure from bytes that actually went down it.
+
+        // THE PER-LANE TABLE IS AFTER ENCODING, because a ceiling that ignored
+        // the link's own coding overhead would sit too high to falsify
+        // anything. Gen 3 is 8 GT/s at 128b/130b, which is 985 MB/s and not
+        // 1000.
+        assert_eq!(pcie_lane_mb_s(3), Some(985.0));
+        assert_eq!(pcie_lane_mb_s(4), Some(1969.0));
+        // AND A GENERATION THIS TABLE DOES NOT KNOW HAS NO CEILING RATHER THAN
+        // AN EXTRAPOLATED ONE. A guess here would be too low for a faster
+        // future link and would start falsifying correct measurements.
+        assert_eq!(pcie_lane_mb_s(0), None);
+        assert_eq!(pcie_lane_mb_s(9), None);
+
+        // THE FASTEST PASS IS THE MEASUREMENT AND THE SLOW ONES ARE THE REST OF
+        // THE MACHINE. These three rates are the real spread off this machine.
+        let gen3_x4 = Some(985.0 * 4.0);
+        let rows = transfer_rows(Some("C:\\work"), &[400.0, 614.0, 331.0], 0.85, gen3_x4, None);
+        assert_eq!(rows.len(), 1, "one probe, one row");
+        let rate = &rows[0];
+        assert_eq!(rate.name, "storage.write_mb_s");
+        assert_eq!(rate.value, "614");
+        assert!(matches!(rate.limit, Limit::Physical(_)));
+        assert!(
+            !rate.is_fact(),
+            "a drive that was busy must not move a machine identity"
+        );
+        let note = rate.limit.note();
+        // IT MUST READ AS A FLOOR AND A BURST, both of which it is, because a
+        // figure like this one gets quoted as the drive's speed otherwise.
+        assert!(note.contains("FLOOR AND A BURST"), "{note}");
+        assert!(note.contains("C:\\work"), "the row must name where it measured: {note}");
+        // THE SPREAD IS REPORTED WITH THE FIGURE. Taking a best-of without
+        // saying how much was discarded is how a noisy machine comes to look
+        // like a quiet one.
+        assert!(note.contains("slowest read 331 MB/s"), "{note}");
+        assert!(note.contains("1.9x"), "{note}");
+        // AND SO IS WHAT IT COST, measured rather than claimed, because this is
+        // the only row here that writes to the disk.
+        assert!(note.contains("192 MB"), "the bytes written must be stated: {note}");
+        assert!(note.contains("0.85 s"), "the time it took must be stated: {note}");
+
+        // THE FINDING THAT INVERTS THE ROW ABOVE IT, and the reason this row
+        // had to exist. 614 MB/s down a link that carries 3940 is 16% of it, so
+        // the generation `storage.link` reports as withheld cannot be what is
+        // costing anything: raising a link nothing is filling speeds up
+        // nothing.
+        assert!(note.contains("16%"), "{note}");
+        assert!(
+            note.contains("THE LINK IS NOT THE CONSTRAINT"),
+            "a transfer far under the link must say the link is not the cost: {note}"
+        );
+
+        // AND IT MUST NOT SAY THAT WHEN THE TRANSFER IS ACTUALLY NEAR THE
+        // LINK, which is the case where the capability gap IS the lever.
+        let near = transfer_rows(Some("C:\\work"), &[3000.0], 0.4, gen3_x4, None);
+        assert!(near[0].limit.note().contains("76%"), "{}", near[0].limit.note());
+        assert!(
+            !near[0].limit.note().contains("NOT THE CONSTRAINT"),
+            "a transfer near the link must not dismiss the link: {}",
+            near[0].limit.note()
+        );
+
+        // THE FALSIFIER. 9000 MB/s down a link that carries 3940 is not a fast
+        // drive, it is bytes that never left RAM - and the note must offer the
+        // other cause too, because a directory on a different device reads the
+        // same way and this module does not guess between them.
+        let impossible = transfer_rows(Some("C:\\work"), &[9000.0], 0.1, gen3_x4, None);
+        assert_eq!(impossible[0].value, "9000");
+        assert!(matches!(impossible[0].limit, Limit::Unmeasured(_)));
+        let n = impossible[0].limit.note();
+        assert!(n.contains("impossible"), "{n}");
+        assert!(n.contains("flush returned before they did"), "{n}");
+        assert!(n.contains("is not on the device"), "{n}");
+
+        // NO CEILING IS NOT A VERDICT EITHER WAY. The figure stands alone and
+        // the row says it has nothing to be checked against, rather than
+        // reading as though it had passed a check.
+        let unchecked = transfer_rows(Some("C:\\work"), &[614.0], 0.3, None, None);
+        assert_eq!(unchecked[0].value, "614");
+        assert!(matches!(unchecked[0].limit, Limit::Physical(_)));
+        assert!(
+            unchecked[0].limit.note().contains("nothing to compare this against"),
+            "{}",
+            unchecked[0].limit.note()
+        );
+
+        // A DIRECTORY THAT TOOK THE FILE BUT TIMED NOTHING IS NOT A RATE OF
+        // ZERO AND NOT A MISSING ROW.
+        let nothing_timed = transfer_rows(Some("C:\\work"), &[], 0.2, gen3_x4, None);
+        assert_eq!(nothing_timed.len(), 1);
+        assert_eq!(nothing_timed[0].value, "?");
+        assert!(nothing_timed[0].limit.note().contains("no pass"), "{}", nothing_timed[0].limit.note());
+
+        // AND THE ROW SAYS WHAT `storage.link` IS WITHOUT IT, so a report with
+        // no transfer figure does not read as a report with no storage.
+        let blind = transfer_rows(None, &[], 0.0, None, None);
+        assert_eq!(blind.len(), 1);
+        assert_eq!(blind[0].value, "?");
+        assert!(matches!(blind[0].limit, Limit::Unmeasured(_)));
+        assert!(
+            blind[0].limit.note().contains("comparison of two declarations"),
+            "{}",
+            blind[0].limit.note()
+        );
+
+        // AND THE COARSE BUCKET COULD NOT GO BELOW ONE UNTIL THIS WORK NEEDED
+        // IT TO. `bucket_2x` started at one and only doubled, so any value
+        // under one came back as ">=1" - a class asserting the opposite of the
+        // measurement it came from. Every figure above one is unchanged.
+        assert_eq!(bucket_2x(0.4), ">=0.25");
+        assert_eq!(bucket_2x(1.0), ">=1");
+        assert_eq!(bucket_2x(104.0), ">=64");
+        assert_eq!(bucket_2x(614.0), ">=512");
+        assert_eq!(bucket_2x(0.0), "unmeasured");
+
+        // ON THIS MACHINE, END TO END. The row must be present, and if it was
+        // classified as measured it must be under what the trained link can
+        // carry - the falsifier above, running against real numbers rather
+        // than fixtures.
+        let d = assessed();
+        let live = d
+            .resources
+            .iter()
+            .find(|r| r.name == "storage.write_mb_s")
+            .expect("storage.write_mb_s must exist on every platform");
+        if let Limit::Physical(_) = live.limit {
+            let mb_s: f64 = live.value.parse().expect("a measured rate must be a number");
+            assert!(mb_s > 0.0);
+            if let Some(c) = declared_link_ceiling_mb_s() {
+                assert!(
+                    mb_s <= c * 1.05,
+                    "{mb_s} MB/s was classified as measured against a {c} MB/s link"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_probe_that_found_nothing_still_produces_every_row() {
         // THE BLIND SPOT THIS CLOSES, AND WHY IT HAD TO BE CLOSED THIS WAY.
         //
@@ -2938,6 +5108,11 @@ the canonical form"
         assert_eq!(names(&found), names(&nothing), "the storage rows moved");
         assert_eq!(found.len(), 3);
 
+        let found = transfer_rows(Some("C:\\work"), &[614.0], 0.3, Some(3940.0), None);
+        let nothing = transfer_rows(None, &[], 0.0, None, None);
+        assert_eq!(names(&found), names(&nothing), "the transfer rows moved");
+        assert_eq!(found.len(), 1);
+
         assert_eq!(
             display_row(Some("1366x768@60"), Some(1049088)).name,
             display_row(None, None).name
@@ -2950,6 +5125,7 @@ the canonical form"
         for row in memory_ceiling_rows(None, None, None, None, None, None)
             .iter()
             .chain(links_rows(None, None, None, None, None, None).iter())
+            .chain(transfer_rows(None, &[], 0.0, None, None).iter())
             .chain(std::iter::once(&display_row(None, None)))
         {
             assert_eq!(row.value, "?", "{}", row.name);
@@ -3037,6 +5213,10 @@ the canonical form"
             flops: 1.5e12,
             closing_flops: 1.4e12,
             work_ratio,
+            double_supported: false,
+            half: Err("not measured in this fixture".into()),
+            int8: Err("not measured in this fixture".into()),
+            bandwidth: Err("not measured in this fixture".into()),
             passed_over: vec![],
         }
     }
@@ -3085,9 +5265,10 @@ that was cool"
         // v2 described a machine with no graphics unit, no display and no
         // links; v3 described one with no cache hierarchy and no verdict on
         // its accelerator; v4 described one whose graphics unit had never had
-        // work run on it. A catalogue recorded then must not quietly answer
-        // now.
-        assert!(assessed().canonical().starts_with("librarian-description-v5\n"));
+        // work run on it; v5 described a Windows machine as having no
+        // processor power policy at all. A catalogue recorded then must not
+        // quietly answer now.
+        assert!(assessed().canonical().starts_with("librarian-description-v6\n"));
     }
 
     #[test]
