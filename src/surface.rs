@@ -156,9 +156,23 @@ impl Language {
     /// the bytes for a given version of the walk, so changing the walk without
     /// changing this string serves keys the old walk computed and reports them
     /// as hits.
+    ///
+    /// **v3: FOUR SHAPES THE WALK USED TO LOSE TRACK OF.** v2 read three
+    /// constructs from their first line only - an attribute, a statement whose
+    /// head spans lines, and a declaration whose type does - and read C# raw
+    /// string literals as two empty strings. Each left the lines that continue
+    /// them claimed by nobody, which refused the file. Measured over four real
+    /// trees of 10,073 files: 44 of the 47 files they refused now key.
+    ///
+    /// The version has to move for a second reason as well, and it is the one
+    /// worth stating. Extending an extent past the end of a head changes which
+    /// lines a row covers, so a file that keyed under v2 can publish a
+    /// different digest under v3 - a C# class whose base list spans two lines
+    /// is one. How many is not measured here, and the bump is what makes the
+    /// question unnecessary: no v2 digest is ever compared with a v3 one.
     pub fn rules(self) -> String {
         format!(
-            "surface-v2-{}-declarations-bodies-and-folded-remainder",
+            "surface-v3-{}-declarations-bodies-and-folded-remainder",
             self.name()
         )
     }
@@ -672,6 +686,17 @@ impl Language {
             Delim { open: "'", close: "'", escaped: true, char_literal: false },
             Delim { open: "`", close: "`", escaped: true, char_literal: false },
         ];
+        // C# 11 raw string literals, longest first for the same reason
+        // Python's are. A `"""` met by the single-quote rule closes on its own
+        // second character, and everything to the real close is scanned as
+        // code: a test holding a JSON document in a raw string had its braces
+        // counted, its enclosing method's extent cut short, and the file
+        // refused on the JSON.
+        const CS_QUOTES: &[Delim] = &[
+            Delim { open: "\"\"\"", close: "\"\"\"", escaped: false, char_literal: false },
+            Delim { open: "\"", close: "\"", escaped: true, char_literal: false },
+            Delim { open: "'", close: "'", escaped: true, char_literal: true },
+        ];
         const PY_QUOTES: &[Delim] = &[
             // Longest first: a triple quote met by the single-quote rule would
             // close immediately and leave the docstring's text scanned as code.
@@ -719,7 +744,7 @@ impl Language {
             Language::CSharp => Syntax {
                 line_comments: SLASH,
                 block_comment: C_BLOCK,
-                strings: QUOTES,
+                strings: CS_QUOTES,
                 imports: &["using", "global"],
                 declarations: &[
                     "class", "struct", "interface", "enum", "record", "delegate",
@@ -1149,12 +1174,70 @@ pub fn read(path: &Path) -> io::Result<Surface> {
         ))
     })?;
     let bytes = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // BYTES THAT ARE NOT UTF-8 ARE NOT A FILE THIS SCANNER HAS BEEN SHOWN, and
+    // reading them lossily is the one kind of wrong this module does not get to
+    // be. `from_utf8_lossy` turns every invalid byte into the same replacement
+    // character, so two sources that differ collapse to one text and hash to
+    // one digest. Measured on two one-line headers whose only difference is a
+    // single byte - `83 8d` against `83 8e`, two ordinary Shift-JIS characters
+    // - both published `0aa34eb9fade`. The file's OWN key moved, because that
+    // is taken over the real bytes, so the file itself would rebuild; its
+    // dependents would not. That is a change reaching nobody, which is the
+    // single failure principle 7 does not tolerate.
+    //
+    // It was not caught by the sweep on purpose. Shift-JIS puts `\` and `[` in
+    // the second byte of ordinary characters, so the mojibake escaped a closing
+    // quote, the quote phase inverted, and the unbalanced brackets left every
+    // later line unclaimed. Two of CircleAI's headers were refused by that
+    // accident, for a reason that named none of this. A file encoded in
+    // anything else would have keyed.
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.to_owned(),
+        Err(e) => return Ok(not_utf8(language, &bytes, e.valid_up_to())),
+    };
     let mut surface = of_source(language, &text);
     // The file's own bytes as they are on disk, not the lossy copy: a key over
     // a repaired copy of a file is a key over something that is not there.
     surface.own = hash_bytes(&bytes);
     Ok(surface)
+}
+
+/// A refusal naming the encoding, for a file that is not UTF-8.
+///
+/// Refused rather than repaired, and refused with the cause stated. Nothing
+/// here guesses at a codepage: a scanner that re-encoded Shift-JIS on a hunch
+/// would be keying a file that is not the one on disk, which is the mistake
+/// [`read`] already refuses to make about its own digest. The row still carries
+/// `own` over the real bytes, so the file rebuilds correctly - what is withheld
+/// is any claim about what it publishes.
+fn not_utf8(language: Language, bytes: &[u8], valid_up_to: usize) -> Surface {
+    let newlines = |upto: usize| bytes[..upto].iter().filter(|b| **b == b'\n').count();
+    Surface {
+        language,
+        rows: Vec::new(),
+        imports: Vec::new(),
+        mentions: BTreeSet::new(),
+        refusals: vec![Refusal {
+            line: newlines(valid_up_to) + 1,
+            // The CAUSE is the encoding; the byte offset is the example. They
+            // were one string first, and the report's "commonest first"
+            // tally then listed eighteen causes of one file each because no
+            // two files break at the same byte.
+            why: "not valid UTF-8, so this file is in some other encoding. Every \
+                  invalid byte reads as one replacement character, which makes two \
+                  different sources identical to this scanner and would publish one \
+                  digest for both - a change no dependent would be told about"
+                .to_string(),
+            text: format!(
+                "first invalid byte at offset {valid_up_to}: {:#04x}",
+                bytes.get(valid_up_to).copied().unwrap_or(0)
+            ),
+        }],
+        own: hash_bytes(bytes),
+        lines: newlines(bytes.len()) + usize::from(!bytes.is_empty()),
+        folded: None,
+        folded_lines: 0,
+    }
 }
 
 /// The scanner. Separate from [`read`] so every test is a string rather than a
@@ -1193,6 +1276,16 @@ pub fn of_source(language: Language, src: &str) -> Surface {
     // the whole file's surface — and it cannot miss.
     let mut covered = vec![false; code_lines.len()];
     let mut folded: Vec<usize> = Vec::new();
+    // WHICH LINES BELONG TO AN ANNOTATION, INCLUDING THE ONES THAT CONTINUE IT.
+    //
+    // An attribute that opens a bracket and closes it three lines later is one
+    // annotation, and the inline-attribute test below has to be able to walk up
+    // over all of it. Reading `starts_with_any` for that walk only recognises
+    // the FIRST line of such a group, so `#[inline]` sitting above a
+    // multi-line attribute would stop the walk at a line like `)]` and narrow
+    // the surface - which is the one direction this scanner is not allowed to
+    // be wrong in.
+    let mut attr_lines = vec![false; code_lines.len()];
 
     let mut i = 0;
     while i < code_lines.len() {
@@ -1312,9 +1405,28 @@ pub fn of_source(language: Language, src: &str) -> Surface {
             // An attribute, an annotation or a conditional directive. It
             // changes what follows it — `#if`, `@Override`, `#[repr(C)]` — so
             // it goes into the remainder rather than being dropped.
-            folded.push(i);
-            covered[i] = true;
-            i += 1;
+            //
+            // AND IT RUNS TO THE END OF ITS BRACKET, like every other group on
+            // this walk. Reading only the first line is the same bookkeeping
+            // failure the import handler above had to correct: an attribute
+            // written over several lines left its continuation lines claimed by
+            // nobody and the sweep refused the whole file on them. Measured
+            // across four real trees, that single line of arithmetic was 33 of
+            // 47 refusals - every Android `[Activity(…)]` written one argument
+            // per line, Kotlin's `@Deprecated` with a concatenated message,
+            // Swift's `@available`, and `@pytest.mark.parametrize` over three
+            // lines. The group is folded entire, so its text is still inside
+            // the published digest and a change to any of it still reaches
+            // every dependent.
+            let end = bracket_group_end(&code_lines, i).unwrap_or(i);
+            for k in i..=end {
+                if !code_lines[k].trim().is_empty() {
+                    folded.push(k);
+                }
+                attr_lines[k] = true;
+            }
+            mark(&mut covered, i, end);
+            i = end + 1;
             continue;
         }
 
@@ -1370,7 +1482,10 @@ pub fn of_source(language: Language, src: &str) -> Surface {
                                 k -= 1;
                                 continue;
                             }
-                            if !starts_with_any(above, syn.annotation_starts) {
+                            // `attr_lines` rather than `starts_with_any`, so a
+                            // multi-line attribute is walked over whole: its
+                            // last line is `)]` and starts with nothing.
+                            if !attr_lines[k - 1] {
                                 break;
                             }
                             if above.contains(a) {
@@ -1874,7 +1989,22 @@ fn declarator_name(line: &str, syn: &Syntax) -> Option<String> {
 fn extent(code: &[&str], depths: &[i32], start: usize, syn: &Syntax) -> usize {
     match syn.layout {
         Layout::Indentation => {
-            let mut i = start + 1;
+            // A HEAD THAT SPANS LINES PUTS ITS OWN CLOSE BACK AT COLUMN ZERO.
+            //
+            //     for _c, _w in zip(
+            //         "ABCDEFG",
+            //         (667, 667, 722),
+            //     ):
+            //         _HELVETICA_WIDTHS[_c] = _w
+            //
+            // An indentation walk starting at `start + 1` meets `):` at column
+            // zero, ends the statement one line above it, and leaves the body
+            // underneath claimed by nobody - which the sweep refuses the file
+            // for. The same shape in a `def` whose parameters are one per line
+            // orphans the whole function body. So the walk begins after the
+            // head's bracket closes, not after its first line.
+            let head_end = bracket_group_end(code, start).unwrap_or(start);
+            let mut i = head_end + 1;
             while i < code.len() {
                 let line = code[i];
                 if !line.trim().is_empty() && !line.starts_with([' ', '\t']) {
@@ -1918,6 +2048,27 @@ fn extent(code: &[&str], depths: &[i32], start: usize, syn: &Syntax) -> usize {
                         i = j;
                         continue;
                     }
+                    // AND A HEAD THAT IS NOT FINISHED YET. Angle brackets are
+                    // not brackets to this scanner, so a declaration whose TYPE
+                    // spans sixteen lines sits at depth zero the whole way
+                    // down:
+                    //
+                    //     export const DEFAULT_AI_OPTIONS: Readonly<Required<
+                    //       Pick<
+                    //         AIOptions,
+                    //         | "systemPrompt"
+                    //       >
+                    //     >> = {
+                    //
+                    // The extent ended on the first line, the object literal
+                    // that follows was claimed by nobody, and four of
+                    // CircleAI's files were refused on it. A line that ends in
+                    // an operator, or is followed by one that begins with an
+                    // operator, is unfinished - so it keeps going.
+                    if j < code.len() && continues_head(code[i], code[j]) {
+                        i = j;
+                        continue;
+                    }
                     return i;
                 }
                 i += 1;
@@ -1925,6 +2076,23 @@ fn extent(code: &[&str], depths: &[i32], start: usize, syn: &Syntax) -> usize {
             code.len() - 1
         }
     }
+}
+
+/// Whether `next` continues `line` rather than beginning something new.
+///
+/// Deliberately a short list of operators that cannot END a declaration, and a
+/// short list that cannot BEGIN one. That direction matters: joining two lines
+/// that belong apart would put a following declaration inside this one's
+/// extent, and a private declaration swallowing a published one would drop a
+/// name from the published surface - the one direction this scanner must not be
+/// wrong in. A line ending in `<` or `,`, or followed by one starting with `|`
+/// or `>`, is not a declaration anybody could have finished reading.
+fn continues_head(line: &str, next: &str) -> bool {
+    const TRAILING: [char; 9] = ['<', ',', '|', '=', '+', '&', '(', '[', ':'];
+    const LEADING: [char; 6] = ['|', '>', '.', '+', '&', ','];
+    let line = line.trim_end();
+    let next = next.trim_start();
+    line.ends_with(|c| TRAILING.contains(&c)) || next.starts_with(|c| LEADING.contains(&c))
 }
 
 /// The name a dependent would cite this declaration by.
@@ -2659,5 +2827,156 @@ mod tests {
             assert!(s.keyable(), "{} refused an empty file", l.name());
             assert!(s.rows.is_empty());
         }
+    }
+
+    // ---------------------------------------------------------------- heads
+    // that span lines. Four shapes, measured against four real trees: 44 of
+    // the 47 files those trees refused were one of these, and every one of
+    // them was the same bookkeeping failure - a construct read from its first
+    // line only, leaving the lines that continue it claimed by nobody.
+
+    #[test]
+    fn an_attribute_written_over_several_lines_is_one_annotation() {
+        // Every Android `[Activity(…)]` in two of the trees, one argument per
+        // line. The attribute is folded whole and the class below it still
+        // gets its own row - which is what a dependent cites.
+        let s = surface(
+            Language::CSharp,
+            "[Activity(Label = \"Circle AI\",\n          Icon = \"@mipmap/ic\",\n          MainLauncher = true)]\npublic class HomeActivity\n{\n    public int N = 1;\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["HomeActivity".to_string()]);
+        // The attribute's text is inside the published digest, so editing it
+        // still reaches every dependent.
+        let moved = surface(
+            Language::CSharp,
+            "[Activity(Label = \"Circle AI\",\n          Icon = \"@mipmap/other\",\n          MainLauncher = true)]\npublic class HomeActivity\n{\n    public int N = 1;\n}\n",
+        );
+        assert!(moved.keyable());
+        assert_ne!(s.published(), moved.published(), "an attribute edit reached nobody");
+    }
+
+    #[test]
+    fn a_python_head_that_spans_lines_keeps_the_body_under_it() {
+        // `for … zip(` and `def f(` with one argument per line both put their
+        // own close back at column zero, and an indentation walk that starts
+        // one line in ends the statement there. The body below it was refused.
+        let s = surface(
+            Language::Python,
+            "WIDTHS = {}\nfor _c, _w in zip(\n    \"AB\",\n    (667, 722),\n):\n    WIDTHS[_c] = _w\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+
+        let f = surface(
+            Language::Python,
+            "def make(\n    clock,\n    options=None,\n):\n    store = Store()\n    return store\n",
+        );
+        assert!(f.keyable(), "{:?}", f.refusals);
+        assert_eq!(f.published_names(), vec!["make".to_string()]);
+        // The body is inside the row, not lost: changing it moves the surface.
+        let g = surface(
+            Language::Python,
+            "def make(\n    clock,\n    options=None,\n):\n    store = Other()\n    return store\n",
+        );
+        assert_ne!(f.published(), g.published(), "a body edit reached nobody");
+    }
+
+    #[test]
+    fn a_declaration_whose_type_spans_lines_keeps_its_initialiser() {
+        // Angle brackets are not brackets to this scanner, so a generic type
+        // written over several lines sits at depth zero the whole way down and
+        // the object literal after `>> = {` was claimed by nobody.
+        let s = surface(
+            Language::ArkTs,
+            "export const DEFAULTS: Readonly<Required<\n  Pick<\n    Options,\n    | \"systemPrompt\"\n    | \"topK\"\n  >\n>> = {\n  systemPrompt: \"hello\",\n  topK: 5,\n};\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["DEFAULTS".to_string()]);
+        let moved = surface(
+            Language::ArkTs,
+            "export const DEFAULTS: Readonly<Required<\n  Pick<\n    Options,\n    | \"systemPrompt\"\n    | \"topK\"\n  >\n>> = {\n  systemPrompt: \"hello\",\n  topK: 7,\n};\n",
+        );
+        assert_ne!(s.published(), moved.published(), "an initialiser edit reached nobody");
+    }
+
+    #[test]
+    fn a_head_is_only_joined_to_a_line_that_cannot_begin_a_declaration() {
+        // THE DIRECTION THAT WOULD BE WRONG. Joining two lines that belong
+        // apart puts the second declaration inside the first one's extent, and
+        // a private declaration swallowing a published one would drop a name
+        // from the published surface. So two complete declarations in a row
+        // stay two rows.
+        let s = surface(
+            Language::CSharp,
+            "public class A\n{\n}\npublic class B\n{\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["A".to_string(), "B".to_string()]);
+        assert!(!continues_head("public class A", "public class B"));
+        assert!(continues_head("export const X: Readonly<Required<", "  Pick<"));
+        assert!(continues_head("  >", ">> = {"));
+    }
+
+    #[test]
+    fn a_raw_string_holding_braces_does_not_end_the_method_it_is_in() {
+        // C# 11 `\"\"\"` met by the single-quote rule closes on its own second
+        // character, and the JSON inside gets its braces counted.
+        let s = surface(
+            Language::CSharp,
+            "public class T\n{\n    public void M()\n    {\n        const string json = \"\"\"\n            [ { \"name\": \"Good\" } ]\n            \"\"\";\n    }\n}\n",
+        );
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert_eq!(s.published_names(), vec!["T".to_string()]);
+    }
+
+    // ------------------------------------------------- and the one that is
+    // not a gap in the scanner but a hole in its soundness.
+
+    #[test]
+    fn two_sources_that_differ_must_never_publish_one_digest() {
+        // THE FAILURE PRINCIPLE 7 DOES NOT TOLERATE, found in two of
+        // CircleAI's headers. `from_utf8_lossy` turns every invalid byte into
+        // the same replacement character, so these two Shift-JIS characters -
+        // differing in one byte - became the same text.
+        let dir = std::env::temp_dir().join("librarian-surface-encoding");
+        let _ = std::fs::create_dir_all(&dir);
+        let one = dir.join("one.h");
+        let two = dir.join("two.h");
+        std::fs::write(&one, b"#define A \"\x83\x8d\"\n").unwrap();
+        std::fs::write(&two, b"#define A \"\x83\x8e\"\n").unwrap();
+
+        let a = read(&one).unwrap();
+        let b = read(&two).unwrap();
+
+        // Refused, with the encoding named rather than some downstream symptom
+        // of it - the quote phase inverting on a `\\` that is really the second
+        // byte of a character.
+        for (s, path) in [(&a, &one), (&b, &two)] {
+            assert!(!s.keyable(), "{} keyed a file that is not UTF-8", path.display());
+            assert_eq!(s.refusals.len(), 1);
+            assert!(s.refusals[0].why.contains("not valid UTF-8"), "{}", s.refusals[0].why);
+            assert!(s.refusals[0].text.contains("first invalid byte"));
+            assert!(s.rows.is_empty(), "a file this scanner cannot read published a row");
+        }
+
+        // The file's own key still moves, so the file itself rebuilds. It is
+        // the published surface that is withheld.
+        assert_ne!(a.own, b.own, "the own-bytes key is taken over the real bytes");
+
+        let _ = std::fs::remove_file(&one);
+        let _ = std::fs::remove_file(&two);
+    }
+
+    #[test]
+    fn a_file_that_is_utf8_still_reads_from_disk() {
+        // The control for the gate above: the ordinary path must be untouched.
+        let dir = std::env::temp_dir().join("librarian-surface-encoding");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ok.h");
+        std::fs::write(&path, "#define A 1\nint add(int a);\n").unwrap();
+        let s = read(&path).unwrap();
+        assert!(s.keyable(), "{:?}", s.refusals);
+        assert!(s.published_names().contains(&"A".to_string()));
+        let _ = std::fs::remove_file(&path);
     }
 }
