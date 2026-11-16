@@ -24,6 +24,7 @@ mod cxx;
 mod declared;
 mod citations;
 mod gpu;
+mod harnesses;
 mod identity;
 mod interface;
 mod json;
@@ -258,6 +259,17 @@ librarian languages
   Ends with a single count, because \"ten languages have a route\" and \"ten
   languages are done\" are different sentences and this is the difference.
 
+librarian harnesses [--tsv]
+
+  Every suite this project has: what each one asks, how many questions that
+  is, and what has to be on the machine before it can be asked. The suites
+  that are REPORTS rather than gates are marked, because a work list has no
+  number that means green.
+
+  tools/all.sh runs the list and compares its own count against this table.
+  It takes the list from here rather than keeping one, so the two cannot
+  disagree. --tsv is what it reads.
+
 librarian surface <file>...
 
   One file, every declaration it publishes, and the reason for any refusal.
@@ -414,6 +426,13 @@ fn main() {
         }
         "interface" => {
             if let Err(e) = declared::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "harnesses" => {
+            if let Err(e) = harnesses::harnesses_cmd(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

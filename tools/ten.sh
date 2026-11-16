@@ -208,4 +208,10 @@ if [ -n "$FAILED" ]; then
   printf '%s' "$FAILED"
 fi
 printf '%d pass, %d fail, %d unasked\n' "$pass" "$fail" "$unasked"
+
+# The one line tools/all.sh reads, in the shape every suite prints. `asked`
+# leaves out what could not be asked, because a fixture that cannot answer is
+# not a question answered - and src/harnesses.rs declares the number, so a
+# suite that quietly asks fewer comes up short rather than green.
+printf 'tally %s asked=%d failed=%d\n' ten "$((pass + fail))" "$fail"
 [ "$fail" -eq 0 ] && [ "$unasked" -eq 0 ]

@@ -631,6 +631,36 @@ See [docs/LANGUAGES.md](docs/LANGUAGES.md). The design is proved against the two
 furthest apart — C and ArkTS — on the principle that if the contract survives
 both extremes, everything between them is free.
 
+## The suites
+
+One command, every suite this project has, one number at the end:
+
+```
+bash tools/all.sh
+```
+
+`librarian harnesses` says what each one asks, how many questions that is, and
+what has to be on the machine before it can be asked. The list itself is in
+[src/harnesses.rs](src/harnesses.rs), and the runner takes it from there rather
+than keeping a copy - a test asserts that, because two lists drift and the
+drift reads as a pass. There is deliberately no table of them here for the same
+reason.
+
+A run is green only if all three hold:
+
+- **every suite ran.** A missing toolchain is UNASKED and fails the run. A
+  silent skip would make a machine with nothing installed the greenest of all.
+- **nothing failed.** The suite's own exit status.
+- **the count matches.** Each suite reports how many questions it actually put,
+  and the register says how many it should. A suite that quietly asks fewer has
+  lost them, not passed them - the failures are not failures, they are
+  absences, and that is the shape of every false green this project has had.
+
+Three rows are REPORTS rather than gates - the sweeps over somebody else's
+tree. Their output is a work list ordered by what each cause costs, and there
+is no number in them that means green, so the runner names them and claims
+nothing about them.
+
 ## Status
 
 It runs. `librarian build` recognises work it has seen before and hands back the

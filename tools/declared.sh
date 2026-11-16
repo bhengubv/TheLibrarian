@@ -238,4 +238,10 @@ if [ -n "$FAILED" ]; then
   printf '%s' "$FAILED"
 fi
 printf '%d pass, %d fail, %d unasked\n' "$pass" "$fail" "$unasked"
+
+# The one line tools/all.sh reads. `asked` leaves out every route whose
+# toolchain was missing, which is the whole reason this suite refuses to be
+# green on a machine that has none of them: six absences would otherwise read
+# as six passes. src/harnesses.rs declares the number.
+printf 'tally %s asked=%d failed=%d\n' declared "$((pass + fail))" "$fail"
 [ "$fail" -eq 0 ] && [ "$unasked" -eq 0 ]

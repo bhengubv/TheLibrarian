@@ -850,6 +850,13 @@ check asm_label_concatenated 'int real(void) { return 8; } int alias(void) __asm
 
 echo
 echo "######## $pass passed, $fail failed ########"
+
+# The one line tools/all.sh reads, in the shape every suite prints. A SKIP is
+# not in `asked`: `check` and `reject` both skip when the control disagrees
+# with a case's premise, and a skipped case measures nothing - so losing one
+# shows up as a shortfall against the number src/harnesses.rs declares rather
+# than as a smaller green run.
+printf 'tally %s asked=%d failed=%d\n' check "$((pass + fail))" "$fail"
 if [ "$fail" -gt 0 ]; then
   echo "  the full list: $W/failures.txt"
   exit 1

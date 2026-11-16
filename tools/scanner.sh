@@ -147,4 +147,9 @@ if [ -n "$FAILED" ]; then
   printf '%s' "$FAILED"
 fi
 printf '%d pass, %d fail, %d unasked\n' "$pass" "$fail" "$unasked"
+
+# The one line tools/all.sh reads. `asked` leaves out what could not be
+# asked: a pattern that would not apply is not a pass, and src/harnesses.rs
+# declares the number so that losing one shows up as a shortfall.
+printf 'tally %s asked=%d failed=%d\n' scanner "$((pass + fail))" "$fail"
 [ "$fail" -eq 0 ] && [ "$unasked" -eq 0 ]

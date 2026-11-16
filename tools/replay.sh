@@ -206,4 +206,9 @@ if [ -n "$FAILED" ]; then
   printf '%s' "$FAILED"
 fi
 printf '%d pass, %d fail, %d unasked\n' "$pass" "$fail" "$unasked"
+
+# The one line tools/all.sh reads. `asked` counts the transitions actually
+# walked plus the ten totals, so a history that could not be built is a
+# shortfall against src/harnesses.rs rather than a smaller green run.
+printf 'tally %s asked=%d failed=%d\n' replay "$((pass + fail))" "$fail"
 [ "$fail" -eq 0 ] && [ "$unasked" -eq 0 ]

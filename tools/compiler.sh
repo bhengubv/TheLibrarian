@@ -110,18 +110,25 @@ if [ "${1:-}" = "--self-test" ]; then
   printf 'int main(void) { int n = 4; char p[n]; return p[0]; }\n' > "$T/ours.c"
   # A header no Linux host has: the control refuses it too. THEIRS.
   printf '#include <windows.h>\nint main(void) { return 0; }\n' > "$T/theirs.c"
+  # Counted rather than flagged, because the tally line below has to say how
+  # many of the three failed and a flag can only say "at least one".
   fail=0
   a=$(classify "$T/ours.c" "a variable-length array is not implemented")
   b=$(classify "$T/theirs.c" "windows.h: no such file on the include path")
-  [ "$a" = "no" ] || { echo "FAIL a program the control accepts was called the tree's"; fail=1; }
-  [ "$b" = "yes" ] || { echo "FAIL a program the control refuses was called ours"; fail=1; }
+  [ "$a" = "no" ] || { echo "FAIL a program the control accepts was called the tree's"; fail=$((fail + 1)); }
+  [ "$b" = "yes" ] || { echo "FAIL a program the control refuses was called ours"; fail=$((fail + 1)); }
   # And our own compiler must really refuse the first one, or the case is
   # testing the control and not us.
   if "$BIN" cc -fsyntax-only "$T/ours.c" >/dev/null 2>&1; then
     echo "FAIL this compiler now accepts a variable-length array; pick another case"
-    fail=1
+    fail=$((fail + 1))
   fi
   [ "$fail" = 0 ] && echo "self-test: the classifier agrees with the control in both directions"
+  # Three questions, always all three asked: the two directions of the
+  # classifier, and whether this compiler still refuses the case the first of
+  # them rests on. The one line tools/all.sh reads; src/harnesses.rs declares
+  # the number.
+  printf 'tally %s asked=%d failed=%d\n' classifier 3 "$fail"
   exit "$fail"
 fi
 
