@@ -704,6 +704,168 @@ must never be able to move a machine identity"
     ))
 }
 
+// ------------------------------------------- what this module does not measure
+
+/// WHAT THIS MODULE DOES NOT MEASURE, DECLARED WHERE A TEST CAN READ IT.
+///
+/// Every gap in this module used to live in prose - a paragraph in
+/// `docs/ASSESSMENTS.md`, a comment, a sentence in a report. That makes the
+/// test suite a record of what was FIXED and nothing else, so it can only ever
+/// tell you about work already done. Nothing failed when a gap quietly closed,
+/// nothing failed when a probe that cannot read was added without a word about
+/// it, and the only way to know what was missing was to read the whole file and
+/// believe the comments.
+///
+/// This module already contained the counter-example. `gpu.rs` carries
+/// `the_loader_is_wired_for_both_platforms_including_the_one_it_has_not_run_on`,
+/// a test whose whole job is to assert that something is UNPROVEN - the
+/// `dlopen` branch compiles, names plausible libraries, and has never loaded
+/// anything. One test doing this properly, and the pattern was never
+/// generalised.
+///
+/// So the register is the declaration and [`tests`] holds the two assertions
+/// that make it binding:
+///
+/// - **Every entry here is still open.** A row declared unreadable that starts
+///   reading means the gap CLOSED, and the test fails until this list says so.
+/// - **Every unmeasured row is declared.** A probe that cannot read, with no
+///   entry here and not named in [`WITHHELD`], fails the suite. That is the
+///   direction that makes the register complete rather than decorative.
+///
+/// THE SECOND ONE FAILS ON A DIFFERENT MACHINE, DELIBERATELY. On a part that
+/// enumerates an inference unit, `accelerator.inference` reads and the first
+/// test fails saying the gap has closed. That is the finish line working: the
+/// register describes what is missing HERE, and a machine where something is no
+/// longer missing must change the record rather than pass quietly. A test that
+/// cannot fail when the world changes is not measuring the world.
+struct Gap {
+    /// The row this is about, or `None` when the absence of a row is the gap.
+    row: Option<&'static str>,
+    /// What is missing.
+    missing: &'static str,
+    /// What would close it - a condition, never a promise about when.
+    closes_when: &'static str,
+    /// How a test can tell whether it is still open.
+    state: State,
+}
+
+/// What a test may assert about a gap, which is not the same question for all
+/// of them.
+#[derive(PartialEq, Eq, Debug)]
+enum State {
+    /// The row exists and reads unmeasured, and nothing here can change that.
+    /// If it ever reads, this entry is stale.
+    Unreadable,
+    /// There is no row at all. If one appears under this name, the gap closed.
+    NoRow,
+    /// The row reads a number and what is missing is the CAUSE behind it.
+    /// Nothing in the value can show this one closing, so the test checks only
+    /// that the row is still there to be explained.
+    Unexplained,
+    /// A path that compiles here and has never executed. Only a run on that
+    /// platform closes it, and it carries the test that says it is unproven.
+    Unexecuted { proof: &'static str },
+}
+
+/// The gaps, each one measured into existence rather than imagined.
+const GAPS: &[Gap] = &[
+    Gap {
+        row: Some("accelerator.inference"),
+        missing: "any inference unit on this platform. A unit hidden by firmware and a unit that was never fitted look identical from here",
+        closes_when: "a platform enumerates one, or a vendor path is read that names it",
+        state: State::Unreadable,
+    },
+    Gap {
+        row: Some("power.policy_agent"),
+        missing: "the package's sustained power envelope. A vendor policy agent is running and sets it from firmware tables; the agent is named and its tables are not readable",
+        closes_when: "RAPL or the vendor's own MSRs are read, which needs a kernel driver rather than a user-space probe",
+        state: State::Unreadable,
+    },
+    Gap {
+        row: Some("memory.declared_max_mb"),
+        missing: "whether the controller would take more than the firmware declares. The slots are full and the figure is a firmware table, not a measurement",
+        closes_when: "SMBIOS type 16 is read directly, or modules settle it by being fitted",
+        state: State::Unreadable,
+    },
+    Gap {
+        row: Some("storage.link"),
+        missing: "why a gen 4 device trained at gen 3. Silicon and a firmware cap look the same from the operating system",
+        closes_when: "the port's own capability register is read, which needs config space",
+        state: State::Unreadable,
+    },
+    Gap {
+        row: Some("thermal.max_millicelsius"),
+        missing: "any temperature. Four sources were tried and all four are empty on this platform",
+        closes_when: "a platform publishes one to user space, or a vendor driver is read",
+        state: State::Unreadable,
+    },
+    Gap {
+        row: None,
+        missing: "a row for long-horizon decay. `cpu.sustained_pct` measures about a second, and a machine whose capability halves over a working session is invisible to that window",
+        closes_when: "a row exists that samples over minutes rather than a second, which needs somewhere to keep the samples between runs",
+        state: State::NoRow,
+    },
+    Gap {
+        row: Some("fs.stat_us"),
+        missing: "the cause behind what a stat costs. The number is measured per directory; whether a filter driver, a translation layer or the medium is responsible is not",
+        closes_when: "kernel tracing or ETW is read, which is a different kind of probe from anything here",
+        state: State::Unexplained,
+    },
+    Gap {
+        row: None,
+        missing: "any execution of the Linux loader branch in `crate::gpu`. It compiles under cfg and has never loaded a library",
+        closes_when: "this runs on Linux, where `measure` is what proves it",
+        state: State::Unexecuted {
+            proof: "gpu::tests::the_loader_is_wired_for_both_platforms_including_the_one_it_has_not_run_on",
+        },
+    },
+];
+
+/// ROWS THEIR OWN CONTROL CAN REFUSE, WHICH IS NOT THE SAME AS A GAP.
+///
+/// Every arithmetic and bandwidth row here is taken from the difference between
+/// two runs, and the control is that the time moves with the work. On a busy
+/// machine that control fires and the row withholds - the same row reads on a
+/// quiet one. So a test must demand neither answer from them, and they are
+/// named here rather than left to widen the register into meaninglessness.
+///
+/// `cpu.fp32_flops_per_s` is the measured case: six assessments of one
+/// unchanging part gave control ratios of 18, 31, 98, 138 and 219 per cent, and
+/// one run where the doubled loop was not slower at all. Two of those six
+/// reported a figure.
+const WITHHELD: &[&str] = &[
+    "cpu.chain_ops_per_s",
+    "cpu.fp32_flops_per_s",
+    "cpu.sustained_pct",
+    "gpu.compute",
+    // NOT A RATE, AND STILL CONTINGENT. `gpu.fp64` reads `absent` when the
+    // dispatch path reaches the unit and reads its extension list, and
+    // withholds when nothing reached the unit at all - so the same machine
+    // answers it on one run and not the next. This entry was added because the
+    // completeness test below refused the suite on the register's first run: a
+    // row I had not thought of, which is the whole reason that test exists.
+    "gpu.fp64",
+    "gpu.fma_flops_per_s",
+    "gpu.half_flops_per_s",
+    "gpu.int8_ops_per_s",
+    "gpu.read_gb_s",
+    "gpu.sustained_pct",
+    "memory.copy_mb_s",
+    "memory.latency_ns",
+    "memory.threads_copy_mb_s",
+    "storage.write_mb_s",
+];
+
+/// Whether a row is one the register accounts for without demanding an answer.
+///
+/// The filesystem rows carry the directory they measured in their name, so they
+/// are matched by shape rather than by equality - a name that contains a user's
+/// path cannot be a constant in this file.
+fn withheld_or_path_row(name: &str) -> bool {
+    WITHHELD.contains(&name)
+        || (name.starts_with("fs.") && (name.ends_with(".stat_us") || name.ends_with(".read64k_us")))
+}
+
 // ---------------------------------------------------------------- CPU
 
 fn cpu(out: &mut Vec<Resource>) {
@@ -4025,6 +4187,116 @@ catalogue would miss on every unit. The rows that moved:\n{}",
             }],
         };
         assert_ne!(capped.identity(), lifted.identity());
+    }
+
+    // ------------------------------------------------------ the gap register
+
+    #[test]
+    fn every_gap_in_the_register_is_still_open() {
+        // A GAP THAT HAS CLOSED MUST NOT STAY ON THE LIST. This is the half of
+        // the register that catches the record going stale: if a row declared
+        // unreadable starts reading, the finding is that the machine or the
+        // module changed, and the entry has to go. `accelerator.inference`
+        // already did this once by hand - a test asserted Unmeasured, something
+        // learned to enumerate a unit, and the assertion had to be widened.
+        let d = assessed();
+        let named = |n: &str| d.resources.iter().find(|r| r.name == n);
+        for gap in GAPS {
+            assert!(!gap.missing.is_empty(), "a gap with nothing missing");
+            assert!(
+                !gap.closes_when.is_empty(),
+                "a gap with no condition that would close it: {}",
+                gap.missing
+            );
+            match (&gap.state, gap.row) {
+                (State::Unreadable, Some(row)) => {
+                    let r = named(row).unwrap_or_else(|| {
+                        panic!("the register names `{row}`, which this module does not report")
+                    });
+                    assert_eq!(
+                        r.limit.tag(),
+                        "unmeasured",
+                        "`{row}` reads `{}` now, so this gap has closed and the register \
+must say so rather than keep claiming it: {}",
+                        r.limit.tag(),
+                        gap.missing
+                    );
+                }
+                (State::NoRow, None) => {}
+                (State::Unexplained, Some(row)) => {
+                    // The row carries a directory in its name, so it is matched
+                    // by shape. What has to hold is that something is still
+                    // there to be explained.
+                    assert!(
+                        d.resources.iter().any(|r| r.name.contains(row)
+                            || (r.name.starts_with("fs.") && r.name.ends_with(".stat_us"))),
+                        "the register explains `{row}`, which no row resembles"
+                    );
+                }
+                (State::Unexecuted { proof }, None) => {
+                    assert!(!proof.is_empty(), "an unproven path with no test naming it");
+                }
+                (state, row) => panic!("this state and row do not belong together: {state:?} {row:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_unmeasured_row_is_declared_in_the_register() {
+        // THE DIRECTION THAT MAKES THE REGISTER COMPLETE RATHER THAN
+        // DECORATIVE. The test above only checks what is on the list. This one
+        // checks the other way: a probe that cannot read, with no entry in the
+        // register and no place in `WITHHELD`, fails here.
+        //
+        // Without it the register is a comment that happens to compile. A new
+        // probe could be added tomorrow, report `?` on every machine, and
+        // nothing would ask why - which is how every gap in this module came to
+        // live in prose in the first place.
+        let d = assessed();
+        let declared: Vec<&str> = GAPS
+            .iter()
+            .filter(|g| g.state == State::Unreadable)
+            .filter_map(|g| g.row)
+            .collect();
+
+        let mut undeclared = Vec::new();
+        for r in &d.resources {
+            if r.limit.tag() != "unmeasured" {
+                continue;
+            }
+            if declared.contains(&r.name.as_str()) || withheld_or_path_row(&r.name) {
+                continue;
+            }
+            undeclared.push(format!("{} - {}", r.name, r.limit.note()));
+        }
+        assert!(
+            undeclared.is_empty(),
+            "these rows cannot be read and the register does not account for them. \
+Either declare the gap or name the row in WITHHELD:\n  {}",
+            undeclared.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn the_register_has_no_duplicates_and_no_dead_entries() {
+        // A register with the same row twice says different things about it in
+        // two places, which is the prose problem with extra steps.
+        let mut rows: Vec<&str> = GAPS.iter().filter_map(|g| g.row).collect();
+        let before = rows.len();
+        rows.sort_unstable();
+        rows.dedup();
+        assert_eq!(before, rows.len(), "the register names a row twice");
+
+        // And every name in WITHHELD has to be a row this module reports, or it
+        // is excusing something that does not exist - which would hide a real
+        // undeclared row the day a name changes.
+        let d = assessed();
+        for name in WITHHELD {
+            assert!(
+                d.resources.iter().any(|r| &r.name == name),
+                "WITHHELD names `{name}`, which this module does not report"
+            );
+        }
     }
 
     #[test]

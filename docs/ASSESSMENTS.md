@@ -848,12 +848,26 @@ imposed found by the checks that ran**. Those class counts shift slightly betwee
 runs as the sustained rows withhold a verdict or give one; the identity does not
 shift at all, which is the entire point of keeping them out of it.
 
-The seven rows withholding a verdict are the useful part of the report rather
-than its gaps: an inference unit nothing enumerated, a sustained rate the machine
-was too busy to give, a memory ceiling that lives in a firmware table, a vendor
-policy agent whose tables are not readable, a link whose cause is not
-established, a temperature the platform will not publish, and the processor's own
-floating-point rate, whose control refuses it here.
+The rows withholding a verdict are the useful part of the report rather than its
+gaps, and **this page no longer lists them**. It used to, and that was the
+problem: a gap written down in prose is a gap no test can check, so the suite
+could only ever report work already finished. Nothing failed when a gap quietly
+closed, and nothing failed when a probe that cannot read was added without a
+word about it.
+
+They are now declared in the code, in `GAPS` in `src/assessments.rs`, where two
+tests make the declaration binding. One fails when a row declared unreadable
+starts reading — the gap closed, and the record has to move. The other fails
+when any unmeasured row has no entry at all, which is the direction that makes
+the register complete rather than decorative. It refused the suite the first
+time it ran, over a row nobody had thought of: `gpu.fp64` answers when the
+dispatch path reaches the unit and withholds when nothing reached it.
+
+Each entry carries what is missing and the condition that would close it — a
+condition, never a promise about when. Two of them have no row at all, because
+the absence is the gap: long-horizon decay, which `cpu.sustained_pct` cannot see
+through a one-second window, and the Linux loader branch in `src/gpu.rs`, which
+compiles and has never executed.
 
 ## Why this runs before anything else
 
