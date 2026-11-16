@@ -47,12 +47,102 @@ BIN=${BIN:-$SRC/target/release/librarian.exe}
 TREE=${TREE:-/c/Development/repos/reference/libuv}
 [ -d "$TREE" ] || { echo "no tree at $TREE; TREE=<dir> to point this elsewhere"; exit 1; }
 
+# The control compiler, which attributes every refusal. It is given the tree
+# flags and NOT our system include path, because its own is built in - the two
+# are then being asked the same question about the same file.
+CONTROL=${CONTROL:-cc}
+command -v "$CONTROL" >/dev/null 2>&1 || CONTROL=""
+# Empty until the tree flags exist, so the self-test above can run on a host
+# with no sysroot at all - its two cases include no project header.
+CFLAGS_CONTROL=()
+if [ -n "$CONTROL" ]; then
+  echo "control: $CONTROL, which decides whether a refusal is ours"
+else
+  echo "control: NONE on this host, so attribution is a guess from the error text."
+  echo "         CONTROL=<compiler> makes it a measurement."
+fi
+
+# classify <file> <our first error> -> yes if the refusal is the TREE's, no if
+# it is OURS.
+#
+# One function because this is the part that was wrong first and it must not be
+# wrong in two places. --self-test below runs it over two files whose answers
+# are known.
+classify() {
+  local file=$1 first=$2
+  if [ -n "$CONTROL" ]; then
+    # The control decides it: ours is what the real compiler accepts and we do
+    # not.
+    if "$CONTROL" -fsyntax-only "${CFLAGS_CONTROL[@]}" "$file" >/dev/null 2>&1; then
+      printf 'no'
+    else
+      printf 'yes'
+    fi
+    return
+  fi
+  # Without a control it is a guess from the error text, and the guess got two
+  # of three wrong the first time it ran. Kept only so the harness still says
+  # something on a host with no compiler, and the output says which was used.
+  if printf '%s' "$first" | grep -q 'no such file on the include path'; then
+    printf 'yes'
+  else
+    printf 'no'
+  fi
+}
+
+# --self-test: the classifier over two files whose answer is known.
+#
+# IT IS HERE BECAUSE THIS LOGIC ALREADY PRODUCED A WRONG ANSWER. Reading the
+# error text called `posix-poll.c` ours when the control refuses it too, and
+# excused `bsd-proctitle.c` which the control compiles. The fix was to ask the
+# control; this is what checks that the asking still works, and it needs no
+# tree.
+if [ "${1:-}" = "--self-test" ]; then
+  [ -n "$CONTROL" ] || { echo "--self-test needs a control compiler; set CONTROL=<cc>"; exit 1; }
+  # NOT mktemp. A control reached through a shim resolves paths across a
+  # boundary, and the first run of this self-test failed because `/tmp/tmp.X`
+  # on this side is not a path the other side has - which the test correctly
+  # reported as "the control refuses it", because it did. The cases go
+  # somewhere both sides can name.
+  T=${WORK:-$HERE/compiler-work}/selftest
+  rm -rf "$T"; mkdir -p "$T" || exit 1
+  # A variable-length array: the control takes it, we do not. OURS.
+  printf 'int main(void) { int n = 4; char p[n]; return p[0]; }\n' > "$T/ours.c"
+  # A header no Linux host has: the control refuses it too. THEIRS.
+  printf '#include <windows.h>\nint main(void) { return 0; }\n' > "$T/theirs.c"
+  fail=0
+  a=$(classify "$T/ours.c" "a variable-length array is not implemented")
+  b=$(classify "$T/theirs.c" "windows.h: no such file on the include path")
+  [ "$a" = "no" ] || { echo "FAIL a program the control accepts was called the tree's"; fail=1; }
+  [ "$b" = "yes" ] || { echo "FAIL a program the control refuses was called ours"; fail=1; }
+  # And our own compiler must really refuse the first one, or the case is
+  # testing the control and not us.
+  if "$BIN" cc -fsyntax-only "$T/ours.c" >/dev/null 2>&1; then
+    echo "FAIL this compiler now accepts a variable-length array; pick another case"
+    fail=1
+  fi
+  [ "$fail" = 0 ] && echo "self-test: the classifier agrees with the control in both directions"
+  exit "$fail"
+fi
+
 # The system include path, declared rather than ambient - identity.rs's rule.
 # On a Linux host the toolchain standing next to us is asked for it. On a
 # Windows host there is no such toolchain for a compiler that emits System V,
 # so SYSROOT points at a copy of one: MSVC's headers are not the input this
 # compiler was aimed at, and `__int64` in vadefs.h refuses on line 65 of the
 # first header MSVC reads.
+WORK=${WORK:-$HERE/compiler-work}
+mkdir -p "$WORK" || exit 1
+# A lock, as BENCHMARKING.md requires of any harness that writes into a
+# directory and then reads it back.
+LOCK=$WORK/.lock
+if ! (set -o noclobber; echo "$$" > "$LOCK") 2>/dev/null; then
+  echo "another run holds $LOCK; WORK=<dir> to run two at once"
+  exit 1
+fi
+trap 'rm -f "$LOCK"' EXIT
+
+
 SYS=()
 if [ -n "${SYSROOT:-}" ]; then
   for d in "$SYSROOT"/usr/lib/gcc/*/*/include "$SYSROOT/usr/include/x86_64-linux-gnu" \
@@ -70,30 +160,7 @@ echo "sysroot: ${SYSROOT:-read from the toolchain by src/cc/sysinclude.sh}"
 TREEFLAGS=(-I "$TREE/include" -I "$TREE/src" -I "$TREE/test"
            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
 FLAGS=("${SYS[@]}" "${TREEFLAGS[@]}")
-
-# The control compiler, which attributes every refusal. It is given the tree
-# flags and NOT our system include path, because its own is built in - the two
-# are then being asked the same question about the same file.
-CONTROL=${CONTROL:-cc}
-command -v "$CONTROL" >/dev/null 2>&1 || CONTROL=""
 CFLAGS_CONTROL=("${TREEFLAGS[@]}")
-if [ -n "$CONTROL" ]; then
-  echo "control: $CONTROL, which decides whether a refusal is ours"
-else
-  echo "control: NONE on this host, so attribution is a guess from the error text."
-  echo "         CONTROL=<compiler> makes it a measurement."
-fi
-
-WORK=${WORK:-$HERE/compiler-work}
-mkdir -p "$WORK" || exit 1
-# A lock, as BENCHMARKING.md requires of any harness that writes into a
-# directory and then reads it back.
-LOCK=$WORK/.lock
-if ! (set -o noclobber; echo "$$" > "$LOCK") 2>/dev/null; then
-  echo "another run holds $LOCK; WORK=<dir> to run two at once"
-  exit 1
-fi
-trap 'rm -f "$LOCK"' EXIT
 
 : > "$WORK/ours.txt"
 : > "$WORK/platform.txt"
@@ -108,18 +175,7 @@ while IFS= read -r f; do
     continue
   fi
   first=$(grep -m1 '^error' "$WORK/one.txt")
-  if [ -n "$CONTROL" ]; then
-    # The control decides it: ours is what gcc accepts and we do not.
-    if "$CONTROL" -fsyntax-only "${CFLAGS_CONTROL[@]}" "$f" >/dev/null 2>&1; then
-      theirs=no
-    else
-      theirs=yes
-    fi
-  elif printf '%s' "$first" | grep -q 'no such file on the include path'; then
-    theirs=yes
-  else
-    theirs=no
-  fi
+  theirs=$(classify "$f" "$first")
   if [ "$theirs" = yes ]; then
     platform=$((platform + 1))
     printf '%s\t%s\n' "${f#"$TREE"/}" \

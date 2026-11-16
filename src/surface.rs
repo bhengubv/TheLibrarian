@@ -74,6 +74,104 @@ const SURFACE_SCHEME: &str = "librarian-surface-v1";
 /// slow one.
 pub const FINGERPRINTS: &str = "unit-fingerprints-surface";
 
+/// HOW LOOSE THIS SCANNER'S ANSWER IS, PER LANGUAGE, DECLARED WHERE A TEST CAN
+/// READ IT.
+///
+/// This module's header is honest about being a scanner rather than a parser:
+/// roughness costs rebuilds and cannot serve a stale artifact, and that is the
+/// whole licence for it. But two of the ways it is rough change what a figure
+/// MEANS, and those were written in prose:
+///
+/// - **A file is not always the unit.** For six of the ten the language's own
+///   unit of compilation is larger, so a per-file figure is a figure about
+///   files. The sentence that said so named five of the six.
+/// - **Visibility is not always stated by the language.** Python's answer is a
+///   convention about underscores, which the header calls the floor it is.
+///
+/// A reader quoting "this route keys 99.5% of a tree" needs to know which of
+/// those two applies to the language they are quoting, and prose cannot be
+/// checked. So each language declares both, [`tests`] asserts the table is
+/// TOTAL over [`ALL`] and agrees with
+/// [`Language::file_is_the_unit`], and a language added to the range cannot be
+/// keyed silently - the same argument `declared.rs` makes for its route
+/// mapping, which is where this pattern comes from.
+pub struct Looseness {
+    pub language: Language,
+    /// Whether a file is this language's own unit of compilation.
+    pub file_is_unit: bool,
+    /// What a figure from this route is therefore about.
+    pub figure_is_about: &'static str,
+    /// How visibility is decided here, and what that cannot know.
+    pub visibility: &'static str,
+}
+
+/// One entry per language in the range. Total, and checked to be.
+pub const LOOSENESS: &[Looseness] = &[
+    Looseness {
+        language: Language::C,
+        file_is_unit: true,
+        figure_is_about: "a translation unit, which is what the compiler builds",
+        visibility: "`static` says it, so the answer is the language's own",
+    },
+    Looseness {
+        language: Language::Cpp,
+        file_is_unit: true,
+        figure_is_about: "a translation unit, which is what the compiler builds",
+        visibility: "`static` and an anonymous namespace say it",
+    },
+    Looseness {
+        language: Language::CSharp,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is an assembly of many",
+        visibility: "`private` and `file` say it; the default is internal and is \
+read as published, which widens the surface rather than narrowing it",
+    },
+    Looseness {
+        language: Language::Java,
+        file_is_unit: true,
+        figure_is_about: "a class, and a file holds one public class",
+        visibility: "`private` says it",
+    },
+    Looseness {
+        language: Language::Kotlin,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is a source set",
+        visibility: "`private` says it",
+    },
+    Looseness {
+        language: Language::Rust,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is a crate",
+        visibility: "`pub` states it, so this is the most exact of the ten",
+    },
+    Looseness {
+        language: Language::Swift,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is a module",
+        visibility: "`public` and `open` state it",
+    },
+    Looseness {
+        language: Language::Go,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is a package",
+        visibility: "an initial capital states it, which is the language's own rule",
+    },
+    Looseness {
+        language: Language::Python,
+        file_is_unit: true,
+        figure_is_about: "a module, which is the file",
+        visibility: "A CONVENTION ABOUT UNDERSCORES, and nothing more. Anything \
+can be replaced at run time, so this is a floor and is recorded as one",
+    },
+    Looseness {
+        language: Language::ArkTs,
+        file_is_unit: false,
+        figure_is_about: "a file, where the unit is a module. THIS IS THE ONE THE \
+PROSE LEFT OUT",
+        visibility: "`export` states it",
+    },
+];
+
 /// One of the ten. Chosen for diversity of compilation model, which is why a
 /// single scanner has to stretch from textual inclusion to an interpreted
 /// module with no link step at all.
@@ -141,8 +239,13 @@ impl Language {
     ///
     /// For C it is. For Rust the unit is a crate and this scans a file, so a
     /// file's surface is a part of a crate's surface and not a substitute for
-    /// it. Stated rather than glossed, because every figure this route ever
-    /// produces for Rust, Swift, Go, C# or Kotlin is a figure about files.
+    /// it. Stated rather than glossed, because a figure this route produces for
+    /// such a language is a figure about FILES and not about what the compiler
+    /// builds.
+    ///
+    /// The six are in [`LOOSENESS`] rather than in this sentence. They were
+    /// listed here as five - ArkTS was missing - and a list that is wrong about
+    /// its own subject is worse than no list, because a reader believes it.
     pub fn file_is_the_unit(self) -> bool {
         matches!(
             self,
@@ -2175,6 +2278,64 @@ mod tests {
 
     fn surface(language: Language, src: &str) -> Surface {
         of_source(language, src)
+    }
+
+    #[test]
+    fn every_language_declares_how_loose_its_answer_is() {
+        // TOTAL OVER THE RANGE, AND AGREEING WITH THE CODE. A language added
+        // with no entry would be keyed by this route and quoted as though its
+        // figure were about a unit of compilation, which for six of the ten it
+        // is not.
+        assert_eq!(
+            LOOSENESS.len(),
+            ALL.len(),
+            "the looseness register is not total over the range"
+        );
+        for l in ALL {
+            let e = LOOSENESS
+                .iter()
+                .find(|e| e.language == l)
+                .unwrap_or_else(|| panic!("{} declares no looseness", l.name()));
+            assert_eq!(
+                e.file_is_unit,
+                l.file_is_the_unit(),
+                "{} says one thing in the register and another in the code",
+                l.name()
+            );
+            assert!(!e.figure_is_about.is_empty(), "{}", l.name());
+            assert!(!e.visibility.is_empty(), "{}", l.name());
+        }
+        let mut seen: Vec<&str> = LOOSENESS.iter().map(|e| e.language.name()).collect();
+        let before = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(before, seen.len(), "a language is in the register twice");
+    }
+
+    #[test]
+    fn six_of_the_ten_produce_a_figure_about_files() {
+        // The count is asserted because the prose got it wrong: it named five,
+        // and ArkTS - whose unit is a module - was missing. A number is harder
+        // to be casually wrong about than a list.
+        let files = LOOSENESS.iter().filter(|e| !e.file_is_unit).count();
+        assert_eq!(
+            files, 6,
+            "the number of languages whose figure is about files has changed; the \
+             register and `file_is_the_unit` must both say so deliberately"
+        );
+        for e in LOOSENESS.iter().filter(|e| !e.file_is_unit) {
+            assert!(
+                e.figure_is_about.contains("file"),
+                "{} is not file-keyed and does not say its figure is about files",
+                e.language.name()
+            );
+            assert_ne!(
+                e.language.unit(),
+                "translation unit",
+                "{} cannot both be larger than a file and be a translation unit",
+                e.language.name()
+            );
+        }
     }
 
     #[test]
