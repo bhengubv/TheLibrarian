@@ -110,8 +110,8 @@ impl CilAssembly {
     }
 }
 
-/// A JVM class file. [`crate::classfile`] writes it; nothing in this tree
-/// compiles Java or Kotlin into it yet.
+/// A JVM class file. [`crate::classfile`] writes it, and [`crate::java`] and
+/// [`crate::kotlin`] compile into it through [`crate::jvm`].
 pub struct JvmClass;
 
 impl Packager for JvmClass {
@@ -130,8 +130,8 @@ impl Packager for JvmClass {
     }
 }
 
-/// Ark bytecode. [`crate::abc`] writes it; nothing in this tree compiles ArkTS
-/// into it yet.
+/// Ark bytecode. [`crate::abc`] writes it, and [`crate::arkts`] compiles into
+/// it through [`crate::arkbc`].
 pub struct ArkAbc;
 
 impl Packager for ArkAbc {
@@ -150,8 +150,8 @@ impl Packager for ArkAbc {
     }
 }
 
-/// A `.pyc`. [`crate::pyc`] writes it; nothing in this tree compiles Python
-/// into it yet.
+/// A `.pyc`. [`crate::pyc`] writes it, and [`crate::python`] compiles into it
+/// through [`crate::pycode`].
 pub struct Pyc;
 
 impl Packager for Pyc {
@@ -181,11 +181,16 @@ pub struct Container {
     /// Whether this tree writes one today.
     pub implemented: bool,
     /// HOW MUCH OF THE STEP IS OURS, which is a different question from
-    /// whether anything works, and the register was silent on it. Three of
-    /// these containers have a writer in this tree that the real runtime
-    /// accepts, and not one of them has a front end in this tree feeding it -
-    /// `implemented` alone cannot say that, and read on its own it claims more
-    /// than is true.
+    /// whether anything works, and the register was silent on it.
+    ///
+    /// THE STEP IS WRITING THE CONTAINER, and nothing else. Three of these
+    /// rows used to name a missing front end here, which is four layers
+    /// below: a container row reporting another layer's gap made `partly`
+    /// unreadable, because a reader could not tell whether this step was
+    /// unfinished or the one feeding it was. All ten languages have a front
+    /// end now, so what is left to say is the only thing this layer can be
+    /// short of - the parts of the format its writer does not write, which
+    /// each writer declares in its own header.
     pub done: crate::linker::Done,
     /// What a reader needs to know that the row above does not say.
     pub note: &'static str,
@@ -216,13 +221,14 @@ is in this tree",
         languages: &["java", "kotlin"],
         implemented: true,
         done: crate::linker::Done::Partly(
-            "a front end. `java` EXECUTES a class crate::classfile wrote: \
-its `main` reaches System.out through a field reference, pushes a string and \
-calls println, and the JVM prints it with no Java source anywhere. Writing a \
-body at all needed constant-pool indices before the body existed, which is why \
-the first class this module produced had a `main` whose whole body was \
-`return`. But nothing in this tree compiles Java or Kotlin into it, so the \
-writer's only caller is a test",
+            "PARTS OF THE FORMAT. crate::java and crate::kotlin compile \
+into this container through crate::jvm and the JVM runs what comes out; what \
+crate::classfile writes is the pool entries a method body needs, fields, \
+methods, Code and SourceFile. Generics, annotations, inner classes, stack map \
+tables and the module system are not written. The version written is 49 FOR \
+THAT REASON: a missing StackMapTable is fatal from 50 onwards, where the \
+verifier demands frames instead of inferring them, so the one unwritten \
+attribute is pinning the class-file version this tree can emit",
         ),
         note: "TWO LANGUAGES, ONE CONTAINER. kotlinc stops at the same files \
 javac produces and the JVM cannot tell them apart, which is why one JIT serves \
@@ -236,18 +242,15 @@ the JVM inlines across the unit boundary either way",
         languages: &["arkts"],
         implemented: true,
         done: crate::linker::Done::Partly(
-            "a front end. THE REAL RUNTIME NOW EXECUTES ONE: the Ark virtual \
-machine runs a 207-byte `.abc` crate::abc wrote and prints what its body \
-says, so both string operands resolve through the method-string-literal \
-region index at run time and not merely on paper. This row rested on \
-`ark_disasm` for a while, and said so, because the SDK ships no program that \
-RUNS an `.abc` - the virtual machine is in the previewer package as a shared \
-library, and tools/arkhost.sh builds the twenty-line host that drives it. \
-Getting there needed Huawei's own zlib as well: three of the eighteen symbols \
-the runtime imports from it are OpenHarmony's own additions to minizip and do \
-not exist in zlib. Still not written: a front end. Nothing in this tree \
-compiles ArkTS into the container, so the writer's only callers are a test and \
-the layer gate",
+            "PARTS OF THE FORMAT. crate::arkts compiles into this \
+container through crate::arkbc, and the Ark virtual machine runs what comes \
+out, resolving both string operands through the method-string-literal region \
+index at run time rather than on paper. A record \
+here holds methods and nothing else: fields, literal arrays, annotations, \
+debug information and line number programs are not written, and a code item \
+carries instructions with no try blocks. Every number in the writer was read \
+out of a file es2abc produced on this machine, because the published \
+description covers bytecode 12.0.6.0 and the SDK here writes 24.0.0.0",
         ),
         note: "two steps further back than the others: the patched TypeScript \
 emits JS, and es2abc turns that into the container",
@@ -260,13 +263,17 @@ machine code is ever produced from it",
         languages: &["python"],
         implemented: true,
         done: crate::linker::Done::Partly(
-            "a front end. CPython 3.12.3 imports a SOURCELESS `.pyc` \
-crate::pyc wrote and runs it: a module that defines a function, calls it and \
-prints the result, so the nested code object, its parameters and its \
-localspluskinds all have to be right - and the function is still callable \
-afterwards. The source hash is byte-identical to CPython's own SipHash-1-3. \
-But nothing in this tree compiles Python into it, so the writer's only caller \
-is a test",
+            "THE LAYOUTS IT IS WRITTEN FOR. crate::python compiles into \
+this container through crate::pycode, and CPython imports the sourceless \
+result and runs it, with a source hash byte-identical to CPython's own \
+SipHash-1-3. The code object layout written is 3.11 to 3.13, which carry \
+qualname, localsplusnames, localspluskinds and exceptiontable; 3.8 to 3.10 \
+order those differently and are refused by name rather than written wrongly. \
+Marshal version 4 only. Byte-identical output is NOT the bar and that is a \
+finding, not a shortfall: CPython writes a back-reference wherever an \
+object's refcount is above one, which depends on interning inside a running \
+interpreter, so this writer emits every object in full - a few bytes longer, \
+and it loads identically",
         ),
         note: "THE ONLY ROW WHERE NOTHING EVER BECOMES MACHINE CODE. The \
 machine code is the interpreter, already compiled, and the container is its \
@@ -691,6 +698,68 @@ missing",
             }
         }
     }
+    /// A CONTAINER'S GAP MUST BE THE CONTAINER'S OWN, AND THREE OF THESE
+    /// ROWS NAMED SOMEBODY ELSE'S.
+    ///
+    /// `.class`, `.abc` and `.pyc` each carried `Partly("a front end...")`.
+    /// A front end was never this layer's step. This layer writes a
+    /// container, and for all three of them it writes the whole container
+    /// that the real runtime then runs - so the gap named here was a gap in
+    /// the lexer, the parser, the binder and the lowering, four layers
+    /// further down.
+    ///
+    /// That gap is also closed:
+    /// `every_language_has_a_front_end_and_no_layer_claims_more_than_the_one_below`
+    /// holds all five lower rows at ten of ten, and `librarian emit` reaches
+    /// a front end for every one of the ten. So the three rows were naming a
+    /// gap in another layer that no longer exists, which is two wrongs: a
+    /// reader of `librarian stages` saw `partly` on a step that is whole, and
+    /// saw it blamed on a layer that is whole too.
+    ///
+    /// What is genuinely partial here is the FORMAT. Each writer declares in
+    /// its own header which parts of its container it does not write, and
+    /// that - not a front end - is what each row has to say. This test pins
+    /// each row to its own writer's bound, so a row cannot drift back to
+    /// describing another layer.
+    #[test]
+    fn a_container_names_a_gap_in_its_own_format_and_not_in_another_layer() {
+        // Each row, and a phrase from the bound its own writer declares.
+        let own = [
+            (".class", "stack map"),
+            (".abc", "literal array"),
+            (".pyc", "3.11"),
+        ];
+        for c in CONTAINERS {
+            let Some(m) = c.done.missing() else { continue };
+
+            // NOT ANOTHER LAYER'S STEP. The lower chain has its own rows and
+            // its own register; a container row borrowing their gap is how
+            // `stages` printed `partly` on a step nothing is missing from.
+            assert!(
+                !m.contains("front end"),
+                "{} blames a front end, which is four layers below this step and is written for all ten: {m}",
+                c.extension
+            );
+            assert!(
+                !m.contains("only caller is a test"),
+                "{} says its writer has no caller but `librarian emit` is one: {m}",
+                c.extension
+            );
+
+            // AND IT MUST NAME A PART OF ITS OWN FORMAT.
+            let want = own
+                .iter()
+                .find(|(ext, _)| *ext == c.extension)
+                .map(|(_, w)| *w)
+                .unwrap_or_else(|| panic!("{} has a gap and no declared bound in this test, so nothing checks that the gap is its own", c.extension));
+            assert!(
+                m.contains(want),
+                "{} does not name `{want}`, the bound its own writer declares: {m}",
+                c.extension
+            );
+        }
+    }
+
     /// EVERY ROW IN THE LOWER CHAIN, HELD TO THE SAME STANDARD AS THE
     /// CONTAINERS.
     ///

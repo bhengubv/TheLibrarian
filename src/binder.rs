@@ -92,7 +92,10 @@ pub const STAGES: &[Stage] = &[Stage {
         "python",
     ],
     done: crate::linker::Done::Ours,
-    implementation: "cs::bind for C#; fused into cc::parse for the C family",
+    implementation: "cs::bind for C#; fused into cc::parse for the C family; \
+and in the other seven the types are decided in the same pass that reads them \
+- which is where Go refuses to mix a string and a number, ArkTS coerces one, \
+and Python refuses what ArkTS coerces",
     implemented: true,
     decides: "which `f` a call of `f` means, whether its arguments fit, and \
 what the result's type is - none of which a parse can answer, and all of which \

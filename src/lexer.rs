@@ -86,7 +86,10 @@ pub const STAGES: &[Stage] = &[Stage {
     languages: &[
         "c", "c++", "c#", "rust", "kotlin", "python", "java", "swift", "arkts", "go",
     ],
-    implementation: "cc::lex for C and C++, cs::lex for C#",
+    implementation: "cc::lex for C and C++, cs::lex for C#, and \
+crate::tokens for the other seven - one shared reader each declares its own \
+punctuation to, so a character outside a language's set is refused rather \
+than read as something else",
     implemented: true,
     ours_for: &[
         "c", "c++", "c#", "java", "kotlin", "go", "rust", "swift", "arkts",

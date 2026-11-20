@@ -142,7 +142,7 @@ pub const HARNESSES: &[Harness] = &[
         // next language to be added arrives red.
         asks: "every claim the crate makes about itself, in process - including one per language that fails until that language can be emitted",
         needs: Needs::Programs(&["cargo"]),
-        cases: 788,
+        cases: 789,
     },
     Harness {
         name: "collection",

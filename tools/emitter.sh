@@ -11,14 +11,13 @@
 #
 # and the runtime is the judge. Each row is PASS or FAIL and nothing else.
 #
-# WHAT THE ROW FEEDS THE EMITTER. Three languages have a front end in this
-# tree, and those rows use it, because a row should use the strongest input
-# available to it. The other seven have none, and their input would be a
-# lowered form built by the caller - the layer above stubbed, exactly as
-# tools/layer.sh stubs the layer above the linker by taking objects from gcc,
-# rustc, swiftc and `go tool compile`. Those seven rows are RED, because there
-# is no emitter to feed. Red is the correct state of a gate written before the
-# work.
+# WHAT THE ROW FEEDS THE EMITTER. All ten languages have a front end in this
+# tree now, and every row uses it: the program is read, bound and lowered here
+# before it reaches an encoder. This block used to say that seven had none and
+# that their rows were red, which was the correct state of a gate written
+# before the work - and the work is done. tools/layer.sh still stubs the layer
+# ABOVE the linker, taking objects from gcc, rustc, swiftc and `go tool
+# compile`, because that gate is asking about the linker.
 #
 # THE PROGRAM COMPUTES ITS ANSWER. Every row's program prints `librarian 7`
 # from `3 + 4`, never from the literal. The four bytecode containers in this
@@ -57,13 +56,13 @@ echo
 # opinion; a refusal from the command that would do the work is the tree's own
 # answer, and it is what has to change when the work is done.
 #
-# EVERY ROW SAYS WHERE ITS PROGRAM CAME FROM, and that is not decoration. A
-# table of ten green rows reads as ten languages emitted for, and it is not:
-# three languages have a front end here and seven have their program SUPPLIED
-# by this gate, the way tools/layer.sh takes objects from rustc and swiftc.
-# A row that hid that would be the false green this project has a rule
-# against - and worse, three of the supplied rows share one encoder, because
-# there is one machine-code target and one JVM.
+# EVERY ROW SAYS WHERE ITS PROGRAM CAME FROM, and that is not decoration. It
+# reads `our front end` on all ten now, and it did not: seven rows used to have
+# their program SUPPLIED by this gate, and a table that hid that would have read
+# as ten languages emitted for. What the field still earns is the second half of
+# the same point - rust, swift and go share one machine-code encoder and java
+# and kotlin share one JVM encoder, so the SUMMARY below counts distinct
+# questions as well as green rows.
 row() {
   local name=$1 lang=$2 art=$3 runner=$4 takes=$5 input=$6 question=$7
   local err got
@@ -141,10 +140,10 @@ echo
 # program in their language. That gap is a lowering, and a binder and a
 # parser behind it - the layer below this one.
 echo "  $PASSED row(s) green, $DISTINCT distinct question(s) answered."
-echo "  Green where the program came from a front end here - c, c++, c# -"
-echo "  or where the artifact is produced by no other language: arkts,"
-echo "  python. Red where an encoder exists and nothing makes a program"
-echo "  in that language; the encoder is not the gap."
+echo "  Every row's program came from a front end in this tree. Where the"
+echo "  count of questions is below the count of rows, two languages shared"
+echo "  an encoder: one machine-code target for rust, swift and go, one JVM"
+echo "  for java and kotlin. A red row names the runtime that refused it."
 echo
 echo "######## $PASSED passed, $FAILED failed ########"
 printf 'tally %s asked=%d failed=%d\n' emitter "$((PASSED + FAILED))" "$FAILED"

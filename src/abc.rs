@@ -1,7 +1,7 @@
 //! Ark bytecode — the `.abc` container ArkTS stops at.
 //!
-//! The fourth of [`crate::packager`]'s four containers and the last one with
-//! nothing written for it. The others are [`crate::cs::cil`] for CIL,
+//! The fourth of [`crate::packager`]'s four containers, and the last one to
+//! be written. The others are [`crate::cs::cil`] for CIL,
 //! [`crate::classfile`] for a JVM class file and [`crate::pyc`] for CPython
 //! bytecode.
 //!

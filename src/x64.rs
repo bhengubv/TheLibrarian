@@ -19,12 +19,18 @@
 //! languages because `kotlinc` and `javac` stop at the same bytecode - and it
 //! is why that register has two classes rather than ten.
 //!
-//! **What this does NOT mean is that Rust, Swift or Go can be compiled
-//! here.** Nothing in this tree reads a line of any of them. The gate builds
-//! the register-form program and hands it over, exactly as `tools/layer.sh`
-//! takes objects from `rustc` and `swiftc` rather than producing them. The
-//! layer below - lowering - is where that gap lives, and its register says
-//! so.
+//! **All three are compiled here now**, by [`crate::rustfe`],
+//! [`crate::swift`] and [`crate::go`], each reading its own language into the
+//! register form this encoder takes. This paragraph used to say that nothing
+//! in this tree read a line of any of them and that the gate supplied the
+//! program; that was true of the gate written before the work, and the work
+//! is done.
+//!
+//! What one encoder behind three languages still does NOT mean is three
+//! questions: the three front ends are what make them three, because each
+//! decides something the others do not - Go refuses to mix a string and a
+//! number, Rust matches a format against its arguments, Swift puts in the
+//! separator its own `print` documents.
 //!
 //! ## Virtual registers live in the frame
 //!

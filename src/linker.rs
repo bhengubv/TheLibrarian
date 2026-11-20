@@ -430,14 +430,17 @@ read Go's own object format, lay the program out and write the executable; \
         languages: &["go"],
         implemented: true,
         done: Done::Partly(
-            "a front end, cgo, debug information, and pointer maps for the \
-symbols that carry no Go type. THE STEP ITSELF IS OURS AND THE PROGRAM RUNS: \
-tools/layer.sh links a Go program through crate::golink and runs it, and what \
-that needed beyond the objects was the pclntab, the find-function table, the \
-two garbage-collection programs, the package-init schedule and a 568-byte \
-moduledata, all built here. What is not done: nothing in this tree COMPILES \
-Go, so the front end is the toolchain's. cgo would move the link to the \
-system protocol and is untried. No DWARF and no ELF section headers in the \
+            "a front end that writes GO OBJECTS, cgo, debug information, \
+and pointer maps for the symbols that carry no Go type. THE STEP ITSELF IS \
+OURS AND THE PROGRAM RUNS: tools/layer.sh links a Go program through \
+crate::golink and runs it, and what that needed beyond the objects was the \
+pclntab, the find-function table, the two garbage-collection programs, the \
+package-init schedule and a 568-byte moduledata, all built here. What is not \
+done, and WHICH FRONT END IS MEANT: crate::go does compile Go, through \
+crate::x64 to machine code that links by the system protocol above. What this \
+protocol eats is Go's own object format, and nothing here writes one, so the \
+objects it is given still come from `go tool compile`. cgo would move the link \
+to the system protocol and is untried. No DWARF and no ELF section headers in the \
 image, so a debugger sees bare addresses where the runtime's own backtraces \
 read perfectly. And 5,562 symbols in the writable region carry no Go type, so \
 crate::gogcprog cannot describe their pointers - the collector will treat \
@@ -558,21 +561,33 @@ membership is a default rather than a property",
         );
 
         // The register says this protocol is PARTLY ours: the step is done
-        // and a front end, cgo and debug information are not. What must never
-        // happen is the register claiming the whole step while something in
-        // it is still somebody else's.
+        // and a front end writing GO OBJECTS, cgo and debug information are
+        // not. What must never happen is the register claiming the whole step
+        // while something in it is still somebody else's.
+        //
+        // AND THE WORD "front end" HAS TO STAY QUALIFIED HERE. crate::go
+        // compiles Go now, to machine code through crate::x64, which links by
+        // the system protocol. This protocol eats Go's own object format and
+        // nothing in this tree writes one - so the gap is real and naming it
+        // "a front end" alone now reads as a gap that has been closed.
         let go = PROTOCOLS
             .iter()
             .find(|p| p.name == "go")
             .expect("the go protocol is declared");
         assert!(
             !matches!(go.done, Done::Ours),
-            "nothing in this tree compiles Go, so the step is not whole"
+            "nothing here writes a Go object, so the step is not whole"
         );
         let missing = go.done.missing().expect("a named gap");
         assert!(
-            missing.contains("front end"),
-            "the gap that remains is the front end: {missing}"
+            missing.contains("GO OBJECTS"),
+            "the front-end gap here is a writer of Go's own object format, and \
+an unqualified `front end` now reads as the gap crate::go closed: {missing}"
+        );
+        assert!(
+            missing.contains("crate::go does compile Go"),
+            "the gap must say what DOES exist, or a reader checks crate::go and \
+concludes the register is simply out of date: {missing}"
         );
     }
 

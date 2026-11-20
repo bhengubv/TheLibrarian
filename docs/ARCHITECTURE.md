@@ -245,8 +245,10 @@ cannot write one either, and that parse is what turned the format from a
 description into a measurement.
 
 Not written: fields, literal arrays, annotations, debug information, line number
-programs, try blocks - and nothing in this tree compiles ArkTS into it. The
-register says all of that rather than leaving it to be found.
+programs, try blocks. The register says all of that rather than leaving it to be
+found - and it says only that now, because `crate::arkts` compiles ArkTS into
+the container through `crate::arkbc`, so the missing front end this sentence
+used to end on is no longer one of the gaps.
 
 ### The lower chain says how much of each step is ours
 

@@ -41,10 +41,13 @@
 //!
 //! ## What is real here
 //!
-//! Both classes already had an implementation in this tree and neither had a
-//! module. `cc::x86` emits System V assembly for C and C++, and `cs::cil`
-//! encodes CIL method bodies for C# - the same layer, the same job, no shared
-//! declaration between them, with the assembler step sitting in the gap.
+//! Both classes started with one implementation each and no module declaring
+//! the layer: `cc::x86` emitting System V assembly for C and C++, and
+//! `cs::cil` encoding CIL method bodies for C#, with the assembler step
+//! sitting in the gap between them. Both classes are now written for all five
+//! of their languages - `crate::x64` beside `cc::x86`, and `crate::jvm`,
+//! `crate::arkbc` and `crate::pycode` beside `cs::cil` - and every one of the
+//! ten has a front end in this tree feeding them.
 //!
 //! `MachineCode` is not a path beside the old one: `cc::driver` called
 //! `x86::generate` directly and now calls it here. `VmBytecode` re-exports the
@@ -63,9 +66,11 @@ pub trait Emits {
 
 /// Instructions for the processor, handed on to a linker.
 ///
-/// Today this is our own x86-64 System V assembly, for C and C++. The other
-/// three languages on this side would arrive either through the same emitter
-/// or through LLVM IR, and that decision is inside this class.
+/// Today this is our own x86-64 System V assembly, for all five: `cc::x86`
+/// walks C's and C++'s resolved tree, and `crate::x64` reads the register form
+/// that Rust, Swift and Go lower into. Whether to keep our own back end or
+/// hand it to LLVM is still the choice inside this class, and it is now a
+/// choice about cost rather than about reach.
 pub struct MachineCode;
 
 impl Emits for MachineCode {
@@ -100,9 +105,10 @@ impl MachineCode {
 
 /// Instructions for a virtual machine, handed on to a packager.
 ///
-/// Today this is CIL, for C#. JVM bytecode, Ark bytecode and CPython bytecode
-/// are the same step for a different machine, and which container they end up
-/// in is `crate::packager`'s distinction rather than this one's.
+/// Today this is CIL for C#, JVM bytecode for Java and Kotlin, Ark bytecode
+/// for ArkTS and CPython bytecode for Python - four encodings and one step.
+/// Which container each ends up in is `crate::packager`'s distinction rather
+/// than this one's.
 pub struct VmBytecode;
 
 impl Emits for VmBytecode {
@@ -187,10 +193,10 @@ crate::lowering::RegisterProgram instead, which is the shape this row has \
 described since the chain was written down and nothing produced; \
 tools/emitter.sh assembles and links its output and the machine runs it. ONE \
 ENCODER SERVES RUST, SWIFT AND GO because there is one target, the same way \
-one serves Java and Kotlin on the row below - and what this row does NOT \
-claim is that any of the three can be compiled here. Nothing in this tree \
-reads a line of them; the gate supplies the program, and the lowering row \
-says so",
+one serves Java and Kotlin on the row below - and all three are now COMPILED \
+here before they reach it: crate::rustfe, crate::swift and crate::go each read \
+their own language and each decides something the others do not, which is what \
+makes them three questions rather than one encoder run three times",
         implemented: true,
         inside_choice: "OUR OWN BACK END OR LLVM'S. Emitting LLVM IR instead \
 would hand register allocation, scheduling and object writing to somebody else \
@@ -210,10 +216,12 @@ cs::cil: crate::jvm for Java and Kotlin, crate::arkbc for ArkTS, \
 crate::pycode for Python. Each reads crate::lowering::StackProgram and \
 produces that machine's instructions, and tools/emitter.sh runs the result on \
 the real runtime - the JVM, the Ark virtual machine and CPython each execute \
-a program whose answer they compute. WHAT THIS ROW DOES NOT CLAIM: nothing \
-here LOWERS Java, Kotlin, ArkTS or Python into that form. The gate builds it, \
-the way tools/layer.sh takes objects from somebody else\'s compiler. That gap \
-is the row below this one, where it says so",
+a program whose answer they compute. AND ALL FOUR ARE NOW LOWERED HERE: \
+crate::java, crate::kotlin, crate::arkts and crate::python each read their own \
+language into crate::lowering::StackProgram, so the gate no longer supplies \
+the program the way tools/layer.sh supplies objects. ArkTS and Python are the \
+pair that proves the rows are about languages: `+` coerces a number in one and \
+is refused in the other, on the same characters",
         implemented: true,
         inside_choice: "WHICH VIRTUAL MACHINE. CIL, JVM bytecode, Ark bytecode \
 and CPython bytecode are four encodings and one step; which container each \
@@ -466,25 +474,6 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 bytes.len(),
                 program.ops.len(),
                 crate::kotlin::DEMO.lines().count()
-            );
-            Ok(())
-        }
-        // the JVM cannot tell them apart. Everything that differs between
-        // the two is in front of this layer.
-        "java" | "kotlin" => {
-            let name = out
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .ok_or("the output needs a name: a JVM class has to match its file")?;
-            let program = crate::lowering::StackProgram::demo(&name);
-            let (class, pool) = crate::jvm::encode(&program)?;
-            let bytes = class.write_with(pool);
-            std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
-            println!(
-                "wrote {} - {} bytes, {} operation(s) encoded as JVM bytecode",
-                out.display(),
-                bytes.len(),
-                program.ops.len()
             );
             Ok(())
         }

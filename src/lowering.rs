@@ -143,9 +143,10 @@ a separate IR is the second parse 030 measured at 78-94% of a whole compile",
         done: crate::linker::Done::Ours,
         implementation: "cs::bind produces a bound tree already shaped for \
 a stack machine, which cs::cil encodes. StackProgram in this module is the \
-shape the OTHER four lower into, and it has three encoders reading it - but \
-nothing writing one from a Java, Kotlin, ArkTS or Python program, which is \
-why this row is still one of five",
+shape the OTHER four lower into, with three encoders reading it and a front \
+end per language writing it: crate::java, crate::kotlin, crate::arkts and \
+crate::python. This row used to say that nothing produced one from a program \
+in those languages, which is what has changed",
         implemented: true,
         fused_into: "THE BINDER. A stack shape is close enough to a resolved \
 expression tree that lowering it is mostly walking it - which is the same \

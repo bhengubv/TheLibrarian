@@ -84,7 +84,9 @@ pub const STAGES: &[Stage] = &[Stage {
         "python",
     ],
     done: crate::linker::Done::Ours,
-    implementation: "cc::parse for C, cxx::parse for C++, cs::parse for C#",
+    implementation: "cc::parse for C, cxx::parse for C++, cs::parse for C#, \
+and a reader per language in crate::{java, kotlin, go, rust, swift, arkts, \
+python} for the other seven",
     implemented: true,
     fused_with_the_binder: &["c", "c++"],
     why_fused: "C's grammar cannot be parsed without a symbol table: `(a) * b` \
