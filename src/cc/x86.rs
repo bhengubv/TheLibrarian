@@ -116,6 +116,12 @@ pub struct Gen<'a> {
     /// Frame offset of the three words a landing pad and a throw need. See
     /// where it is reserved in `function`.
     eh_slot: i64,
+    /// How many loops that declare a variable-length array this statement is
+    /// inside, which picks which of the function's mark words to use. It is a
+    /// lexical depth, so it is the same number on every path to a given
+    /// statement - which is what makes a `break` out of an inner loop harmless
+    /// to an outer one's word.
+    vla_level: usize,
     /// Emitting a `try`'s body, so that a nested one can be refused rather
     /// than written into a table the unwinder would read wrongly.
     in_try: bool,
@@ -179,6 +185,96 @@ fn eh_in(body: &[Stmt]) -> (bool, bool) {
         walk(s, &mut t, &mut h);
     }
     (t, h)
+}
+
+/// Whether anything inside this statement takes its storage off the stack.
+fn alloca_in(s: &Stmt) -> bool {
+    match s {
+        Stmt::Alloca(_) => true,
+        Stmt::Block(v) => v.iter().any(alloca_in),
+        Stmt::If(_, a, b) => alloca_in(a) || b.as_deref().map(alloca_in).unwrap_or(false),
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) => alloca_in(b),
+        Stmt::For(i, _, _, b) => {
+            i.as_deref().map(alloca_in).unwrap_or(false) || alloca_in(b)
+        }
+        Stmt::Switch(_, b, _, _) | Stmt::Case(_, b) | Stmt::Default(_, b) | Stmt::Label(_, b) => {
+            alloca_in(b)
+        }
+        Stmt::Try(t) => {
+            t.body.iter().any(alloca_in)
+                || t.catches.iter().any(|c| c.body.iter().any(alloca_in))
+        }
+        _ => false,
+    }
+}
+
+/// Whether anything inside this statement can be reached by a jump that does
+/// not run the code above it - a `goto`, or a `case` label.
+///
+/// C99 forbids jumping INTO the scope of a variable-length array, and the
+/// reason is the reason this question is asked here: the allocation happens
+/// where the declaration stands, so a jump past it leaves the array's slot
+/// holding whatever the frame held. The parser cannot see a label's scope
+/// relative to a declaration - labels are a function-wide namespace here - so
+/// a function with both is refused by name rather than compiled into a wrong
+/// answer. The refusal is wider than the rule: a `goto` that stays well clear
+/// of the array is refused too.
+fn jumps_in(s: &Stmt) -> bool {
+    match s {
+        Stmt::Goto(_) | Stmt::Switch(..) | Stmt::Case(..) | Stmt::Default(..) => true,
+        Stmt::Block(v) => v.iter().any(jumps_in),
+        Stmt::If(_, a, b) => jumps_in(a) || b.as_deref().map(jumps_in).unwrap_or(false),
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) => jumps_in(b),
+        Stmt::For(i, _, _, b) => {
+            i.as_deref().map(jumps_in).unwrap_or(false) || jumps_in(b)
+        }
+        Stmt::Label(_, b) => jumps_in(b),
+        Stmt::Try(t) => {
+            t.body.iter().any(jumps_in)
+                || t.catches.iter().any(|c| c.body.iter().any(jumps_in))
+        }
+        _ => false,
+    }
+}
+
+/// How many frame words are needed to remember where the stack pointer was.
+///
+/// One per loop that declares a variable-length array inside it, counted by
+/// NESTING rather than by number: two such loops side by side take turns with
+/// one word, and a loop inside a loop needs two. The level a loop uses is its
+/// own nesting among loops like it, which is a lexical property - so a `break`
+/// or a `continue` out of an inner one cannot disturb an outer one's word, and
+/// that is the whole reason the depth is counted this way instead of handing
+/// every loop a word of its own.
+///
+/// A `for` whose INITIALISER declares one is not a loop like it: the
+/// initialiser runs once, so the array lives for the whole loop and freeing it
+/// at the top of each iteration would be freeing it while it is in use.
+fn marks_needed(s: &Stmt) -> usize {
+    match s {
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) => {
+            marks_needed(b) + usize::from(alloca_in(b))
+        }
+        Stmt::For(i, _, _, b) => {
+            let init = i.as_deref().map(marks_needed).unwrap_or(0);
+            init.max(marks_needed(b) + usize::from(alloca_in(b)))
+        }
+        Stmt::Block(v) => v.iter().map(marks_needed).max().unwrap_or(0),
+        Stmt::If(_, a, b) => {
+            marks_needed(a).max(b.as_deref().map(marks_needed).unwrap_or(0))
+        }
+        Stmt::Switch(_, b, _, _) | Stmt::Case(_, b) | Stmt::Default(_, b) | Stmt::Label(_, b) => {
+            marks_needed(b)
+        }
+        Stmt::Try(t) => t
+            .body
+            .iter()
+            .chain(t.catches.iter().flat_map(|c| c.body.iter()))
+            .map(marks_needed)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Which definitions this object has to contain.
@@ -257,6 +353,7 @@ pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Err
         ehtypes: Vec::new(),
         actions: Vec::new(),
         eh_slot: 0,
+        vla_level: 0,
         in_try: false,
         dwrefs: std::collections::BTreeSet::new(),
         unit_typeinfos: unit.typeinfos.clone(),
@@ -666,11 +763,42 @@ impl<'a> Gen<'a> {
         let mut offsets = vec![0i64; f.locals.len()];
         let mut off: i64 = 0;
         for (i, l) in f.locals.iter().enumerate() {
-            let size = self.types.size_of(l.ty).max(1) as i64;
-            let align = self.types.align_of(l.ty).max(1) as i64;
+            // A VARIABLE-LENGTH ARRAY'S SLOT HOLDS A POINTER. Its type says
+            // nothing about its size - the length is a value the program
+            // computes, not a property of the type - so asking `size_of` for
+            // one answers zero, which is right about the type and useless as a
+            // frame slot.
+            let (size, align) = if l.vla_size.is_some() {
+                (8i64, 8i64)
+            } else {
+                (
+                    self.types.size_of(l.ty).max(1) as i64,
+                    self.types.align_of(l.ty).max(1) as i64,
+                )
+            };
             off += size;
             off = (off + align - 1) / align * align;
             offsets[i] = -off;
+        }
+        // A FUNCTION THAT DECLARES ONE AND ALSO JUMPS IS REFUSED BY NAME,
+        // rather than compiled into a wrong answer. See `jumps_in`.
+        let allocates = f.body.iter().any(alloca_in);
+        if allocates && f.body.iter().any(jumps_in) {
+            return Err(err(
+                f.loc,
+                "a variable-length array in a function that also contains a `goto` or a \
+`switch` is not implemented: the storage is taken where the declaration stands, so a \
+jump past it would leave the array pointing at whatever the frame held",
+            ));
+        }
+        // WHERE THE STACK POINTER WAS, one word per nesting level of loops
+        // that declare one. See `marks_needed`.
+        let marks = f.body.iter().map(marks_needed).max().unwrap_or(0);
+        let mut mark_base: i64 = 0;
+        if marks > 0 {
+            off = (off + 7) / 8 * 8;
+            off += 8 * marks as i64;
+            mark_base = -off;
         }
         // THREE WORDS FOR THE UNWINDER, in any function that throws or
         // catches. A landing pad is entered from the unwinder rather than
@@ -904,7 +1032,10 @@ impl<'a> Gen<'a> {
             va_base,
             named_gp,
             named_fp,
+            mark_base,
+            marks,
         };
+        self.vla_level = 0;
         self.eh_slot = eh_slot;
         self.eh.clear();
         self.ehtypes.clear();
@@ -1268,6 +1399,26 @@ impl<'a> Gen<'a> {
                 self.emit("rep stosb");
                 Ok(())
             }
+            Stmt::Alloca(i) => {
+                // The byte count is already in its own local, put there by the
+                // statement before this one. Rounding up to sixteen keeps the
+                // stack pointer as aligned as the prologue left it, which
+                // every call in the rest of the body depends on.
+                let Some(s) = f.locals[*i].vla_size else {
+                    return Err(err(
+                        Loc::new(super::lex::FileId(0), 0, 0),
+                        "an allocation for a local that carries no size",
+                    ));
+                };
+                let s = format!("mov {}(%rbp), %rax", f.offsets[s]);
+                self.emit(&s);
+                self.emit("add $15, %rax");
+                self.emit("and $-16, %rax");
+                self.emit("sub %rax, %rsp");
+                let s = format!("mov %rsp, {}(%rbp)", f.offsets[*i]);
+                self.emit(&s);
+                Ok(())
+            }
             Stmt::Expr(e) => {
                 self.expr(e, f)?;
                 Ok(())
@@ -1313,8 +1464,10 @@ impl<'a> Gen<'a> {
             }
             Stmt::While(c, body) => {
                 let n = self.next_label();
+                let mark = self.vla_save(body, f);
                 let l = format!(".Lbegin{n}:");
                 self.raw(&l);
+                self.vla_restore(mark);
                 self.expr(c, f)?;
                 self.test_cond(c.ty);
                 let j = format!("je .Lend{n}");
@@ -1330,12 +1483,18 @@ impl<'a> Gen<'a> {
                 self.emit(&j);
                 let l = format!(".Lend{n}:");
                 self.raw(&l);
+                // `break` leaves by here too, which is why the stack pointer
+                // comes back at the end as well as at the top.
+                self.vla_restore(mark);
+                self.vla_done(mark);
                 Ok(())
             }
             Stmt::DoWhile(body, c) => {
                 let n = self.next_label();
+                let mark = self.vla_save(body, f);
                 let l = format!(".Lbegin{n}:");
                 self.raw(&l);
+                self.vla_restore(mark);
                 self.loops.push((n, n));
                 self.breaks.push(n);
                 self.stmt(body, f)?;
@@ -1349,6 +1508,8 @@ impl<'a> Gen<'a> {
                 self.emit(&j);
                 let l = format!(".Lend{n}:");
                 self.raw(&l);
+                self.vla_restore(mark);
+                self.vla_done(mark);
                 Ok(())
             }
             Stmt::For(init, cond, step, body) => {
@@ -1356,8 +1517,13 @@ impl<'a> Gen<'a> {
                 if let Some(i) = init {
                     self.stmt(i, f)?;
                 }
+                // AFTER THE INITIALISER, deliberately: an array the
+                // initialiser declared lives for the whole loop, so the mark
+                // has to be taken where the stack pointer already includes it.
+                let mark = self.vla_save(body, f);
                 let l = format!(".Lbegin{n}:");
                 self.raw(&l);
+                self.vla_restore(mark);
                 if let Some(c) = cond {
                     self.expr(c, f)?;
                     self.test_cond(c.ty);
@@ -1379,6 +1545,8 @@ impl<'a> Gen<'a> {
                 self.emit(&j);
                 let l = format!(".Lend{n}:");
                 self.raw(&l);
+                self.vla_restore(mark);
+                self.vla_done(mark);
                 Ok(())
             }
             Stmt::Switch(c, body, cases, dflt) => {
@@ -1454,6 +1622,37 @@ impl<'a> Gen<'a> {
     /// The source is an ADDRESS, like every other struct value here. Where it
     /// has to go is the ABI's decision: into the caller's buffer if the type is
     /// MEMORY class, otherwise into up to two registers of each file.
+    /// Remember where the stack pointer is, for a loop whose body declares a
+    /// variable-length array, and take the next mark word. `None` for every
+    /// other loop, and then `vla_restore` and `vla_done` do nothing.
+    fn vla_save(&mut self, body: &Stmt, f: &Fn) -> Option<i64> {
+        if f.marks == 0 || !alloca_in(body) {
+            return None;
+        }
+        let at = f.mark_base + 8 * self.vla_level as i64;
+        self.vla_level += 1;
+        let s = format!("mov %rsp, {at}(%rbp)");
+        self.emit(&s);
+        Some(at)
+    }
+
+    /// Put the stack pointer back where the mark says. Emitted at the top of
+    /// every iteration, so a loop that allocates a thousand times uses the
+    /// space of one, and after the loop, so a `break` leaves nothing behind.
+    fn vla_restore(&mut self, mark: Option<i64>) {
+        if let Some(at) = mark {
+            let s = format!("mov {at}(%rbp), %rsp");
+            self.emit(&s);
+        }
+    }
+
+    /// Give the mark word back, so the loop beside this one reuses it.
+    fn vla_done(&mut self, mark: Option<i64>) {
+        if mark.is_some() {
+            self.vla_level -= 1;
+        }
+    }
+
     fn return_struct(&mut self, e: &Expr, f: &Fn) -> Result<(), Error> {
         let ty = f.ret;
         if !self.types.compatible(ty, e.ty) {
@@ -1544,7 +1743,15 @@ impl<'a> Gen<'a> {
     fn addr(&mut self, e: &Expr, f: &Fn) -> Result<(), Error> {
         match &e.kind {
             ExprKind::Local(i) => {
-                let s = format!("lea {}(%rbp), %rax", f.offsets[*i]);
+                // A VARIABLE-LENGTH ARRAY'S ADDRESS IS A LOAD, not an offset
+                // from the frame pointer: its storage is somewhere below the
+                // frame, wherever the stack pointer had reached when the
+                // declaration was run, and the slot holds that address.
+                let s = if f.locals[*i].vla_size.is_some() {
+                    format!("mov {}(%rbp), %rax", f.offsets[*i])
+                } else {
+                    format!("lea {}(%rbp), %rax", f.offsets[*i])
+                };
                 self.emit(&s);
                 Ok(())
             }
@@ -3545,6 +3752,11 @@ struct Fn<'a> {
     /// `va_start` sets its two offsets to.
     named_gp: usize,
     named_fp: usize,
+    /// Frame offset of the first word remembering where the stack pointer was,
+    /// and how many there are. Both zero in a function that declares no
+    /// variable-length array inside a loop.
+    mark_base: i64,
+    marks: usize,
 }
 
 /// A diagnostic with the source line under it.

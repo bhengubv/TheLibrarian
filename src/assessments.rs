@@ -55,7 +55,7 @@ pub enum Limit {
 }
 
 impl Limit {
-    fn tag(&self) -> &'static str {
+    pub(crate) fn tag(&self) -> &'static str {
         match self {
             Limit::Physical(_) => "physical",
             Limit::Imposed(_) => "IMPOSED",
@@ -118,7 +118,7 @@ impl Resource {
 
     /// A reading: the value is reported and the class is what the identity
     /// gets.
-    fn reading(
+    pub(crate) fn reading(
         name: &str,
         value: impl Into<String>,
         class: impl Into<String>,
@@ -226,13 +226,21 @@ impl Description {
         // the three facts it moved is the same fault as a probe that drops its row -
         // the reader is told less than happened.
         //
+        // v7: THE PORT THE STORAGE DEVICE HANGS OFF. `storage.link` has recorded
+        // a gen 4 drive on a gen 3 link since v3 and could never say whose
+        // decision that was; the port is now named, which does not answer it
+        // either but makes it answerable. A fact, so it joins the canonical
+        // form, so every identity moves once - by the same rule as every bump
+        // below: a machine whose port was unknown and a machine whose port is
+        // named are two different claims about what that machine is.
+        //
         // THE COST IS A SECOND INVALIDATION IN TWO COMMITS, and it is taken
         // deliberately rather than smuggled: v5 is committed and pushed, so a
         // catalogue recorded against it exists and must not answer a v6
         // question. A machine that reported `cpu.governor = ?` and a machine
         // that reports its scheme are not the same description, and the whole
         // point of this line is that nobody finds that out by accident.
-        let mut s = String::from("librarian-description-v6\n");
+        let mut s = String::from("librarian-description-v7\n");
         for r in rows {
             if !r.is_fact() {
                 continue;
@@ -264,7 +272,44 @@ impl Description {
             .collect()
     }
 
+    /// THE ROWS ALONE, FOR A CALLER THAT HOLDS ONLY SOME OF THEM.
+    ///
+    /// `report` ends with this module's own footer: the description identity,
+    /// the imposed count and the register of what was never measured. A
+    /// Description holding only `crate::access`'s five rows has no business
+    /// printing any of that. It never looked at the machine, so it cannot say
+    /// what about the machine went unmeasured, and a gap register printed
+    /// under five rows would claim a completeness nobody asked for.
+    pub fn report_rows_only(&self) -> String {
+        self.rows_table()
+    }
+
     pub fn report(&self) -> String {
+        let mut s = self.rows_table();
+        let _ = writeln!(s, "\ndescription  {}", self.identity().short());
+        let imposed = self.imposed();
+        if imposed.is_empty() {
+            let _ = writeln!(s, "imposed      none found by the checks that ran");
+        } else {
+            let _ = writeln!(s, "imposed      {} — proposed for lifting, not lifted", imposed.len());
+        }
+        let wrong = self.misdeclared();
+        if wrong.is_empty() {
+            let _ = writeln!(s, "misdeclared  none found by the checks that ran");
+        } else {
+            let _ = writeln!(
+                s,
+                "misdeclared  {} — the platform's own figure is not to be believed",
+                wrong.len()
+            );
+        }
+        self.write_gaps(&mut s);
+        s
+    }
+
+    /// Every row, sized to what it actually holds, with its reasoning under
+    /// it. Shared by both reports so that the two cannot drift.
+    fn rows_table(&self) -> String {
         let mut rows: Vec<&Resource> = self.resources.iter().collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         // COLUMNS SIZED TO THE DATA, and the first version was not.
@@ -296,24 +341,58 @@ impl Description {
                 let _ = writeln!(s, "    {line}");
             }
         }
-        let _ = writeln!(s, "\ndescription  {}", self.identity().short());
-        let imposed = self.imposed();
-        if imposed.is_empty() {
-            let _ = writeln!(s, "imposed      none found by the checks that ran");
-        } else {
-            let _ = writeln!(s, "imposed      {} — proposed for lifting, not lifted", imposed.len());
-        }
-        let wrong = self.misdeclared();
-        if wrong.is_empty() {
-            let _ = writeln!(s, "misdeclared  none found by the checks that ran");
-        } else {
+        s
+    }
+
+    /// WHAT THIS REPORT DOES NOT MEASURE, WITH EVERY ROUTE OUT OF IT.
+    ///
+    /// The register sat in a `const` that nothing outside the test suite ever
+    /// read. So a person reading this report saw every row that COULD be read
+    /// and had no way at all to learn which questions were never asked - eight
+    /// of them, each with a route recorded beside it. A finding nobody is shown
+    /// is not a finding that was reported.
+    ///
+    /// Every route is printed, including the ones nobody here can take, because
+    /// the owner is the part a reader acts on. A ceiling owned by a part is a
+    /// purchase; one owned by firmware is a different kind of afternoon; one
+    /// owned by `code here` is ours, and overdue.
+    fn write_gaps(&self, s: &mut String) {
+        let _ = writeln!(
+            s,
+            "\nnot measured  {} gaps this module declares, each with every route found.",
+            GAPS.len()
+        );
+        let _ = writeln!(
+            s,
+            "              A route is listed whether or not anyone here can take it:"
+        );
+        let _ = writeln!(
+            s,
+            "              a solution we will not perform is still the finding."
+        );
+        for gap in GAPS {
             let _ = writeln!(
                 s,
-                "misdeclared  {} — the platform's own figure is not to be believed",
-                wrong.len()
+                "\n  {}",
+                gap.row.unwrap_or("(no row of its own - the absence is the gap)")
             );
+            for line in wrap(gap.missing, 68) {
+                let _ = writeln!(s, "      {line}");
+            }
+            for route in gap.routes {
+                let mut first = true;
+                for line in wrap(route.how, 60) {
+                    if first {
+                        let _ = writeln!(s, "      {:<10}  {line}", route.who.label());
+                        first = false;
+                    } else {
+                        let _ = writeln!(s, "                  {line}");
+                    }
+                }
+            }
         }
-        s
+        // A blank line, because whatever the caller prints next is not a route.
+        let _ = writeln!(s);
     }
 }
 
@@ -468,6 +547,15 @@ pub fn assess() -> Description {
 /// 9x saving before any cache was written.
 pub fn assess_for(paths: &[PathBuf]) -> Description {
     let mut resources = Vec::new();
+    // WHAT THIS PROCESS MAY USE OF THE MACHINE, BEFORE ANYTHING ABOUT THE
+    // MACHINE IS MEASURED.
+    //
+    // Every reading below is taken under whatever restriction is in force,
+    // so the restriction belongs on the page before them. It is also the
+    // defect `crate::access` was written for: this module reported eight
+    // logical processors and `imposed: none found` while six of the eight
+    // were unreachable from the process doing the reporting.
+    resources.extend(crate::access::rows());
     // THE CORES FIRST, BEFORE THIS TOOL MAKES THE MACHINE BUSY ITSELF.
     //
     // Reading the platform launches a shell, and on the machine this was
@@ -539,6 +627,16 @@ pub fn assess_for(paths: &[PathBuf]) -> Description {
 // returns the same DEVPKEY values through plain CIM, and names them, so they
 // are read by name here instead of by index.
 //
+// THE UPSTREAM PORT COSTS ABOUT A SECOND AND IS WORTH IT. `storage.link`
+// records a gen 4 drive on a gen 3 link and cannot say whether the port is gen
+// 3 in silicon or held there, and the register used to leave it at that. The
+// port's own four link properties come back EMPTY - measured, not assumed - so
+// the operating system will not answer it; but the port NAMES ITSELF, and a
+// question with the part number in it is one somebody can go and answer from a
+// datasheet. Two routes were timed for the parent lookup: a `PNPClass='System'`
+// filter at 1.05 s and an unfiltered enumeration at 0.94 s. The filtered one is
+// used - the difference is inside the noise and the query is bounded.
+//
 // Two things were left alone because measuring said so. `Get-Service` takes
 // 0.8 s and the obvious CIM replacement for it took 7.1 s - nine times worse.
 // And the registry does not persist the PCIe link properties at all, which
@@ -604,6 +702,13 @@ if($ctl){
       'DEVPKEY_PciDevice_MaxLinkSpeed' { $null=$o.Add("storage.link_gen_max=$($p.Data)") }
       'DEVPKEY_PciDevice_MaxLinkWidth' { $null=$o.Add("storage.link_width_max=$($p.Data)") }
     }
+  }
+  $PK='{4340a6c5-93fa-4706-972c-7b648008a5a7}'
+  $pr=Invoke-CimMethod -InputObject $ctl -MethodName GetDeviceProperties -Arguments @{devicePropertyKeys=@("$PK 8")}
+  $up=($pr.deviceProperties|Where-Object {$_.KeyName -eq 'DEVPKEY_Device_Parent'}).Data
+  if($up){
+    $br=@(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='System'"|Where-Object {$_.DeviceID -eq $up})|Select-Object -First 1
+    if($br.Name){ $null=$o.Add("storage.port=$($br.Name)") }
   }
 }
 $ps='HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes'
@@ -739,14 +844,83 @@ must never be able to move a machine identity"
 /// longer missing must change the record rather than pass quietly. A test that
 /// cannot fail when the world changes is not measuring the world.
 struct Gap {
+    /// THE PLATFORMS THIS ENTRY IS ABOUT, OR EMPTY FOR ALL OF THEM.
+    ///
+    /// The register says what is missing HERE, and "here" became two machines
+    /// the day this tree got a native Linux build. `power.policy_agent` is the
+    /// worked example and the one that failed: a vendor power and thermal
+    /// agent sets the package's sustained envelope from firmware tables on the
+    /// Windows host, and in the distro there is no such agent and nothing is
+    /// restricting anything - so the row reads `unrestricted` rather than
+    /// `unmeasured`. Asserting the gap there would be asserting a fact about a
+    /// machine that does not have it.
+    ///
+    /// Empty means every platform, which is what nearly every entry wants: a
+    /// question nobody's operating system answers is a gap wherever you stand.
+    only_on: &'static [&'static str],
     /// The row this is about, or `None` when the absence of a row is the gap.
     row: Option<&'static str>,
     /// What is missing.
     missing: &'static str,
-    /// What would close it - a condition, never a promise about when.
-    closes_when: &'static str,
+    /// EVERY ROUTE TO CLOSING IT, AND WHO CAN TAKE EACH ONE.
+    ///
+    /// This was one sentence - `closes_when` - and one sentence holds one
+    /// route, so the register recorded the first route thought of and nothing
+    /// about whose hands it was in. That is the narrow reading of a limit this
+    /// whole module exists to refuse: a cap can sit at a fuse, a firmware
+    /// table, a driver, a kernel policy, a runtime's dispatch or a licence,
+    /// and checking the layer you happened to think of is not an audit.
+    ///
+    /// So a gap lists every route found, each owned, INCLUDING THE ONES NOBODY
+    /// HERE CAN TAKE. A solution we will not perform is still the finding: it
+    /// is what tells the reader whether the ceiling belongs to the machine or
+    /// to the product. A report listing only the routes its author was willing
+    /// to walk is an edited report, and nothing in it says what was left out.
+    routes: &'static [Route],
     /// How a test can tell whether it is still open.
     state: State,
+}
+
+/// One way out, and whose hands it is in.
+struct Route {
+    /// What would close it - a condition, never a promise about when.
+    how: &'static str,
+    /// Who can take this route.
+    who: Who,
+}
+
+/// WHOSE HANDS A ROUTE IS IN.
+///
+/// Worth naming because the answer is usually not "nobody" and rarely "us",
+/// and a register that does not say which cannot be read as a work list by
+/// anybody. Ordered roughly by how close the lever is to this tree.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Who {
+    /// A change in this tree closes it: this module's own backlog, and the
+    /// only owner that is ours. An entry here is work owed rather than a fact
+    /// about the machine.
+    CodeHere,
+    /// A different component, fitted. The panel is the worked example.
+    APart,
+    /// Firmware, config space, or a setting below the operating system.
+    Firmware,
+    /// The vendor's own documentation, driver or tool.
+    Vendor,
+    /// The platform would have to publish it to user space at all.
+    Platform,
+}
+
+impl Who {
+    /// The word the report prints.
+    fn label(self) -> &'static str {
+        match self {
+            Who::CodeHere => "code here",
+            Who::APart => "a part",
+            Who::Firmware => "firmware",
+            Who::Vendor => "vendor",
+            Who::Platform => "platform",
+        }
+    }
 }
 
 /// What a test may assert about a gap, which is not the same question for all
@@ -770,56 +944,309 @@ enum State {
 /// The gaps, each one measured into existence rather than imagined.
 const GAPS: &[Gap] = &[
     Gap {
+        only_on: &[],
         row: Some("accelerator.inference"),
-        missing: "any inference unit on this platform. A unit hidden by firmware and a unit that was never fitted look identical from here",
-        closes_when: "a platform enumerates one, or a vendor path is read that names it",
+        missing: "any inference unit on this platform. A unit hidden by firmware and a \
+        unit that was never fitted look identical from here",
+        routes: &[
+            Route { how: "a platform enumerates one", who: Who::Platform },
+            Route {
+                how: "the part's own datasheet names a unit this check cannot see, \
+                which is the next place to look and is why the row says so rather than \
+                reporting an absence",
+                who: Who::Vendor,
+            },
+        ],
         state: State::Unreadable,
     },
     Gap {
+        // A VENDOR POWER AGENT IS A FACT ABOUT THE WINDOWS HOST. In the
+        // distro nothing is enforcing an envelope, so the row reads
+        // `unrestricted` and there is no gap to claim.
+        only_on: &["windows"],
         row: Some("power.policy_agent"),
-        missing: "the package's sustained power envelope. A vendor policy agent is running and sets it from firmware tables; the agent is named and its tables are not readable",
-        closes_when: "RAPL or the vendor's own MSRs are read, which needs a kernel driver rather than a user-space probe",
+        missing: "the package's sustained power envelope. A vendor policy agent is \
+        running and sets it from firmware tables; the agent is named and its tables \
+        are not readable",
+        routes: &[
+            Route {
+                how: "RAPL or the vendor's own MSRs are read, which needs a kernel \
+                driver rather than a user-space probe",
+                who: Who::Firmware,
+            },
+            Route {
+                how: "the vendor's own policy tool reports the envelope it is \
+                enforcing - the agent is named here precisely so that it can be asked",
+                who: Who::Vendor,
+            },
+        ],
         state: State::Unreadable,
     },
     Gap {
+        only_on: &[],
         row: Some("memory.declared_max_mb"),
-        missing: "whether the controller would take more than the firmware declares. The slots are full and the figure is a firmware table, not a measurement",
-        closes_when: "SMBIOS type 16 is read directly, or modules settle it by being fitted",
+        missing: "whether the controller would take more than the firmware declares. \
+        The slots are full and the figure is a firmware table, not a measurement",
+        routes: &[
+            Route {
+                how: "SMBIOS type 16 is read directly rather than through the \
+                platform's summary of it",
+                who: Who::Firmware,
+            },
+            Route {
+                how: "modules settle it by being fitted, which is the only route that \
+                produces a measurement rather than another declaration",
+                who: Who::APart,
+            },
+        ],
         state: State::Unreadable,
     },
     Gap {
+        only_on: &[],
         row: Some("storage.link"),
-        missing: "why a gen 4 device trained at gen 3. Silicon and a firmware cap look the same from the operating system",
-        closes_when: "the port's own capability register is read, which needs config space",
+        missing: "why a gen 4 device trained at gen 3. Silicon and a firmware cap look \
+        the same from the operating system",
+        routes: &[
+            Route {
+                how: "the port's own capability register is read, which needs config \
+                space. MEASURED AND NOT ASSUMED: the upstream root port does enumerate \
+                here and its four link DEVPKEYs come back empty, so this platform will \
+                not answer it",
+                who: Who::Firmware,
+            },
+            Route {
+                how: "the port is identified and its generation read from the \
+                chipset's own documentation. `storage.port` names it for exactly this \
+                reason - a question nobody can answer is worth less than the same \
+                question with the part number in it",
+                who: Who::Vendor,
+            },
+        ],
         state: State::Unreadable,
     },
     Gap {
+        only_on: &[],
         row: Some("thermal.max_millicelsius"),
-        missing: "any temperature. Four sources were tried and all four are empty on this platform",
-        closes_when: "a platform publishes one to user space, or a vendor driver is read",
+        missing: "any temperature. Four sources were tried and all four are empty on \
+        this platform",
+        routes: &[
+            Route { how: "a platform publishes one to user space", who: Who::Platform },
+            Route {
+                how: "a vendor driver is read, which is the only remaining route after \
+                the four this module already tried and reported by name",
+                who: Who::Vendor,
+            },
+        ],
         state: State::Unreadable,
     },
     Gap {
+        only_on: &[],
         row: None,
-        missing: "a row for long-horizon decay. `cpu.sustained_pct` measures about a second, and a machine whose capability halves over a working session is invisible to that window",
-        closes_when: "a row exists that samples over minutes rather than a second, which needs somewhere to keep the samples between runs",
+        missing: "a row for long-horizon decay. `cpu.sustained_pct` measures about a \
+        second, and a machine whose capability halves over a working session is \
+        invisible to that window",
+        routes: &[
+            Route {
+                how: "a row exists that samples over minutes rather than a second, \
+                which needs somewhere to keep the samples between runs - and the \
+                catalogue this description is already saved beside is somewhere. OURS, \
+                therefore, and owed",
+                who: Who::CodeHere,
+            },
+        ],
         state: State::NoRow,
     },
     Gap {
+        only_on: &[],
         row: Some("fs.stat_us"),
-        missing: "the cause behind what a stat costs. The number is measured per directory; whether a filter driver, a translation layer or the medium is responsible is not",
-        closes_when: "kernel tracing or ETW is read, which is a different kind of probe from anything here",
+        missing: "the cause behind what a stat costs. The number is measured per \
+        directory; whether a filter driver, a translation layer or the medium is \
+        responsible is not",
+        routes: &[
+            Route {
+                how: "kernel tracing or ETW is read, which is a different kind of \
+                probe from anything here",
+                who: Who::CodeHere,
+            },
+            Route {
+                how: "the filter drivers on the volume are enumerated, which names the \
+                candidates without attributing the cost to any of them",
+                who: Who::Platform,
+            },
+        ],
         state: State::Unexplained,
     },
     Gap {
+        only_on: &[],
         row: None,
-        missing: "any execution of the Linux loader branch in `crate::gpu`. It compiles under cfg and has never loaded a library",
-        closes_when: "this runs on Linux, where `measure` is what proves it",
+        missing: "any execution of the Linux loader branch in `crate::gpu`. It \
+        compiles under cfg and has never loaded a library",
+        routes: &[
+            Route {
+                how: "this runs on Linux, where `measure` is what proves it",
+                who: Who::CodeHere,
+            },
+        ],
         state: State::Unexecuted {
             proof: "gpu::tests::the_loader_is_wired_for_both_platforms_including_the_one_it_has_not_run_on",
         },
     },
+    // THE GAP THIS REGISTER WAS MISSING, AND IT WAS MISSING BECAUSE THE ROW IT
+    // IS ABOUT SOUNDED FINISHED.
+    //
+    // `display.mode` classifies a panel at its own ceiling as PHYSICAL and said
+    // so in a sentence that closed the subject: *a pixel grid is not a policy,
+    // this one is the glass*. Every word of that is true about the glass and
+    // none of it is an answer about the machine. A panel is a FITTED COMPONENT,
+    // so the ceiling it advertises is the ceiling of the part somebody chose -
+    // and on the machine this was written for that part is a 1366x768 panel in
+    // a chassis whose display controller drives far more. The report named a
+    // physical limit, respected it, and recorded no route at all, which is how
+    // a product decision gets filed as a property of silicon.
+    //
+    // It is the same error as reading a blown fuse as a yield fact. The check
+    // was not wrong; the register was incomplete, and nothing could fail while
+    // it was, because a gap nobody declares is a gap no test can see.
+    Gap {
+        only_on: &[],
+        row: Some("display.mode"),
+        missing: "whether this chassis and its display controller would drive a denser \
+        panel. The row measures the fitted panel's own ceiling, which is the ceiling \
+        of a component and not of the machine",
+        routes: &[
+            Route {
+                how: "a denser panel is fitted, which is the route that settles it - \
+                and the one this row's wording used to foreclose by calling the glass \
+                the end of the matter",
+                who: Who::APart,
+            },
+            Route {
+                how: "the chassis service documentation is read for the panel options \
+                this port was qualified with, which answers it without buying anything",
+                who: Who::Vendor,
+            },
+            Route {
+                how: "the display controller's own maximum mode is read rather than \
+                the panel's mode list, which is what would let this module tell a \
+                panel at the machine's ceiling from a panel below it",
+                who: Who::CodeHere,
+            },
+        ],
+        state: State::Unexplained,
+    },
 ];
+
+
+/// A ROW THAT GOES UNREAD BECAUSE THE MACHINE HAS NO SUCH PART, WHICH IS NOT A
+/// GAP IN THIS MODULE.
+///
+/// THE DISTRO IS THE CASE THAT FORCED THIS. Running the whole suite in WSL for
+/// the first time, ten rows came back unmeasured and undeclared: no cpufreq,
+/// no graphics unit, no display mode, no storage device, no memory slots.
+/// Every one of them reads on the Windows host standing next to it, on the
+/// same silicon - what changed is that a virtual machine publishes almost none
+/// of it.
+///
+/// That is not work owed. A machine with no graphics unit reporting `gpu = ?`
+/// is a machine with no graphics unit, and a register that called it a gap
+/// would be a backlog of other people's hardware. The distinction this whole
+/// module exists for applies to itself here: a limit of the machine is not a
+/// limit of the code.
+///
+/// AND IT COSTS NO COVERAGE WHERE THE PART IS REALLY THERE. Each entry names
+/// the platforms the row MUST still read on, so a Windows regression that made
+/// `gpu` stop reading still fails the suite. The acceptance applies only where
+/// the row was never going to read.
+///
+/// WHAT IT DOES COST, stated: on a bare-metal Linux these rows WOULD read, and
+/// this list would accept them unread there. Narrowing that needs the module
+/// to tell a host that publishes no device from a probe that failed, which is
+/// the `storage.link` problem in another costume and is not solved here.
+struct Absent {
+    /// The row.
+    row: &'static str,
+    /// Why this kind of host publishes nothing here.
+    because: &'static str,
+    /// Platforms where the row must still read, so accepting it elsewhere
+    /// takes nothing away.
+    must_read_on: &'static [&'static str],
+}
+
+const ABSENT: &[Absent] = &[
+    Absent {
+        row: "cpu.max_freq_khz",
+        because: "a virtual machine exposes no cpufreq at all, so there is no \
+declared ceiling to read and no silicon maximum to compare it against",
+        // EMPTY, AND IT HAS TO BE: this is cpufreq's own row name and Windows
+        // does not emit it at all - that platform answers the same question
+        // through `cpu.max_freq_mhz` and `cpu.max_freq_pct`. Declaring it
+        // readable on Windows failed the suite there, which is this list
+        // learning the lesson the register above it had just learned.
+        must_read_on: &[],
+    },
+    Absent {
+        row: "cpu.governor",
+        because: "neither a cpufreq governor nor a Windows power scheme exists in a \
+distro, so this machine's processor power policy is genuinely unpublished",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "cpu.max_freq_pct",
+        because: "the Windows counterpart of a cpufreq ceiling, and there is no \
+Windows power policy in a distro to read it from",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "memory.slots",
+        because: "a virtual machine has no board and publishes no slot count",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "memory.clock_mhz",
+        because: "the modules' rated speed is an SMBIOS fact and a virtual machine \
+publishes no SMBIOS memory table",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "gpu",
+        because: "no graphics unit is enumerated in the distro - the host's unit is \
+not passed through - so there is no device to dispatch to",
+        // EMPTY for a different reason from the row above: this row EXISTS
+        // ONLY in the absent case. A machine with a graphics unit reports
+        // `gpu.model`, `gpu.compute` and the rate rows instead and never emits
+        // a bare `gpu` at all, so there is no platform on which it must read.
+        must_read_on: &[],
+    },
+    Absent {
+        row: "display.mode",
+        because: "a distro with no display server attached publishes no mode list",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "storage.model",
+        because: "the distro's root is a virtual disk and no physical storage device \
+is enumerated behind it",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "storage.bus",
+        because: "nothing names a bus for a virtual disk",
+        must_read_on: &["windows"],
+    },
+    Absent {
+        row: "storage.port",
+        because: "nothing names a port for a virtual disk, so the question \
+`storage.link` raises cannot even be addressed to a part",
+        must_read_on: &["windows"],
+    },
+];
+
+/// Whether this row is unread because the host has no such part.
+fn absent_on_this_host(name: &str) -> bool {
+    ABSENT
+        .iter()
+        .any(|a| a.row == name && !a.must_read_on.contains(&std::env::consts::OS))
+}
 
 /// ROWS THEIR OWN CONTROL CAN REFUSE, WHICH IS NOT THE SAME AS A GAP.
 ///
@@ -1372,8 +1799,41 @@ exist. Run a release build to measure the processor"
         return;
     }
 
-    match fma_rate() {
+    // THE WITNESS, READ EITHER SIDE OF THE MEASUREMENT. Before, so a machine
+    // that was already somebody else's is caught; after, so a load that
+    // arrived partway through is - and that second case is the one the
+    // two-length control is blind to by construction.
+    let before = all_core_availability();
+    let outcome = fma_rate();
+    let crowding = Crowding { before, after: all_core_availability() };
+
+    match outcome {
+        // CROWDED BEATS EVERY OTHER VERDICT, including a control that passed.
+        // A rate measured while another process held the machine is not a
+        // reading of this part, whatever its internal consistency.
+        Ok((rate, _)) if crowding.refuses().is_some() => {
+            let worst = crowding.refuses().unwrap_or_default();
+            out.push(Resource::reading(
+                "cpu.fp32_flops_per_s",
+                format!("{rate:.0}"),
+                "unmeasured",
+                crowded_note(worst, rate),
+            ));
+        }
         Ok((rate, ratio)) if (0.7..=1.4).contains(&ratio) => {
+            // The witness travels with the accepted row too, because a figure
+            // somebody is going to divide should say what the machine was doing
+            // while it was taken.
+            let witness = match crowding.worst() {
+                Some(w) => format!(
+                    ", and a busy thread got {:.0}% of a processor while it ran, so the \
+machine was not somebody else's at the time",
+                    w * 100.0
+                ),
+                None => ", though this platform would not report what share of a \
+processor a busy thread got, so there is no contention witness on this reading"
+                    .to_string(),
+            };
             out.push(Resource::reading(
                 "cpu.fp32_flops_per_s",
                 format!("{rate:.0}"),
@@ -1381,12 +1841,13 @@ exist. Run a release build to measure the processor"
                 Limit::Physical(format!(
                     "{:.1} GFLOP/s of single-precision fused multiply-add across all \
 cores, measured with the same two-length control the graphics kernels use - \
-doubling the loop changed the time by {:.0}%, so the arithmetic was performed. \
+doubling the loop changed the time by {:.0}%, so the arithmetic was performed{}. \
 THIS IS THE ROW THAT MAKES gpu.fma_flops_per_s MEAN SOMETHING: the two are the \
 same unit of the same work, so the ratio between them is what offloading buys \
 before any memory traffic is counted",
                     rate / 1e9,
-                    ratio * 100.0
+                    ratio * 100.0,
+                    witness
                 )),
             ));
         }
@@ -1545,6 +2006,257 @@ fn fp32_unmeasured(why: &NoFmaRate) -> Resource {
     )
 }
 
+/// HOW MANY THREADS THE ALL-CORE ARITHMETIC ROWS USE.
+///
+/// One source of truth, because the measurement and its contention witness
+/// have to agree on it - and a count stated in two places is the same defect
+/// this module has now fixed for the timed window, the warm-up and the
+/// repetition count.
+fn fma_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// The same count, named for what the test asserts about it.
+fn measurement_threads() -> usize {
+    fma_threads()
+}
+
+/// The mean of the shares the threads got, or `None` where none reported.
+///
+/// THE MEAN AND NOT THE MINIMUM. What depresses an all-core rate is how much of
+/// the machine the set of threads got between them, not how badly the unluckiest
+/// one did - and a minimum over eight samples would refuse a quiet machine on
+/// one descheduled thread, which is the same positive-bias error that made the
+/// rate itself wrong before the barrier went in.
+fn mean_share(shares: &[f64]) -> Option<f64> {
+    if shares.is_empty() {
+        return None;
+    }
+    Some(shares.iter().sum::<f64>() / shares.len() as f64)
+}
+
+/// WHAT THE WHOLE SET OF THREADS GOT OF THE MACHINE, which is the witness this
+/// row needs and [`processor_availability`] is not.
+///
+/// Same construction as the rate it guards: a barrier so every thread is
+/// running at once, each thread timing its own CPU time against its own wall
+/// time, and the mean across them. On a quiet machine each thread gets
+/// essentially a whole processor; where another program holds half the machine,
+/// they get about half of one each, and that is the number that explains a
+/// halved rate.
+fn all_core_availability() -> Option<f64> {
+    use std::sync::{Arc, Barrier, Mutex};
+    let threads = fma_threads();
+    let gate = Arc::new(Barrier::new(threads + 1));
+    let shares: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        let shares = Arc::clone(&shares);
+        handles.push(std::thread::spawn(move || {
+            gate.wait();
+            let before = thread_cpu_nanos();
+            let t = std::time::Instant::now();
+            while t.elapsed() < std::time::Duration::from_millis(200) {
+                std::hint::black_box(chain(20_000, 11));
+            }
+            let wall = t.elapsed().as_nanos();
+            if let (Some(b), Some(a)) = (before, thread_cpu_nanos()) {
+                if wall > 0 {
+                    if let Ok(mut s) = shares.lock() {
+                        s.push(a.saturating_sub(b) as f64 / wall as f64);
+                    }
+                }
+            }
+        }));
+    }
+    gate.wait();
+    for h in handles {
+        let _ = h.join();
+    }
+    let got = shares.lock().ok()?.clone();
+    mean_share(&got)
+}
+
+/// WHAT A BUSY THREAD GOT OF A PROCESSOR WHILE AN ARITHMETIC ROW WAS MEASURED.
+///
+/// THE DEFECT THIS EXISTS FOR. The two-length control catches a folded loop and
+/// a clock that moved between the two timed windows, because both distort the
+/// DIFFERENCE between them - and the difference is the only thing that control
+/// measures. Another process taking the memory system distorts BOTH windows
+/// about equally, so their ratio stays near 1.0 and the control reports a
+/// healthy measurement of a machine that was somebody else's at the time.
+///
+/// MEASURED, five assessments on 180-second gaps, during two of which another
+/// program on this machine was restarting an 8.8 GB engine - established by
+/// asking that program, not inferred from the numbers:
+///
+/// | run | rate | control | `memory.latency_ns` |
+/// |---|---|---|---|
+/// | 1 | 358.2 GFLOP/s | 108% | 55.8 ns |
+/// | 2 | **272.2** | **105%** | **116.5** |
+/// | 3 | 359.2 | 107% | 73.7 |
+/// | 4 | **376.4** | **77%** | 93.8 |
+/// | 5 | 406.6 | 105% | 23.0 |
+///
+/// Run 2 published a rate 24% below its two neighbours as `Physical`, with its
+/// control at 105%. The row that saw both crowded runs was `memory.latency_ns`
+/// at 5.9x and 4.7x the quiet baseline, and that row gates nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Crowding {
+    before: Option<f64>,
+    after: Option<f64>,
+}
+
+impl Crowding {
+    /// The worse of the two readings, because a load that arrived halfway
+    /// through is still a load this row was measured under - and that is
+    /// precisely the case the two-length control cannot see.
+    fn worst(&self) -> Option<f64> {
+        match (self.before, self.after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// The share to refuse on, or `None` where the machine was quiet enough -
+    /// or where the probe could not read at all, which is a MISSING WITNESS and
+    /// not evidence of a crowd. The thread clock is unavailable on some
+    /// platforms and this row must not refuse itself everywhere one runs.
+    fn refuses(&self) -> Option<f64> {
+        self.worst().filter(|w| *w < CROWDED_BELOW)
+    }
+}
+
+/// THE LINE, WHICH IS A JUDGMENT AND IS STATED AS ONE.
+///
+/// [`fs_class`] withholds a stat's CLASSIFICATION below 0.7 and says in the row
+/// that the line is a judgment. This one is stricter, because what it guards is
+/// not a classification: an arithmetic rate is divided into the graphics unit's
+/// and published as what offloading buys, and the whole reason this module is
+/// being read today is that such a ratio was wrong by a third.
+///
+/// MEASURED AT BOTH ENDS RATHER THAN CHOSEN, with the all-core witness, this
+/// machine quiet against this machine under its own release test suite:
+///
+/// | | witness | rate | verdict |
+/// |---|---|---|---|
+/// | quiet | 93% | 404.8 GFLOP/s | published |
+/// | quiet | 90% | 426.7 | published |
+/// | quiet | 86% | 428.3 | published |
+/// | loaded | 90% | 351.3 | published |
+/// | loaded | **75%** | 370.3 | **refused by this line** |
+///
+/// 0.80 sits six points below the lowest quiet reading, so it never refuses a
+/// quiet machine, and above the loaded run it has to catch.
+///
+/// AND IT IS A PARTIAL GUARD, WHICH THE ROW HAS TO SAY. The two distributions
+/// OVERLAP - quiet reads 86-93% and loaded reads 75-90% - so no single line
+/// separates them. The loaded run at 90% was published at 351.3 GFLOP/s against
+/// a quiet mean of 420, which is 16% low. This line catches a machine that is
+/// heavily crowded and does not catch one that is mildly crowded, and a reading
+/// it accepts is therefore not a promise that the machine was ours.
+///
+/// The single-threaded witness this gate was FIRST built on could not be given
+/// a useful line at all: it read 94% on a loaded run that published 200.5
+/// GFLOP/s against 406.6 quiet, so every threshold low enough to catch that run
+/// was also low enough to accept it. That is why the witness runs all the
+/// cores now.
+const CROWDED_BELOW: f64 = 0.80;
+
+/// THE REFUSAL, WHICH MUST NOT BORROW THE CONTROL'S DIAGNOSIS.
+///
+/// Two previous defects on this page were two causes sharing one sentence. The
+/// figure travels with the refusal because a reader has to know how crowded is
+/// crowded, and the withheld rate travels with it because the next question
+/// anybody asks is what it would have said.
+fn crowded_note(worst: f64, rate: f64) -> Limit {
+    Limit::Unmeasured(format!(
+        "a busy thread got only {:.0}% of a processor while this was measured, so this figure is other people's work as much as this part's and it is withheld rather than published. It would have read {:.1} GFLOP/s. THE TWO-LENGTH CONTROL CANNOT CATCH THIS and passing it is not evidence the machine was ours: a crowd slows both timed windows about equally, so the ratio between them stays healthy while the rate falls. Measured on this machine, a crowded run read 24% under its two neighbours with a control of 105%. Run it again on a quiet machine",
+        worst * 100.0,
+        rate / 1e9
+    ))
+}
+
+/// THE WINDOW THE CORES ARE TIMED OVER, WHICH IS THE GRAPHICS UNIT'S WINDOW.
+///
+/// Read from [`crate::gpu`] rather than written here, because the whole
+/// purpose of `cpu.fp32_flops_per_s` is to be divided into
+/// `gpu.fma_flops_per_s`, and a convention that lives in two places is a
+/// convention that drifts. It did: the graphics unit was timed over a
+/// calibrated forty milliseconds and the cores over an uncalibrated three.
+const FMA_WINDOW_S: f64 = crate::gpu::ARITHMETIC_WINDOW_S;
+
+/// THE WARM-UP BEFORE THE OPENING READING, WHICH THE CORES DID NOT HAVE.
+const FMA_WARM_MS: u64 = crate::gpu::WARM_MS;
+
+/// HOW MANY TIMES EACH WINDOW IS RUN. Read from [`crate::gpu`] for the reason
+/// the other two are: this row's only purpose is to be divided into that
+/// module's, and a repetition count that differs between them puts the ratio's
+/// scatter on whichever side was left with the weaker instrument.
+const FMA_TRIES: usize = crate::gpu::ARITHMETIC_TRIES;
+
+/// Short enough that the thread stagger and the clock transition are not most
+/// of the window.
+const FMA_ITERS_MIN: u64 = 1_000_000;
+
+/// Long enough that one loop of it is about half a second and the doubled one
+/// a second, which is a coarse reading rather than something that looks to the
+/// person running it like a hang.
+const FMA_ITERS_MAX: u64 = 400_000_000;
+
+/// A loop length that puts one timed run near `target` seconds, from a
+/// calibration run of `at_iters`.
+///
+/// Pure, and clamped at both ends, for the reasons
+/// `crate::gpu::calibrated_iters` gives for the same function on the other
+/// unit. Pure is the point: the policy can be tested on a machine that is not
+/// exhibiting the defect, which is how this one survived. The only thing
+/// anybody could reproduce was a number, and a number has no convention
+/// attached to it.
+fn fma_iters_for(calib: std::time::Duration, at_iters: u64, target: f64) -> u64 {
+    let per_iter = calib.as_secs_f64() / at_iters as f64;
+    if !(per_iter > 0.0) {
+        return at_iters;
+    }
+    ((target / per_iter) as u64).clamp(FMA_ITERS_MIN, FMA_ITERS_MAX)
+}
+
+/// Lanes of single-precision arithmetic in flight per thread: eight 256-bit
+/// accumulators of eight lanes each, which covers the FMA latency without the
+/// register pressure that cost the graphics unit four times its half-precision
+/// rate.
+const FMA_LANES: f64 = 64.0;
+
+/// A fused multiply-add is a multiply and an add, counted the way every vendor
+/// counts it when printing a peak figure.
+const FMA_FLOPS_PER_FMA: f64 = 2.0;
+
+/// THE RATE AND ITS CONTROL, FROM TWO TIMED WINDOWS.
+///
+/// Pure, and separate from the measurement, because
+/// `crate::gpu::rate_from_pair` is both of those and this side was neither.
+/// The subtraction is the whole point: both windows paid the same thread
+/// creation, the same first ramp and the same teardown, so the difference is
+/// the arithmetic and nothing else.
+///
+/// The two refusals are distinct causes and keep distinct sentences. No
+/// interval means a difference that collapsed, and that one is load-bearing: a
+/// rate is the work over the difference, so a collapsed difference publishes an
+/// enormous number rather than an obvious error.
+fn fma_rate_from(t1: f64, t2: f64, threads: usize, n: u64) -> Result<(f64, f64), NoFmaRate> {
+    if !(t1 > 0.0) {
+        return Err(NoFmaRate::Failed(FMA_NO_BASELINE));
+    }
+    let dt = t2 - t1;
+    if !(dt > 0.0) {
+        return Err(NoFmaRate::Failed(FMA_NO_INTERVAL));
+    }
+    let ops = threads as f64 * n as f64 * FMA_LANES * FMA_FLOPS_PER_FMA;
+    Ok((ops / dt, dt / t1))
+}
+
 /// ALL CORES, FUSED MULTIPLY-ADD, TIMED AT TWO LOOP LENGTHS.
 ///
 /// Returns the rate and the control ratio. The intrinsics are reached through
@@ -1560,38 +2272,112 @@ fn fma_rate() -> Result<(f64, f64), NoFmaRate> {
             return Err(NoFmaRate::Unlooked(NO_FMA_BITS));
         }
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        // Eight 256-bit accumulators: sixty-four single-precision lanes in
-        // flight per thread, which is enough to cover the FMA latency without
-        // the register pressure that cost the graphics unit four times its
-        // half-precision rate.
-        const LANES: f64 = 64.0;
-        const FLOPS_PER_FMA: f64 = 2.0;
+
+        // A BARRIER, AND ONE CLOCK OVER THE WHOLE SET - WHICH IS WHAT
+        // `memory_depth` WAS FIXED TO DO AND THIS ROW WAS NOT.
+        //
+        // Every thread used to time itself and the slowest was taken. Two
+        // things are wrong with that and they are the same two the sibling row
+        // records. Nothing in it made the work CONCURRENT: a thread timed from
+        // inside itself starts whenever the scheduler gets to it, so eight
+        // threads spread over a few hundred microseconds and the early ones ran
+        // against fewer competitors than the late ones. And a maximum over
+        // eight independent samples carries a positive bias that differs
+        // between the two windows - while the rate is computed from precisely
+        // the difference between them, so the bias does not cancel, it is
+        // amplified.
+        //
+        // The fix is one clock from the moment every thread is released to the
+        // moment the last one finishes. Thread creation and the first ramp sit
+        // before the gate and are not timed; the joins sit inside it and cost
+        // microseconds against a forty-millisecond window.
         let run = |iters: u64| -> f64 {
+            use std::sync::{Arc, Barrier};
+            let gate = Arc::new(Barrier::new(threads + 1));
             let mut handles = Vec::new();
             for _ in 0..threads {
+                let gate = Arc::clone(&gate);
                 handles.push(std::thread::spawn(move || {
-                    let t = std::time::Instant::now();
+                    gate.wait();
                     unsafe { avx_fma(iters) };
-                    t.elapsed().as_secs_f64()
                 }));
             }
-            // The slowest thread, because the work is finished when they all
-            // are and an average would flatter a machine with one slow core.
-            handles.into_iter().filter_map(|h| h.join().ok()).fold(0.0, f64::max)
+            gate.wait();
+            let t = std::time::Instant::now();
+            for h in handles {
+                let _ = h.join();
+            }
+            t.elapsed().as_secs_f64()
         };
-        let n: u64 = 2_000_000;
-        let t1 = run(n);
-        let t2 = run(n * 2);
-        let dt = t2 - t1;
-        // TWO DISTINCT FAILURES, AND NEITHER IS A MISSING INSTRUCTION.
-        if !(t1 > 0.0) {
-            return Err(NoFmaRate::Failed(FMA_NO_BASELINE));
+        // THE FASTEST OF SEVERAL RUNS AT ONE LENGTH, not the mean. Every
+        // source of error here adds time - a preemption, another process, the
+        // scheduler moving a thread - so the fastest run is the least
+        // contaminated. The same choice `memory_bandwidth` makes a few
+        // functions up, and the one `crate::gpu::Ready::best` makes on the
+        // other unit.
+        let best = |iters: u64, tries: usize| -> f64 {
+            let mut shortest = f64::MAX;
+            for _ in 0..tries.max(1) {
+                let t = run(iters);
+                if t > 0.0 && t < shortest {
+                    shortest = t;
+                }
+            }
+            if shortest == f64::MAX {
+                0.0
+            } else {
+                shortest
+            }
+        };
+
+        // CALIBRATED, SO THE WINDOW IS THE GRAPHICS UNIT'S WINDOW.
+        //
+        // The fixed 2,000,000 that used to stand here timed about three
+        // milliseconds of arithmetic, and two things make a window that short
+        // the wrong instrument. Each thread is timed from inside itself, so the
+        // stagger between eight of them starting - a few hundred microseconds -
+        // was a seventh of what was being measured. And three milliseconds sits
+        // inside the frequency transition an all-core vector load provokes, so
+        // the first loop was timed on one side of it and the doubled loop on
+        // the other. That is a difference between two runs of two different
+        // machines, and the rate is computed from exactly that difference.
+        const PROBE: u64 = 2_000_000;
+        run(PROBE); // thrown away: the threads, the pages and the first ramp
+        let calib = best(PROBE, 2);
+        let n =
+            fma_iters_for(std::time::Duration::from_secs_f64(calib), PROBE, FMA_WINDOW_S);
+
+        // THE CORES ARE BROUGHT TO THEIR WORKING CLOCK BEFORE THE OPENING
+        // READING, WHICH IS WHAT THE GRAPHICS UNIT HAS ALWAYS DONE.
+        //
+        // `crate::gpu` warms its device and says why: a unit at rest sits in a
+        // low power state and ramps up when work arrives, so a reading taken
+        // cold and one taken hot are not readings of the same device. The cores
+        // are the same and worse, because an all-core 256-bit FMA load drops
+        // the package's clock and the drop happens DURING the measurement.
+        //
+        // MEASURED, five sequential assessments of this one part: control
+        // ratios of 79, 107, 136, 139 and 286 per cent, a processor rate moving
+        // 2.33x (169.7 to 394.8 GFLOP/s) while the graphics unit's moved 1.09x,
+        // and the ratio between the two tracking that control ratio at
+        // r = 0.954. The two runs whose control sat near 1.0 imply 2.97 and
+        // 3.08 GHz all-core; the two that produced the published high end imply
+        // 2.07 and 2.23 GHz, on a part that names itself 2800 MHz. The span in
+        // ASSESSMENTS.md - "between about four and six times the cores" - was
+        // this absence, not the silicon.
+        let warm = std::time::Instant::now();
+        while warm.elapsed() < std::time::Duration::from_millis(FMA_WARM_MS) {
+            run(n);
         }
-        if !(dt > 0.0) {
-            return Err(NoFmaRate::Failed(FMA_NO_INTERVAL));
-        }
-        let ops = threads as f64 * n as f64 * LANES * FLOPS_PER_FMA;
-        Ok((ops / dt, dt / t1))
+
+        // THE SAME REPETITION COUNT THE GRAPHICS UNIT USES, from the same
+        // constant. The minimum of three samples of a noisy quantity is closer
+        // to the quantity than the minimum of two, and this row's scatter is
+        // what the whole exercise is about. Six windows of forty milliseconds
+        // is a quarter of a second against an assessment of ten.
+        let t1 = best(n, FMA_TRIES);
+        let t2 = best(n * 2, FMA_TRIES);
+        fma_rate_from(t1, t2, threads, n)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -3015,9 +3801,16 @@ again and the graphics unit remains unmeasured",
 /// class - at the panel's ceiling, or below it - because that is the part a
 /// person reading the report needs and the part that is stable.
 ///
-/// And it is the honest end of a limit that turns out to be physical. A pixel
-/// grid either has the subpixels or it does not; no setting mints them. Where
-/// the panel advertises nothing larger, that is the glass and it is respected.
+/// A pixel grid either has the subpixels or it does not; no setting mints them,
+/// so where the panel advertises nothing larger that is the glass and it is
+/// respected.
+///
+/// IT IS NOT THE END OF THE QUESTION, and this comment used to say it was. The
+/// glass is the ceiling of the panel THAT IS FITTED, and a panel is a component
+/// somebody chose - so `physical` here is a true verdict about the part and an
+/// incomplete one about the machine. The register carries the open half with the
+/// routes to closing it, because a limit this module calls physical and then
+/// says nothing more about is indistinguishable from one nobody looked into.
 fn display(out: &mut Vec<Resource>) {
     out.push(display_row(
         win("display.mode"),
@@ -3048,9 +3841,11 @@ choice, not the glass"
         (Some(_), Some(_)) => (
             "at-panel-ceiling",
             Limit::Physical(
-                "the panel advertises no larger mode. A pixel grid is not a policy: \
-this one is the glass, and the only thing above it is what the unit driving it \
-could have fed a better panel"
+                "the panel advertises no larger mode, so this is the glass and no \
+setting mints subpixels. THAT IS THE FITTED PART'S CEILING AND NOT THE MACHINE'S: \
+a panel is a component somebody chose, the unit driving this one could have fed a \
+denser one, and whether this chassis takes one is the open question the register \
+records with its routes. Physical here means respected, not settled"
                     .into(),
             ),
         ),
@@ -3091,6 +3886,7 @@ fn links(out: &mut Vec<Resource>) {
     out.extend(links_rows(
         win("storage.model"),
         win("storage.bus"),
+        win("storage.port"),
         win("storage.link_gen").and_then(|v| v.parse::<u32>().ok()),
         win("storage.link_gen_max").and_then(|v| v.parse::<u32>().ok()),
         win("storage.link_width").and_then(|v| v.parse::<u32>().ok()),
@@ -3103,6 +3899,7 @@ fn links(out: &mut Vec<Resource>) {
 fn links_rows(
     model: Option<&str>,
     bus: Option<&str>,
+    port: Option<&str>,
     gen: Option<u32>,
     gen_max: Option<u32>,
     width: Option<u32>,
@@ -3134,6 +3931,34 @@ fn links_rows(
         )),
     }
 
+    // THE PORT ABOVE THE DEVICE, WHICH IS WHO THE LINK QUESTION IS ABOUT.
+    //
+    // `storage.link` below reports a device advertising more than its link
+    // trained at, and cannot say whether the port is slow in silicon or held
+    // slow. It never named the port, so the question it raised could not be
+    // taken anywhere. This row names it, and that is the whole of its job: the
+    // answer lives in the chipset's documentation and a reader needs the part
+    // to look it up.
+    match port {
+        Some(port) => out.push(Resource::fact(
+            "storage.port",
+            port,
+            Limit::Physical(
+                "the port the storage device hangs off, named so that the \
+generation question `storage.link` raises can be taken to the chipset's own \
+documentation. This module will not read it from a datasheet - that is the \
+declaration this whole module exists to distrust - but a question carrying the \
+part is one somebody can answer"
+                    .into(),
+            ),
+        )),
+        None => out.push(Resource::fact(
+            "storage.port",
+            "?",
+            unlooked("nothing here names the port the storage device hangs off"),
+        )),
+    }
+
     let (Some(g), Some(gm)) = (gen, gen_max) else {
         out.push(Resource::reading(
             "storage.link",
@@ -3156,10 +3981,12 @@ path that cannot carry it - cannot be checked",
             value,
             "below-capability",
             Limit::Unmeasured(format!(
-                "the device advertises gen {gm} x{wm} and the link trained at gen {g} \
-x{w}. Whether the port is gen {g} in silicon or held there by firmware is not \
-readable from the operating system, so the gap is measured and the cause is \
-not guessed"
+                "the device advertises gen {gm} x{wm} and the link trained at gen \
+{g} x{w}. Whether the port is gen {g} in silicon or held there by firmware is not \
+readable from the operating system - the port's own link properties come back \
+empty, measured rather than assumed - so the gap is measured and the cause is not \
+guessed. `storage.port` names the port, because the remaining route is its own \
+documentation and that route needs the part number"
             )),
         ));
     } else {
@@ -4155,38 +4982,100 @@ catalogue would miss on every unit. The rows that moved:\n{}",
 
     #[test]
     fn a_translated_filesystem_is_an_imposed_limit() {
-        // 039's finding, as a classification: the hardware does a stat in
-        // microseconds and something in the way charges hundreds, so it is
-        // imposed rather than physical - and lifting it means moving the tree.
-        let slow = Resource::reading(
-            "fs./mnt/c.stat_us",
-            "420",
-            "translated",
-            Limit::Imposed("a translation layer".into()),
-        );
-        assert_eq!(slow.limit.tag(), "IMPOSED");
-        assert_eq!(slow.canonical_value(), "translated");
+        // THIS TEST USED TO HAND-BUILD A `Limit::Imposed` AND ASSERT THAT
+        // `tag()` RETURNED "IMPOSED".
+        //
+        // That is a test of how an enum formats itself. Every probe on this
+        // machine could have stopped detecting anything and it would still
+        // have passed - and it was the only one of 1783 questions that so much
+        // as mentioned an imposed limit, which is how a detector that had
+        // never fired came to look tested. It asks the real classifier now, in
+        // all four directions that classifier can answer.
+        let quiet = Some(0.95);
+
+        // 039's measurement: the hardware answers a stat in a microsecond and
+        // a translation layer charges 391 for the same answer. Imposed, and
+        // the lift is moving the tree.
+        let (class, limit) = fs_class(391.0, quiet);
+        assert_eq!(class, "translated");
+        assert!(matches!(limit, Limit::Imposed(_)), "{limit:?}");
+        assert!(limit.note().contains("moving the work to a local path"));
+
+        // A local disk. Nothing to propose, and proposing something here would
+        // send somebody moving a tree off a disk that was never slow.
+        let (class, limit) = fs_class(1.0, quiet);
+        assert_eq!(class, "local");
+        assert!(matches!(limit, Limit::Unrestricted), "{limit:?}");
+
+        // Dearer than a local disk and nowhere near a translation layer. The
+        // module says physical because it has measured and rejected three
+        // candidate causes, and a verdict it cannot support must not be
+        // IMPOSED: an imposed verdict is a proposal somebody acts on.
+        let (class, limit) = fs_class(60.0, quiet);
+        assert_eq!(class, "slow");
+        assert!(matches!(limit, Limit::Physical(_)), "{limit:?}");
+
+        // AND THE WITHHOLDING, which is what keeps the other three honest. The
+        // same 391 microseconds, measured while the machine would give a busy
+        // thread half a processor, is not evidence about a disk.
+        let (class, limit) = fs_class(391.0, Some(0.5));
+        assert_eq!(class, "unmeasured");
+        assert!(matches!(limit, Limit::Unmeasured(_)), "{limit:?}");
     }
 
     #[test]
     fn lifting_a_cap_changes_the_description() {
-        let capped = Description {
-            resources: vec![Resource {
-            class: None,
-                name: "cpu.max_freq_khz".into(),
-                value: "2000000 of 3000000".into(),
-                limit: Limit::Imposed("ceiling".into()),
-            }],
+        // THIS TEST USED TO BUILD BOTH DESCRIPTIONS BY HAND, so what it
+        // actually proved is that two different strings hash differently. The
+        // property worth holding is that the VERDICT is part of the canonical
+        // form - the same silicon with a cap lifted is not the same machine -
+        // and that is a claim about the real description this machine
+        // produces, so it is checked against that.
+        let real = assessed();
+        let canonical = real.canonical();
+
+        // Every fact's verdict tag is in the stream. A canonical form that
+        // carried the values and dropped the tags would recognise a capped
+        // machine and a freed one as the same shelf, and every figure measured
+        // on one would answer for the other.
+        let facts: Vec<&Resource> = real.resources.iter().filter(|r| r.is_fact()).collect();
+        assert!(!facts.is_empty(), "a description with no facts in it");
+        for f in &facts {
+            let row = format!("{}\t{}\t{}", f.name, f.canonical_value(), f.limit.tag());
+            assert!(
+                canonical.contains(&row),
+                "{} is a fact and its row is not in the canonical form as `{row}`",
+                f.name
+            );
+        }
+
+        // And flipping one verdict, with every value left exactly as it was,
+        // moves the identity. That is the claim in one assertion.
+        let mut lifted = Description { resources: real.resources.clone() };
+        let flip = lifted
+            .resources
+            .iter_mut()
+            .find(|r| r.is_fact())
+            .expect("a fact to flip");
+        let before = flip.limit.tag();
+        flip.limit = match &flip.limit {
+            Limit::Unrestricted => Limit::Imposed("a cap, for this test".into()),
+            _ => Limit::Unrestricted,
         };
-        let lifted = Description {
-            resources: vec![Resource {
-            class: None,
-                name: "cpu.max_freq_khz".into(),
-                value: "3000000".into(),
-                limit: Limit::Unrestricted,
-            }],
-        };
-        assert_ne!(capped.identity(), lifted.identity());
+        let after = lifted
+            .resources
+            .iter()
+            .find(|r| r.is_fact())
+            .expect("the same fact")
+            .limit
+            .tag();
+        assert_ne!(before, after, "the flip did not change the verdict");
+        assert_ne!(
+            real.identity(),
+            lifted.identity(),
+            "the verdict is not in the identity, so a machine with a cap lifted would be \
+recognised as the machine that still had it"
+        );
     }
 
     // ------------------------------------------------------ the gap register
@@ -4203,9 +5092,16 @@ catalogue would miss on every unit. The rows that moved:\n{}",
         let named = |n: &str| d.resources.iter().find(|r| r.name == n);
         for gap in GAPS {
             assert!(!gap.missing.is_empty(), "a gap with nothing missing");
+            // AN ENTRY ABOUT ANOTHER PLATFORM IS NOT AN ENTRY ABOUT THIS ONE.
+            // `power.policy_agent` reads `unrestricted` in the distro because
+            // no agent is enforcing anything there, and claiming the gap would
+            // be claiming a fact about a machine that does not have it.
+            if !gap.only_on.is_empty() && !gap.only_on.contains(&std::env::consts::OS) {
+                continue;
+            }
             assert!(
-                !gap.closes_when.is_empty(),
-                "a gap with no condition that would close it: {}",
+                !gap.routes.is_empty(),
+                "a gap with no route out of it: {}",
                 gap.missing
             );
             match (&gap.state, gap.row) {
@@ -4242,6 +5138,127 @@ must say so rather than keep claiming it: {}",
     }
 
     #[test]
+    fn every_gap_names_every_route_out_and_whose_hands_each_one_is_in() {
+        // THE HALF THE REGISTER WAS NOT RECORDING, AND THE REASON IT MATTERS.
+        //
+        // `closes_when` was one sentence, so it held one route and said nothing
+        // about who could take it. One sentence per gap is the narrow reading of
+        // a limit: a cap can sit at a fuse, a firmware table, a driver, a kernel
+        // policy, a runtime's dispatch or a licence, and the route somebody
+        // thought of first is not the only one there is.
+        //
+        // What this demands is not that a gap be closeable - most of them are
+        // not, by anyone here. It is that every route FOUND is written down with
+        // its owner, including the routes nobody here will walk, because the
+        // owner is what a reader acts on. A register that lists only the routes
+        // its author was willing to take is an edited register and nothing in it
+        // says so.
+        for gap in GAPS {
+            let what = gap.row.unwrap_or(gap.missing);
+            assert!(!gap.routes.is_empty(), "`{what}` names no route out");
+            for route in gap.routes {
+                assert!(
+                    !route.how.is_empty(),
+                    "`{what}` has a route with no description"
+                );
+                assert!(
+                    !route.who.label().is_empty(),
+                    "`{what}` has a route in nobody's hands"
+                );
+            }
+        }
+
+        // AND THE REPORT HAS TO SHOW THEM. The register existed for a while
+        // with the report printing not one word of it, which is the same defect
+        // as the prose it replaced: a finding nobody is shown was not reported.
+        let text = assessed().report();
+        assert!(
+            text.contains("not measured"),
+            "the report does not say what it did not measure"
+        );
+        for gap in GAPS {
+            if let Some(row) = gap.row {
+                assert!(text.contains(row), "the report never mentions the gap on `{row}`");
+            }
+        }
+        for who in [Who::CodeHere, Who::APart, Who::Firmware, Who::Vendor, Who::Platform] {
+            if GAPS.iter().any(|g| g.routes.iter().any(|r| r.who == who)) {
+                assert!(
+                    text.contains(who.label()),
+                    "a route is owned by `{}` and the report does not print the owner",
+                    who.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_at_its_own_ceiling_is_the_parts_limit_and_not_the_machines() {
+        // THE ROW THAT USED TO SOUND FINISHED. A pixel grid is not a policy, so
+        // a panel at its own ceiling is `physical` and the verdict stays - but
+        // the glass is the ceiling of the part THAT IS FITTED, and a panel is a
+        // component somebody chose. The old note ended the subject; the module
+        // then reported a limit, respected it, and recorded no route, which is
+        // how a product decision gets filed as a property of silicon.
+        //
+        // So the verdict is unchanged and two things are now demanded of it:
+        // the note must not claim the machine's ceiling, and the register must
+        // carry the open half with somewhere to go.
+        let row = display_row(Some("1366x768@60"), Some(1366 * 768));
+        assert_eq!(row.limit.tag(), "physical");
+        assert_eq!(row.canonical_value(), "at-panel-ceiling");
+        let note = row.limit.note();
+        assert!(
+            note.contains("FITTED PART'S CEILING AND NOT THE MACHINE'S"),
+            "the note reads as though the glass settled it: {note}"
+        );
+
+        let gap = GAPS
+            .iter()
+            .find(|g| g.row == Some("display.mode"))
+            .expect("the panel's open half is not in the register");
+        assert!(
+            gap.routes.iter().any(|r| r.who == Who::APart),
+            "the register knows of no part that would lift it"
+        );
+    }
+
+    #[test]
+    fn the_port_above_the_storage_device_is_named() {
+        // A QUESTION WITH NO PART NUMBER IN IT CANNOT BE TAKEN ANYWHERE.
+        //
+        // `storage.link` has recorded a gen 4 drive on a gen 3 link since v3,
+        // and could not say whether the port is gen 3 in silicon or held there.
+        // The port's own link properties come back empty here - measured - so
+        // the operating system will not answer it. It does name itself, and the
+        // remaining route is its documentation, which needs the part.
+        let rows = links_rows(
+            Some("a drive"),
+            Some("NVMe"),
+            Some("Intel(R) PCI Express Root Port #5 - A0BC"),
+            Some(3),
+            Some(4),
+            Some(4),
+            Some(4),
+        );
+        let port = rows
+            .iter()
+            .find(|r| r.name == "storage.port")
+            .expect("no row names the port");
+        assert_eq!(port.value, "Intel(R) PCI Express Root Port #5 - A0BC");
+        let link = rows.iter().find(|r| r.name == "storage.link").unwrap();
+        assert!(
+            link.limit.note().contains("storage.port"),
+            "the link row raises a question and points nowhere: {}",
+            link.limit.note()
+        );
+        // Still not a proposal: naming the port establishes nothing about whose
+        // decision the generation was.
+        let d = Description { resources: rows };
+        assert!(d.imposed().is_empty() && d.misdeclared().is_empty());
+    }
+
+    #[test]
     fn every_unmeasured_row_is_declared_in_the_register() {
         // THE DIRECTION THAT MAKES THE REGISTER COMPLETE RATHER THAN
         // DECORATIVE. The test above only checks what is on the list. This one
@@ -4267,18 +5284,78 @@ must say so rather than keep claiming it: {}",
             if declared.contains(&r.name.as_str()) || withheld_or_path_row(&r.name) {
                 continue;
             }
+            // A ROW THE HOST HAS NO PART FOR IS THE HOST, NOT A GAP. Ten of
+            // these came out of the first run in the distro, every one of them
+            // reading on the Windows host beside it.
+            if absent_on_this_host(&r.name) {
+                continue;
+            }
             undeclared.push(format!("{} - {}", r.name, r.limit.note()));
         }
         assert!(
             undeclared.is_empty(),
             "these rows cannot be read and the register does not account for them. \
-Either declare the gap or name the row in WITHHELD:\n  {}",
+Declare the gap, name the row in WITHHELD, or - if this host simply has no such \
+part - name it in ABSENT with the platforms it must still read on:\n  {}",
             undeclared.join("\n  ")
         );
     }
 
     #[test]
     fn the_register_has_no_duplicates_and_no_dead_entries() {
+        // ABSENT IS A REGISTER TOO, so it gets the same treatment: no entry
+        // without a reason, no entry naming a row this module never reports,
+        // and no entry that is accepted everywhere - one with no platform at
+        // all would silently excuse the row on the machine where the part is
+        // really fitted.
+        let all = assessed();
+        for a in ABSENT {
+            assert!(!a.because.is_empty(), "{} is absent for no stated reason", a.row);
+            // THE ASSERTION THAT KEEPS THIS LIST FROM EXCUSING A REGRESSION,
+            // and it is directional on purpose.
+            //
+            // Two earlier versions were wrong in the same way: they demanded
+            // that every entry name a row this module reports, and that every
+            // entry read on some platform. Both failed on Windows, because
+            // `cpu.max_freq_khz` is cpufreq's own row name and `gpu` exists
+            // only when nothing was enumerated - neither is emitted on a
+            // machine with the part. A list of rows is not portable just
+            // because the questions are.
+            //
+            // So what is asserted is the thing worth asserting: where an entry
+            // says the row reads on the platform we are standing on, it must
+            // really read. A Windows regression that made the graphics unit or
+            // the storage device stop being enumerated still fails here.
+            if a.must_read_on.contains(&std::env::consts::OS) {
+                let r = all
+                    .resources
+                    .iter()
+                    .find(|r| r.name == a.row)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "ABSENT says `{}` reads on {}, and this module does not \
+report that row here at all",
+                            a.row,
+                            std::env::consts::OS
+                        )
+                    });
+                assert_ne!(
+                    r.limit.tag(),
+                    "unmeasured",
+                    "ABSENT says `{}` reads on {} and it does not. Either the part \
+stopped being enumerated - which is a regression this entry would otherwise excuse - \
+or the entry is wrong",
+                    a.row,
+                    std::env::consts::OS
+                );
+            }
+        }
+        let mut rows: Vec<&str> = ABSENT.iter().map(|a| a.row).collect();
+        rows.sort();
+        let before = rows.len();
+        rows.dedup();
+        assert_eq!(before, rows.len(), "a row is in ABSENT twice");
+
         // A register with the same row twice says different things about it in
         // two places, which is the prose problem with extra steps.
         let mut rows: Vec<&str> = GAPS.iter().filter_map(|g| g.row).collect();
@@ -4318,10 +5395,59 @@ Either declare the gap or name the row in WITHHELD:\n  {}",
 
     #[test]
     fn the_module_never_lifts_anything() {
-        // imposed() returns proposals. Nothing in this module writes to the
-        // machine, and this test exists so that stays true.
-        let d = assessed();
-        let _proposals = d.imposed();
+        // THIS TEST USED TO BE `let _proposals = d.imposed();` AND NOTHING
+        // ELSE. It asserted nothing whatever and could not fail, which is the
+        // worst shape a test has: it answers "is this checked" with yes.
+        //
+        // The claim it is named after is that this module measures, classifies
+        // and reports and never writes to the machine it is describing. That
+        // claim lives in the source, so the source is where it is checked.
+        let whole = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/assessments.rs"),
+        )
+        .expect("this module's own source is readable");
+
+        // THE PRODUCTION HALF ONLY, and the first version of this failed
+        // because of it: the names below are written out in this very test, in
+        // this very file, so a scan of the whole thing finds every one of them
+        // and the test fails on its own evidence. Split at the test module.
+        let cut = whole
+            .find("#[cfg(test)]")
+            .expect("this file has a test module and the split depends on it");
+        let src = &whole[..cut];
+
+        // Every entry point this crate uses to change a machine's own
+        // settings. All of them are in `crate::access`, deliberately, because
+        // that module lifts and this one does not.
+        for writer in [
+            "SetProcessAffinityMask",
+            "SetPriorityClass",
+            "SetProcessInformation",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "sched_setaffinity",
+            "setpriority(",
+        ] {
+            assert!(
+                !src.contains(writer),
+                "src/assessments.rs names `{writer}`, so this module can now change the \
+machine it is supposed to be describing. Lifting belongs in crate::access, which says \
+so in its own header and is gated by tools/freed.sh"
+            );
+        }
+
+        // And a proposal really is only a proposal: an imposed row comes back
+        // for a reader to act on, and nothing in here acts on it.
+        let d = Description {
+            resources: vec![Resource::reading(
+                "fs./mnt/c.stat_us",
+                "391",
+                "translated",
+                fs_class(391.0, Some(0.95)).1,
+            )],
+        };
+        assert_eq!(d.imposed().len(), 1);
+        assert!(d.misdeclared().is_empty());
     }
 
     #[test]
@@ -4416,21 +5542,6 @@ Either declare the gap or name the row in WITHHELD:\n  {}",
         assert_eq!(pixels_in_mode("1366x768@60"), Some(1366 * 768));
         assert_eq!(pixels_in_mode("3840x2160"), Some(3840 * 2160));
         assert_eq!(pixels_in_mode("nonsense"), None);
-    }
-
-    #[test]
-    fn the_panel_is_the_glass_when_it_advertises_nothing_larger() {
-        // A pixel grid is not a policy. This is the row that says so, and it
-        // is the one place in the module where a limit this far below the
-        // unit driving it is still PHYSICAL.
-        let at_ceiling = Resource::reading(
-            "display.mode",
-            "1366x768@60",
-            "at-panel-ceiling",
-            Limit::Physical("the panel advertises no larger mode".into()),
-        );
-        assert_eq!(at_ceiling.limit.tag(), "physical");
-        assert_eq!(at_ceiling.canonical_value(), "at-panel-ceiling");
     }
 
     #[test]
@@ -4628,6 +5739,288 @@ the canonical form"
         }
     }
 
+    /// THE WITNESS MUST BE THE SAME SHAPE AS THE MEASUREMENT, AND THE FIRST
+    /// VERSION OF IT WAS NOT.
+    ///
+    /// The gate was built on [`processor_availability`], which runs ONE thread
+    /// for 200 ms and reports what share of a processor it got. That is the
+    /// right instrument for the filesystem rows, whose work is one thread
+    /// calling stat. It is the wrong one for this row, which runs eight.
+    ///
+    /// MEASURED, under this project's own release test suite as a real
+    /// eight-core load:
+    ///
+    /// | run | single-thread witness | rate published |
+    /// |---|---|---|
+    /// | quiet | 102% | 279.6 GFLOP/s |
+    /// | quiet | 102% | 363.8 |
+    /// | loaded | **86%** | 337.3 |
+    /// | loaded | **94%** | **200.5 as `Physical`** |
+    ///
+    /// With the all-core witness, the same two conditions read 86-93% quiet and
+    /// 75-90% loaded, and the loaded run at 75% is refused.
+    ///
+    /// A single thread on an eight-processor machine keeps most of a processor
+    /// even while the other seven are taken, so the witness barely moved - 94%
+    /// on the run that published a rate **half** the 406.6 this part gives on a
+    /// quiet machine. The gate did not fire on the exact case it was built for.
+    ///
+    /// So the witness runs as many threads as the measurement does, from one
+    /// source of truth for that count, and this test is what pins them
+    /// together.
+    #[test]
+    fn the_contention_witness_runs_as_many_threads_as_the_row_it_guards() {
+        // One source for the count, so the two cannot drift - the same defect
+        // this module has now fixed three times over for the window, the
+        // warm-up and the repetition count.
+        assert!(fma_threads() >= 1);
+        assert_eq!(fma_threads(), measurement_threads());
+
+        // The mean is the share the measurement AS A WHOLE got, which is what
+        // depresses the rate. Pure, so the policy is testable without a
+        // machine that is busy.
+        assert_eq!(mean_share(&[1.0, 1.0, 1.0, 1.0]), Some(1.0));
+        assert_eq!(mean_share(&[0.5, 0.5]), Some(0.5));
+        // Eight threads where half the machine is somebody else's.
+        let half = mean_share(&[0.5; 8]).expect("eight shares average");
+        assert!((half - 0.5).abs() < 1e-9, "{half}");
+        // No thread reported, so there is no witness - not a verdict of zero.
+        assert_eq!(mean_share(&[]), None);
+    }
+
+    /// A CROWDED MACHINE MUST NOT PUBLISH AN ARITHMETIC RATE, AND THE
+    /// TWO-LENGTH CONTROL CANNOT TELL THAT IT IS CROWDED.
+    ///
+    /// MEASURED, and the measurement is why this exists. Five assessments on
+    /// 180-second gaps, during two of which another program on this machine was
+    /// restarting an 8.8 GB engine - established by asking it, not inferred:
+    ///
+    /// | run | rate | control | `memory.latency_ns` |
+    /// |---|---|---|---|
+    /// | 1 | 358.2 GFLOP/s | 108% | 55.8 ns |
+    /// | 2 | **272.2** | **105%** | **116.5** |
+    /// | 3 | 359.2 | 107% | 73.7 |
+    /// | 4 | **376.4** | **77%** | 93.8 |
+    /// | 5 | 406.6 | 105% | 23.0 |
+    ///
+    /// Runs 2 and 4 are the crowded ones and the control passed on both. It had
+    /// to: a folded loop or a clock transition distorts the DIFFERENCE between
+    /// the two timed windows, which is the only thing that control measures,
+    /// while another process taking the memory system distorts BOTH windows
+    /// about equally - so the ratio stays near 1.0 and the guard sees nothing
+    /// wrong. Run 2 published a rate 24% below its neighbours as `Physical`.
+    ///
+    /// Two different failures, two different witnesses, and this test is what
+    /// holds them apart.
+    #[test]
+    fn a_crowded_machine_refuses_a_rate_the_two_length_control_would_accept() {
+        let quiet = Crowding { before: Some(0.97), after: Some(0.95) };
+        assert!(quiet.refuses().is_none(), "a quiet machine must publish");
+
+        // THE CASE THE CONTROL CANNOT SEE: the load arrived partway through, so
+        // both windows were crowded about equally and their ratio is fine.
+        let crowded = Crowding { before: Some(0.96), after: Some(0.42) };
+        assert_eq!(crowded.refuses(), Some(0.42), "the worse of the two decides");
+
+        // A PROBE THAT COULD NOT READ IS A MISSING WITNESS, NOT A CROWD. The
+        // thread clock is unavailable on some platforms and this row must not
+        // refuse itself everywhere one of them runs.
+        let blind = Crowding { before: None, after: None };
+        assert!(blind.refuses().is_none(), "no witness is not an accusation");
+        // One end present is still a witness.
+        assert_eq!(
+            Crowding { before: Some(0.30), after: None }.refuses(),
+            Some(0.30)
+        );
+    }
+
+    /// THE TWO REFUSALS MUST NOT SHARE A SENTENCE, which is the defect this
+    /// module has already made twice - once when all three two-length sites
+    /// said a loop had been folded away whichever edge fired, and once when
+    /// three causes of having no rate at all shared one sentence that denied
+    /// the part has the instruction.
+    #[test]
+    fn being_crowded_and_failing_the_control_are_different_sentences() {
+        let crowd = crowded_note(0.42, 272.2e9);
+        let control = control_failure(1.39);
+
+        assert_eq!(crowd.tag(), "unmeasured");
+        // The figure travels with the refusal, because a reader has to know how
+        // crowded is crowded.
+        assert!(crowd.note().contains("42%"), "{}", crowd.note());
+        // It must not borrow the control's diagnosis.
+        assert!(!crowd.note().contains("folded"), "{}", crowd.note());
+        assert!(!crowd.note().contains("doubling the loop"), "{}", crowd.note());
+        // Nor accuse the silicon or the optimiser of anything.
+        assert!(crowd.note().contains("other"), "{}", crowd.note());
+        assert_ne!(crowd.note().to_string(), control.to_string());
+    }
+
+    /// The threshold is a judgment, and it is stated as one rather than
+    /// implied - the same shape `fs_class` uses for its own 0.7 line.
+    #[test]
+    fn the_crowding_threshold_is_stated_and_sits_above_the_filesystem_rows() {
+        // The filesystem rows withhold a CLASSIFICATION below 0.7. An
+        // arithmetic rate is a number somebody divides by another number, so it
+        // is held to a stricter line than a classification is.
+        assert!(
+            CROWDED_BELOW > 0.7,
+            "an arithmetic rate must not be laxer than a stat's classification"
+        );
+        assert!(CROWDED_BELOW <= 0.9, "a line this high refuses ordinary machines");
+    }
+
+    /// THE ARITHMETIC OF THE RATE, WHICH THE OTHER UNIT HAS TESTED AND THIS
+    /// ONE DID NOT.
+    ///
+    /// `crate::gpu::rate_from_pair` is a pure function with two tests on it.
+    /// This side computed the same quantity inline, where neither the
+    /// subtraction nor either of its two failure modes could be reached without
+    /// a machine exhibiting them - and one of those failure modes is the guard
+    /// that stops a collapsed difference publishing an enormous rate.
+    #[test]
+    fn a_processor_rate_comes_from_the_difference_between_two_windows() {
+        // 8 threads, 1000 iterations, 64 lanes, 2 flops: the doubled window
+        // took twice as long, so the difference is exactly one window's
+        // arithmetic over one window's time, and every fixed cost both paid
+        // has cancelled.
+        let (rate, ratio) = fma_rate_from(0.010, 0.020, 8, 1_000)
+            .expect("two different windows must produce a rate");
+        assert!((rate - 8.0 * 1_000.0 * 64.0 * 2.0 / 0.010).abs() < 1.0, "{rate}");
+        assert!((ratio - 1.0).abs() < 1e-9, "{ratio}");
+    }
+
+    /// THE CONTROL, AS A UNIT TEST. The same pair `crate::gpu` pins, and the
+    /// reason this one matters more: the rate is the work divided by the
+    /// DIFFERENCE, so a difference that collapses sends the quotient to the
+    /// moon. ASSESSMENTS.md records what that looked like - a control of 18%
+    /// would have printed 1358 GFLOP/s for this part.
+    #[test]
+    fn two_windows_of_the_same_length_produce_no_processor_rate() {
+        assert_eq!(
+            fma_rate_from(0.010, 0.010, 8, 1_000),
+            Err(NoFmaRate::Failed(FMA_NO_INTERVAL))
+        );
+        // A doubled window that somehow came back shorter is the same nonsense,
+        // not a negative rate.
+        assert_eq!(
+            fma_rate_from(0.020, 0.010, 8, 1_000),
+            Err(NoFmaRate::Failed(FMA_NO_INTERVAL))
+        );
+        // And no baseline is its own cause, because there is nothing to
+        // measure the difference against.
+        assert_eq!(
+            fma_rate_from(0.0, 0.010, 8, 1_000),
+            Err(NoFmaRate::Failed(FMA_NO_BASELINE))
+        );
+    }
+
+    // ------------------------------- the two units, timed the same way
+
+    /// THE WINDOW AND THE WARM-UP ARE ONE CONVENTION, NOT TWO.
+    ///
+    /// `crate::gpu` warms its device to its working clock before the opening
+    /// reading and times a calibrated window of
+    /// `crate::gpu::ARITHMETIC_WINDOW_S`. It says why in its own comment: a
+    /// unit at rest sits in a low power state and ramps up when work arrives,
+    /// so a cold opening reading and a hot closing one are not readings of the
+    /// same device.
+    ///
+    /// `fma_rate` had neither. It timed two uncalibrated loops of about three
+    /// milliseconds each, from whatever clock the cores happened to be at, and
+    /// the row it produces is divided into the graphics unit's and published as
+    /// what offloading buys.
+    ///
+    /// MEASURED, over five sequential assessments of one unchanging part:
+    /// the graphics rate moved by 1.09x and the processor rate by **2.33x**
+    /// (169.7 to 394.8 GFLOP/s), and the ratio between them tracked the
+    /// processor's own control ratio at r = 0.954 - a control of 79% gave
+    /// 3.23x and one of 139% gave 5.18x. The span in ASSESSMENTS.md, "between
+    /// about four and six times the cores", is that scatter and not the
+    /// silicon. The runs whose control sat near 1.0 imply 2.97 and 3.08 GHz
+    /// all-core; the two that produced the high end imply 2.07 and 2.23 GHz,
+    /// on a part that names itself 2800 MHz.
+    ///
+    /// So both sides read the same two constants, and this is what stops them
+    /// drifting apart again.
+    #[test]
+    fn the_cores_and_the_graphics_unit_are_timed_under_one_convention() {
+        assert_eq!(FMA_WINDOW_S, crate::gpu::ARITHMETIC_WINDOW_S);
+        assert_eq!(FMA_WARM_MS, crate::gpu::WARM_MS);
+        assert_eq!(FMA_TRIES, crate::gpu::ARITHMETIC_TRIES);
+        // AND THE REPETITION COUNT, WHICH IS THE THIRD HALF OF THE SAME
+        // CONVENTION. The minimum of three samples of a noisy quantity is
+        // closer to the quantity than the minimum of two, and the cores were
+        // raised to three while the graphics unit was left at two - which put
+        // the whole of the remaining scatter in the ratio on the unit's side.
+        assert!(
+            crate::gpu::ARITHMETIC_TRIES >= 3,
+            "two samples of a noisy window is not a best-of"
+        );
+        // A WINDOW LONG ENOUGH TO BE ONE. The old three-millisecond loop was
+        // short enough that the stagger between eight threads starting was a
+        // seventh of it, and short enough to sit inside the clock transition
+        // the warm-up now takes place in.
+        assert!(
+            FMA_WINDOW_S >= 0.020,
+            "a window of {FMA_WINDOW_S}s cannot contain a settled clock"
+        );
+        assert!(
+            FMA_WARM_MS >= 100,
+            "a warm-up of {FMA_WARM_MS} ms is shorter than the transition it exists to              get past"
+        );
+    }
+
+    /// The calibration is pure, so the policy can be tested without a machine
+    /// that exhibits it - the same shape `crate::gpu::calibrated_iters` has and
+    /// for the same reason.
+    #[test]
+    fn a_processor_calibration_lands_between_its_two_guards() {
+        // 2,000,000 iterations in 2.8 ms, so a 40 ms window wants about
+        // 28,500,000 of them.
+        let n = fma_iters_for(std::time::Duration::from_micros(2_800), 2_000_000, 0.040);
+        assert!((28_000_000..29_000_000).contains(&n), "{n}");
+        // Clamped at both ends. Too short and the measurement is all stagger
+        // and clock transition; too long and one dispatch of it is a hang.
+        assert_eq!(
+            fma_iters_for(std::time::Duration::from_nanos(1), 2_000_000, 0.040),
+            FMA_ITERS_MAX
+        );
+        assert_eq!(
+            fma_iters_for(std::time::Duration::from_secs(10), 2_000_000, 0.040),
+            FMA_ITERS_MIN
+        );
+        // A calibration that measured nothing falls back to what it probed at
+        // rather than dividing by zero.
+        assert_eq!(
+            fma_iters_for(std::time::Duration::ZERO, 2_000_000, 0.040),
+            2_000_000
+        );
+    }
+
+    /// THE ABSENCE, CHECKED BY BEHAVIOUR, BECAUSE AN ABSENCE HAS NO CONSTANT.
+    ///
+    /// The defect was that no warm-up ran. Nothing about the code's shape
+    /// asserts one does; what asserts it is that the function cannot return
+    /// before it has performed one. It returned in about eight milliseconds
+    /// before this fix.
+    #[test]
+    fn the_processor_rate_is_not_taken_before_the_cores_reach_their_working_clock() {
+        let t = std::time::Instant::now();
+        let outcome = fma_rate();
+        let took = t.elapsed();
+        if matches!(outcome, Err(NoFmaRate::Unlooked(_))) {
+            // No probe exists on this part, so there was nothing to warm.
+            return;
+        }
+        assert!(
+            took >= std::time::Duration::from_millis(FMA_WARM_MS),
+            "fma_rate returned in {:?}, under the {} ms warm-up it must run before              its first timed loop - the cores were measured cold",
+            took,
+            FMA_WARM_MS
+        );
+    }
+
     // ============================================================= the gaps
     //
     // WHAT A TEST CAN AND CANNOT CLOSE, STATED ONCE HERE SO THAT NOTHING BELOW
@@ -4748,7 +6141,8 @@ the canonical form"
         // that matters most: silicon-versus-firmware decides physical against
         // imposed, the operating system cannot say which, and a guess here puts
         // a proposal in front of somebody with no lever to pull.
-        let rows = links_rows(Some("a drive"), Some("NVMe"), Some(3), Some(4), Some(4), Some(4));
+        let rows =
+            links_rows(Some("a drive"), Some("NVMe"), Some("a port"), Some(3), Some(4), Some(4), Some(4));
         let d = Description { resources: rows };
         assert!(
             d.imposed().is_empty() && d.misdeclared().is_empty(),
@@ -5371,14 +6765,15 @@ it with its own probe over many small files, or leave it out"
         let found = links_rows(
             Some("PM9A1 NVMe Samsung 2048GB"),
             Some("NVMe"),
+            Some("Intel(R) PCI Express Root Port #5 - A0BC"),
             Some(3),
             Some(4),
             Some(4),
             Some(4),
         );
-        let nothing = links_rows(None, None, None, None, None, None);
+        let nothing = links_rows(None, None, None, None, None, None, None);
         assert_eq!(names(&found), names(&nothing), "the storage rows moved");
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 4);
 
         let found = transfer_rows(Some("C:\\work"), &[614.0], 0.3, Some(3940.0), None);
         let nothing = transfer_rows(None, &[], 0.0, None, None);
@@ -5396,7 +6791,7 @@ it with its own probe over many small files, or leave it out"
         // asked or why there is no answer.
         for row in memory_ceiling_rows(None, None, None, None, None, None)
             .iter()
-            .chain(links_rows(None, None, None, None, None, None).iter())
+            .chain(links_rows(None, None, None, None, None, None, None).iter())
             .chain(transfer_rows(None, &[], 0.0, None, None).iter())
             .chain(std::iter::once(&display_row(None, None)))
         {
@@ -5538,9 +6933,11 @@ that was cool"
         // links; v3 described one with no cache hierarchy and no verdict on
         // its accelerator; v4 described one whose graphics unit had never had
         // work run on it; v5 described a Windows machine as having no
-        // processor power policy at all. A catalogue recorded then must not
-        // quietly answer now.
-        assert!(assessed().canonical().starts_with("librarian-description-v6\n"));
+        // processor power policy at all; v6 described one whose storage port
+        // had no name, so the one open question about its link could not be
+        // taken anywhere. A catalogue recorded then must not quietly answer
+        // now.
+        assert!(assessed().canonical().starts_with("librarian-description-v7\n"));
     }
 
     #[test]

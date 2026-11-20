@@ -44,7 +44,22 @@ BIN=${BIN:-$SRC/target/release/librarian.exe}
 
 # The tree. libuv by default because 039 already chose it for this compiler and
 # it is 331 files of C that nobody here wrote.
-TREE=${TREE:-/c/Development/repos/reference/libuv}
+# THE SAME TREE, SPELLED THE WAY THE HOST YOU ARE STANDING ON SPELLS IT.
+#
+# Git Bash sees the Windows C: drive as /c and the distro sees it as /mnt/c,
+# and this default was only ever right on one of them. The first run of this
+# suite inside WSL aborted with "no tree at /c/Development/..." and printed no
+# tally line at all - which the runner counts as a suite that said nothing,
+# correctly, and which looked like a broken harness rather than a wrong path.
+default_tree() {
+  for c in /c/Development/repos/reference/libuv \
+           /mnt/c/Development/repos/reference/libuv; do
+    [ -d "$c" ] && { printf '%s' "$c"; return; }
+  done
+  # Neither is there: keep the first spelling so the error names a path.
+  printf '%s' /c/Development/repos/reference/libuv
+}
+TREE=${TREE:-$(default_tree)}
 [ -d "$TREE" ] || { echo "no tree at $TREE; TREE=<dir> to point this elsewhere"; exit 1; }
 
 # The control compiler, which attributes every refusal. It is given the tree
@@ -106,21 +121,28 @@ if [ "${1:-}" = "--self-test" ]; then
   # somewhere both sides can name.
   T=${WORK:-$HERE/compiler-work}/selftest
   rm -rf "$T"; mkdir -p "$T" || exit 1
-  # A variable-length array: the control takes it, we do not. OURS.
-  printf 'int main(void) { int n = 4; char p[n]; return p[0]; }\n' > "$T/ours.c"
+  # AN ATTRIBUTE THAT CHANGES A TYPE: the control takes it, we do not. OURS.
+  #
+  # This was a variable-length array until that was implemented, and the check
+  # below - that our own compiler still refuses the case - is what said so
+  # rather than letting the self-test quietly pass on a case testing nothing.
+  # So the case is now a refusal that is not waiting to be written: `mode`
+  # changes a type, and dropping one silently is the defect that cost libuv
+  # every epoll event, so this compiler stops instead and will go on stopping.
+  printf 'typedef int qi __attribute__((mode(QI))); int main(void) { return sizeof(qi); }\n' > "$T/ours.c"
   # A header no Linux host has: the control refuses it too. THEIRS.
   printf '#include <windows.h>\nint main(void) { return 0; }\n' > "$T/theirs.c"
   # Counted rather than flagged, because the tally line below has to say how
   # many of the three failed and a flag can only say "at least one".
   fail=0
-  a=$(classify "$T/ours.c" "a variable-length array is not implemented")
+  a=$(classify "$T/ours.c" "changes the type and is not implemented")
   b=$(classify "$T/theirs.c" "windows.h: no such file on the include path")
   [ "$a" = "no" ] || { echo "FAIL a program the control accepts was called the tree's"; fail=$((fail + 1)); }
   [ "$b" = "yes" ] || { echo "FAIL a program the control refuses was called ours"; fail=$((fail + 1)); }
   # And our own compiler must really refuse the first one, or the case is
   # testing the control and not us.
   if "$BIN" cc -fsyntax-only "$T/ours.c" >/dev/null 2>&1; then
-    echo "FAIL this compiler now accepts a variable-length array; pick another case"
+    echo "FAIL this compiler now accepts an attribute that changes a type; pick another case"
     fail=$((fail + 1))
   fi
   [ "$fail" = 0 ] && echo "self-test: the classifier agrees with the control in both directions"
@@ -199,18 +221,39 @@ echo "files:   $total C files"
 echo
 printf '%-10s %5s  %s\n' "parsed" "$parse" "the front end read the whole file"
 printf '%-10s %5s  %s\n' "theirs" "$platform" "the control refuses them too, so they are the tree and not us"
-printf '%-10s %5s  %s\n' "OURS" "$ours" "the control compiles them and we do not; all listed below"
+printf '%-10s %5s  %s\n' "FAILED" "$ours" "the control builds them and we do not; all listed below"
 echo
 
 if [ "$ours" -gt 0 ]; then
-  echo "what this front end still refuses"
+  echo "what this front end cannot build"
   sort -t$'\t' -k2 "$WORK/ours.txt" | while IFS=$'\t' read -r file why; do
     printf '  %-56s %s\n' "$file" "$why"
   done
   echo
 fi
 
-echo "what the control refuses as well, commonest first"
+echo "what the control cannot build either, commonest first"
 cut -f2 "$WORK/platform.txt" \
   | sed 's/`[^`]*`/`X`/g; s/[0-9][0-9]*/N/g' \
   | sort | uniq -c | sort -rn | head -12
+
+# ---------------------------------------------------------------- the gate
+#
+# THERE IS NO THIRD COLOUR.
+#
+# This harness spent its life as a "report": it counted what our front end
+# could not read, printed the list, and exited 0. The register called it a row
+# with no number that means green, and the runner named it at the end of every
+# run while claiming nothing about it.
+#
+# That is a false green with the paperwork filled in. If the tests are green
+# the thing works; if it does not work the tests are red. A file the control
+# compiles and we do not is a FAILURE, and declaring the gap in a register
+# does not change its colour - it only explains it.
+#
+# `asked` is every file put to both compilers. `failed` is the files the
+# control built and we did not. The only way to green is to build them.
+
+echo
+printf 'tally %s asked=%d failed=%d\n' front-end "$total" "$ours"
+[ "$ours" -eq 0 ]

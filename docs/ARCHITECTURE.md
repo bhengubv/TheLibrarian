@@ -43,6 +43,260 @@ measurement.
 The module reports two classes of limit and never conflates them. See
 [ASSESSMENTS.md](ASSESSMENTS.md).
 
+## Access
+
+What this process may actually use of the machine Assessments just described,
+which is a different number and was missing.
+
+**The defect this module exists for.** Started under a Windows affinity mask
+of two processors - the mask read back as 3 against a system mask of 255, so
+the restriction was provably in force - Assessments reported `cpu.logical 8
+physical` and `imposed: none found by the checks that ran`, while six of the
+eight were unreachable. It answers what the machine HAS. Nothing answered what
+the process may REACH, and every layer above plans against the first number:
+`--jobs auto` starts eight compilers on two processors.
+
+Five rows, each of which can be put in force and seen to fire:
+
+| row | the limit |
+| --- | --- |
+| `access.cpu` | how many of the machine's logical processors are reachable |
+| `access.cpu_rate` | a job object's or cgroup's ceiling on processor time |
+| `access.memory` | a job object's or cgroup's ceiling on memory |
+| `access.priority` | where the process sits in the scheduler's queue |
+| `access.throttle` | whether the platform is deliberately running it slowly |
+
+**Three of the five are the process's own and are lifted; two are not and are
+named.** An affinity mask, a priority class and an execution-speed throttle
+belong to the process: `librarian free --apply` widens them, a child inherits
+the widening, and the same workload is run before and after because a lift
+that moves a row and not the machine is not a lift. A job object's rate and
+memory caps were set from outside and cannot be relaxed from inside by
+anybody, so those carry their owner instead of a pretence. Nothing in this
+module touches a system setting, a security setting or another process.
+
+**Proved on both platforms, against restrictions really in force.** The five
+rows are put in force and seen to fire, and seen not to fire when nothing is:
+`tools/hostages.sh` asks 15 questions and `tools/freed.sh` 10, and both ask
+all of them on Windows AND on Linux. Each platform restricts a process its own
+way and both are known here, so neither is the platform where the questions
+are skipped.
+
+| limit | Windows | Linux |
+| --- | --- | --- |
+| affinity | `start /affinity 3` | `taskset -c 0,1` |
+| priority | `start /low` | `nice -n 10` |
+| rate cap | a job object it creates | `systemd-run --user CPUQuota=20%` |
+| memory cap | a job object it creates | `systemd-run --user MemoryMax=512M` |
+| throttle | a per-process EcoQoS state | none, and that is the answer |
+
+**It took a native Linux build to get there, and until that existed none of
+the Linux branches had executed once** - they compiled under `cfg` and were
+never run, which is the same shape as this project's declared gap about
+`crate::gpu`'s Linux loader. The parsing is still separated from the files and
+tested against text captured out of Ubuntu-24.04, including restricted
+captures, because those tests run on either host and catch a format
+misreading without a distro; the live run is what proves the paths.
+
+**Four things were measured rather than assumed and each changed the design.**
+A process in `init.scope` cannot move itself into a cgroup it creates, even
+under a slice it owns - the common ancestor is the root and the write is
+refused - so the route is `systemd-run --user`. A bare `systemd-run` sends the
+unit's output to the journal and the gate read nothing, which looked exactly
+like a detector that had not fired; `--pipe` is required. `RLIMIT_NICE` is 0 on
+an ordinary account, so the Linux priority lift is REFUSED and the right
+behaviour is to try, fail and name CAP_SYS_NICE as the owner. And cgroup v2
+gives the root no `cpu.max` at all - `init.scope` has one and
+`/sys/fs/cgroup` does not - so a reader that looked at the mount point would
+have reported `uncapped` on every machine forever.
+
+**What is still unproved, named rather than left to be found:** cgroup v1.
+This machine is v2 only, so `quota_in_v1` is tested against the documented
+format and not against a live v1 hierarchy. And these paths are proved on one
+Linux, not on every Linux.
+
+**Every row is a reading, not a fact**, so none of them enters a work identity
+and no catalogue is invalidated by this module arriving. The same source under
+a two-processor mask produces byte-identical objects and merely takes longer,
+which is Assessments' own rule: an identity is over what can change an output,
+not over what can change a cost. `access.memory` is the one row that can
+change an output - a compiler that cannot allocate produces no object - and it
+is still a reading, because the ceiling belongs to whoever launched the
+process and not to the machine.
+
+## Linker and Packager
+
+**The chain from the processor backwards.** Working out where every language's
+build ENDS, rather than where it starts, is what produced these two: the last
+step that is ours is a linker for five of the ten and a bytecode container for
+the other five, and there are far fewer of each than there are languages.
+
+`librarian stages` prints the whole map.
+
+### Linker - two protocols for five languages
+
+C, C++, Rust and Swift all hand off to the **platform's** linker. Rust and
+Swift ship none; they invoke the C toolchain's driver, which calls `ld`, `lld`
+or `mold` on Linux and `link.exe` or `lld-link` on Windows. **Go does not**: it
+has its own `cmd/link`, never touches the system one for a pure-Go build, and
+its archives hold Go object files rather than ELF, so the system linker could
+not read them.
+
+**The split is by protocol and the classes are not named after languages**,
+because the membership is a default rather than a property: cgo moves Go onto
+the system linker, and Rust or Swift can be pointed straight at `lld`. A pair
+of classes called `Native` and `Go` would be wrong the first time either
+happened.
+
+**On an ELF host the step is ours end to end.** `OwnLinker` hands the inputs to
+`crate::elf`, which reads the objects, pulls the archive members it needs to a
+fixpoint, applies the relocations, builds the global offset table and the
+thread-local template, writes the ifunc table glibc's startup applies, and
+emits the executable. `cc::driver` links through it, and `src/cc/check.sh`
+links and RUNS **394 programs against static glibc that way: 394 passed, 0
+failed.** The platform is asked only where its own `crt1.o`, `crti.o`,
+`crtbeginT.o`, `libc.a`, `libgcc.a` and terminators live - that query returns a
+path, and no other linker is in the chain.
+
+Three defects stood between a link that completed and a program that ran, and
+each was silent in a different way. A `.tbss` section advanced the data cursor
+by its **file** length rather than its memory length, so the uninitialised half
+of the thread-local template overlapped the global offset table; the slot it
+landed on was `__rela_iplt_end`, so glibc's ifunc loop compared a start above
+its end, ran zero times, left all 37 slots null, and the program called address
+zero. Initialised and uninitialised thread-local sections were laid out
+interleaved, which `PT_TLS` cannot describe - it has one file length and one
+memory length, so every `.tdata` must precede every `.tbss` or an initialised
+variable reads zero in every thread. And sections were placed **object by
+object instead of grouped by name**: glibc builds `_init` from `crti.o`'s
+prologue and `crtn.o`'s `add $8,%rsp; ret`, so four hundred objects came
+between the two halves and `_init` fell into its own padding, two zero bytes
+that decode as `add %al,(%rax)`. A linker groups input sections by name and
+concatenates each group in command-line order; ours now does.
+
+`libm.a` on a GNU system is a **linker script** rather than an archive -
+`GROUP ( libm-2.39.a libmvec.a )` - so `crate::elf` reads `INPUT` and `GROUP`
+and expands them. A `-lfoo` inside one is refused by name, because this linker
+is given its inputs as paths and has no search path to resolve that against.
+
+`SystemLinker` builds a command line for the platform's linker and is what runs
+on **Windows**, where the output would have to be PE/COFF and this tree cannot
+write that yet. That is the whole remaining distance on this protocol, and
+`PROTOCOLS` records it as `Partly` naming exactly that.
+
+### Go's own protocol - the reader is no longer the gap
+
+`crate::goobj` reads Go's object format. What `go tool compile -o x.o` writes is
+not an object at all: it is an **`ar` archive** holding `__.PKGDEF`, the export
+data another compilation reads, and `_go_.o`, the object - and `crate::elf`
+already walked `ar`. Each member then opens with a **text preamble** rather than
+a binary header, so the magic sits 147 bytes into a real file and a reader that
+checks byte zero sees `go objec` and reports the wrong kind of file. The magic
+itself is ` go120ld` on a **1.27.3** toolchain, because it names the format
+revision and not the release; the toolchain version is in the preamble.
+
+`librarian goobj` agrees with `go tool nm` on every named symbol and kind in a
+real object - `main.main` as text, `main..inittask` as no-pointer data,
+`go:cuinfo.*` as DWARF unit info, and `gclocals<middot>g5+hNtRBP6YXNjfog7aZjQ==`,
+the **content-hashed** symbol the first version of the reader silently skipped.
+Go keys those on content exactly as this project keys a unit on content, which
+makes them the most interesting rows in the file and the worst to drop.
+
+The symbol-kind table was written from memory first and every wrong name read
+like a real one: it called `main..inittask` a string where it is no-pointer
+data, and a one-line program's DWARF entries "go func". `go tool nm` printing
+`D` for the first of them is what caught it. It is pinned to
+`cmd/internal/objabi/symkind.go` now, with a test that also rules out the three
+names it used to give.
+
+**What is still missing for Go is not the reader.** A Go executable is not the
+sum of its objects: the runtime reads `runtime.pclntab` and a moduledata at
+start-up to find functions, types and interface tables, `cmd/link` synthesises
+both, and without them the runtime cannot take its first step. `GoLinker` still
+refuses - and its refusal now names *that*, having previously named the reader.
+A test used to pin the refusal to the words "object format" and "ELF", which
+was right while the reader was the gap and became a stale sentence the day the
+reader landed; the test pins `pclntab` and `moduledata` now.
+
+### The fourth container - Ark bytecode
+
+`crate::abc` writes `.abc`, and `ark_disasm` - the SDK's own reader - reads it
+back, prints our named record, attributes our method to it and disassembles both
+bodies to `returnundefined`. That is the standard the other three containers are
+held to: `javap -v -p` for a class file, CPython importing and running a `.pyc`.
+
+**Every number in it was measured, not read off a page.** The published format
+description covers bytecode **12.0.6.0** and the SDK installed here writes
+**24.0.0.0**, so a writer built from the document would have been wrong about a
+version it never saw. What the real file settled: the checksum is an Adler-32 of
+everything from **byte 12** onwards, past the magic and past the checksum field
+itself; `num_literalarrays` and the region header's four reserved words are
+**`0xffffffff`** where they do not apply, so a writer putting zeroes there would
+claim a literal array index at offset zero; a method's second `u16` is a **proto
+index** set to `0xffff` because ECMAScript methods are untyped, which is why
+nothing here needs a proto item; `returnundefined` is opcode **`0x65`**, read out
+of the real file's own one-byte code item; and class items are **not aligned**,
+the real file having put them at 140, 189, 239, 287 and 338.
+
+Before writing a byte, the documented layout was used to parse the real file
+field by field - every name decoded, every offset consistent, the method's code
+item reading vregs 0, args 3, size 1. A layout that cannot read the real file
+cannot write one either, and that parse is what turned the format from a
+description into a measurement.
+
+Not written: fields, literal arrays, annotations, debug information, line number
+programs, try blocks - and nothing in this tree compiles ArkTS into it. The
+register says all of that rather than leaving it to be found.
+
+### The lower chain says how much of each step is ours
+
+Every row below the Linker and the Packager - Emitter, Lowering, Binder, Parser,
+Lexer - carries `ours_for` beside `languages`, because the two are different
+questions and one boolean was blurring them. `languages` is the **scope of the
+hand-off**: who shares this step, which is why the chain groups by hand-off
+rather than by language. `ours_for` is what is written. The table reads `2 of 5`,
+`1 of 5`, `3 of 10`, with `done` naming the gap, and a test refuses any row that
+claims the whole step while covering a language it is not written for.
+
+Only C, C++ and C# have a front end in this tree. `crate::scan` reads all ten
+and is not a parser: it matches the top-level shapes it is shown, refuses
+anything else, and reports the refusals. The one `ours` in the lower chain is the
+**preprocessor** - C and C++, 2 of 2 - the row with the smallest scope.
+
+### Packager - four containers for five languages
+
+| container | last mile | languages |
+| --- | --- | --- |
+| CIL in a PE assembly | RyuJIT, at run time | C# |
+| JVM class file | HotSpot C1/C2, at run time | Java, **Kotlin** |
+| Ark bytecode | ArkCompiler, jitting or ahead of time | ArkTS |
+| `.pyc` | **none** - CPython's loop reads it as data | Python |
+
+**Kotlin sharing Java's container is the finding, not a tidiness.** kotlinc
+stops at the same `.class` files `javac` produces, and past that point the JVM
+cannot tell which language wrote them - so one JIT serves both, Kotlin's
+declared route can read those files with `jvm-abi-gen`, and
+[046](../experiments/046-kotlin-abi-and-rust-metadata/RESULT.md) had to keep
+`inline` bodies in the published surface because the JVM inlines across the
+unit boundary either way.
+
+**Python is in this module rather than one of its own.** The step we would own
+is the same shape - write bytecode into a container - and that a `.pyc` is
+interpreted rather than compiled further is a fact about the runtime. It is
+also the only row in the range whose incumbent already does content identity
+by default: CPython has hashed the source to invalidate a `.pyc` since 2017.
+
+**There is deliberately no universal module form.** The obvious shape is one
+`pack(module)` and a type every language lowers into, and that type would be a
+lie: CIL's metadata tables, a JVM constant pool and Ark's bytecode share no
+structure. So the trait declares the container - what it is, who runs it,
+whether we can write it - and the one class that can write its own container
+takes its own language's form. `CilAssembly` is that one, and `crate::cs`
+already produced the image it writes.
+
+**Both registers are held to the code by tests**, including one that counts
+all ten languages across the two and fails if any appears twice or none.
+
 ## Benchmarking
 
 Before-and-after measurement, for the hardware and for the compiled output.

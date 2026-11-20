@@ -1326,6 +1326,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut catalogue: Option<PathBuf> = None;
     let mut fresh = false;
     let mut explain = false;
+    let mut measure_cost = false;
+    // Three, because gate 2 wants a distribution and a toolchain invocation is
+    // dear enough that five of them is a noticeable wait in a suite.
+    let mut runs: usize = 3;
     let mut toolchain: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -1374,6 +1378,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--fresh" => {
                 fresh = true;
                 i += 1;
+            }
+            "--cost" => {
+                measure_cost = true;
+                i += 1;
+            }
+            "--runs" => {
+                runs = need(i)?
+                    .parse()
+                    .map_err(|_| "--runs needs a number".to_string())?;
+                i += 2;
             }
             "--explain" => {
                 explain = true;
@@ -1440,6 +1454,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     println!("sources     {}", sources.len());
     println!("fingerprint {}", fp.short());
 
+    if measure_cost {
+        return cost(
+            route,
+            &module,
+            &sources,
+            &compile,
+            &refiner,
+            &out,
+            &root,
+            &shelf,
+            base.as_ref().map(|(_, id)| id),
+            runs,
+        );
+    }
+
     if !fresh {
         if let Some(held) = shelf.noted(route.fingerprints, &fp) {
             println!("surface     {}  recognised — no compiler run", held.short());
@@ -1502,6 +1531,166 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // Principle 8: not being able to write the note costs the next run a
         // compiler invocation and nothing else.
         Err(e) => println!("verdict     EMITTED, not recorded: {e}"),
+    }
+    Ok(())
+}
+
+
+/// WHETHER CONSULTING THE SHELF COSTS LESS THAN THE WORK IT AVOIDS, FOR ONE
+/// LANGUAGE, MEASURED IN THIS RUN.
+///
+/// WHY THIS IS HERE AND NOT IN A HARNESS. `librarian measure` answers exactly
+/// this question for C#, and it is the only row of `tools/efficiency.sh` that
+/// passes - not because C# is special but because it was the only language
+/// with a command that would answer. Seven rows failed with "no compiling
+/// route in this tree", which was true of a compiler of OUR OWN and false of
+/// the thing that matters: every one of those languages has a route here that
+/// runs its own toolchain, keys what comes out, and skips the toolchain when
+/// the sources have not moved. What was missing was the clock.
+///
+/// WHAT IT MEASURES, PRECISELY, because the narrow reading is the honest one.
+/// Two arms over the same unit:
+///
+/// - **derive** - the fingerprint, the toolchain, and the key. What it costs
+///   when this unit is not held.
+/// - **consult** - the fingerprint and one shelf lookup. What it costs when
+///   it is.
+///
+/// Both numbers are a distribution over `--runs`, which is gate 2: a single
+/// number is noise wearing the clothes of a finding.
+///
+/// WHAT IT DOES NOT MEASURE, stated rather than left to be assumed. This is a
+/// saving per UNIT whose sources have not moved. It is not a whole build
+/// replayed over real history - that is 037, 041, 049, 055 and 058, and each
+/// of them took hours. A unit-level win is the mechanism a build-level win is
+/// made of, and it is not the same claim.
+///
+/// AND THE MISS IS REPORTED, not just the hit. A shelf that saves a second on
+/// a hit and costs a second on a miss has not helped anybody, so the cost of
+/// consulting is printed as what a unit that is NOT held pays for the
+/// bookkeeping. That is principle 9, and `librarian measure` prints the same
+/// pair for the same reason.
+#[allow(clippy::too_many_arguments)]
+fn cost(
+    route: &'static Route,
+    module: &str,
+    sources: &[PathBuf],
+    compile: &[String],
+    refiner: &[String],
+    out: &Path,
+    root: &Path,
+    shelf: &crate::catalogue::Catalogue,
+    base_id: Option<&Identity>,
+    runs: usize,
+) -> Result<(), String> {
+    use std::time::Instant;
+    if runs == 0 {
+        return Err("--runs must be at least 1".into());
+    }
+
+    let mut derive: Vec<u128> = Vec::new();
+    let mut compiler: Vec<u128> = Vec::new();
+    let mut consult: Vec<u128> = Vec::new();
+    let mut held: Option<(Identity, Identity)> = None;
+
+    // THE DERIVE ARM DOES NOT CONSULT, which is why nothing has to be
+    // forgotten between runs: a unit that is not held would have missed
+    // anyway, so the honest cost of not being held is the fingerprint, the
+    // compiler and the key, with no lookup in it.
+    for _ in 0..runs {
+        let t = Instant::now();
+        let fp = fingerprint(route, module, sources, base_id).map_err(|e| e.to_string())?;
+        let p = emit(route, module, sources, compile, refiner, out).map_err(|e| e.to_string())?;
+        let _k = key(&p, route, root, None).map_err(|e| e.to_string())?;
+        derive.push(t.elapsed().as_micros());
+        compiler.push(p.emit_us);
+        held = Some((fp, p.surface));
+    }
+
+    let (fp, surface) = held.expect("runs >= 1");
+    shelf
+        .note(route.fingerprints, &fp, &surface)
+        .map_err(|e| format!("the shelf would not take the note: {e}"))?;
+
+    for _ in 0..runs {
+        let t = Instant::now();
+        let fp = fingerprint(route, module, sources, base_id).map_err(|e| e.to_string())?;
+        let got = shelf.noted(route.fingerprints, &fp);
+        consult.push(t.elapsed().as_micros());
+        // A CONSULT THAT MISSED IS NOT A CONSULT. Timing a lookup that found
+        // nothing would measure the fast path of the wrong arm and report it
+        // as a recognition, which is the shape of every false green here.
+        if got.as_ref() != Some(&surface) {
+            return Err(format!(
+                "the shelf did not hand back the surface it was given ({:?} against {}), \
+so the recognition arm recognised nothing and its timings mean nothing",
+                got.map(|i| i.short().to_string()),
+                surface.short()
+            ));
+        }
+    }
+
+    let stat = |v: &mut Vec<u128>| {
+        v.sort_unstable();
+        (v[0], v[v.len() / 2], v[v.len() - 1])
+    };
+    let (dlo, dmed, dhi) = stat(&mut derive);
+    let (_clo, cmed, _chi) = stat(&mut compiler);
+    let (klo, kmed, khi) = stat(&mut consult);
+    let ms = |u: u128| u as f64 / 1000.0;
+
+    println!("\n=== deriving this surface, {runs} run(s) ===");
+    println!(
+        "  min/med/max {:.1} / {:.1} / {:.1} ms",
+        ms(dlo),
+        ms(dmed),
+        ms(dhi)
+    );
+    println!(
+        "  the toolchain itself is {:.1} ms of that, {:.0}%",
+        ms(cmed),
+        if dmed > 0 { cmed as f64 / dmed as f64 * 100.0 } else { 0.0 }
+    );
+    println!("\n=== recognising it, {runs} run(s) ===");
+    println!(
+        "  min/med/max {:.3} / {:.3} / {:.3} ms",
+        ms(klo),
+        ms(kmed),
+        ms(khi)
+    );
+    println!("  no toolchain ran");
+
+    println!("\n=== Principle 9: is the shelf cheaper than the clerk? ===");
+    println!("  derive          {:.1} ms (median)", ms(dmed));
+    println!("  consult         {:.3} ms (median)", ms(kmed));
+    let cheaper = kmed < dmed;
+    let times = if kmed > 0 { dmed as f64 / kmed as f64 } else { f64::INFINITY };
+    println!(
+        "  saved per hit   {:.1} ms, consulting is {:.0}x cheaper",
+        ms(dmed.saturating_sub(kmed)),
+        times
+    );
+    println!(
+        "  cost of a miss  {:.3} ms of bookkeeping on a unit that is not held, {:.2}% of a derivation",
+        ms(kmed),
+        if dmed > 0 { kmed as f64 / dmed as f64 * 100.0 } else { 0.0 }
+    );
+    println!(
+        "  what this is    a saving per unit whose sources have not moved. NOT a build \nreplayed over real history, which is what 049, 055 and 058 measured in hours."
+    );
+    if cheaper {
+        println!(
+            "  verdict         PASS - consulting is {:.0}x cheaper than asking {}, and \ncosts a miss {:.2}%",
+            times,
+            compile.first().map(|s| s.as_str()).unwrap_or("the toolchain"),
+            if dmed > 0 { kmed as f64 / dmed as f64 * 100.0 } else { 0.0 }
+        );
+    } else {
+        println!(
+            "  verdict         FAIL - consulting costs {:.3} ms against a derivation's {:.1} ms, \nso the shelf is not cheaper than the work it replaces",
+            ms(kmed),
+            ms(dmed)
+        );
     }
     Ok(())
 }

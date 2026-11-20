@@ -101,8 +101,18 @@ published_rows() {
     END { print n + 0 }'
 }
 
+# PYTHON IS SPELLED DIFFERENTLY ON THE TWO HOSTS THIS SUITE RUNS ON.
+#
+# Windows has `python`, and a `python3` that is a Store alias stub which exits
+# without running anything. The distro has `python3` and no `python` at all. So
+# `python` first, then `python3`, and never one spelling hardcoded: the first
+# run of this suite inside WSL lost 30 of 30 questions to `python: command not
+# found`, and a lost question reads as nothing having failed.
+PY=${PY:-$(command -v python 2>/dev/null || command -v python3 2>/dev/null)}
+[ -n "$PY" ] || { echo "no python on PATH, under either spelling"; exit 1; }
+
 edit_one() {
-  python - "$1" "$2" "$3" <<'PY'
+  "$PY" - "$1" "$2" "$3" <<'PY'
 import sys
 path, before, after = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(path, 'rb').read().decode('utf-8')

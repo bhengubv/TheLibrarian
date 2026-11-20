@@ -15,6 +15,18 @@
 //!   `1e308` into a float and printing it back is a way to make two different
 //!   inputs hash the same.
 //!
+//! - **A trailing comma before a close is accepted.** Not a liberty taken for
+//!   tidiness: a `tsconfig.json` is not JSON. TypeScript's own parser accepts
+//!   comments and trailing commas, and OpenHarmony's SDK ships a tsconfig that
+//!   uses one - `},` then `]` at byte 26796 of
+//!   `ets/build-tools/ets-loader/tsconfig.json` in 26.0.0.38-Beta, where the
+//!   5.1.0.107 release on the other host has none. Refusing it meant the ArkTS
+//!   route worked on one machine and not the other over a comma, and a reader
+//!   of a toolchain's own configuration has to read what the toolchain ships.
+//!   Exactly ONE comma is allowed, and only immediately before the close:
+//!   `[1,,2]` and `[,]` are still refused, because accepting those would be
+//!   accepting a document nobody meant to write.
+//!
 //! Depth is capped. A compiler AST nests as deeply as the expressions in the
 //! program, and an unbounded recursive descent over an untrusted 12 MB document
 //! is a stack overflow waiting for the right input — which would be a crash
@@ -236,7 +248,16 @@ impl<'a> Parser<'a> {
             fields.push((key, value));
             self.space();
             match self.peek() {
-                Some(b',') => self.at += 1,
+                Some(b',') => {
+                    self.at += 1;
+                    // A TRAILING COMMA, WHICH A REAL tsconfig REALLY HAS. See
+                    // the header: one comma, and only here.
+                    self.space();
+                    if self.peek() == Some(b'}') {
+                        self.at += 1;
+                        return Ok(Value::Object(fields));
+                    }
+                }
                 Some(b'}') => {
                     self.at += 1;
                     return Ok(Value::Object(fields));
@@ -265,7 +286,14 @@ impl<'a> Parser<'a> {
             items.push(self.value(depth + 1)?);
             self.space();
             match self.peek() {
-                Some(b',') => self.at += 1,
+                Some(b',') => {
+                    self.at += 1;
+                    self.space();
+                    if self.peek() == Some(b']') {
+                        self.at += 1;
+                        return Ok(Value::Array(items));
+                    }
+                }
                 Some(b']') => {
                     self.at += 1;
                     return Ok(Value::Array(items));
@@ -401,6 +429,27 @@ fn utf8_len(first: u8) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_trailing_comma_is_accepted_before_a_close_and_nowhere_else() {
+        // WHY THIS IS HERE AND NOT A TIDINESS. OpenHarmony ships an
+        // `ets-loader/tsconfig.json` with `},` immediately before a `]`,
+        // and TypeScript reads it without complaint because a tsconfig is
+        // JSONC. Refusing it made the ArkTS route work on one host and
+        // not the other over one byte.
+        let a = parse("[1,2,]").expect("a trailing comma in an array");
+        assert_eq!(a.as_array().map(|x| x.len()), Some(2));
+        let o = parse("{\"a\":1,\"b\":2,}").expect("a trailing comma in an object");
+        assert_eq!(o.str_at("b"), None);
+        assert!(o.get("b").is_some(), "the last field survived the comma");
+
+        // AND NOT A LICENCE FOR ANYTHING ELSE. These are documents nobody
+        // meant to write, and accepting them would be accepting a typo as
+        // data - which in this file becomes an identity.
+        assert!(parse("[1,,2]").is_err(), "a hole in an array");
+        assert!(parse("[,]").is_err(), "a comma and nothing else");
+        assert!(parse("{,}").is_err(), "the same in an object");
+        assert!(parse("[1,2,,]").is_err(), "two trailing commas");
+    }
     use super::*;
 
     #[test]
@@ -523,7 +572,13 @@ mod tests {
             r#""unterminated"#,
             "{} {}",
             "[1] 2",
-            r#"{"a": 1,}"#,
+            // `{"a": 1,}` USED TO BE ON THIS LIST and is now accepted,
+            // deliberately: see the header and
+            // `a_trailing_comma_is_accepted_before_a_close_and_nowhere_else`.
+            // A tsconfig is JSONC and OpenHarmony ships one with a trailing
+            // comma, so refusing it made a route work on one host only.
+            // `"[1,"` below still fails: a comma at the end of the input is
+            // not a comma before a close.
         ] {
             assert!(parse(bad).is_err(), "should have failed: {bad:?}");
         }

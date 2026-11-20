@@ -1,0 +1,278 @@
+//! A Swift front end: source in, the register form out.
+//!
+//! ## What makes this row Swift rather than Go
+//!
+//! Swift's `print` puts a SEPARATOR between its arguments - a single space
+//! by default - and ends with a terminator. Go's builtin does not. So
+//! `print("librarian", 3 + 4)` produces `librarian 7` in Swift and
+//! `librarian7` in Go, from the same characters, and this front end builds
+//! the format that Swift's rule gives.
+//!
+//! That is the third different binder over a one-line program:
+//! [`crate::java`] decides what `+` means, [`crate::go`] refuses to mix the
+//! operand types, [`crate::rustfe`] matches a format against its arguments,
+//! and this one applies a separator the language documents. None of them is
+//! a rename of another.
+//!
+//! ## Top level, with no function around it
+//!
+//! A Swift file called `main.swift` runs its top-level statements. There is
+//! no `func main`, no `package`, no class - which is why this parser starts
+//! at a statement where every other one here starts at a declaration.
+//!
+//! ## What it does not read
+//!
+//! String interpolation - `"\(x)"` - which is how a Swift programmer would
+//! actually write this. The lexer resolves escapes as it goes and `\(` is
+//! not one, so it is refused by name rather than read as a literal
+//! backslash. Supporting it means an expression inside a literal, which is
+//! a lexer that calls the parser, and this subset has not earned that.
+//!
+//! ```text
+//! print(EXPR, EXPR, ...)
+//! ```
+
+use crate::lowering::{Reg, RegOp, RegisterProgram};
+use crate::tokens::{describe, Token};
+
+/// The punctuation a Swift program in this subset uses.
+pub const PUNCT: &str = "()+,.";
+
+/// Turn Swift source into tokens.
+pub fn lex(src: &str) -> Result<Vec<Token>, String> {
+    crate::tokens::lex(src, PUNCT)
+}
+
+/// What Swift's `print` puts between its arguments unless told otherwise.
+pub const SEPARATOR: &str = " ";
+
+/// And what it ends with.
+pub const TERMINATOR: &str = "\n";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ty {
+    Int,
+    Str,
+}
+
+struct Reader<'a> {
+    t: &'a [Token],
+    at: usize,
+    ops: Vec<RegOp>,
+    next: Reg,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.t.get(self.at)
+    }
+
+    fn word(&mut self, want: &str) -> Result<(), String> {
+        match self.peek() {
+            Some(Token::Word(w)) if w == want => {
+                self.at += 1;
+                Ok(())
+            }
+            other => Err(format!("expected `{want}`, found {}", describe(other))),
+        }
+    }
+
+    fn punct(&mut self, want: char) -> Result<(), String> {
+        match self.peek() {
+            Some(Token::Punct(c)) if *c == want => {
+                self.at += 1;
+                Ok(())
+            }
+            other => Err(format!("expected `{want}`, found {}", describe(other))),
+        }
+    }
+
+    fn fresh(&mut self) -> Result<Reg, String> {
+        let r = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or("more than 256 virtual registers")?;
+        Ok(r)
+    }
+
+    fn primary(&mut self) -> Result<(Reg, Ty), String> {
+        match self.peek().cloned() {
+            Some(Token::Int(value)) => {
+                self.at += 1;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Int { dst, value });
+                Ok((dst, Ty::Int))
+            }
+            Some(Token::Str(text)) => {
+                self.at += 1;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Str { dst, text });
+                Ok((dst, Ty::Str))
+            }
+            Some(Token::Punct('(')) => {
+                self.at += 1;
+                let v = self.expr()?;
+                self.punct(')')?;
+                Ok(v)
+            }
+            other => Err(format!(
+                "expected a literal or `(`, found {}",
+                describe(other.as_ref())
+            )),
+        }
+    }
+
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.primary()?;
+        while matches!(self.peek(), Some(Token::Punct('+'))) {
+            self.at += 1;
+            let (b, tb) = self.primary()?;
+            if ta != tb || ta == Ty::Str {
+                return Err("`+` on anything but two integers. Swift joins \
+two strings with `+` and that needs a call this subset does not make, and it \
+refuses to mix a string with a number as Go does"
+                    .into());
+            }
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Add { dst, a, b });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+}
+
+/// Read a Swift program and produce the register form.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let tokens = lex(src)?;
+    let mut r = Reader {
+        t: &tokens,
+        at: 0,
+        ops: Vec::new(),
+        next: 1,
+    };
+
+    // TOP LEVEL. No function, no class, no package clause.
+    r.word("print")?;
+    r.punct('(')?;
+    let mut args: Vec<(Reg, Ty)> = Vec::new();
+    loop {
+        args.push(r.expr()?);
+        if matches!(r.peek(), Some(Token::Punct(','))) {
+            r.at += 1;
+            continue;
+        }
+        break;
+    }
+    r.punct(')')?;
+    if r.at != tokens.len() {
+        return Err(format!(
+            "{} token(s) after the statement. This subset reads one `print`",
+            tokens.len() - r.at
+        ));
+    }
+
+    // THE SEPARATOR IS THE LANGUAGE'S, and it is what tells this row from
+    // Go's: the same two arguments print as `librarian 7` here and
+    // `librarian7` there.
+    let mut format = String::new();
+    for (i, (_, ty)) in args.iter().enumerate() {
+        if i > 0 {
+            format.push_str(SEPARATOR);
+        }
+        format.push_str(match ty {
+            Ty::Int => "%d",
+            Ty::Str => "%s",
+        });
+    }
+    format.push_str(TERMINATOR);
+
+    let mut ops = vec![RegOp::Str {
+        dst: 0,
+        text: format,
+    }];
+    ops.extend(r.ops);
+    let mut call_args = vec![0u8];
+    call_args.extend(args.iter().map(|(r, _)| *r));
+    ops.push(RegOp::Call {
+        name: "printf".into(),
+        args: call_args,
+    });
+    ops.push(RegOp::Return { status: 0 });
+
+    Ok(RegisterProgram {
+        name: "main".into(),
+        ops,
+    })
+}
+
+/// The program the Swift row of `tools/emitter.sh` compiles.
+///
+/// No trailing space in the string: Swift's separator supplies it, which is
+/// the whole difference from the Go row.
+pub const DEMO: &str = "print(\"librarian\", 3 + 4)\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_compiles_and_the_separator_is_the_languages() {
+        let p = compile(DEMO).expect("the demo is in the subset");
+        p.check().expect("balanced");
+        assert!(
+            p.ops.iter().any(|o| matches!(o, RegOp::Str { dst: 0, text } if text == "%s %d\n")),
+            "the separator is missing: {:?}",
+            p.ops
+        );
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::Add { .. })));
+    }
+
+    /// THE SAME TWO ARGUMENTS, TWO LANGUAGES, TWO ANSWERS. Swift puts a
+    /// space between them and Go does not.
+    #[test]
+    fn swift_separates_its_arguments_where_go_does_not() {
+        let s = compile("print(\"a\", 1)").expect("swift");
+        let g = crate::go::compile("package main\nfunc main() { print(\"a\", 1) }")
+            .expect("go");
+        let fmt = |p: &RegisterProgram| {
+            p.ops
+                .iter()
+                .find_map(|o| match o {
+                    RegOp::Str { dst: 0, text } => Some(text.clone()),
+                    _ => None,
+                })
+                .expect("a format")
+        };
+        assert_eq!(fmt(&s), "%s %d\n");
+        assert_eq!(fmt(&g), "%s%d\n");
+        assert_ne!(fmt(&s), fmt(&g), "the two rows would be one question");
+    }
+
+    /// Interpolation is how a Swift programmer would write this, and it is
+    /// refused by name rather than read as something else.
+    #[test]
+    fn interpolation_is_refused_rather_than_misread() {
+        let e = compile("print(\"librarian \\(3 + 4)\")")
+            .expect_err("interpolation is not in the subset");
+        assert!(e.contains("not an escape this reads"), "{e}");
+    }
+
+    #[test]
+    fn a_swift_program_is_not_a_go_or_rust_one() {
+        crate::go::compile(DEMO).expect_err("no package clause");
+        crate::rustfe::compile(DEMO).expect_err("no fn main");
+        compile(crate::rustfe::DEMO).expect_err("a macro is not a statement");
+    }
+
+    #[test]
+    fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
+        let e = compile("print(\"a\") print(\"b\")").expect_err("one statement");
+        assert!(e.contains("one `print`"), "{e}");
+        let e = compile("puts(\"a\")").expect_err("not `print`");
+        assert!(e.contains("expected `print`"), "{e}");
+        let e = compile("print(\"a\" + \"b\")").expect_err("string addition");
+        assert!(e.contains("two integers"), "{e}");
+    }
+}

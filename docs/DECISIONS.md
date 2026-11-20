@@ -2774,3 +2774,800 @@ What follows from it: **a future fixture is qualified on both axes before a
 replay is run** - commits on the first-parent path, and a median compile in the
 hundreds of milliseconds rather than tens. The cost of getting that wrong is a
 whole replay, and 041 spent three.
+
+## 2026-11-17 - The suites gate the product, not only its parts
+
+Every suite was green - 1783 of 1783 questions, eleven gates, nothing red -
+and the product did not do the three things this repository says it does. It
+detected no withheld capability, freed none, and is cheaper than the
+incumbent toolchain in one language of ten. **None of that was a failing row,
+because none of it was a row.**
+
+The register in [src/harnesses.rs](../src/harnesses.rs) was built so that
+"are all the tests green" would have an answer, and it is total over the
+scripts in the tree - a test asserts that. Totality over the parts is not
+coverage of the subject. Every existing suite asks whether a mechanism is
+correct: does a surface move when it should, is an object byte-identical, is
+a refusal attributed to the right compiler. Necessary, all of it, and not one
+of them is the claim.
+
+So three gates were added and they are named after the claim rather than
+after a module: `hostages` (15 questions), `freed` (10) and `efficiency`
+(10). The first two are green. **`efficiency` is red by nine and is meant to
+be**: seven languages have no route here that produces an artifact at all,
+and the two that do have been measured losing - 2.18x the wall time on libuv
+and 7.29x on re2.
+
+**Two rules came out of writing them.**
+
+A gate may be **failed** by a recorded figure and may never be **passed** by
+one. A replay of real history takes three and a half hours and cannot run
+inside a suite, so where one has already measured a loss that loss fails the
+row and the experiment is named. A row that went green on a number stored in
+a file would pass by construction, which is the defect this register exists
+to prevent.
+
+And a detector needs a **positive control or it is a function nobody has
+called**. `librarian assess` reported `imposed: none found by the checks that
+ran` on this machine, and that sentence is identical whether the detector
+works or is broken. Made to fire - a two-processor affinity mask, provably in
+force - it reported eight logical processors, physical, nothing imposed. The
+control found in a minute what no amount of reading the code had found in
+weeks. Every one of the five new access rows is now put in force and seen to
+fire, and seen not to fire when nothing is.
+
+**And this project lifted a limit for the first time.** Assessments' standing
+rule is that it measures, classifies and reports and never lifts, which is
+right for thermals and wrong for a mask this process is wearing. Three of the
+five access limits belong to the process and are lifted, measured at 2.77x
+and 3.51x on the same workload before and after; the two that belong to a job
+object cannot be relaxed from inside it by anybody and are reported with
+their owner instead.
+
+
+## 2026-11-17 - A cost comparison across the mount measures the mount
+
+The C row of `tools/efficiency.sh` failed on a figure recorded in experiment
+037 rather than on a measurement, because a replay of real history takes three
+and a half hours. That is safe - a recorded figure may only ever fail a row,
+never pass one - and it is still not a measurement, so the question this
+project is named after was being answered out of a file. The decision was to
+measure it instead.
+
+**The obvious way to do that was wrong, and a control caught it before any
+number was published.** Our compiler was a Windows binary and gcc lives in the
+distro, so a head-to-head meant one of them reading the tree across the mount
+between them. Measured - same gcc, same flags, same `core.c`, three runs each:
+
+```text
+through /mnt/c        1092, 1224, 1221 ms
+on the distro's disk   382,  412,  415 ms
+```
+
+**2.9x, and none of it is compiler.** Our side reading `C:` natively against
+gcc reading `/mnt/c` would have handed us threefold before a line was parsed.
+That is this project's recurring defect in a sixth costume: it fails in the
+flattering direction, and this time it would have produced the first good
+number anyone here had seen.
+
+So a fair comparison needs librarian running natively on Linux, which needs a
+Rust toolchain in the distro. That was asked for and granted, and the binary
+exists: rustc 1.100.0, a 5.1 MB ELF, built in 23.65 s with the target
+directory on the distro's own disk.
+
+**What follows from it, beyond the one measurement.** Every cost figure this
+project has published for its own compiler was taken through that boundary -
+037's 6.15x and 2.18x, 041's 7.29x. If our side read `C:` natively while the
+control read `/mnt/c`, those losses are UNDERSTATED and the real figures are
+worse. That is now a question with a way to answer it rather than a worry, and
+it is not yet answered: performance was parked in favour of getting the tree
+working on both platforms first.
+
+And one thing was checked before asking for the toolchain: there is no usable
+Windows-side control. The only clang on this host is `6.4.1+Asserts` inside
+the Swift toolchain - an asserts build, and it would compile against MSVC
+headers for a Windows target while ours emits System V against the WSL
+sysroot. A different problem, not a control.
+
+## 2026-11-17 - The access gates ask the same questions on both platforms
+
+`tools/hostages.sh` and `tools/freed.sh` were Windows-only, and reported every
+question UNASKED on Linux. That fails a run, so it was honest - and it made
+the untested half of a brand-new module look like the tested half, which is
+the shape this project keeps catching.
+
+Both now ask their 15 and 10 questions on **both** platforms, each one against
+a restriction really in force:
+
+| limit | Windows | Linux |
+| --- | --- | --- |
+| affinity | `start /affinity 3` | `taskset -c 0,1` |
+| priority | `start /low` | `nice -n 10` |
+| rate cap | a job object it creates | `systemd-run --user CPUQuota=20%` |
+| memory cap | a job object it creates | `systemd-run --user MemoryMax=512M` |
+| throttle | a per-process EcoQoS state | none - and that is the answer |
+
+**Three things were measured rather than assumed, and each changed the
+design.** A process in `init.scope` cannot move itself into a cgroup it
+creates, even one under a slice it owns: the common ancestor is the root, and
+the write is refused - so the route is `systemd-run --user` and not a cgroup of
+our own. A bare `systemd-run` sends the unit's stdout to the journal and the
+gate read nothing, which looked exactly like a detector that had not fired;
+`--pipe` is required. And `RLIMIT_NICE` is 0 on an ordinary account, so
+lowering a nice value is privileged: the Linux priority lift is REFUSED, and
+the right behaviour is to try, fail, and name CAP_SYS_NICE as the owner. That
+is a different right answer to the same question, not a question skipped.
+
+**Two rows differ by platform and both differences are checked.** Linux has no
+execution-speed throttle, so the row must say so in words rather than quietly
+read `unrestricted` as though it had looked, and it must never appear among
+the things withheld. Windows allows a process to raise its own priority class
+and Linux does not.
+
+
+## 2026-11-17 - The suite ran in the distro for the first time, and found four of its own defects
+
+The whole suite had only ever run on the Windows host. `check`, `sweep` and
+`sweep-obj` ran IN the distro, but they reached a Windows binary through a
+shim; nothing had ever run the register end to end on Linux. With a native
+build it took one run: **6 green, 7 red, 1 unasked**, and every red had a
+cause worth having.
+
+**`python` is spelled differently on the two hosts, and three suites lost
+every question to it.** Windows has `python` and a `python3` that is a Store
+alias stub; the distro has `python3` and no `python` at all. `ten.sh` and
+`patterns.sh` called it unqualified, so `ten` asked **0 of 30**, `scanner`
+**10 of 67** and `replay` **0 of 124** - all with `python: command not found`
+in the GOT column. Nothing failed, which is the point: a lost question reads
+as nothing having gone wrong, and only the register's count check turned it
+red. `declared.sh` already had a `PY` chooser and the other two did not, which
+is the second list this project keeps finding.
+
+**A default path existed on only one host.** `tools/compiler.sh` defaulted its
+tree to `/c/Development/...`, which is Git Bash's spelling; the distro spells
+the same drive `/mnt/c`. `classifier` and `front-end` aborted before printing
+a tally, and the runner reported them SILENT - correctly, and it looked like a
+broken harness rather than a wrong path. `sweep.sh` and `sweep-obj.sh` had the
+`/mnt/c` spelling and worked, so the two halves of one question had disagreed
+since they were written.
+
+**The gap register was written on Windows and only ever checked there.**
+`power.policy_agent` declares that a vendor power agent sets the package's
+envelope from unreadable firmware tables. In the distro there is no such agent
+and nothing is restricting anything, so the row reads `unrestricted` - and the
+test that exists to catch a gap going stale fired, saying the gap had closed.
+It had not closed; it does not apply. Entries now name the platforms they are
+about, and nearly all of them name none, because a question no operating
+system answers is a gap wherever you stand.
+
+**And ten rows went unread because a virtual machine has no parts.** No
+cpufreq, no graphics unit, no display mode, no storage device, no memory
+slots - every one of them reading on the Windows host beside it, on the same
+silicon. That is not work owed. A machine with no graphics unit reporting
+`gpu = ?` is a machine with no graphics unit, and a register that called it a
+gap would be a backlog of other people's hardware. This module's own
+distinction, applied to itself: a limit of the machine is not a limit of the
+code.
+
+So those ten are a separate list, and the thing that keeps it from excusing a
+regression is **directional**: each entry names the platforms the row must
+still read on, and where that includes the platform underfoot the row is
+asserted to read. A Windows regression that stopped the graphics unit being
+enumerated still fails the suite.
+
+**That list got the same lesson wrong twice before it was right.** Its first
+version demanded every entry name a row this module reports; its second that
+every entry read on some platform. Both failed on Windows, because
+`cpu.max_freq_khz` is cpufreq's own row name and `gpu` is emitted ONLY when
+nothing was enumerated - neither exists on a machine with the part. **A list
+of row names is not portable just because the questions are.**
+
+**What is left is not a defect.** `declared` asks 6 of its 34 questions in the
+distro and `efficiency` none of its 10, because the distro has javac and
+python3 and no swiftc, kotlinc, go, tsc or dotnet. Those rows stay red there
+until the toolchains exist there, which is an environment decision and not a
+code one.
+
+
+## 2026-11-17 - `command -v` answers what is on PATH, not what is installed
+
+`tools/declared.sh` reported six missing toolchains in the distro. Every one
+of them was there, and `docs/TOOLCHAINS.md` had listed all six since 28
+October - Swift 6.4.1 in `/usr/local/swift`, the Kotlin compiler jar in
+`/usr/local/kotlinc`, the OpenHarmony SDK unpacked in `/opt`. Four of them were
+simply not on `PATH`.
+
+**A Swift toolchain was already downloading before that page was read.** It was
+stopped, and nothing was lost but the bandwidth; the .NET SDK was genuinely
+absent and is a real addition, and Go was reinstalled at the same version the
+page already recorded. The order was wrong in a way this project has a rule
+about: what is on disk gets checked before anything is fetched.
+
+**The defect behind it is the interesting part.** `missing_tool` asked
+`command -v swiftc`, and a probe written around `command -v` reports a
+toolchain that is installed-but-not-on-PATH identically to one that is not
+installed. That is the same shape as this session's other findings: a check
+whose negative answer has two causes and does not distinguish them. The routes
+now DECLARE each tool by path per host, which is this repository's own rule
+about the toolchain being a fact in the key rather than ambient state - and it
+is the rule that would have prevented the detour.
+
+**With the paths right, all six routes answer in the distro: 34 of 34.**
+
+And one real defect came out of running them there. OpenHarmony's SDK in the
+distro is 26.0.0.38-Beta where the Windows one is 5.1.0.107, and its
+`ets-loader/tsconfig.json` has a **trailing comma** - `},` then `]` at byte
+26796. A tsconfig is JSONC: TypeScript's own parser accepts comments and
+trailing commas, so a strict JSON reader made the ArkTS route work on one host
+and refuse on the other over one byte. `src/json.rs` now accepts exactly one
+comma, and only immediately before a close; `[1,,2]`, `[,]` and `[1,2,,]` are
+still refused, and the case that used to be on the malformed list carries a
+note saying why it moved.
+
+
+## 2026-11-17 - Nine of ten languages, and the tier is printed beside every row
+
+`tools/efficiency.sh` passed 1 of 10. Seven rows failed with "no compiling
+route in this tree", which was true of a compiler of OUR OWN and false of the
+thing that matters: six of those languages already have a route here that runs
+their own toolchain, keys what it publishes, and skips the toolchain when the
+sources have not moved. What was missing was not a compiler. **It was a
+clock.**
+
+`librarian interface --cost` is that clock. Two arms over one unit - derive
+(fingerprint, toolchain, key) against consult (fingerprint, one shelf lookup) -
+each a distribution over `--runs`, with the principle 9 verdict and the cost of
+a MISS printed, because a shelf that saves a second on a hit and costs one on a
+miss has helped nobody. Measured: **Java 8362x, Kotlin 30753x, Swift 6456x,
+ArkTS 3242x, Go 872x, Python 371x**, misses at 0.02% of a derivation and below.
+
+**And the thing that keeps this from being a false green is the TIER.** Nine
+rows passing would otherwise read as one claim, and they are not one claim:
+
+- **history** - a real repository replayed commit by commit, both rules run,
+  every served artifact byte-compared. **Nothing passes here.** C and C++ are
+  the only two rows ever asked this question and both FAILED, at 2.18x and
+  7.29x. They stay in the table for exactly that reason.
+- **build** - a whole project built against the same project recognised. C#.
+- **unit** - one unit's surface derived against the same surface recognised.
+  The six above. The mechanism a build-level saving is made of, and NOT the
+  same claim.
+
+A row's tier is printed beside its verdict and the gate's own output says, in
+words, what a green row does and does not say. The alternative was seven new
+PASSes that looked like the product being finished.
+
+**Two predictions of mine were wrong and the measurement said so.** I expected
+Python and Go to be the hard cases, because CPython already invalidates a
+`.pyc` by content hash and `go build` has a content-addressed cache - both
+incumbents already doing the thing we sell. At UNIT tier both pass
+comfortably, because deriving the published surface runs their toolchain and
+consulting does not. The caution was right about build tier and wrong about
+this one, which is why the tier is on the row.
+
+**And one refactor came out of it.** The six invocations now live in
+`tools/toolchains.sh`, sourced by `declared.sh` (which asks whether their
+verdicts are right) and by `efficiency.sh` (which asks what they cost). Two
+copies of a toolchain command drift the day one of them is fixed, which is the
+reason `tools/patterns.sh` is one table.
+
+
+## The linker stops calling ld
+
+`cc::driver` now links through `crate::linker::OwnLinker`, which hands the
+inputs to `crate::elf`. On an ELF host no other linker is in the chain.
+`src/cc/check.sh` links and RUNS **394 programs against static glibc that way:
+394 passed, 0 failed.** The platform is asked only where its own `crt1.o`,
+`crti.o`, `crtbeginT.o`, `libc.a`, `libgcc.a` and terminators live. That query
+returns a path; the reading, resolving, relocating and writing are ours, and
+those files are the platform's C library, which no linker invents.
+
+**Three defects stood between a link that completed and a program that ran,
+and every one of them was silent.**
+
+A `.tbss` section advanced the data cursor by its **file** length instead of
+its memory length, so the uninitialised half of the thread-local template
+overlapped the global offset table. The slot it landed on was
+`__rela_iplt_end`, so glibc's ifunc loop compared a start above its end, ran
+zero times, left all 37 slots null, and the program called address zero inside
+`__libc_setup_tls`. Four stages of symptom pointed away from the cause. What
+found it was a guard that refuses any relocation that would write inside the
+linker's own tables - which is now permanent, and names the symbol, the
+address, the section and the offset.
+
+Initialised and uninitialised thread-local sections were laid out interleaved.
+`PT_TLS` cannot describe that: it carries one file length and one memory
+length, and the loader copies the first `filesz` bytes to the start of the
+block, so every `.tdata` must precede every `.tbss` or an initialised variable
+reads zero in every thread. The layout is two passes now and there is a check
+that refuses a link where an initialised TLS section lands past `filesz`,
+because nothing else would complain until something dereferenced it.
+
+And sections were placed **object by object instead of grouped by name.** This
+is the one that mattered most and it is a plain misreading of what a linker
+does. glibc builds `_init` from two halves: `crti.o` carries the prologue and
+`crtn.o` carries `add $8,%rsp; ret`. Placing section by section in object order
+put four hundred objects between them, so `_init` ran its prologue and fell
+into its own padding - two zero bytes, which decode as `add %al,(%rax)` and
+fault with `%rax` zero. A linker groups input sections by name and concatenates
+each group in command-line order. Grouping by name fixed `_init`, and the
+394-program suite went from a segfault to green in the same run.
+
+**The lesson worth keeping is about which measurement to take.** I spent
+several rounds reasoning about thread-local offsets from the disassembly, and
+twice built a story that the next reading contradicted. What settled it each
+time was comparing against `ld`'s output for the same inputs: our `PT_TLS` is
+byte-for-byte what `ld` emits, which retired the template as a suspect in one
+command after I had theorised about it for three. The control was available
+from the start.
+
+`libm.a` on a GNU system is a **linker script**, not an archive -
+`GROUP ( libm-2.39.a libmvec.a )` - so `crate::elf` reads `INPUT` and `GROUP`
+and expands them, comments first so a path inside one is not taken for an
+input. A `-lfoo` inside a script is refused **by name**: this linker is given
+its inputs as paths and has no search path to resolve that against, and saying
+so beats failing to open a file called `-lm`.
+
+**What is still not ours: PE/COFF.** `SystemLinker` builds a command line for
+the platform's linker and is what runs on Windows. `PROTOCOLS` records the
+protocol as `Partly` naming exactly that, and nothing else.
+
+## The packager register was understating itself
+
+It carried `implemented: false` for the `.class` and `.pyc` rows while
+`crate::classfile` was writing class files `javap -v -p` reads and
+`crate::pyc` was writing `.pyc` files CPython 3.12.3 imports and runs. A
+register can be wrong in both directions and this was the quiet one.
+
+It also had no field for the distinction `crate::linker::PROTOCOLS` carries, so
+it could not say the thing that actually needs saying: **three of the four
+containers have a writer in this tree that the real runtime accepts, and only
+one of them has a front end in this tree feeding it.** `Done` is on
+`Container` now. CIL is `Ours`. `.class` and `.pyc` are `Partly`, each naming
+the missing front end and the evidence for the half that exists. `.abc` is
+`No`, naming both halves it would need.
+
+A test caught the first attempt at this: the register said `true` while the
+class's own `writes_today` still said `false`, and the assertion's message -
+"which is how a stage nobody wrote comes to look written" - is the whole reason
+that test exists.
+
+## Go's object format, read
+
+`crate::goobj` reads it. The register had said since the chain was declared
+that the Go protocol needed "a reader for Go's own object format", and that
+sentence is retired.
+
+**What `go tool compile -o x.o` writes is not an object.** It is an `ar`
+archive holding `__.PKGDEF`, the export data another compilation reads, and
+`_go_.o`, the object - and `crate::elf` already walked `ar`, so the archive was
+never the obstacle. Each member then opens with a **text preamble** rather than
+a binary header: the magic sits 147 bytes into a real file, and the first thing
+this reader did was check byte zero, see `go objec` and report the wrong kind of
+file.
+
+The magic is `\0go120ld` on a **1.27.3** toolchain, because it names the format
+revision rather than the release. Reading a version out of it would have dated
+the file wrong by seven releases.
+
+**`librarian goobj` agrees with `go tool nm`** on every named symbol and kind in
+a real object, including `gclocals·g5+hNtRBP6YXNjfog7aZjQ==` - a symbol whose
+name is a hash of its own contents, which the first version of the reader
+stepped straight over. Its symbol count was short and nothing said so. Go keys
+those definitions on content exactly as this project keys a unit on content,
+which makes them the most interesting rows in the file and the worst ones to
+drop silently.
+
+**The symbol-kind table was written from memory and every wrong name read like
+a real one.** It called `main..inittask` a string where it is no-pointer data,
+and a one-line program's DWARF function and line entries "go func". The report
+looked entirely plausible. What caught it was running `go tool nm` on the same
+object and seeing `D`. It is pinned to `cmd/internal/objabi/symkind.go` now,
+with a test that asserts the three names it used to give are *not* what it gives
+- a mistake that reads well needs a test that names it, or it comes back.
+
+**What is still missing is not the reader.** A Go executable is not the sum of
+its objects: the runtime reads `runtime.pclntab` and a moduledata at start-up to
+find functions, types and interface tables, `cmd/link` synthesises both, and
+without them the runtime cannot take its first step. `GoLinker` still refuses,
+and its refusal names that now.
+
+**A test was keeping a stale sentence alive.** It required the refusal to
+contain the words "object format" and "ELF". That was right while the reader was
+the gap and became a lie the day the reader landed - the test would have failed
+anyone who told the truth. It pins `pclntab` and `moduledata` now, and the
+lesson is that a test over a *reason* has to be revisited when the reason is
+dealt with, not only when the code changes.
+
+## The fourth container, and why it was measured rather than read
+
+`crate::abc` writes Ark bytecode and `ark_disasm` - the SDK's own reader - reads
+it back: it prints our named record, attributes our method to it, and
+disassembles both bodies to `returnundefined`. All four of the Packager's
+containers now have a writer the real reader accepts.
+
+**The published description is for bytecode 12.0.6.0 and the SDK installed here
+writes 24.0.0.0.** Seven major versions apart. A writer built from the document
+alone would have been confidently wrong about a version it had never seen, so
+every number came out of a file `es2abc` produced on this machine:
+
+- The checksum is an **Adler-32 of everything from byte 12 onwards** - past the
+  magic and past the checksum field itself. Computed over the real file it came
+  to `0x41016565`, which is what the file stores. That one computation settled
+  both the algorithm and its range.
+- `num_literalarrays`, `literalarray_idx_off` and the region header's four
+  reserved words are **`0xffffffff`** where they do not apply. Zero is the
+  reasonable guess and it would have written a file claiming a literal array
+  index at offset zero.
+- A method's second `u16` is a **proto index**, set to `0xffff` because
+  ECMAScript methods are untyped. The 010 Editor template calls that field
+  `reserved`, which is exactly how it looks if every file you have seen is
+  ECMAScript - and it is why nothing here needs a proto item at all.
+- `returnundefined` is opcode **`0x65`**, read out of the real file's own
+  one-byte code item rather than guessed from a mnemonic table.
+- Class items are **not aligned**. The real file put them at 140, 189, 239, 287
+  and 338.
+
+**The step that made the difference was parsing the real file first.** Before
+writing a byte, the documented layout was used to walk `a.abc` field by field:
+every name decoded, every offset consistent, the region header sensible, the
+method's code item reading vregs 0, args 3, size 1, instruction `0x65`. A layout
+that cannot read the real file cannot write one either. That parse is what
+turned a description into a measurement, and it is the same move that retired
+the TLS template as a suspect in the linker work: compare against the real
+thing early, rather than reasoning forward from a document.
+
+**One verification was not enough on its own.** `ark_disasm` reads a file
+holding only the global record and prints no records at all - and so does the
+real `es2abc` output, which has five classes and lists four. The disassembler
+omits `_GLOBAL`. A file with only that record therefore cannot show that the
+record was read rather than assumed, so the command takes a second, named record
+and the check looks for it by name.
+
+Not written: fields, literal arrays, annotations, debug information, line number
+programs, try blocks. And nothing in this tree compiles ArkTS into it, so the
+row is `Partly` with the front end named - the same shape as `.class` and
+`.pyc`, where the container is ours and the thing feeding it is not.
+
+## The lower chain stops saying "ours" for ten languages
+
+The Emitter, Lowering, Binder, Parser and Lexer rows each printed **"ours"**
+beside ten languages. Three of the ten have a front end in this tree - C and
+C++ in `src/cc`, C# in `src/cs`. The other seven have no lexer, no parser and
+no binder here at all.
+
+**The row's `languages` is the SCOPE of the hand-off**, not a claim about what
+is written. It answers "who shares this step", which is the whole reason the
+chain groups by hand-off rather than by language - and one boolean,
+`implemented`, was turning that list into the word "ours" on screen. The same
+defect the containers had, in five more places, and the one the register's
+three-way `Done` exists to prevent.
+
+So every row in the lower chain carries `ours_for` - which of the languages it
+covers are actually written - and `done`. A test holds the three to each other:
+a row may claim the whole step only when it is written for every language it
+covers, anything short of that must name the gap in more than thirty
+characters, and the printed tag comes from `done`. The table now reads
+`2 of 5`, `1 of 5`, `3 of 10`, with the missing work named.
+
+**The one honest "ours" in the lower chain is the row with the smallest
+scope.** The preprocessor covers C and C++ and is written for both: 2 of 2.
+Everything with a wider scope is partial. That ordering is worth noticing,
+because the wide rows were the ones that read best.
+
+**Reading the output found a bug the registers could not.** `stages` worked out
+each row's short name by searching its hand-off text for a word:
+
+```rust
+if s.hands_on_to.contains("machine") { "register" } else { "stack" }
+```
+
+The stack row's hand-off reads "the Emitter's virtual-machine class", which
+contains "machine" - so the **stack row printed `register`**, and had done
+since the module was written. Every test passed throughout, because the
+register and the class agreed with each other and neither of them was what was
+wrong. A label worked out from a sentence is wrong the first time somebody
+edits the sentence, so both registers state their own `tag` now, with a test
+that pins the two names and asserts the stack row's hand-off still contains the
+word that caused it - checking the live trap rather than a tidied one.
+
+`crate::scan` reads all ten languages and that is a different thing, which the
+gap text says in as many words: it matches the top-level shapes it is shown,
+**refuses** anything else, and reports the refusal count as the honest measure
+of how far a route has got. Something that can refuse a declaration and carry
+on is not parsing the language. Nor is consuming another binder's answer out of
+`javap`'s output or a `.swiftinterface` the same as having a binder - six of
+the declared routes do exactly that, and the binder row was quietly collapsing
+the distinction.
+
+And `crate::harnesses` declared the cargo suite at **604 cases** against 647
+actually run, which `tools/all.sh` compares. Updated, because a gate that
+disagrees with the thing it gates is a red gate whoever is right.
+
+## Five proofs named, three met
+
+The five open items in Linker and Packager were written down with a proof each,
+so progress would have a denominator instead of reading as progress. This is
+what each one came to.
+
+**1. Go, proof = a Go program we link runs. NOT MET.**
+`crate::gopcln` builds `runtime.pclntab` and Go's own `debug/gosym` reads it
+back - three functions with their entries, ends, files and lines, and a program
+counter inside the second one resolving to it. The format was measured from the
+binary `go build` produced here before a byte was written: `funcnameOffset` of
+**72** is what fixes the header's length, and parsing the real table resolved
+`internal/abi.BoundsDecode` at entry offset 0 with a sentinel of `0x7cb61`, the
+size of the text. Two encodings are easy to get subtly wrong and both are
+commented where they are written: **a pc-value program's value starts at -1**,
+so a stack offset of zero encodes as a delta of +1 and not as zero, and a zero
+delta on any entry but the first ends the program; and **a file number goes
+through two tables**, `pcfile` indexing `cutab` at the function's own
+`cuOffset` to find an offset into `filetab`. What is still missing is
+`runtime.firstmoduledata`, Go's relocations across the 31 packages a
+hello-world pulls in, and those packages' objects laid out. They are reachable
+- content-addressed in the build cache - so the obstacle is work, not access.
+
+**2. PE/COFF, proof = a Windows program we link runs. MET.**
+`crate::coff` reads COFF objects and writes a PE. A freestanding object
+compiled by clang, linked by us, **exits with 7** - the same first milestone
+`crate::elf` was held to. It needs no import directory because a Windows entry
+point's return value becomes the process's exit status. Two things in the format
+are the whole shape of it: a section name over eight bytes is stored as
+`/19`, a slash and a decimal offset into the string table; and **the symbol
+table is not an array of symbols** - an entry says how many auxiliary records
+follow and each takes an index of its own, so a reader stepping 18 bytes at a
+time reads them as symbols. The first parser written here did exactly that and
+reported a symbol called `!` with a value of 1,188,355,586, which is `.text`'s
+auxiliary record read as a name and a value. The auxiliary slots are kept as
+`None` rather than removed, because a relocation names a symbol by its raw
+index and closing the gap renumbers everything after the first one. Still
+missing: an import directory, so nothing calling into a DLL; base relocations;
+an exception directory.
+
+**3. `.class`, proof = `java` executes it. MET.**
+`java -cp . Demo` prints `librarian 7` from a class we wrote, with no Java
+source anywhere. Getting there needed a change of shape: **a method body cannot
+be written without constant-pool indices**, because `getstatic` and
+`invokevirtual` carry them - and `write` built the pool itself, so the only
+bodies it could write were ones referring to nothing. That is why the first
+class this module produced had a `main` whose whole body was `return`, and why
+`javap` reading it proved only that the container was well formed. The pool can
+be seeded by the caller now.
+
+**4. `.pyc`, proof = CPython runs a real body. MET.**
+CPython 3.12.3 imports a **sourceless** `.pyc` we wrote and runs it: a module
+that defines `add(a, b)`, calls it and prints `librarian 7`, and `m.add(20,22)`
+returns 42 afterwards. That exercises what `x = 1` could not - a nested code
+object, a string constant, a name table, parameters and therefore
+`localspluskinds`, which 3.11 added and which `marshal.loads` does not
+validate: getting it wrong segfaults the interpreter rather than failing. The
+opcodes and line table were taken from CPython's own compile of the source, not
+written from a mnemonic table.
+
+**5. `.abc`, proof = the Ark runtime executes it. NOT MET, and not available
+here.**
+`ark_disasm` reads a file we wrote and disassembles its body **identically** to
+`es2abc`'s own output for the same program - `tryldglobalbyname` of `print`,
+`lda.str`, `callarg1` - which means both string operands resolve through the
+method-string-literal region index, a section this writer emitted as size zero
+while the only body it could write was a bare return. But the Linux SDK ships
+`es2abc`, `ark_aot_compiler` and `ark_disasm` and **no VM**, and
+`ark_aot_compiler` will not start because `libshared_libz.so` is not in the SDK
+either. So this row rests on a reader where the other three rest on a runtime.
+That is weaker, and the register says so.
+
+**What the exercise was actually for.** Three of the five turned out to be
+reachable in one sitting and two did not, and that was not knowable from the
+outside - which is the argument for naming the proof first. Without it, a
+reader and a disassembler had been standing in for a runtime on three rows at
+once, and each of those rows read as finished.
+
+## Rust links, and what it took
+
+`rustc -C linker=...` hands this linker its own link line - three objects,
+nineteen rlibs and static glibc - and the program it produces prints and exits
+0, the same as rustc's own link. So the Linker serves C, C++ and Rust on ELF.
+
+A freestanding Rust object linked and ran immediately. **The standard library
+did not**, and the refusal named why: `relocation type 20 (TLSLD,
+thread-local, local dynamic)`. This linker did the initial-exec thread-local
+model - `TPOFF32` and `GOTTPOFF` - and glibc only needs that. Rust's std uses
+the local-dynamic and general-dynamic models as well.
+
+**In a static link those relax away.** Both models exist to ask the dynamic
+linker a question - "where is this module's thread-local block" - and a static
+link has exactly one module, so the answer is a constant: the thread pointer.
+GNU ld performs the same relaxation.
+
+The two sequences were **measured out of Rust's own standard library**, not
+taken from the specification. Local dynamic is
+`48 8d 3d <disp32>` / `e8 <disp32>` - twelve bytes, displacement three in -
+and becomes three `0x66` prefixes plus `mov %fs:0,%rax`, which is exactly
+twelve. General dynamic is `66 48 8d 3d <disp32>` / `66 66 48 e8 <disp32>` -
+sixteen bytes, displacement four in - and becomes `mov %fs:0,%rax` plus
+`lea tpoff(%rax),%rax`, nine and seven.
+
+Two things about this were easy to get wrong and are commented where they live.
+**The call stops existing**, so the relocation against `__tls_get_addr` must be
+skipped - patching it would write a displacement into the middle of a `mov`.
+And the `DTPOFF32` relocations that follow a local-dynamic sequence are offsets
+from the module's block, while the relaxed code holds the **thread pointer** -
+which on this architecture sits past the end of the block. Leaving them
+block-relative would read a valid address belonging to something else and never
+fault.
+
+**The attempt also caught a stale error message.** The refusal that reported
+the TLSLD said "what is missing is thread-local storage ... and ifunc
+resolution" - both of which had landed several rounds earlier. It was naming
+two things the linker does while refusing a link for a third reason. An error
+message is a claim about the program and goes out of date exactly like a
+comment.
+
+That leaves Swift as the only language in this protocol untested, and only for
+want of a toolchain: it emits ELF objects and there is no `swiftc` on the Linux
+host here.
+
+## The bottom layer closes: ten of ten
+
+`tools/layer.sh` asks one question ten times - does our final step produce
+something the real runtime runs - and it now answers PASS ten times. The three
+that were open were ArkTS, Go and Swift, and each failed for a different kind
+of reason.
+
+**This supersedes two claims above.** "`.abc`, proof = the Ark runtime executes
+it. NOT MET, and not available here" is met, and the SDK did have the runtime
+all along. And "Swift as the only language in this protocol untested, and only
+for want of a toolchain" is tested: there is a `swiftc` on the Linux host.
+
+### ArkTS: the runtime was on the disk, unextracted
+
+The SDK ships no program that RUNS an `.abc` - that part was right. What was
+wrong was the conclusion. The Ark virtual machine is in the previewer package
+as `libark_jsruntime.so`, 33 MB, with `JSNApi::CreateJSVM`, `Execute` and
+`DestroyJSVM` exported, and the package was already on this machine as an
+unextracted zip beside four others. So the missing piece was twenty lines of
+host program, which `tools/arkhost.sh` now builds.
+
+Three things had to come together and each had been read as a wall:
+
+- **The runtime.** Nothing had to be downloaded.
+- **Its zlib.** The library imports eighteen symbols from a `shared_libz`, and
+  three of them - `unzOpenFile`, `unzCloseFile`, `unzLocateFile2` - do not
+  exist in zlib. They are OpenHarmony's own additions to minizip, so the
+  library is built from Huawei's zlib rather than the system one. Guessing
+  those three signatures was the alternative and would have been wrong.
+- **Its headers.** `jsnapi.h` reaches into two repositories, and one header on
+  the way specialises a member template in class scope - legal to Clang,
+  refused by GCC. The shim in `tools/ark/` moves those specialisations to
+  namespace scope and computes the same offsets; the fetched sources are not
+  edited.
+
+Then our own container failed on the runtime's validator, and the defect was
+a shadowed variable: the list of literal-array offsets and the list of string
+offsets were both called `literal_offs`, so by the time the header was written
+the name meant the strings. The file claimed two literal arrays beside an index
+offset of `0xffffffff` - two arrays and no way to reach them - and the runtime
+refuses exactly that pair. `ark_disasm` had been reading the same file happily
+for days.
+
+### Go: four defects, each invisible in the link report
+
+The program linked at 5.6 MB with every count in the report correct, and died
+four separate deaths.
+
+1. **992 thread-local relocations were never written.** `R_TLS_LE` is the one
+   relocation type with no target symbol - its value is a fixed offset from the
+   thread pointer - and the code resolved the target first and forgave a
+   missing one. `runtime.rt0_go` writes `0x123` through `g` and reads the same
+   word back by its absolute address; with the offset left at zero the two
+   disagreed and it called `runtime.abort` before anything printed.
+
+2. **`runtime.gcdata` and `runtime.gcbss` were zero.** They are built by the
+   linker out of every global's Go type, and this looked them up by name,
+   found nothing, and wrote the default. `runtime.modulesinit` hands both to
+   `runGCProg` during start-up, so the program segfaulted in the garbage
+   collector before `main` existed. `crate::gogcprog` builds them now, as GC
+   programs in the Lempel-Ziv encoding `cmd/internal/gcprog` defines.
+
+3. **Resolution knew which of the four definition tables it had looked in and
+   threw the answer away.** Every caller then guessed - own table, then
+   short-hashed, then hashed, then no-package, first one with anything at that
+   index winning - and the own table nearly always has something. A pc-value
+   program is content-addressed, so a function's stack-pointer table lives in
+   the hashed table, and what came back was an unrelated symbol's bytes read as
+   a pc-value program. The runtime started the scheduler and the collector,
+   then threw `invalid runtime symbol table` out of `pcvalue`. Fixing it took
+   the pclntab from 3.1 MB to 963 KB, because most of what was being interned
+   was garbage.
+
+4. **`runtime.lastmoduledatap` and `moduledata.inittasks` were zero.** The
+   first is a pointer the linker writes to the last moduledata; `runtime.main`
+   reads it before its loop over the modules, walked one past the end of a
+   one-element list and faulted inside `runtime.main` itself. The second is the
+   package-init schedule, and without it no package's `init` ran - including the
+   runtime's own, which sets the function pointers `exithook` calls on the way
+   out. `println(7)` printed correctly and the program then faulted during
+   shutdown.
+
+`crate::linker::GoLinker` does the step now instead of refusing by name, and
+`go tool link` is never called. It refuses one thing: a link with no
+`importcfg`, because an archive does not say what package it is.
+
+### Swift: a weak definition was overwriting a weak definition
+
+1,008 objects once the archives are walked, and it segfaulted in
+`__nearbyint_c` - a maths function, in a program that does no arithmetic,
+called from `__libc_start_main`.
+
+glibc defines `nearbyint` twice and both are weak: once as an IFUNC whose
+value is the resolver that picks an implementation for the processor, and once
+as a plain alias of `__nearbyint_c`. Only a STRONG definition may override a
+weak one; two weak definitions are first-come. That arm was missing, so the
+last one seen won and the alias replaced the ifunc. The name stayed on the
+ifunc list - that comes from the symbol kinds - so `.rela.iplt` carried an
+entry whose resolver was the generic implementation. glibc calls every entry in
+that table before the thread pointer exists, and `__nearbyint_c` opens by
+reading the stack guard out of thread-local storage.
+
+The control was what made this findable: `gcc -static` with the same inputs
+produces a working binary with 54 ifunc relocations against our 138, and
+comparing the two addend lists named the symbol in one step.
+
+### What the gate was wrong about
+
+The Go row had been reporting FAIL for a linked, working program. Go's builtin
+`println` writes to standard ERROR - it is the only way to print without
+importing anything, which is why the test program uses it - and the row threw
+stderr away. A gate can be wrong in the direction that costs days.
+
+## The graphics unit was never four to six times the cores
+
+The claim was `docs/ASSESSMENTS.md`: *single precision on the graphics unit is
+worth between about four and six times the cores here.* The contradiction was
+`docs/BENCHMARKING.md`, two documents away: *compute-bound stages gained between
+a sixth and a third; the bandwidth-bound stage gained nothing at all.* Both were
+ours and both were published.
+
+Five sequential assessments of one unchanging part settled it. The graphics rate
+moved by 1.09x and the processor rate by 2.33x, and the ratio between them
+tracked the processor's own two-length control ratio at r = 0.954 — a control of
+79% gave 3.23x and one of 139% gave 5.18x. **The published span was the control
+ratio.** It was also wider than the band that admits a reading is tight, so the
+claim fit inside the instrument's own error.
+
+The defect was a convention in two places. `crate::gpu` warms its device for
+200 ms before the opening reading and times a calibrated 40 ms window, with the
+reason written out at the warm-up. `assessments::fma_rate` timed two
+uncalibrated three-millisecond loops from cold, and three milliseconds is inside
+the frequency transition an all-core vector load provokes — so the two loops the
+rate is a difference of were timed on opposite sides of it. The window and the
+warm-up are now two shared constants with a test asserting both sides read them,
+and the row is calibrated and warmed like the unit it is compared against.
+
+**Fixed, measured, and the second cause was in the same file.** The warm-up and
+the calibrated window alone took the ratio's correlation with the control from
+0.954 to 0.514 and left the rate still spanning 1.35x - a real improvement on
+the cause it targeted and not a settled row, which is what the measurement said
+rather than what the fix hoped. The remainder was a thread-timing convention:
+each thread timed itself and the slowest was taken, exactly what `memory_depth`
+had been fixed for one row away, and a maximum over eight samples biases the two
+windows differently, so the subtraction amplifies the bias instead of cancelling
+it. With one clock over a barrier and three tries per window: five of five
+accepted, the processor rate spanning **1.10x** against 1.49x, and every run
+implying an all-core clock within 7% of the 2800 MHz printed on the part against
+a previous spread of 2.07 to 3.08 GHz. The published span is withdrawn; the
+measured ratio is **3.61x to 4.65x** and three of the five runs read 3.61x.
+
+**And about 3.7x does not transfer.** `gpu.dedicated_mb`
+is 0: the unit reads over the cores' own bus at 38 to 51 GB/s against the
+modules' rated 51.2, so it sits at the machine's memory ceiling already. The
+measured rows divide into a break-even arithmetic intensity of about 31 FLOP per
+byte for the unit against about 14 for the cores; a token is about two. The
+bandwidth-bound stage gaining nothing was never a surprise — it was arithmetic
+nobody had done.
+
+Two lessons, and the second is the one that generalises. A ratio inherits the
+scatter of its worse-measured half undivided, so a span that looks like a
+property of silicon is worth checking against the control ratios that produced
+it. And a measurement convention stated in one module's comment and not in the
+other's is not a convention — it is a coincidence waiting to lapse.

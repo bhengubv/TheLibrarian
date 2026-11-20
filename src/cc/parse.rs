@@ -133,6 +133,22 @@ pub struct Parser<'a> {
     /// return type would cost more than it is worth. `declarator` clears it
     /// on entry.
     last_attrs: Attrs,
+    /// WHETHER A BOUND THAT IS NOT A CONSTANT MAY BE ACCEPTED HERE.
+    ///
+    /// A variable-length array needs somewhere to take storage from and
+    /// somewhere to keep its length, and only an ordinary local declaration
+    /// has both. Everywhere else a declarator is read - a cast, a
+    /// `sizeof(type)`, a typedef, a file-scope declaration - an array whose
+    /// size is not a constant has no answer, and the old behaviour there was
+    /// to report `size_of` as zero, which is a wrong number rather than a
+    /// refusal. So the acceptance is switched on around exactly one call and
+    /// the refusal stands everywhere else.
+    vla_ok: bool,
+    /// The bound of the variable-length array just read, if the declarator had
+    /// one. It lives here for the same reason `asm_label` does: threading it
+    /// through `declarator_suffixes`' return would cost every caller a value
+    /// that only one of them can use.
+    vla_bound: Option<(Loc, Expr)>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -191,6 +207,8 @@ impl<'a> Parser<'a> {
             in_func: false,
             asm_label: None,
             last_attrs: Attrs::default(),
+            vla_ok: false,
+            vla_bound: None,
             defined: std::collections::HashSet::new(),
             primary,
         };
@@ -915,7 +933,13 @@ impl<'a> Parser<'a> {
             // frame and then index the wrong thing.
             let pty = self.types.decay(p.ty);
             let idx = self.locals.len();
-            self.locals.push(Local { name: pname.clone(), ty: pty, offset: 0, is_param: true });
+            self.locals.push(Local {
+                name: pname.clone(),
+                ty: pty,
+                offset: 0,
+                is_param: true,
+                vla_size: None,
+            });
             self.declare(&pname, Sym::Local(idx));
         }
         let nparams = self.locals.len();
@@ -1671,26 +1695,38 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
-                // A BOUND THAT IS NOT CONSTANT IS A VARIABLE-LENGTH ARRAY, and
-                // "expected a constant expression" sends whoever reads it
-                // hunting for a typo in a program that is correct C99. The size
-                // is known only while the program runs, so the frame the array
-                // lives in has to be adjusted at run time and `sizeof` becomes
-                // an expression rather than a number. Neither is implemented
-                // here, and the refusal says which feature is missing - the way
-                // `asm goto` does three hundred lines up - rather than blaming
-                // the source. A malformed bound is still a parse error, because
-                // the expression is parsed before it is folded.
+                // A BOUND THAT IS NOT CONSTANT IS A VARIABLE-LENGTH ARRAY.
+                //
+                // It used to be refused, and the refusal at least named the
+                // feature - "expected a constant expression" sends whoever
+                // reads it hunting for a typo in a program that is correct
+                // C99. Naming it was not enough: the control builds these and
+                // this front end did not, so a file of libuv's own
+                // documentation was a failure with the paperwork filled in.
+                //
+                // The bound is kept rather than folded. `local_declaration`
+                // takes it, puts its value in a local of its own and emits a
+                // `Stmt::Alloca`; the type becomes an array with NO length,
+                // which is what it is - the length is not a property of the
+                // type here, it is a value the program computes.
+                //
+                // A malformed bound is still a parse error, because the
+                // expression is parsed before anything is done with it.
                 let loc = self.here();
                 let e = self.conditional()?;
                 match fold(&e) {
                     Some(v) => Some(v as u64),
+                    None if self.vla_ok && self.vla_bound.is_none() => {
+                        let e = self.rvalue(e);
+                        self.vla_bound = Some((loc, e));
+                        None
+                    }
                     None => {
                         return Err(err(
                             loc,
-                            "a variable-length array is not implemented: this array's \
-size is not a constant expression, so its storage would have to be sized while the \
-program runs",
+                            "a variable-length array is not implemented here: only the \
+outermost dimension of an ordinary local declaration may have a size the program \
+computes, because that is the only place with somewhere to take the storage from",
                         ))
                     }
                 }
@@ -1930,7 +1966,13 @@ program runs",
         // local that cannot be assigned.
         let ty = rhs.ty;
         let idx = self.locals.len();
-        self.locals.push(Local { name: name.clone(), ty, offset: 0, is_param: false });
+        self.locals.push(Local {
+            name: name.clone(),
+            ty,
+            offset: 0,
+            is_param: false,
+            vla_size: None,
+        });
         self.declare(&name, Sym::Local(idx));
         let place = Expr { kind: ExprKind::Local(idx), ty, loc };
         let assign = self.make_assign(place, rhs, loc)?;
@@ -1947,10 +1989,25 @@ program runs",
         let mut stmts = Vec::new();
         loop {
             let loc = self.here();
-            let (name, ty) = self.declarator(base)?;
+            // THE ONE PLACE A SIZE THE PROGRAM COMPUTES IS ACCEPTED. See
+            // `vla_ok`: everywhere else there is nowhere to put the storage,
+            // so the refusal there is the right answer rather than a gap.
+            self.vla_ok = true;
+            let declared = self.declarator(base);
+            self.vla_ok = false;
+            let (name, ty) = declared?;
+            let vla = self.vla_bound.take();
             let Some(name) = name else {
                 return Err(err(loc, "a declaration needs a name"));
             };
+            if vla.is_some() && (specs.is_typedef || specs.is_extern || specs.is_static) {
+                return Err(err(
+                    loc,
+                    "a variable-length array is not implemented here: only the \
+outermost dimension of an ordinary local declaration may have a size the program \
+computes, because that is the only place with somewhere to take the storage from",
+                ));
+            }
             if specs.is_typedef {
                 self.declare(&name, Sym::Typedef(ty));
             } else if specs.is_extern || self.types.as_func(ty).is_some() {
@@ -1977,9 +2034,80 @@ program runs",
                     loc,
                 });
                 self.declare(&name, Sym::Global(label, ty));
+            } else if let Some((vloc, count)) = vla {
+                // A VARIABLE-LENGTH ARRAY IS TWO LOCALS AND TWO STATEMENTS.
+                //
+                // The first local holds the byte count, computed here as the
+                // bound times the element size - so the multiplication is
+                // done once, in the program's own arithmetic, and `sizeof p`
+                // is a load of it. The second holds the POINTER the allocation
+                // returns, which is why its own type contributing no size
+                // costs nothing.
+                //
+                // The two statements are an ordinary assignment and the
+                // allocation, in that order, because the allocation reads what
+                // the assignment wrote.
+                let TyKind::Array(elem, None) = *self.types.kind(ty) else {
+                    return Err(err(
+                        vloc,
+                        "a variable-length array is not implemented here: only the \
+outermost dimension of an ordinary local declaration may have a size the program \
+computes, because that is the only place with somewhere to take the storage from",
+                    ));
+                };
+                let esz = self.types.size_of(elem);
+                if esz == 0 {
+                    return Err(err(
+                        vloc,
+                        format!(
+                            "`{name}` is an array of an incomplete type, so its size \
+cannot be computed"
+                        ),
+                    ));
+                }
+                if self.peek().is_punct("=") {
+                    // C11 6.7.9p3. The control refuses it too, so this is not
+                    // a gap - it is the rule.
+                    return Err(err(
+                        vloc,
+                        format!("`{name}` has a size the program computes, so it \
+cannot have an initialiser"),
+                    ));
+                }
+                let ul = self.types.int(IntKind::Long, false);
+                let count = self.convert(count, ul);
+                let each = Expr { kind: ExprKind::Int(esz as i64), ty: ul, loc };
+                let bytes = self.make_binary(BinOp::Mul, count, each, loc)?;
+                let sidx = self.locals.len();
+                self.locals.push(Local {
+                    name: format!(".Lvlasz{sidx}"),
+                    ty: ul,
+                    offset: 0,
+                    is_param: false,
+                    vla_size: None,
+                });
+                let idx = self.locals.len();
+                self.locals.push(Local {
+                    name: name.clone(),
+                    ty,
+                    offset: 0,
+                    is_param: false,
+                    vla_size: Some(sidx),
+                });
+                self.declare(&name, Sym::Local(idx));
+                let place = Expr { kind: ExprKind::Local(sidx), ty: ul, loc };
+                let set = self.make_assign(place, bytes, loc)?;
+                stmts.push(Stmt::Expr(set));
+                stmts.push(Stmt::Alloca(idx));
             } else {
                 let idx = self.locals.len();
-                self.locals.push(Local { name: name.clone(), ty, offset: 0, is_param: false });
+                self.locals.push(Local {
+                    name: name.clone(),
+                    ty,
+                    offset: 0,
+                    is_param: false,
+                    vla_size: None,
+                });
                 self.declare(&name, Sym::Local(idx));
                 if self.eat("=") {
                     stmts.extend(self.local_initialiser(idx, ty, loc)?);
@@ -2344,6 +2472,16 @@ program runs",
                 return Ok(Expr { kind: ExprKind::Int(n), ty: ut, loc });
             }
             let e = self.unary()?;
+            // `sizeof` OF A VARIABLE-LENGTH ARRAY IS NOT A CONSTANT, and C99
+            // 6.5.3.4p2 says so: it is evaluated, and the value is the size
+            // this array actually got. The byte count is already in a local of
+            // its own - see `Local::vla_size` - so the answer is that local.
+            if let ExprKind::Local(i) = e.kind {
+                if let Some(s) = self.locals[i].vla_size {
+                    let ut = self.types.int(IntKind::Long, false);
+                    return Ok(Expr { kind: ExprKind::Local(s), ty: ut, loc });
+                }
+            }
             let n = self.types.size_of(e.ty) as i64;
             let ut = self.types.int(IntKind::Long, false);
             return Ok(Expr { kind: ExprKind::Int(n), ty: ut, loc });
@@ -2871,6 +3009,7 @@ implemented",
             ty,
             offset: 0,
             is_param: false,
+            vla_size: None,
         });
         let place = Expr { kind: ExprKind::Local(idx), ty, loc };
         let mut steps: Vec<Expr> = Vec::new();
@@ -3104,10 +3243,44 @@ implemented",
                     Some(Sym::Typedef(_)) => {
                         Err(err(t.loc, format!("`{}` is a type, not a value", t.text)))
                     }
-                    // An undeclared identifier followed by `(` was an implicit
-                    // declaration in C89 and is an error in C99 onwards.
-                    // Refusing is right: a call to a function nobody declared
-                    // is how a wrong-sized return value gets through.
+                    // AN UNDECLARED NAME CALLED AS A FUNCTION IS DECLARED
+                    // `int ()`, WHICH IS C89's RULE AND WHAT `cc` STILL DOES.
+                    //
+                    // This was a refusal, and the reason given for it was that
+                    // a call to a function nobody declared is how a
+                    // wrong-sized return value gets through. That is true, and
+                    // it was still the wrong trade: C99 removed the rule, gcc
+                    // 13 only warns, and the refusal made this compiler
+                    // stricter than the control on exactly one unit of libuv -
+                    // `bsd-proctitle.c` calls `setproctitle`, which nothing on
+                    // this machine declares. A front end that cannot build
+                    // what the control builds is red, however carefully the
+                    // difference is written down.
+                    //
+                    // The declaration goes in the INNERMOST BLOCK, where C89
+                    // 6.3.2.2 put it, so it leaves scope with the block and a
+                    // real declaration later in the file is checked against
+                    // nothing stale. No prototype means every argument takes
+                    // the default promotions, which is what the call path
+                    // already does for a declaration somebody wrote `int f()`
+                    // by hand - so this adds a declaration and no new rule.
+                    None if self.peek().is_punct("(") => {
+                        let ret = self.types.int_t();
+                        let ty = self.types.add(TyKind::Func(FuncTy {
+                            ret,
+                            params: Vec::new(),
+                            variadic: false,
+                            has_proto: false,
+                        }));
+                        self.declare(&t.text, Sym::Global(t.text.clone(), ty));
+                        Ok(Expr {
+                            kind: ExprKind::Global(t.text.clone()),
+                            ty,
+                            loc: t.loc,
+                        })
+                    }
+                    // A name that is not called is still a name nobody
+                    // declared, and C89's rule never covered one.
                     None => Err(err(
                         t.loc,
                         format!("`{}` has not been declared", t.text),
@@ -3163,6 +3336,7 @@ implemented",
                     ty,
                     offset: 0,
                     is_param: false,
+                    vla_size: None,
                 });
                 let place = Expr { kind: ExprKind::Local(idx), ty, loc };
                 let assign = Expr {

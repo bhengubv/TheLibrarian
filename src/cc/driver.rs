@@ -13,6 +13,11 @@
 
 use std::path::PathBuf;
 
+// The last two steps before the processor live in `crate::linker`, which
+// is shared by every language that reaches machine code at build time.
+// Imported as `_` because only the trait method is wanted here.
+use crate::linker::Linker as _;
+
 use super::lex::{Kind, Sources, Token};
 use super::pp::Pp;
 
@@ -388,7 +393,12 @@ expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
     }
 
     let t_gen = std::time::Instant::now();
-    let asm = super::x86::generate(&unit, &types, &src)
+    // THE EMITTER LAYER, which is where this step is declared to live.
+    // Same call `super::x86::generate` was, through the module that owns
+    // the stage - see crate::emitter for why there are two classes there
+    // and not one per target.
+    let asm = crate::emitter::MachineCode
+        .generate(&unit, &types, &src)
         .map_err(|e| super::x86::diag(&src, &e))?;
     if o.stage_timing {
         eprintln!("stage {} codegen_us={}", o.input.display(), t_gen.elapsed().as_micros());
@@ -418,14 +428,13 @@ expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
     } else {
         std::env::temp_dir().join(format!("librarian-{stem}-{}.o", std::process::id()))
     };
-    let mut as_args = o.assembler_flags.clone();
-    as_args.extend([
-        "-c".into(),
-        path_arg(&tmp_s),
-        "-o".into(),
-        path_arg(&obj),
-    ]);
-    run_tool(&o.assembler, &as_args)?;
+    // THE ASSEMBLER AND THE LINKER LIVE IN `crate::linker` NOW, and this is
+    // the same two calls it used to make inline. Working the chain backwards
+    // from the processor, these are the last two steps before it and they are
+    // shared by every language that reaches machine code at build time - so
+    // they belong in one module rather than in the C driver, where Go's own
+    // protocol could never be declared beside them.
+    crate::linker::assemble(&o.assembler, &o.assembler_flags, &tmp_s, &obj)?;
     let _ = std::fs::remove_file(&tmp_s);
 
     if o.compile_only {
@@ -433,37 +442,27 @@ expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
     }
 
     let exe = o.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
-    run_tool(&o.linker, &[path_arg(&obj), "-o".into(), path_arg(&exe)])?;
+    // OURS WHERE OURS CAN DO IT.
+    //
+    // `crate::elf` writes ELF, so on an ELF host the whole link is ours and
+    // `crate::linker::OwnLinker` is the default. On Windows the output would
+    // have to be PE/COFF, which this tree cannot write yet, so the platform's
+    // linker is still called there and `crate::linker::PROTOCOLS` says so.
+    // `--linker ld` does not choose between the two; it names the program, and
+    // on an ELF host the program is this one.
+    let job = crate::linker::Job {
+        objects: vec![obj.clone()],
+        output: exe,
+        tool: o.linker.clone(),
+        flags: Vec::new(),
+    };
+    if cfg!(target_os = "linux") {
+        crate::linker::OwnLinker.link(&job)?;
+    } else {
+        crate::linker::SystemLinker.link(&job)?;
+    }
     let _ = std::fs::remove_file(&obj);
     Ok(produced)
-}
-
-fn path_arg(p: &std::path::Path) -> String {
-    p.display().to_string()
-}
-
-/// Run `as` or `cc`, and report what it said rather than only that it failed.
-/// A linker error nobody can see is a compiler that does not work for a reason
-/// nobody can find.
-fn run_tool(tool: &str, args: &[String]) -> Result<(), String> {
-    let out = std::process::Command::new(tool)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run `{tool}`: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let mut msg = format!("`{tool}` failed");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stderr.trim().is_empty() {
-        msg.push_str(":\n");
-        for line in stderr.lines().take(20) {
-            msg.push_str("  ");
-            msg.push_str(line);
-            msg.push('\n');
-        }
-    }
-    Err(msg)
 }
 
 /// Re-emit tokens as text. Line breaks follow the ORIGINAL line of each token

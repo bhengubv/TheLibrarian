@@ -26,10 +26,13 @@
 #                             every false green this project has had: the
 #                             failures are not failures, they are absences.
 #
-# WHAT IT DOES NOT RUN. The rows the register marks as reports rather than
-# gates - the sweeps over somebody else's tree. Their output is a work list
-# ordered by cost, and there is no number in them that means green. They are
-# named at the end so that nobody reads their absence as a claim.
+# IT RUNS EVERYTHING. Three rows used to be exempt - the sweeps over somebody
+# else's tree - on the grounds that their output is a work list and no number
+# in them means green. They were also the only harnesses asking real C whether
+# this compiler can build it, and they held two files it cannot. So the run
+# could print every suite green while the compiler failed on real code. A
+# declared gap explains a failure and does not recolour it, so they are gates,
+# and this run is red until they pass.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
@@ -187,8 +190,20 @@ run_row() {
       return $?
       ;;
     control-compiler)
-      ( cd "$SRC" && ONLY= BIN=$BIN CONTROL=$CONTROL_CMD WORK=$WORK/$name bash $cmd ) \
-        > "$log" 2>&1
+      # AND THE SYSROOT, WHICH IS WHY THIS ROW COULD NOT BE RUN BY HAND.
+      # The front-end report asks the toolchain standing next to it for the system
+      # include path, and on this host there is no such toolchain - so it takes
+      # SYSROOT instead, and the copy `make_sysroot` already puts in
+      # target/wsl-sysroot for the compiler's own suite is exactly it. Passed only off a
+      # host toolchain: where there is a real `cc`, its own built-in path is
+      # better than a copy of somebody else's.
+      local root=
+      if [ "$POSIX_HOW" != host ]; then
+        make_sysroot || return 1
+        root=$SYSROOT
+      fi
+      ( cd "$SRC" && ONLY= BIN=$BIN CONTROL=$CONTROL_CMD SYSROOT=$root \
+          WORK=$WORK/$name bash $cmd ) > "$log" 2>&1
       return $?
       ;;
     *)
@@ -207,7 +222,6 @@ mapfile -t ROWS < <("$BIN" harnesses --tsv)
 green=0; red=0; unasked=0
 asked_total=0; declared_total=0
 NOTES=""
-REPORTS=""
 
 printf '\n%-12s %-8s %-7s %-7s %s\n' SUITE RESULT ASKED WANTED ''
 printf '%-12s %-8s %-7s %-7s %s\n' ------------ -------- ------- ------- ''
@@ -217,10 +231,6 @@ for row in "${ROWS[@]}"; do
   [ -n "${name:-}" ] || continue
   [ -z "$ONLY" ] || [ "$ONLY" = "$name" ] || continue
 
-  if [ "$cases" = "0" ]; then
-    REPORTS="$REPORTS  $name: $cmd"$'\n'
-    continue
-  fi
   declared_total=$((declared_total + cases))
 
   gone=$(missing_for "$needs")
@@ -271,12 +281,6 @@ for row in "${ROWS[@]}"; do
 done
 
 echo
-if [ -n "$REPORTS" ]; then
-  echo "reported rather than gated - no number in these means green, so this run"
-  echo "does not claim anything about them:"
-  printf '%s' "$REPORTS"
-  echo
-fi
 if [ -n "$NOTES" ]; then
   printf '%s' "$NOTES"
   echo

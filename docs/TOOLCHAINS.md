@@ -1,15 +1,18 @@
 # Toolchains
 
 Where each of the ten languages lives on the development machine, as of
-2026-10-28. Recorded because finding them again is work, and because two of them
-took real effort to obtain.
+2026-11-17. Recorded because finding them again is work, because two of them
+took real effort to obtain, and because **this page being unread cost a
+download**: `tools/declared.sh` reported six missing toolchains in the distro,
+every one of them listed here, and a Swift install was already running before
+anybody read the row that says Swift 6.4.1 is in `/usr/local/swift`.
 
 | Language | Version | Location |
 | --- | --- | --- |
 | C | clang 21.1.6 · gcc 13.3.0 | Windows Swift toolchain `usr/bin/clang` · WSL `/usr/bin/gcc` · Windows MSVC `cl.exe` (BuildTools) |
 | C++ | g++ 13.3.0 | WSL `/usr/bin/g++` · Windows MSVC (BuildTools) |
-| C# | .NET SDK 10.0.401 | Windows `dotnet` |
-| Rust | 1.99.1 | Windows `~/.cargo/bin` (MSVC host) |
+| C# | .NET SDK 10.0.401 · 10.0.404 and 8.0.428 | Windows `dotnet` · WSL `~/.dotnet`, linked into `/usr/local/bin`. **10 is the one that matters**: the Collection targets `net10.0`, and 8.0 alone refuses it with NETSDK1045 |
+| Rust | 1.99.1 · 1.100.0 | Windows `~/.cargo/bin` (MSVC host) · WSL `~/.cargo/bin` |
 | Swift | 6.4.1 | Windows `%LOCALAPPDATA%\Programs\Swift` · WSL `/usr/local/swift` |
 | Java | OpenJDK 21.0.12 · JBR 25.0.3 | WSL `/usr/bin/java` · Windows `C:\Program Files\Android\Android Studio\jbr\bin` |
 | Kotlin | 2.4.21 | WSL `/usr/local/kotlinc` |
@@ -17,7 +20,42 @@ took real effort to obtain.
 | Python | 3.14 · 3.12 | Windows `C:\Python314` · WSL `/usr/bin/python3` |
 | ArkTS | SDK 26.0.0.38-Beta · 5.1.0.107 | WSL `/opt/ohos-sdk/unpacked` — see below · Windows `C:\Development\toolchains\arkts\sdk` |
 
-All ten verified by running them.
+All ten verified by running them, on both hosts.
+
+## What is on which host, and why it is not symmetrical
+
+The suite runs on Windows and in the distro, and `tools/declared.sh` asks all
+six of its declared routes on each. It needs nothing like six more toolchains
+to do that:
+
+| Route | Windows | WSL |
+| --- | --- | --- |
+| Swift | `%LOCALAPPDATA%\Programs\Swift`, through `vcvars64.bat` | `/usr/local/swift/usr/bin/swiftc`, nothing around it |
+| Java | Android Studio's JBR | `/usr/bin/javac`, `/usr/bin/javap` |
+| Kotlin | Android Studio's Kotlin plugin | `/usr/local/kotlinc` |
+| Go | `C:\Development\toolchains\go` | `/usr/local/go` |
+| Python | `C:\Python314` as `python` | `/usr/bin/python3` - **and the spelling matters** |
+| ArkTS | `C:\Development\toolchains\arkts\sdk` | `/opt/ohos-sdk/unpacked` |
+
+**Two of the six are the same bytes on both hosts.** The Kotlin compiler is a
+jar and ArkTS's compiler is JavaScript, so either host's copy runs under either
+host's JVM or node. They are installed twice here because they already were;
+nothing would break if one copy served both.
+
+**Three things cost time on the second host, and none of them was a toolchain.**
+`python` on Windows is `python3` in the distro, and a hardcoded spelling lost
+three suites every question they had. A default path of `/c/...` is `/mnt/c/...`
+in the distro, and two suites aborted before printing anything. And the SDKs are
+not the same release: OpenHarmony 26.0.0.38-Beta ships an `ets-loader`
+`tsconfig.json` with a trailing comma where 5.1.0.107 has none, so a strict JSON
+reader made the ArkTS route work on one machine and not the other over one byte.
+
+**And one lesson about this page.** `command -v` answers what is on PATH, not
+what is installed. Every one of the six was present in the distro and four of
+them were simply not on PATH - which a probe written around `command -v`
+reports identically to absent. The routes now DECLARE each tool's path, which is
+this project's own rule about a toolchain being a fact rather than ambient
+state, and it is the rule that would have prevented the whole detour.
 
 ## Notes that cost time
 

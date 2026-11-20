@@ -15,6 +15,17 @@
 //! declared here. A suite that quietly asks fewer questions than it used to
 //! is the shape of every false green this project has had.
 //!
+//! AND A LIST THAT IS TOTAL OVER THE SCRIPTS CAN STILL BE SILENT ABOUT THE
+//! SUBJECT. Every row below was green - 1783 of 1783 questions, eleven
+//! suites, nothing red - when the product was asked whether it did the three
+//! things it claims: detect a withheld capability, help free one, and compile
+//! ten languages for less than the tools people use. It detected nothing,
+//! because the detector had never been made to fire; it freed nothing,
+//! because `assess` says in its own help that it never lifts; and it is
+//! cheaper than the incumbent in one language of ten. None of that was a
+//! failing row, because none of it was a row. `hostages`, `freed` and
+//! `efficiency` are those three questions, and `efficiency` is red by nine.
+//!
 //! WHAT THESE TESTS CAN AND CANNOT PROVE. `cargo test` cannot run these
 //! harnesses: one of them takes half an hour, four of them want compilers for
 //! six languages, and one runs in a different operating system. What it can
@@ -39,7 +50,8 @@ pub struct Harness {
     /// What has to be on the machine before it can be asked.
     pub needs: Needs,
     /// What a run of it produces.
-    pub verdict: Verdict,
+    /// How many questions a green run of it asks.
+    pub cases: usize,
 }
 
 /// What a suite needs before it can say anything. Declared rather than
@@ -66,16 +78,22 @@ pub enum Needs {
     PosixToolchain,
 }
 
-/// What a run of a suite produces. The distinction matters: a report has no
-/// number that means green, and reading one as a gate is how a work list
-/// becomes a pass.
-pub enum Verdict {
-    /// Exits non-zero on any failure, and asks exactly this many questions.
-    Gate(usize),
-    /// Counts and causes, where the number IS the finding. Named here so
-    /// nobody mistakes it for a gate.
-    Report(&'static str),
-}
+/// THERE IS NO THIRD COLOUR, AND THERE USED TO BE.
+///
+/// Three rows carried a `Report` verdict: counts and causes, where the number
+/// WAS the finding and nothing exited non-zero. The runner named them at the
+/// end of every run and said in as many words that it claimed nothing about
+/// them, which sounded careful and was not.
+///
+/// Those three were the only harnesses pointed at code nobody here wrote.
+/// Between them they held two files the real compiler builds and ours cannot -
+/// so the tree could report every suite green while a C compiler failed on
+/// real C. A declared gap explains a failure; it does not recolour it. If the
+/// tests are green the thing works, and if it does not work the tests are red.
+///
+/// So the verdict is gone and the number it carried is all that is left: every
+/// row asks a fixed count of questions and fails the run on any of them. The
+/// three that became gates are red today, by one, one and two.
 
 /// The last line every gating harness prints, so that one runner can read all
 /// of them without knowing anything about their tables:
@@ -90,40 +108,69 @@ pub enum Verdict {
 pub const TALLY: &str = "tally %s asked=%d failed=%d";
 
 pub const HARNESSES: &[Harness] = &[
+    // THE BOTTOM LAYER AS ONE GATE. Ten rows, one per language, each asking
+    // whether OUR last step produces something the real runtime accepts -
+    // and nothing else. A suite total over the parts can be green while the
+    // subject of the claim is broken, so the claim gets its own gate.
+    Harness {
+        name: "layer",
+        runs: "tools/layer.sh",
+        asks: "for each of the ten languages, does our final step produce something the real runtime runs",
+        needs: Needs::OurBinary,
+        cases: 10,
+    },
+    // AND THE LAYER ABOVE IT, THE SAME WAY. Ten rows again, one per
+    // language, asking whether the instructions OUR emitter produces run.
+    // Seven are red: there is no emitter for those languages yet, and a gate
+    // written before the work is supposed to say so.
+    Harness {
+        name: "emitter",
+        runs: "tools/emitter.sh",
+        asks: "for each of the ten languages, do the instructions our emitter produces run",
+        needs: Needs::OurBinary,
+        cases: 10,
+    },
     Harness {
         name: "cargo",
         runs: "cargo test",
-        asks: "every claim the crate makes about itself, in process",
+        // AND TEN OF THEM ARE ONE PER LANGUAGE. There is one test per
+        // language asking whether this tree can produce a program in it and
+        // encode it, and each fails until that language can be. This suite
+        // read 721 passed, 0 failed while half the emitter layer did not
+        // exist, because nothing in it asked that question - a total green by
+        // omission. All ten pass now; the point of keeping them is that the
+        // next language to be added arrives red.
+        asks: "every claim the crate makes about itself, in process - including one per language that fails until that language can be emitted",
         needs: Needs::Programs(&["cargo"]),
-        verdict: Verdict::Gate(573),
+        cases: 788,
     },
     Harness {
         name: "collection",
         runs: "tools/collection.sh",
         asks: "every file of the frozen Collection: keyed, or refused with a named cause",
         needs: Needs::OurBinary,
-        verdict: Verdict::Gate(100),
+        cases: 100,
     },
     Harness {
         name: "ten",
         runs: "tools/ten.sh",
         asks: "ten languages, three questions each, through the CLI rather than in process",
         needs: Needs::OurBinary,
-        verdict: Verdict::Gate(30),
+        cases: 30,
     },
     Harness {
         name: "scanner",
         runs: "tools/scanner.sh",
         asks: "ten languages, seven change patterns each, against the text scanner",
         needs: Needs::OurBinary,
-        verdict: Verdict::Gate(67),
+        cases: 67,
     },
     Harness {
         name: "replay",
         runs: "tools/replay.sh",
         asks: "a constructed history per language, replayed commit by commit against known verdicts",
         needs: Needs::Programs(&["git"]),
-        verdict: Verdict::Gate(124),
+        cases: 124,
     },
     Harness {
         name: "declared",
@@ -134,51 +181,85 @@ pub const HARNESSES: &[Harness] = &[
 own tsc - named with their paths by `missing_tool`, because one of them is a jar \
 and two are reached through a batch file",
         ),
-        verdict: Verdict::Gate(34),
+        cases: 34,
     },
     Harness {
         name: "check",
         runs: "src/cc/check.sh",
         asks: "C programs compiled AND RUN, against what the control compiler does with them",
         needs: Needs::PosixToolchain,
-        verdict: Verdict::Gate(385),
+        cases: 394,
     },
     Harness {
         name: "classifier",
         runs: "tools/compiler.sh --self-test",
         asks: "the refusal classifier, over two files whose answers are known, in both directions",
         needs: Needs::ControlCompiler,
-        verdict: Verdict::Gate(3),
+        cases: 3,
     },
     Harness {
         name: "front-end",
         runs: "tools/compiler.sh",
         asks: "how much of a real C tree the front end reads, and what stopped the rest",
         needs: Needs::ControlCompiler,
-        verdict: Verdict::Report(
-            "the rate is a property of the tree it was pointed at, so there is no \
-number that means green - the work list is the output",
-        ),
+        cases: 331,
     },
     Harness {
         name: "sweep",
         runs: "src/cc/sweep.sh",
         asks: "every unit of a real tree parsed, with the failure causes grouped and counted",
         needs: Needs::PosixToolchain,
-        verdict: Verdict::Report(
-            "the same reason as `front-end`, which is the Windows-host route to this \
-question; twenty units failing for one cause is an afternoon and twenty causes is \
-a different project, and only the grouping says which",
-        ),
+        cases: 62,
     },
     Harness {
         name: "sweep-obj",
         runs: "src/cc/sweep-obj.sh",
         asks: "every unit of a real tree compiled to an object, with the causes grouped",
         needs: Needs::PosixToolchain,
-        verdict: Verdict::Report(
-            "a work list for the back end, ordered by how many units each cause costs",
+        cases: 62,
+    },
+    // THE THREE THAT ASK WHAT THE PRODUCT CLAIMS.
+    //
+    // Everything above this asks whether a part works: whether a surface
+    // moves when it should, whether an object is byte-identical, whether a
+    // refusal belongs to the tree or to us. All of it is necessary and none
+    // of it is the claim. Asked "are all the tests green" this register
+    // answered yes - 1783 of 1783 - and asked "so do we have a product" the
+    // answer was no, because not one of those questions was about detecting a
+    // withheld capability, freeing one, or costing less than the tool people
+    // use today. A suite can be total over its scripts and silent about its
+    // subject, and that is what these three close.
+    Harness {
+        name: "hostages",
+        runs: "tools/hostages.sh",
+        asks: "whether the hostage detector fires when a limit is really in force, and stays quiet when none is",
+        needs: Needs::OwnCheck(
+            "a Windows host. Two of the five limits can only be applied when a \
+process is created - an affinity mask and a priority class - which `start` does; the \
+other three the binary imposes on itself through a job object or a per-process state. \
+On Linux the equivalents are a cgroup's, and a process cannot put itself into one \
+without writing files that belong to the machine, so the route there is a harness \
+that creates the cgroup and launches the binary inside it",
         ),
+        cases: 15,
+    },
+    Harness {
+        name: "freed",
+        runs: "tools/freed.sh",
+        asks: "whether the lift frees what is ours, refuses what is not, reaches a child, and is worth something measured",
+        needs: Needs::OwnCheck(
+            "the same Windows host as `hostages`, and for the same reason: a lift \
+can only be proved against a restriction, and the restriction has to be applied from \
+outside the process for two of the three rows",
+        ),
+        cases: 10,
+    },
+    Harness {
+        name: "efficiency",
+        runs: "tools/efficiency.sh",
+        asks: "ten languages: is the same work cheaper through this tree than through the tool people use today",
+        needs: Needs::Programs(&["dotnet"]),
+        cases: 10,
     },
 ];
 
@@ -203,6 +284,13 @@ declared.sh and replay.sh - one table, so a row where two routes disagree is a \
 finding and not a typo",
     },
     Helper {
+        path: "tools/toolchains.sh",
+        is_not_a_suite_because: "the six declared toolchains and how to invoke each \
+one, sourced by declared.sh which asks whether their verdicts are right and by \
+efficiency.sh which asks what they cost - one table, two harnesses, for the same \
+reason patterns.sh is one table",
+    },
+    Helper {
         path: "tools/cc-via-wsl.sh",
         is_not_a_suite_because: "a control compiler for a Windows host, reached in the distro",
     },
@@ -210,6 +298,10 @@ finding and not a typo",
         path: "tools/librarian-via-windows.sh",
         is_not_a_suite_because: "our binary for a caller inside the distro, which is \
 how `check` crosses",
+    },
+    Helper {
+        path: "tools/arkhost.sh",
+        is_not_a_suite_because: "it BUILDS a runtime the arkts row borrows. The OpenHarmony SDK ships the Ark virtual machine as a shared library and no program that runs an `.abc`, so this compiles the twenty-line host that drives it - scaffolding beside `java` and `dotnet`, not a question about our output",
     },
     Helper {
         path: "src/cc/sysinclude.sh",
@@ -245,13 +337,9 @@ impl Needs {
 }
 
 impl Harness {
-    /// How many questions a green run asks, or 0 where there is no such
-    /// number because the suite is a report.
+    /// How many questions a green run asks.
     pub fn cases(&self) -> usize {
-        match self.verdict {
-            Verdict::Gate(n) => n,
-            Verdict::Report(_) => 0,
-        }
+        self.cases
     }
 
     /// The script in this tree that the command starts, if it names one.
@@ -300,9 +388,6 @@ pub fn harnesses_cmd(args: &[String]) -> Result<(), String> {
 
     for h in HARNESSES {
         println!("{:<11} {}", h.name, h.asks);
-        if let Verdict::Report(why) = h.verdict {
-            println!("{:<11} REPORTED, NOT GATED: {}", "", why);
-        }
         if let Needs::OwnCheck(what) = h.needs {
             println!("{:<11} needs {}", "", what);
         }
@@ -424,6 +509,34 @@ register so that the two cannot disagree"
 }
 
 #[test]
+fn every_row_is_a_gate_and_the_runner_needs_no_switch_to_reach_one() {
+    // THE SHAPE THAT MADE A FALSE GREEN POSSIBLE, ASSERTED AWAY.
+    //
+    // Three rows used to be reports: no exit status anybody read, no number
+    // that meant green, named at the end of a run with a sentence saying the
+    // run claimed nothing about them. They were also the only harnesses
+    // pointed at somebody else's code, and they held two real failures. So the
+    // tree could print every suite green while the compiler could not build
+    // real C.
+    //
+    // Every row is a gate now, which means the runner reaches all of them with
+    // no switch and no second code path - and a REPORTS=1 flag would be
+    // exactly the hole this closed, so its absence is asserted too.
+    let runner = std::fs::read_to_string("tools/all.sh").expect("tools/all.sh");
+    assert!(
+        !runner.contains("REPORTS"),
+        "the runner has a switch for rows it does not gate, and there are none"
+    );
+    for h in HARNESSES {
+        assert!(
+            h.cases > 0,
+            "{} is in the register with no number, so nothing it finds can fail a run",
+            h.name
+        );
+    }
+}
+
+#[test]
 fn the_names_and_the_commands_are_each_unique() {
     let mut names: Vec<&str> = HARNESSES.iter().map(|h| h.name).collect();
     names.sort();
@@ -451,19 +564,12 @@ fn every_row_says_how_many_questions_it_asks_or_why_it_has_no_number() {
             !h.name.is_empty() && !h.asks.is_empty(),
             "a row with no sentence"
         );
-        match h.verdict {
-            Verdict::Gate(n) => assert!(
-                n > 0,
-                "{} is a gate that asks nothing; a suite with no questions is not a \
-finish line",
-                h.name
-            ),
-            Verdict::Report(why) => assert!(
-                !why.is_empty(),
-                "{} is reported rather than gated and does not say why",
-                h.name
-            ),
-        }
+        assert!(
+            h.cases > 0,
+            "{} asks nothing; a suite with no questions is not a finish line, and \
+`no number means green here` is how two real failures stayed out of the count",
+            h.name
+        );
         if let Needs::Programs(p) = h.needs {
             assert!(!p.is_empty(), "{} needs programs and names none", h.name);
         }

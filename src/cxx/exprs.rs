@@ -113,6 +113,7 @@ impl<'a> Lower<'a> {
             ty: cty,
             offset: 0,
             is_param,
+            vla_size: None,
         });
         self.refs.push(t.is_ref());
         self.local_ty.push(t.clone());

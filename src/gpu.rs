@@ -519,6 +519,46 @@ const INT8_MAC_PER_ITER: f64 = 32.0;
 /// vendor counts it when printing a peak figure on a datasheet.
 const FLOPS_PER_FMA: f64 = 2.0;
 
+/// THE TIMED WINDOW, AND THE CORES READ IT TOO.
+///
+/// A dispatch of a few milliseconds is mostly launch cost and mostly clock
+/// transition; one of a few hundred is long enough that the operating system's
+/// watchdog starts taking an interest. Forty is the compromise this module
+/// settled on, and `crate::assessments` now times the cores' own loops to the
+/// same figure - because the two rates are divided into each other and
+/// published as what offloading buys, and two readings taken over windows an
+/// order of magnitude apart are not a ratio.
+pub const ARITHMETIC_WINDOW_S: f64 = 0.040;
+
+/// THE WARM-UP BEFORE AN OPENING READING, AND THE CORES READ IT TOO.
+///
+/// The reason is written out at the warm-up itself: a unit at rest sits in a
+/// low power state and ramps up when work arrives, so a cold opening reading
+/// and a hot closing one are not readings of the same device. It is the cores'
+/// reason as well, and they had no warm-up at all - which is the defect that
+/// made the published processor-to-graphics ratio a measurement of the control
+/// ratio rather than of the two units.
+pub const WARM_MS: u64 = 200;
+
+/// HOW MANY TIMES EACH WINDOW IS RUN, AND THE CORES READ IT TOO.
+///
+/// The fastest run is reported, because every source of error here adds time -
+/// a preemption, the driver's own bookkeeping, another process on the same
+/// unit - so the shortest window is the least contaminated one. The minimum of
+/// three samples of a noisy quantity is closer to the quantity than the
+/// minimum of two.
+///
+/// IT WAS TWO HERE AND THREE ON THE CORES FOR ONE ASSESSMENT, which is how the
+/// lesson arrived. Fixing the cores' timing took their rate from a spread of
+/// 1.49x to 1.10x over five assessments and left the graphics unit's at 1.24x,
+/// so the whole of the remaining scatter in the published ratio had simply
+/// moved to whichever side still had the weaker instrument. A convention is
+/// not shared until every part of it is.
+///
+/// This is the measurement count only. A calibration and a device probe stay
+/// at two: neither is published, and both exist to size the thing that is.
+pub const ARITHMETIC_TRIES: usize = 3;
+
 /// One device that was probed, and what it managed.
 struct Probed {
     device: Handle,
@@ -1362,8 +1402,11 @@ fn arithmetic(
     // translation layer busy for a minute, and a dispatch long enough to look
     // like a hang is one the driver is reset out from under.
     ready.run(64)?;
+    // TWO, NOT `ARITHMETIC_TRIES`. This sizes the window rather than being
+    // published in it, and a calibration that is wrong by a tenth moves the
+    // window by a tenth - which the two-length control then cancels anyway.
     let calib = ready.best(PROBE_ITERS, 2)?;
-    let n = calibrated_iters(calib, PROBE_ITERS, 0.040);
+    let n = calibrated_iters(calib, PROBE_ITERS, ARITHMETIC_WINDOW_S);
 
     // THE UNIT IS BROUGHT TO ITS WORKING CLOCK BEFORE THE OPENING MEASUREMENT.
     //
@@ -1375,14 +1418,14 @@ fn arithmetic(
     // reads as a failed control, when all it was was a clock that had not woken
     // up yet. The decay row is only worth having if both ends of it measure a
     // working device.
-    let warm_for = if decay { 200 } else { 60 };
+    let warm_for = if decay { WARM_MS } else { 60 };
     let warm = Instant::now();
     while warm.elapsed() < Duration::from_millis(warm_for) {
         ready.run(n)?;
     }
 
-    let t_n = ready.best(n, 2)?;
-    let t_2n = ready.best(n * 2, 2)?;
+    let t_n = ready.best(n, ARITHMETIC_TRIES)?;
+    let t_2n = ready.best(n * 2, ARITHMETIC_TRIES)?;
     if !ready.wrote_something() {
         return Err(
             "the kernel reported success and left the output buffer empty, so \
@@ -1410,8 +1453,8 @@ to report",
         while started.elapsed() < Duration::from_millis(500) {
             ready.run(n)?;
         }
-        let t_n_late = ready.best(n, 2)?;
-        let t_2n_late = ready.best(n * 2, 2)?;
+        let t_n_late = ready.best(n, ARITHMETIC_TRIES)?;
+        let t_2n_late = ready.best(n * 2, ARITHMETIC_TRIES)?;
         rate_from_pair(ready.global, n, ops_per_iter, t_n_late, t_2n_late).unwrap_or(0.0)
     } else {
         0.0

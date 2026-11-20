@@ -47,6 +47,17 @@ cargo run -- surface <a file>
 
 One file, every declaration it publishes, and the reason for any refusal.
 
+```bash
+cargo run -- access
+cargo run -- free --apply -- <your build command>
+```
+
+What this process may use of the machine it is on - reachable processors, a
+rate or memory cap, the scheduler queue, the speed throttle - and then the
+three of those that belong to the process, lifted, with the build run
+afterwards so that it inherits the lift. The same workload is measured before
+and after, because a lift that moves a row and not the machine is not a lift.
+
 On this repository, with one **comment** added to `src/identity.rs` between the
 two runs:
 
@@ -610,8 +621,11 @@ and so cannot know what a compile costs.
 | Module | What it does |
 | --- | --- |
 | **Assessments** | Inventories every hardware resource on a device and determines which of its limits are physical and which are imposed. |
+| **Access** | What this process may actually use of that machine, which is a different number. Five rows, each liftable or with its owner named. |
 | **Benchmarking** | Before-and-after measurement, for both the hardware and the compiled output. Owns the determinism gate. |
 | **Compilations** | The front ends and lowering paths for the language range. |
+| **Linker** | The last step for the five languages that reach machine code at build time. Two protocols, not five: the platform's linker, and Go's own. **Ours on ELF, end to end** - `src/cc/check.sh` links and runs 394 programs against static glibc with no `ld` involved, 394 passed and 0 failed. PE/COFF is the remaining distance there, and for Go the object format is read now, leaving `runtime.pclntab` and the moduledata. |
+| **Packager** | The last step for the other five, which stop at a bytecode container. Four containers, because Java and Kotlin stop at the same `.class` files. **All four are written now**, each verified by the real reader: `javap` for a class file, CPython itself for a `.pyc`, `ark_disasm` for an `.abc`. |
 | **Catalogue** | The memory. Persistent, content-addressed, grows across runs. Never starts empty. |
 | **Citations** | What one piece of work depends on, and what it reads of it: the interface a dependency publishes, never its artifacts. |
 | **Collection** | Frozen, versioned test programs per language, with the change patterns that language's cost actually hides behind. The control. |
@@ -656,10 +670,57 @@ A run is green only if all three hold:
   lost them, not passed them - the failures are not failures, they are
   absences, and that is the shape of every false green this project has had.
 
-Three rows are REPORTS rather than gates - the sweeps over somebody else's
-tree. Their output is a work list ordered by what each cause costs, and there
-is no number in them that means green, so the runner names them and claims
-nothing about them.
+**There are no rows that are not gates, and there used to be three.** The
+sweeps over somebody else's tree printed counts and causes and claimed
+nothing, which sounded careful and was not: they were the only harnesses
+pointed at code nobody here wrote, and between them they held two files the
+real compiler builds and ours could not. The tree printed every suite green
+while a C compiler failed on real C. A declared gap explains a failure; it
+does not recolour one.
+
+**And a list that is total over its scripts can still be silent about its
+subject.** Every suite was green - 1783 of 1783 questions - when the product
+was asked whether it does the three things this page claims. It detected no
+withheld capability, because the detector had never been made to fire; it
+freed none, because `assess` says in its own help that it never lifts; and it
+is cheaper than the incumbent in one language of ten. None of that was a
+failing row, because none of it was a row. Three gates now ask those
+questions directly:
+
+| gate | asks | today |
+| --- | --- | --- |
+| `hostages` | does the detector fire when a limit is really in force, and stay quiet when none is | **15 of 15** |
+| `freed` | does the lift free what is ours, refuse what is not, reach a child, and buy something measured | **10 of 10** |
+| `efficiency` | ten languages: is the same work cheaper through this tree than through the tool people use today | **7 of 10** |
+
+`efficiency` is the one number on this page that matters, and **what it counts
+is not all the same strength of evidence.** Reading seven PASSes as one claim
+would be the dishonesty the gate was built to prevent, so every row prints the
+tier it was measured at:
+
+| tier | what was compared | rows |
+| --- | --- | --- |
+| **history** | a real repository replayed commit by commit, both rules run, every served artifact byte-compared | **C and C++ - and both FAIL**, at 2.18x and 7.29x |
+| **build** | a whole project built against the same project recognised | C# |
+| **unit** | one unit's published surface derived against the same surface recognised | Java, Kotlin, Swift, Go, Python, ArkTS |
+
+So the honest summary of today's run: **the mechanism is cheaper per unit in
+nine languages, one of them at project level, and no language has been shown
+cheaper over real history.** The two rows that were asked the hard question are
+the two that fail, and they stay in the table so that no green run of it can be
+read as a win.
+
+Rust is the third failure and the only language with nothing to key: its
+toolchain publishes no usable surface - 046 rejected `.rmeta`, 053 and 054
+measured why - so the scanner is its route, and a scan is not a compile.
+
+The six unit-tier rows needed no compiler of our own. Each drives the
+language's own toolchain, keys what it publishes, and skips the toolchain when
+the sources have not moved: **8362x for Java, 30753x for Kotlin, 6456x for
+Swift, 3242x for ArkTS, 872x for Go, 371x for Python**, each the median of
+three runs against three derivations, with the cost of a miss printed beside
+it. What is left is to replay them, which is hours per language and the only
+tier that settles anything.
 
 ## Status
 
@@ -671,6 +732,7 @@ What is established, with the measurement attached:
 
 | | |
 | --- | --- |
+| A withheld capability, found and freed | **The detector was blind to the clearest case there is, and a control found it in a minute.** Started under a Windows affinity mask of two processors - the mask read back as 3 against a system mask of 255, so the restriction was provably in force - `librarian assess` reported `cpu.logical 8 physical` and `imposed: none found`, while six of the eight were unreachable. Everything above it then plans against eight, so `--jobs auto` starts eight compilers on two processors. `librarian access` asks the question the inventory never did: how many of the machine's processors are reachable, whether a job object or cgroup caps the processor time or the memory, where the process sits in the scheduler, and whether the platform is deliberately running it slowly. `librarian free --apply` lifts the three that belong to the process - the mask, the priority class, the execution-speed throttle - **measured at 2.77x and 3.51x on the same workload before and after**, and a child started afterwards inherits the lift, which is the only reason lifting is worth doing. The two that do not belong to it - a job object's rate and memory caps, which cannot be relaxed from inside the job by anyone - are reported with their owner rather than pretended at. Every row is proved in both directions by `tools/hostages.sh`: the limit really in force and the row firing, nothing in force and no row crying wolf. **The rows are readings and not facts**, so no catalogue is invalidated: the same source under a two-processor mask produces byte-identical objects and merely takes longer, which is this project's own rule that an identity is over what can change an output. |
 | Determinism gate | **Passing for C#, Swift and C — on Windows and on Linux.** Each language needed a different piece of embedded provenance turned off; C's holds without debug information. On Linux C needs **no flag at all**, where Windows needs `-mno-incremental-linker-compatible` to stop clang writing a clock into the COFF header. Debug information leaks the working directory on both. |
 | Recognition | **4.2 ms** against a 5.5 s compile on a one-project tree — 1313x cheaper, and a build that recognises nothing pays 0.2% for the bookkeeping. |
 | Propagation | **Six of nine** change patterns rebuilt a library and left its dependent on the shelf, with no disagreement against the control. |

@@ -14,6 +14,35 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// THE CHAIN, BOTTOM UP: from the processor backwards, which is the order it
+// was built in and the order it has to be read in. Each hands its output to
+// the one above it, and `elf` is the only one of them nothing else in this
+// list depends on, because it is where the chain meets the machine. The
+// other modules here are alphabetical; these eight are not a set anybody
+// can reorder without saying why.
+mod elf;
+mod ehframe;
+mod x64;
+mod coff;
+mod goobj;
+mod gobuiltins;
+mod gopcln;
+mod golink;
+mod golayout;
+mod gomodule;
+mod goblocks;
+mod gogcprog;
+mod goimage;
+mod linker;
+mod abc;
+mod arkbc;
+mod packager;
+mod emitter;
+mod lowering;
+mod binder;
+mod parser;
+mod lexer;
+mod access;
 mod assessments;
 mod benchmarking;
 mod build;
@@ -32,6 +61,19 @@ mod libclang;
 mod marginalia;
 mod native;
 mod normalise;
+// The container formats `packager` writes itself.
+mod tokens;
+mod arkts;
+mod python;
+mod go;
+mod rustfe;
+mod swift;
+mod classfile;
+mod java;
+mod jvm;
+mod kotlin;
+mod pyc;
+mod pycode;
 mod report;
 mod scan;
 mod schedule;
@@ -193,6 +235,47 @@ librarian assess [--catalogue <dir>] [--path <dir>]...
   Until this has been run, builds record the machine as unmeasured - which is
   a different identity, deliberately.
 
+  IT DESCRIBES THE MACHINE AND NOT THIS PROCESS'S ACCESS TO IT, and that
+  distinction cost a defect: under a two-processor affinity mask this reported
+  `cpu.logical 8 physical` and `imposed: none found`. `librarian access` is
+  the other question and `librarian free` lifts what is ours of it.
+
+librarian access [--tsv]
+
+  What this process may use of the machine it is on, which is not the same
+  question as what the machine has. Five rows: how many processors are
+  reachable, whether a rate cap or a memory cap is in force, where it sits in
+  the scheduler, and whether the platform is deliberately running it slowly.
+
+  It exists because `assess` got this wrong. Under a Windows affinity mask of
+  two processors - the mask read back as 3 against a system mask of 255, so
+  the restriction was provably in force - `assess` reported `cpu.logical 8
+  physical` and `imposed: none found`, while six of the eight were
+  unreachable. Everything above then plans against eight, so `--jobs auto`
+  starts eight compilers on two processors.
+
+  Cheap on purpose: no bandwidth probe, no dispatch, no write to the disk, so
+  a positive control can afford to run it five ways.
+
+librarian free [--apply] [--tsv] [-- <command> [args...]]
+
+  What is withheld from this process, and whose the remedy is. With --apply,
+  lift the ones that are ours and measure what the lift bought.
+
+  A process's own affinity mask, priority class and execution-speed throttle
+  belong to the process: lifting them changes this program and nothing else,
+  and a child inherits the lift - which is what `-- <command>` is for, so the
+  build that follows runs on the whole machine.
+
+  A job object's or a cgroup's rate and memory caps were set from outside and
+  cannot be relaxed from inside. Those are reported with their owner instead
+  of pretended at. Nothing here touches a system setting, a security setting
+  or another process.
+
+  --apply runs the same workload before and after and prints both figures,
+  because a lift that moves a row and not the machine's behaviour is not a
+  lift. That is gate 3 and not a flourish.
+
 librarian scan <dir> [--language <name>] [--per-file] [--catalogue <dir>]
                [--refusals N]
 
@@ -258,6 +341,21 @@ librarian languages
   thing somebody can check, and the one that is missing named in a sentence.
   Ends with a single count, because \"ten languages have a route\" and \"ten
   languages are done\" are different sentences and this is the difference.
+
+librarian stages
+
+  The chain from the processor backwards, for all ten languages: where
+  each build ENDS, and what the last step that is ours actually is.
+
+  Five languages reach machine code at build time and every one of them
+  ends at a linker - but there are two linkers, not five: C, C++, Rust
+  and Swift hand off to the platform's, and Go has its own. Five stop at
+  a bytecode container and something else does the last mile - four
+  containers, because Java and Kotlin stop at the same `.class` files.
+
+  Two of those six final steps are written here. The rest are declared
+  and refuse by name: a stage with no caller is code nobody runs, and a
+  stage nobody declared is a gap nobody sees.
 
 librarian harnesses [--tsv]
 
@@ -417,6 +515,20 @@ fn main() {
             }
             return;
         }
+        "access" => {
+            if let Err(e) = access::access_cmd(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "free" => {
+            if let Err(e) = access::free_cmd(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         "scan" => {
             if let Err(e) = scan::run(&args[1..]) {
                 eprintln!("error: {e}");
@@ -426,6 +538,169 @@ fn main() {
         }
         "interface" => {
             if let Err(e) = declared::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // THE GO SIDE OF THE LINKER, AS FAR AS IT GOES. Reports what is in
+        // a Go object rather than linking it, because linking needs the
+        // pclntab and the moduledata that `crate::goobj` names.
+        // THE FOURTH CONTAINER. Writes an `.abc` the SDK's own reader reads
+        // back, which is the standard the other three are held to.
+        "abc" => {
+            let out = args.get(1).map(String::as_str).unwrap_or("out.abc");
+            if let Err(e) = abc::write_cmd(std::path::Path::new(out), args.get(2).map(String::as_str)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // THE EMITTER LAYER'S OWN COMMAND. One shape for all ten languages:
+        // three go through the front end this tree has, and seven refuse by
+        // name saying what would have to be written. `tools/emitter.sh` is
+        // ten rows over this.
+        "emit" => {
+            let Some(lang) = args.get(1) else {
+                eprintln!("error: emit needs a language");
+                std::process::exit(2);
+            };
+            let out = match args.iter().position(|a| a == "-o") {
+                Some(i) => match args.get(i + 1) {
+                    Some(v) => std::path::PathBuf::from(v),
+                    None => {
+                        eprintln!("error: -o needs a path");
+                        std::process::exit(2);
+                    }
+                },
+                None => std::path::PathBuf::from("a.out"),
+            };
+            if let Err(e) = emitter::emit_cmd(lang, &out) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // The table a Go executable needs beyond the sum of its objects.
+        "gopcln" => {
+            let out = args.get(1).map(String::as_str).unwrap_or("pclntab.bin");
+            if let Err(e) = gopcln::write_cmd(std::path::Path::new(out)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // A `.pyc` CPython imports and RUNS - a module with a nested
+        // function, not a store of a constant.
+        "pyc" => {
+            let out = args.get(1).map(String::as_str).unwrap_or("m.pyc");
+            if let Err(e) = pyc::write_cmd(std::path::Path::new(out)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // A class a JVM EXECUTES, not one javap merely reads.
+        "class" => {
+            let name = args.get(1).map(String::as_str).unwrap_or("Demo");
+            let text = args.get(2).map(String::as_str).unwrap_or("librarian 7");
+            let dir = std::path::Path::new(".");
+            if let Err(e) = classfile::write_cmd(name, text, dir) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // The Windows half of the Linker: COFF in, PE out.
+        "link-pe" => {
+            let objs: Vec<std::path::PathBuf> = args[1..]
+                .iter()
+                .take_while(|a| *a != "-o" && *a != "--entry")
+                .filter(|a| !a.starts_with("--"))
+                .map(std::path::PathBuf::from)
+                .collect();
+            let out = match args.iter().position(|a| a == "-o") {
+                Some(i) => match args.get(i + 1) {
+                    Some(v) => std::path::PathBuf::from(v),
+                    None => {
+                        eprintln!("error: -o needs a path");
+                        std::process::exit(2);
+                    }
+                },
+                None => std::path::PathBuf::from("a.exe"),
+            };
+            let entry = match args.iter().position(|a| a == "--entry") {
+                Some(i) => args.get(i + 1).cloned().unwrap_or_else(|| "mainCRTStartup".into()),
+                None => "mainCRTStartup".to_string(),
+            };
+            if let Err(e) = coff::link(&objs, &out, &entry) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // Resolution across every package a Go program pulls in.
+        "golink" => {
+            let Some(cfg) = args.get(1) else {
+                eprintln!("error: golink needs the path to an importcfg.link");
+                std::process::exit(2);
+            };
+            let pkgs = match golink::importcfg(std::path::Path::new(cfg)) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = golink::report_cmd(&pkgs) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "goobj" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("error: goobj needs a path to a Go object or archive");
+                std::process::exit(2);
+            };
+            if let Err(e) = goobj::read_cmd(std::path::Path::new(path)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            // Every other arm returns here. Leaving this one to fall
+            // through printed the whole usage text after a successful
+            // report, which reads as a failure.
+            return;
+        }
+        "link" => {
+            let objs: Vec<std::path::PathBuf> = args[1..]
+                .iter()
+                .take_while(|a| *a != "-o")
+                // A FLAG IS NOT AN OBJECT. `--explain` was taken as a
+                // path and the linker refused it as "not an ELF file",
+                // which is a true sentence about the wrong thing.
+                .filter(|a| !a.starts_with("--"))
+                .map(std::path::PathBuf::from)
+                .collect();
+            let out = match args.iter().position(|a| a == "-o") {
+                Some(i) => match args.get(i + 1) {
+                    Some(v) => std::path::PathBuf::from(v),
+                    None => {
+                        eprintln!("error: -o needs a path");
+                        std::process::exit(2);
+                    }
+                },
+                None => std::path::PathBuf::from("a.out"),
+            };
+            let explain = args.iter().any(|a| a == "--explain");
+            if let Err(e) = elf::link(&objs, &out, explain) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "stages" => {
+            if let Err(e) = packager::stages_cmd() {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

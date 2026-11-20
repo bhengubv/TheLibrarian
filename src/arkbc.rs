@@ -1,0 +1,408 @@
+//! Ark bytecode, encoded from the stack form.
+//!
+//! [`crate::emitter::VmBytecode`]'s implementation for ArkTS. The container
+//! is [`crate::abc`]; this produces the instructions to put in it.
+//!
+//! ## Measured off a real file, opcode by opcode
+//!
+//! `es2abc` was asked to compile
+//!
+//! ```text
+//! var a = 3; var b = 4; print("librarian " + (a + b));
+//! ```
+//!
+//! `ark_disasm` gave the mnemonics and the bytes of its `func_main_0` gave
+//! the numbers. That is the only way to get them: the ISA assigns opcodes by
+//! position in a table generated at build time, so there is no document to
+//! read them off, and a wrong one is a container the runtime either rejects
+//! or - worse - runs.
+//!
+//! What the file settled, and none of it was guessable:
+//!
+//! - `ldai` is **0x62** and takes a four-byte immediate.
+//! - `add2` is **0x0a**, an inline-cache slot and a register.
+//! - **`add2 slot, v` computes `acc = v + acc`.** The REGISTER is the
+//!   left operand. The other way round gives `7librarian ` for the gate's
+//!   program, which is a wrong answer that still prints.
+//! - `ldglobalvar` is 0x41 and `stglobalvar` 0x7f, both with a two-byte slot
+//!   and a two-byte string index - a different operand shape from
+//!   `tryldglobalbyname`, whose slot is one byte.
+//!
+//! ## A register machine wearing a stack form
+//!
+//! Ark has an accumulator and numbered registers, so the stack form's
+//! operands live in `v0`, `v1`, ... and the depth is a register number. That
+//! is a translation rather than an impedance mismatch: every push is a `sta`
+//! and every binary operation loads the top into the accumulator and names
+//! the one below it.
+//!
+//! ## Conversion is the language's own
+//!
+//! `IntToStr` could be nothing here, because `"a" + 7` in JavaScript already
+//! produces `"a7"` and the concatenation that follows would convert anyway.
+//! It is emitted as `"" + value` instead - the same `add2`, against an empty
+//! string - because a stack form that says "convert" and an encoder that
+//! quietly does not is a form whose operations do not mean what they say.
+
+use crate::abc::{self, Method};
+use crate::lowering::{Op, StackProgram};
+
+/// The opcodes, read out of a file `es2abc` produced on this machine.
+pub mod op {
+    /// `acc = reg + acc`. An inline-cache slot and a register.
+    pub const ADD2: u8 = 0x0a;
+    /// Call what is in the accumulator with one argument from a register.
+    pub const CALLARG1: u8 = 0x2a;
+    /// Load a string constant into the accumulator, by region index.
+    pub const LDA_STR: u8 = 0x3e;
+    /// Load a global by name, without asserting that it exists.
+    pub const TRYLDGLOBALBYNAME: u8 = 0x3f;
+    /// Load a register into the accumulator.
+    pub const LDA: u8 = 0x60;
+    /// Store the accumulator into a register.
+    pub const STA: u8 = 0x61;
+    /// Load a four-byte immediate integer into the accumulator.
+    pub const LDAI: u8 = 0x62;
+    /// Return with no value.
+    pub const RETURN_UNDEFINED: u8 = 0x65;
+}
+
+/// What the encoder produced: the body, the strings it refers to, and how
+/// many registers it used.
+pub struct Encoded {
+    /// The instructions.
+    pub code: Vec<u8>,
+    /// The strings, in the order a `lda.str` or `tryldglobalbyname` operand
+    /// indexes them. This is the method-string-literal region index, and the
+    /// operands are POSITIONS in it rather than file offsets.
+    pub strings: Vec<String>,
+    /// How many registers the body uses.
+    pub registers: u32,
+}
+
+/// A body being built.
+struct Builder {
+    code: Vec<u8>,
+    strings: Vec<String>,
+    /// How many operands are live, which is also the next free register.
+    depth: u32,
+    /// The highest register touched, plus one.
+    registers: u32,
+    /// The next inline-cache slot. Every site that can be specialised needs
+    /// its own, and the control's run from zero upwards across the function.
+    slot: u32,
+}
+
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            code: Vec::new(),
+            strings: Vec::new(),
+            depth: 0,
+            registers: 0,
+            slot: 0,
+        }
+    }
+
+    /// The index of a string in the region index, adding it if it is new.
+    fn string(&mut self, s: &str) -> Result<u16, String> {
+        if let Some(i) = self.strings.iter().position(|x| x == s) {
+            return Ok(i as u16);
+        }
+        let at = self.strings.len();
+        if at > u16::MAX as usize {
+            return Err("more than 65,535 strings, and the operand is two bytes".into());
+        }
+        self.strings.push(s.to_string());
+        Ok(at as u16)
+    }
+
+    /// The next inline-cache slot.
+    ///
+    /// One byte in every instruction this encoder emits, so a program with
+    /// more than 256 cacheable sites needs the wide forms. Refused rather
+    /// than wrapped: a slot that collides with another site's is a cache
+    /// that answers for the wrong instruction.
+    fn next_slot(&mut self) -> Result<u8, String> {
+        let s = self.slot;
+        if s > 0xff {
+            return Err("more than 256 inline-cache sites, which needs the \
+wide form of these instructions. A wrapped slot is a cache answering for \
+another instruction"
+                .into());
+        }
+        self.slot += 1;
+        Ok(s as u8)
+    }
+
+    /// A register number, checked against the one-byte operand.
+    fn reg(&mut self, n: u32) -> Result<u8, String> {
+        if n > 0xff {
+            return Err(format!(
+                "register v{n} does not fit the one-byte operand these \
+instructions carry"
+            ));
+        }
+        self.registers = self.registers.max(n + 1);
+        Ok(n as u8)
+    }
+
+    /// Store the accumulator into the next free register.
+    fn push_acc(&mut self) -> Result<(), String> {
+        let r = self.reg(self.depth)?;
+        self.code.push(op::STA);
+        self.code.push(r);
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// `acc = v{left} + acc`, where the accumulator already holds the right.
+    fn add_reg(&mut self, left: u32) -> Result<(), String> {
+        let slot = self.next_slot()?;
+        let r = self.reg(left)?;
+        self.code.push(op::ADD2);
+        self.code.push(slot);
+        self.code.push(r);
+        Ok(())
+    }
+}
+
+/// Encode a stack-form program as the body of `func_main_0`.
+pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
+    // The form's own arithmetic first, so a program that cannot balance does
+    // not become a register count the runtime trusts.
+    program.depth()?;
+
+    let mut b = Builder::new();
+    for o in &program.ops {
+        match o {
+            Op::Int(v) => {
+                b.code.push(op::LDAI);
+                b.code.extend(v.to_le_bytes());
+                b.push_acc()?;
+            }
+            Op::Str(s) => {
+                let i = b.string(s)?;
+                b.code.push(op::LDA_STR);
+                b.code.extend(i.to_le_bytes());
+                b.push_acc()?;
+            }
+            Op::AddInt | Op::Concat => {
+                if b.depth < 2 {
+                    return Err("an addition with fewer than two operands".into());
+                }
+                let right = b.depth - 1;
+                let left = b.depth - 2;
+                let rr = b.reg(right)?;
+                b.code.push(op::LDA);
+                b.code.push(rr);
+                b.add_reg(left)?;
+                // The result replaces the pair.
+                b.depth = left;
+                b.push_acc()?;
+            }
+            Op::IntToStr => {
+                // `"" + value`, which is the language's own conversion and
+                // the same instruction the concatenation uses.
+                if b.depth < 1 {
+                    return Err("a conversion with nothing to convert".into());
+                }
+                let value = b.depth - 1;
+                let empty = b.string("")?;
+                let scratch = b.depth;
+                let sr = b.reg(scratch)?;
+                b.code.push(op::LDA_STR);
+                b.code.extend(empty.to_le_bytes());
+                b.code.push(op::STA);
+                b.code.push(sr);
+                let vr = b.reg(value)?;
+                b.code.push(op::LDA);
+                b.code.push(vr);
+                b.add_reg(scratch)?;
+                // Back where the value was; the depth never moved.
+                b.depth = value;
+                b.push_acc()?;
+            }
+            Op::PrintLine => {
+                if b.depth < 1 {
+                    return Err("a print with nothing to print".into());
+                }
+                let value = b.depth - 1;
+                let name = b.string("print")?;
+                let load = b.next_slot()?;
+                b.code.push(op::TRYLDGLOBALBYNAME);
+                b.code.push(load);
+                b.code.extend(name.to_le_bytes());
+                // `tryldglobalbyname` leaves the callee in the accumulator,
+                // which is exactly where `callarg1` wants it - so unlike the
+                // JVM and CPython there is nothing to reorder.
+                let call = b.next_slot()?;
+                let vr = b.reg(value)?;
+                b.code.push(op::CALLARG1);
+                b.code.push(call);
+                b.code.push(vr);
+                b.depth = value;
+            }
+            Op::Return => b.code.push(op::RETURN_UNDEFINED),
+        }
+    }
+
+    if !matches!(program.ops.last(), Some(Op::Return)) {
+        b.code.push(op::RETURN_UNDEFINED);
+    }
+
+    Ok(Encoded {
+        code: b.code,
+        strings: b.strings,
+        registers: b.registers,
+    })
+}
+
+/// The whole `.abc`, with the encoded body in its global record.
+pub fn file(program: &StackProgram) -> Result<abc::AbcFile, String> {
+    let e = encode(program)?;
+    Ok(abc::AbcFile {
+        version: abc::VERSION_24,
+        records: vec![abc::Record {
+            name: "L_GLOBAL;".into(),
+            access_flags: 1,
+            source_lang: abc::lang::ECMASCRIPT,
+            methods: vec![Method {
+                name: "func_main_0".into(),
+                access_flags: 264,
+                num_vregs: e.registers,
+                // An ECMAScript entry point takes three, and they are not the
+                // registers above: `num_vregs` and `num_args` are counted
+                // separately by the format.
+                num_args: 3,
+                code: e.code,
+                try_blocks: Vec::new(),
+                debug: None,
+                annotations: Vec::new(),
+            }],
+            fields: Vec::new(),
+            annotations: Vec::new(),
+            source_file: None,
+        }],
+        literal_arrays: Vec::new(),
+        string_literals: e.strings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// THE ADDITION IS IN THE BODY AND THE ANSWER IS NOT A STRING.
+    ///
+    /// `crate::abc` already writes a file whose body prints `librarian 7`
+    /// from a constant somebody typed in. This has to compute it.
+    #[test]
+    fn the_addition_is_emitted_and_the_answer_is_not_a_constant() {
+        let e = encode(&StackProgram::demo("m")).expect("encodes");
+        assert!(e.code.contains(&op::ADD2), "no addition: {:02x?}", e.code);
+        assert!(e.code.contains(&op::LDAI), "nothing is loaded as a number");
+        assert!(
+            !e.strings.iter().any(|s| s.contains('7')),
+            "the answer is a string constant: {:?}",
+            e.strings
+        );
+        assert!(e.strings.iter().any(|s| s == "librarian "));
+        assert!(e.strings.iter().any(|s| s == "print"));
+    }
+
+    /// THE REGISTER IS THE LEFT OPERAND, measured off a real file.
+    ///
+    /// The other way round gives `7librarian ` for the gate's program, which
+    /// prints and is wrong - the kind of defect a container check cannot see.
+    #[test]
+    fn the_accumulator_holds_the_right_operand() {
+        // Str, Int, Int, AddInt: the two integers are v1 and v2, and the
+        // addition loads v2 into the accumulator and names v1.
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![Op::Int(3), Op::Int(4), Op::AddInt, Op::IntToStr, Op::PrintLine],
+        };
+        let e = encode(&p).expect("encodes");
+        let at = e
+            .code
+            .windows(2)
+            .position(|w| w[0] == op::LDA && w[1] == 1)
+            .expect("the top of the stack is loaded");
+        assert_eq!(e.code[at + 2], op::ADD2, "{:02x?}", e.code);
+        assert_eq!(e.code[at + 4], 0, "and the one below it is the register");
+    }
+
+    /// A conversion that quietly does nothing is a form whose operations do
+    /// not mean what they say, even where the result would be the same.
+    #[test]
+    fn converting_an_integer_emits_an_instruction() {
+        let plain = encode(&StackProgram {
+            name: "m".into(),
+            ops: vec![Op::Int(7), Op::PrintLine],
+        })
+        .expect("encodes");
+        let converted = encode(&StackProgram {
+            name: "m".into(),
+            ops: vec![Op::Int(7), Op::IntToStr, Op::PrintLine],
+        })
+        .expect("encodes");
+        assert!(
+            converted.code.len() > plain.code.len(),
+            "the conversion emitted nothing"
+        );
+        assert!(converted.strings.iter().any(|s| s.is_empty()));
+    }
+
+    /// Every cacheable site needs its own slot; two sites sharing one is a
+    /// cache that answers for the wrong instruction.
+    #[test]
+    fn each_cacheable_site_gets_its_own_slot() {
+        let e = encode(&StackProgram::demo("m")).expect("encodes");
+        let mut slots = Vec::new();
+        let mut i = 0;
+        while i < e.code.len() {
+            match e.code[i] {
+                op::ADD2 => {
+                    slots.push(e.code[i + 1]);
+                    i += 3;
+                }
+                op::CALLARG1 => {
+                    slots.push(e.code[i + 1]);
+                    i += 3;
+                }
+                op::TRYLDGLOBALBYNAME => {
+                    slots.push(e.code[i + 1]);
+                    i += 4;
+                }
+                op::LDAI => i += 5,
+                op::LDA_STR => i += 3,
+                op::LDA | op::STA => i += 2,
+                _ => i += 1,
+            }
+        }
+        let mut sorted = slots.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), slots.len(), "two sites share a slot: {slots:?}");
+        assert!(slots.len() >= 3, "the demo has at least three: {slots:?}");
+    }
+
+    #[test]
+    fn the_body_ends_by_returning() {
+        let e = encode(&StackProgram {
+            name: "m".into(),
+            ops: vec![Op::Str("x".into()), Op::PrintLine],
+        })
+        .expect("encodes");
+        assert_eq!(*e.code.last().expect("bytes"), op::RETURN_UNDEFINED);
+    }
+
+    #[test]
+    fn the_file_carries_the_strings_the_body_indexes() {
+        let f = file(&StackProgram::demo("m")).expect("a file");
+        let bytes = f.write().expect("writes");
+        assert_eq!(&bytes[..5], b"PANDA");
+        assert!(f.string_literals.len() >= 3);
+    }
+}

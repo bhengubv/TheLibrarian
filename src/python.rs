@@ -1,0 +1,294 @@
+//! A Python front end: source in, the stack form out.
+//!
+//! [`crate::pycode`] encodes [`crate::lowering::StackProgram`] into CPython
+//! bytecode and the interpreter runs it. What was missing is anything that
+//! produces that program from Python.
+//!
+//! ## What tells this row from the others
+//!
+//! Python's `+` DOES NOT COERCE. `"a" + 1` is a `TypeError`, and the
+//! programmer has to write `str(...)` - which is why the demo below has a
+//! call in it that no other row's does. [`crate::arkts`] accepts the same
+//! characters and produces a string, so those two rows are the same syntax
+//! with opposite answers.
+//!
+//! ## What this subset does not have, and it is Python's own feature
+//!
+//! Indentation. INDENT and DEDENT are what make Python's lexer different
+//! from every other one here, and a one-line program never produces either.
+//! So this shares [`crate::tokens`] honestly for what it covers and would
+//! not for a program with a block in it - which is refused rather than
+//! mis-read, because there is no `:` in the punctuation it declares.
+//!
+//! ## What it accepts
+//!
+//! ```text
+//! print(EXPR)
+//! ```
+//!
+//! where EXPR is string literals, integer literals joined by `+`, and
+//! `str(EXPR)`. One argument: Python's `print` separates several with a
+//! space the way Swift's does, and this subset takes one. `print` converts
+//! what it is given, as Python's does - it is `+` that refuses to, which is
+//! the whole distinction. Anything else is refused by name.
+
+use crate::lowering::StackProgram;
+use crate::tokens::Token;
+
+/// The punctuation a Python program in this subset uses.
+///
+/// No `;` and no `:`. The colon's absence is deliberate: it is how a block
+/// opens, and a program with one is outside this subset, so it is refused at
+/// the character rather than parsed into something else.
+pub const PUNCT: &str = "()+,.";
+
+/// Turn Python source into tokens.
+pub fn lex(src: &str) -> Result<Vec<Token>, String> {
+    crate::tokens::lex(src, PUNCT)
+}
+
+/// What an expression evaluates to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ty {
+    Int,
+    Str,
+}
+
+struct Reader<'a> {
+    t: &'a [Token],
+    at: usize,
+    ops: Vec<crate::lowering::Op>,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.t.get(self.at)
+    }
+
+    fn word(&mut self, want: &str) -> Result<(), String> {
+        match self.peek() {
+            Some(Token::Word(w)) if w == want => {
+                self.at += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected `{want}`, found {}",
+                crate::tokens::describe(other)
+            )),
+        }
+    }
+
+    fn punct(&mut self, want: char) -> Result<(), String> {
+        match self.peek() {
+            Some(Token::Punct(c)) if *c == want => {
+                self.at += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected `{want}`, found {}",
+                crate::tokens::describe(other)
+            )),
+        }
+    }
+
+    fn primary(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        match self.peek().cloned() {
+            Some(Token::Int(v)) => {
+                self.at += 1;
+                self.ops.push(Op::Int(v));
+                Ok(Ty::Int)
+            }
+            Some(Token::Str(s)) => {
+                self.at += 1;
+                self.ops.push(Op::Str(s));
+                Ok(Ty::Str)
+            }
+            // `str(...)` IS THE PROGRAM'S OWN CONVERSION, which is the whole
+            // reason this language's demo has a call in it and nobody
+            // else's does.
+            Some(Token::Word(w)) if w == "str" => {
+                self.at += 1;
+                self.punct('(')?;
+                let inner = self.expr()?;
+                self.punct(')')?;
+                if inner == Ty::Int {
+                    self.ops.push(Op::IntToStr);
+                }
+                Ok(Ty::Str)
+            }
+            Some(Token::Punct('(')) => {
+                self.at += 1;
+                let t = self.expr()?;
+                self.punct(')')?;
+                Ok(t)
+            }
+            other => Err(format!(
+                "expected a literal, `str(` or `(`, found {}",
+                crate::tokens::describe(other.as_ref())
+            )),
+        }
+    }
+
+    fn expr(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.primary()?;
+        while matches!(self.peek(), Some(Token::Punct('+'))) {
+            self.at += 1;
+            let right = self.primary()?;
+            // PYTHON DOES NOT COERCE, and the refusal names the remedy
+            // because the remedy is what the programmer has to type.
+            if left != right {
+                return Err(format!(
+                    "`+` is given a {} and a {}, which is a TypeError in \
+Python - there is no implicit conversion. Write `str(...)` round the number. \
+ArkTS accepts these same characters and produces a string, which is the \
+difference between the two front ends",
+                    name_of(left),
+                    name_of(right)
+                ));
+            }
+            left = match left {
+                Ty::Int => {
+                    self.ops.push(Op::AddInt);
+                    Ty::Int
+                }
+                Ty::Str => {
+                    self.ops.push(Op::Concat);
+                    Ty::Str
+                }
+            };
+        }
+        Ok(left)
+    }
+}
+
+fn name_of(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "number",
+        Ty::Str => "string",
+    }
+}
+
+/// Read a Python program and produce the stack form.
+pub fn compile(src: &str) -> Result<StackProgram, String> {
+    use crate::lowering::Op;
+    let tokens = lex(src)?;
+    let mut r = Reader {
+        t: &tokens,
+        at: 0,
+        ops: Vec::new(),
+    };
+
+    r.word("print")?;
+    r.punct('(')?;
+    let t = r.expr()?;
+    if matches!(r.peek(), Some(Token::Punct(','))) {
+        return Err("`print` is given more than one argument. Python's \
+separates several with a space, as Swift's does, and this subset takes one"
+            .into());
+    }
+    r.punct(')')?;
+    if r.at != tokens.len() {
+        return Err("this subset reads one `print` and found more after it".into());
+    }
+    // `print` CONVERTS WHAT IT IS GIVEN - Python's calls str() on it. It is
+    // `+` that refuses to, and that is not the same rule.
+    if t == Ty::Int {
+        r.ops.push(Op::IntToStr);
+    }
+    let mut ops = r.ops;
+    ops.push(Op::PrintLine);
+    ops.push(Op::Return);
+    Ok(StackProgram {
+        name: "python".into(),
+        ops,
+    })
+}
+
+/// The program the Python row of `tools/emitter.sh` compiles.
+///
+/// `str(...)` is not decoration: without it this does not run.
+pub const DEMO: &str = "print(\"librarian \" + str(3 + 4))\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lowering::Op;
+
+    #[test]
+    fn the_demo_compiles_to_the_program_the_encoder_wants() {
+        let p = compile(DEMO).expect("the demo is in the subset");
+        assert_eq!(
+            p.ops,
+            vec![
+                Op::Str("librarian ".into()),
+                Op::Int(3),
+                Op::Int(4),
+                Op::AddInt,
+                Op::IntToStr,
+                Op::Concat,
+                Op::PrintLine,
+                Op::Return,
+            ]
+        );
+        p.depth().expect("and it balances");
+    }
+
+    /// THE REFUSAL IS THE LANGUAGE. `"a" + 1` is a TypeError in Python and a
+    /// string in ArkTS, on the same characters.
+    #[test]
+    fn plus_refuses_to_coerce_where_arkts_accepts_it() {
+        let e = compile("print(\"a\" + 1)").expect_err("TypeError");
+        assert!(e.contains("str"), "the refusal must name the remedy: {e}");
+        crate::arkts::compile("print(\"a\" + 1)").expect("ArkTS coerces");
+    }
+
+    /// And `str(...)` is what makes it legal, so the conversion is in the
+    /// program rather than inserted by the binder.
+    #[test]
+    fn the_conversion_is_written_by_the_programmer() {
+        let p = compile("print(\"a\" + str(1))").expect("with str it compiles");
+        assert!(p.ops.contains(&Op::IntToStr));
+        // Java inserts the same operation without being asked, which is the
+        // difference between the two binders.
+        let j = crate::java::compile(
+            "public class T { public static void main(String[] a) { \
+System.out.println(\"a\" + 1); } }",
+        )
+        .expect("Java converts");
+        assert!(j.ops.contains(&Op::IntToStr));
+    }
+
+    /// A block is outside the subset and is refused at the character, not
+    /// parsed into something else.
+    #[test]
+    fn a_colon_is_not_in_the_punctuation_this_declares() {
+        let e = lex("if x:").expect_err("no blocks here");
+        assert!(e.contains("not a character this reads"), "{e}");
+    }
+
+    #[test]
+    fn a_python_program_is_not_one_of_the_others() {
+        crate::arkts::compile(DEMO).expect_err("ArkTS has no `str` call here");
+        compile(crate::swift::DEMO).expect_err("Swift separates its arguments");
+        compile(crate::arkts::DEMO).expect_err("a semicolon is not Python's");
+    }
+
+    #[test]
+    fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
+        let e = compile("puts(\"x\")").expect_err("not `print`");
+        assert!(e.contains("expected `print`"), "{e}");
+
+        let e = compile("print(\"x\") print(\"y\")").expect_err("one statement");
+        assert!(e.contains("one `print`"), "{e}");
+
+        // `print` CONVERTS ITS ARGUMENT - Python's calls str() on it - so
+        // this is legal, and only `+` refuses to.
+        let p = compile("print(3 + 4)").expect("print converts");
+        assert!(p.ops.contains(&Op::IntToStr), "{:?}", p.ops);
+
+        let e = compile("print(\"a\", \"b\")").expect_err("one argument");
+        assert!(e.contains("one argument"), "{e}");
+    }
+}

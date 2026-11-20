@@ -706,6 +706,16 @@ pub enum Stmt {
     Try(Box<Try>),
     /// `throw e`, or a bare `throw`. See `x86::throw_stmt`.
     Throw(Box<Throw>),
+    /// TAKE THIS LOCAL'S STORAGE OFF THE STACK, by the index of the local.
+    ///
+    /// The byte count is already in the local that `Local::vla_size` names,
+    /// assigned by an ordinary statement before this one, so this carries no
+    /// expression: it rounds that count up to sixteen, moves the stack pointer
+    /// down by it and writes the result into the array's own slot. Sixteen
+    /// because the ABI needs the stack pointer 16-aligned at every call, and
+    /// moving it by a multiple of sixteen keeps the alignment the prologue
+    /// established rather than hoping about it.
+    Alloca(usize),
     /// A declaration with an initialiser becomes assignments.
     Nothing,
 }
@@ -779,6 +789,20 @@ pub struct Local {
     /// Offset from the frame pointer, filled in by codegen.
     pub offset: i64,
     pub is_param: bool,
+    /// THE LOCAL THAT HOLDS THIS ARRAY'S SIZE IN BYTES, for a
+    /// variable-length array, and `None` for everything else.
+    ///
+    /// A VLA's frame slot holds a POINTER rather than the array: its storage
+    /// is taken off the stack when the declaration is reached, so the slot is
+    /// eight bytes whatever the type says and every use of the name loads it.
+    /// `Some` is therefore the one test codegen needs to tell the two apart.
+    ///
+    /// The byte count is a local rather than a re-evaluation of the bound,
+    /// because the bound is an arbitrary expression - `char p[n++]` is legal C
+    /// - and because `sizeof p` has to answer the size this array actually
+    /// got. That makes `sizeof` of a VLA an expression, which is exactly what
+    /// C99 says it is.
+    pub vla_size: Option<usize>,
 }
 
 #[derive(Clone, Debug)]

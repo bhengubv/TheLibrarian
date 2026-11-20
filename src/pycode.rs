@@ -1,0 +1,347 @@
+//! CPython bytecode, encoded from the stack form.
+//!
+//! [`crate::emitter::VmBytecode`]'s implementation for Python. The container
+//! is [`crate::pyc`]; this is the part that produces the instructions to put
+//! in it.
+//!
+//! ## Measured, not remembered
+//!
+//! Every opcode number, and every inline-cache width, was read out of the
+//! interpreter on this machine - `opcode.opmap` and
+//! `opcode._inline_cache_entries` - rather than written from memory of a
+//! mnemonic table. [`crate::pyc`] says why in as many words: a wrong code
+//! object does not read wrong, it crashes the interpreter, and
+//! `marshal.loads` validates nothing.
+//!
+//! The numbers below are CPython **3.12**. They are not stable across
+//! releases - `RETURN_CONST` did not exist before 3.12 and the cache widths
+//! moved in 3.11 - so they travel with [`crate::pyc::Layout`]'s limit rather
+//! than pretending to be the format.
+//!
+//! ## An inline cache is part of the instruction
+//!
+//! From 3.11 an instruction may be followed by cache entries: two bytes
+//! each, written as zeros, which the interpreter overwrites as it
+//! specialises. They are not optional padding. `CALL` has three and
+//! `BINARY_OP` has one, so a `CALL` is eight bytes and not two, and an
+//! encoder that leaves them out produces a code object whose every
+//! subsequent instruction is read from the middle of the one before.
+//!
+//! ## Why a call needs a temporary
+//!
+//! CPython calls with `[NULL, callable, args...]` on the stack, so the
+//! callable has to be UNDER its argument - and in a stack form the argument
+//! is already on top with nothing beneath it. The JVM solves the same problem
+//! with `swap`; CPython's `SWAP` cannot rotate three values, so this does
+//! what a real compiler does when it must reorder: stores the value in a
+//! temporary, pushes the callable, and loads it back.
+//!
+//! ## This encoder does not fold
+//!
+//! Asked to compile `print("librarian " + str(3 + 4))`, CPython emits
+//! `LOAD_CONST 7`: it does the addition at compile time. This emits the
+//! addition. That is not an oversight - `tools/emitter.sh` exists to tell an
+//! emitter from a container holding a constant somebody typed in, and an
+//! encoder that folded the gate's program would leave nothing for the
+//! interpreter to compute.
+
+use crate::lowering::{Op, StackProgram};
+use crate::pyc::{CodeObject, Const};
+
+/// The opcodes this encoder emits, read from `opcode.opmap` on CPython 3.12.
+pub mod op {
+    /// Starts every code object from 3.11. Its absence is not a crash; its
+    /// absence is the interpreter reading the first real instruction as a
+    /// resume and skipping it.
+    pub const RESUME: u8 = 151;
+    /// Push `co_consts[arg]`.
+    pub const LOAD_CONST: u8 = 100;
+    /// Pop and bind `co_names[arg]` in the module's namespace.
+    pub const STORE_NAME: u8 = 90;
+    /// Push whatever `co_names[arg]` is bound to.
+    pub const LOAD_NAME: u8 = 101;
+    /// Push NULL, which is what sits under a callable that has no `self`.
+    pub const PUSH_NULL: u8 = 2;
+    /// Call with `arg` positional arguments.
+    pub const CALL: u8 = 171;
+    /// A binary operator; the argument selects which.
+    pub const BINARY_OP: u8 = 122;
+    /// Discard the top of the stack.
+    pub const POP_TOP: u8 = 1;
+    /// Return `co_consts[arg]`. New in 3.12.
+    pub const RETURN_CONST: u8 = 121;
+
+    /// `NB_ADD`, the first entry of `opcode._nb_ops`. Addition of two ints
+    /// and concatenation of two strings are the same instruction.
+    pub const NB_ADD: u8 = 0;
+
+    /// How many inline cache entries follow each instruction, in ENTRIES.
+    /// Each entry is two bytes.
+    pub const CACHES_CALL: usize = 3;
+    /// See [`CACHES_CALL`].
+    pub const CACHES_BINARY_OP: usize = 1;
+}
+
+/// The name the encoder parks a value under when it has to reorder.
+///
+/// A module-level temporary, so it lands in the module's namespace. Named
+/// distinctly rather than `_` because `_` is a name a program may be using.
+pub const TEMP: &str = "_librarian_tmp";
+
+/// A code object being built: the bytes, the tables, and the stack depth.
+struct Builder {
+    code: Vec<u8>,
+    consts: Vec<Const>,
+    names: Vec<String>,
+    depth: i32,
+    most: i32,
+}
+
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            code: Vec::new(),
+            consts: Vec::new(),
+            names: Vec::new(),
+            depth: 0,
+            most: 0,
+        }
+    }
+
+    /// One instruction, its argument, and its inline caches.
+    ///
+    /// `pops` and `pushes` are tracked here rather than counted afterwards,
+    /// because `co_stacksize` has to be right and the interpreter does not
+    /// check it: too small and the frame is overrun.
+    fn emit(&mut self, opcode: u8, arg: u8, caches: usize, pops: i32, pushes: i32) {
+        self.code.push(opcode);
+        self.code.push(arg);
+        for _ in 0..caches {
+            self.code.extend([0u8, 0u8]);
+        }
+        self.depth -= pops;
+        self.depth += pushes;
+        self.most = self.most.max(self.depth);
+    }
+
+    /// The index of a constant, adding it if it is new.
+    ///
+    /// Deduplicated because an index is what the instruction carries, and two
+    /// indices for one value are two things to keep in step.
+    fn constant(&mut self, c: Const) -> Result<u8, String> {
+        let same = |a: &Const, b: &Const| match (a, b) {
+            (Const::Int(x), Const::Int(y)) => x == y,
+            (Const::Str(x), Const::Str(y)) => x == y,
+            (Const::None, Const::None) => true,
+            _ => false,
+        };
+        if let Some(i) = self.consts.iter().position(|x| same(x, &c)) {
+            return Ok(i as u8);
+        }
+        let at = self.consts.len();
+        // An argument is ONE byte. Past 255 an instruction needs EXTENDED_ARG
+        // in front of it, which this encoder does not write - so the limit is
+        // refused rather than silently truncated to a different constant.
+        if at > 0xff {
+            return Err("more than 256 constants, which needs EXTENDED_ARG \
+and this encoder does not write one. A truncated argument names a different \
+constant and the program runs with the wrong value"
+                .into());
+        }
+        self.consts.push(c);
+        Ok(at as u8)
+    }
+
+    /// The index of a name, adding it if it is new.
+    fn name(&mut self, n: &str) -> Result<u8, String> {
+        if let Some(i) = self.names.iter().position(|x| x == n) {
+            return Ok(i as u8);
+        }
+        let at = self.names.len();
+        if at > 0xff {
+            return Err("more than 256 names, which needs EXTENDED_ARG".into());
+        }
+        self.names.push(n.to_string());
+        Ok(at as u8)
+    }
+
+    /// Call `callee` with the one value on top of the stack.
+    ///
+    /// See the module note: CPython wants the callable under its argument, so
+    /// the argument is parked and reloaded.
+    fn call_on_top(&mut self, callee: &str) -> Result<(), String> {
+        let tmp = self.name(TEMP)?;
+        let f = self.name(callee)?;
+        self.emit(op::STORE_NAME, tmp, 0, 1, 0);
+        self.emit(op::PUSH_NULL, 0, 0, 0, 1);
+        self.emit(op::LOAD_NAME, f, 0, 0, 1);
+        self.emit(op::LOAD_NAME, tmp, 0, 0, 1);
+        // CALL pops the argument, the callable and the NULL, and pushes the
+        // result.
+        self.emit(op::CALL, 1, op::CACHES_CALL, 3, 1);
+        Ok(())
+    }
+}
+
+/// Encode a stack-form program as a CPython module body.
+pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
+    // The form's own arithmetic first: a program that cannot balance would
+    // get a `co_stacksize` the interpreter trusts and overruns.
+    program.depth()?;
+
+    let mut b = Builder::new();
+    // EVERY CODE OBJECT FROM 3.11 STARTS HERE.
+    b.emit(op::RESUME, 0, 0, 0, 0);
+
+    for o in &program.ops {
+        match o {
+            Op::Int(v) => {
+                let c = b.constant(Const::Int(*v))?;
+                b.emit(op::LOAD_CONST, c, 0, 0, 1);
+            }
+            Op::Str(s) => {
+                let c = b.constant(Const::Str(s.clone()))?;
+                b.emit(op::LOAD_CONST, c, 0, 0, 1);
+            }
+            // ONE INSTRUCTION FOR BOTH. Adding two ints and joining two
+            // strings are the same operator in Python, and the interpreter
+            // decides from the operands - which is what the inline cache
+            // after it is for.
+            Op::AddInt | Op::Concat => {
+                b.emit(op::BINARY_OP, op::NB_ADD, op::CACHES_BINARY_OP, 2, 1);
+            }
+            Op::IntToStr => b.call_on_top("str")?,
+            Op::PrintLine => {
+                b.call_on_top("print")?;
+                // `print` returns None and the module body must not leave it.
+                b.emit(op::POP_TOP, 0, 0, 1, 0);
+            }
+            Op::Return => {
+                let none = b.constant(Const::None)?;
+                b.emit(op::RETURN_CONST, none, 0, 0, 0);
+            }
+        }
+    }
+
+    // A MODULE BODY THAT FALLS OFF ITS END IS NOT A MODULE BODY. The stack
+    // form need not say `Return`; the container does need one.
+    if !matches!(program.ops.last(), Some(Op::Return)) {
+        let none = b.constant(Const::None)?;
+        b.emit(op::RETURN_CONST, none, 0, 0, 0);
+    }
+
+    Ok(CodeObject {
+        argcount: 0,
+        posonlyargcount: 0,
+        kwonlyargcount: 0,
+        stacksize: b.most as u32,
+        // A module body carries neither CO_OPTIMIZED nor CO_NEWLOCALS.
+        flags: 0,
+        code: b.code,
+        consts: b.consts,
+        names: b.names,
+        // A module body has no fast locals, so both of these are empty - and
+        // they have to AGREE, which is what `crate::pyc` says costs an
+        // interpreter crash when they do not.
+        localsplusnames: Vec::new(),
+        localspluskinds: Vec::new(),
+        filename: format!("{}.py", program.name),
+        name: "<module>".into(),
+        qualname: "<module>".into(),
+        firstlineno: 1,
+        // NO LINE TABLE. Every instruction then reports the module's first
+        // line in a traceback, which is a worse diagnostic and not a wrong
+        // program; writing one means encoding the position deltas, and
+        // nothing here has a source position to encode in the first place.
+        linetable: Vec::new(),
+        exceptiontable: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// THE ADDITION IS IN THE BYTECODE AND THE ANSWER IS NOT A CONSTANT.
+    ///
+    /// CPython itself folds this program: asked to compile
+    /// `print("librarian " + str(3 + 4))` it emits `LOAD_CONST 7`. If this
+    /// encoder did the same, the row would pass on a constant and prove
+    /// nothing - which is the exact failure `tools/emitter.sh` exists to
+    /// catch in the four containers.
+    #[test]
+    fn the_addition_is_emitted_rather_than_folded() {
+        let c = encode(&StackProgram::demo("m")).expect("encodes");
+        assert!(
+            c.code.windows(2).any(|w| w == [op::BINARY_OP, op::NB_ADD]),
+            "no addition in {:?}",
+            c.code
+        );
+        let folded = c.consts.iter().any(|k| matches!(k, Const::Int(7)));
+        assert!(!folded, "the answer is sitting in the constants");
+        for want in [3, 4] {
+            assert!(
+                c.consts.iter().any(|k| matches!(k, Const::Int(v) if *v == want)),
+                "the operand {want} is not a constant, so nothing is added"
+            );
+        }
+    }
+
+    /// AN INLINE CACHE IS PART OF THE INSTRUCTION. Leave them out and every
+    /// instruction after the first `CALL` is read from the middle of it.
+    #[test]
+    fn a_call_is_eight_bytes_and_a_binary_op_is_four() {
+        let mut b = Builder::new();
+        b.emit(op::CALL, 1, op::CACHES_CALL, 0, 0);
+        assert_eq!(b.code.len(), 2 + 2 * 3, "opcode, argument, three caches");
+        let mut b = Builder::new();
+        b.emit(op::BINARY_OP, op::NB_ADD, op::CACHES_BINARY_OP, 0, 0);
+        assert_eq!(b.code.len(), 2 + 2);
+        // Measured from the interpreter rather than remembered.
+        assert_eq!(op::CACHES_CALL, 3);
+        assert_eq!(op::CACHES_BINARY_OP, 1);
+    }
+
+    /// Every instruction is two bytes plus its caches, so the whole body has
+    /// to be even. An odd length means an argument was left off somewhere.
+    #[test]
+    fn the_body_is_whole_instructions() {
+        let c = encode(&StackProgram::demo("m")).expect("encodes");
+        assert_eq!(c.code.len() % 2, 0, "{:?}", c.code);
+        assert_eq!(c.code[0], op::RESUME, "3.11 and up start here");
+        assert_eq!(
+            c.code[c.code.len() - 2],
+            op::RETURN_CONST,
+            "a module body that falls off its end is not one"
+        );
+    }
+
+    /// `co_stacksize` is trusted by the interpreter and not checked, so a
+    /// figure that is too small overruns the frame.
+    #[test]
+    fn the_stack_size_covers_the_reordering_a_call_needs() {
+        let c = encode(&StackProgram::demo("m")).expect("encodes");
+        // The deepest moment is inside the first call: the string still held,
+        // then NULL, the callable and the argument.
+        assert_eq!(c.stacksize, 4, "{:?}", c.code);
+        assert!(c.stacksize as usize > StackProgram::demo("m").depth().expect("ok"));
+    }
+
+    #[test]
+    fn the_temporary_and_the_builtins_are_the_only_names() {
+        let c = encode(&StackProgram::demo("m")).expect("encodes");
+        let mut names = c.names.clone();
+        names.sort();
+        assert_eq!(names, vec!["_librarian_tmp", "print", "str"]);
+    }
+
+    #[test]
+    fn an_unbalanced_program_does_not_reach_the_container() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![Op::PrintLine],
+        };
+        let e = encode(&p).expect_err("pops an empty stack");
+        assert!(e.contains("pops an empty stack"), "{e}");
+    }
+}

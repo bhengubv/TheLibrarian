@@ -130,6 +130,15 @@
 # The object-level comparison is left unclaimed. It would have been the
 # fifth missed change in this range had the control not been run first.
 
+# PYTHON IS SPELLED DIFFERENTLY ON THE TWO HOSTS THIS SUITE RUNS ON.
+#
+# Windows has `python`, and a `python3` that is a Store alias stub which exits
+# without running anything. The distro has `python3` and no `python` at all. So
+# `python` first, then `python3`, and never one spelling hardcoded: the first
+# run of this suite inside WSL lost 30 of 30 questions to `python: command not
+# found`, and a lost question reads as nothing having failed.
+PY=${PY:-$(command -v python 2>/dev/null || command -v python3 2>/dev/null)}
+
 PATTERN_DECLARED="
 java|privbody|hold
 python|constvalue|hold
@@ -264,7 +273,7 @@ pattern_path() {
 # a pattern that silently did nothing would be reported as `hold`.
 pattern_apply() {
   local file=$1 before=$2 after=$3
-  PAT_BEFORE=$before PAT_AFTER=$after python -I - "$file" <<'PY'
+  PAT_BEFORE=$before PAT_AFTER=$after "$PY" -I - "$file" <<'PY'
 import os, sys
 path = sys.argv[1]
 before = os.environ['PAT_BEFORE'].replace('\\n', '\n').replace('\\t', '\t')

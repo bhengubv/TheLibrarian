@@ -828,8 +828,8 @@ check attribute_on_typedef 'typedef struct { int a; long b; } __attribute__((pac
 # missing feature and a reader who thinks their program is wrong.
 names attribute_mode 'typedef int qi __attribute__((mode(QI))); int main(void) { return sizeof(qi); }' 'mode'
 names attribute_vector_size 'typedef int v4 __attribute__((vector_size(16))); int main(void) { return sizeof(v4); }' 'vector_size'
-names implicit_declaration 'int main(void) { return nope(1); }' 'has not been declared'
-names variable_length_array 'int main(void) { int n = 4; char p[n]; return p[0]; }' 'variable-length array is not implemented'
+names variable_length_array_inner 'int main(void) { int n = 4; char p[3][n]; return p[0][0]; }' 'is not implemented here'
+names variable_length_array_with_a_jump 'int main(void) { int n = 4; char p[n]; p[0] = 1; goto d; d: return p[0]; }' 'also contains a `goto`'
 names asm_goto 'int main(void) { __asm__ goto ("jmp %l0" : : : : lab); lab: return 0; }' 'asm goto'
 names chained_designator 'struct q { int a; }; struct p { struct q b; }; int main(void) { struct p x = { .b.a = 3 }; return x.b.a; }' 'chained designator'
 names bitfield_write 'struct s { int a : 3; }; int main(void) { struct s v; v.a = 2; return v.a; }' 'assigning to, a bit-field is not implemented'
@@ -842,6 +842,33 @@ names asm_float_operand 'int main(void) { double d = 1.5; __asm__ ("" : "+r"(d))
 # the function with "`n` has not been declared" - blaming the program for
 # naming its own argument. It is ordinary C, so it belongs with the cases
 # that compile and run, above.
+# TWO OF THOSE FOUR ARE NO LONGER DIFFERENCES, and they are here rather than
+# above because they now compile and RUN against the control like everything
+# else. Both were refusals this compiler was entitled to - C99 removed
+# implicit function declarations and gcc only warns, and a variable-length
+# array needs a frame sized while the program runs - and both meant a file the
+# control builds and this front end could not. A refusal that names itself is
+# better than a wrong answer and worse than the feature.
+#
+# An implicitly declared function is `int ()` in the innermost block, which is
+# what C89 said. The case defines the function AFTER the call, because that is
+# the shape the rule exists for.
+check implicit_declaration 'int main(void) { return twice(21); } int twice(int x) { return x * 2; }'
+# A NAME THAT IS NOT CALLED IS STILL UNDECLARED. C89's rule never covered one,
+# and this is the case that keeps the new one from swallowing it.
+reject undeclared_name 'int main(void) { return nope; }'
+# A variable-length array: the storage, its length through `sizeof`, a row of
+# them, and the two cases where the stack pointer has to come back - a loop
+# that allocates a hundred thousand times, and a `break` out of one.
+check vla_local 'static int sum(char *p, int n) { int t = 0; for (int i = 0; i < n; i++) t += p[i]; return t; } int main(void) { int n = 5; char p[n]; for (int i = 0; i < n; i++) p[i] = (char)(i + 1); return sum(p, n); }'
+check vla_sizeof 'int main(void) { int n = 7; char p[n]; return (int)sizeof p; }'
+check vla_of_rows 'int main(void) { int n = 3; char p[n][4]; p[2][3] = 9; return p[2][3] + (int)sizeof p; }'
+check vla_in_a_loop 'static int touch(char *p, int n) { p[0] = 1; p[n - 1] = 2; return p[0] + p[n - 1]; } int main(void) { int t = 0; for (int i = 0; i < 100000; i++) { char p[1000]; t += touch(p, 1000); t %= 97; } return t; }'
+check vla_nested_loops 'static int sum(char *p, int n) { int t = 0; for (int i = 0; i < n; i++) t += p[i]; return t; } int main(void) { int t = 0; for (int i = 1; i <= 4; i++) { char p[i]; for (int j = 0; j < i; j++) { char q[j + 1]; q[0] = (char)(j + 1); p[j] = q[0]; } t += sum(p, i); } int w = 0; int k = 12; while (k > 9) { char z[k]; z[0] = 1; w += z[0]; k--; } return t + w; }'
+check vla_after_a_break 'int main(void) { int n = 8; int t = 0; for (int i = 0; i < 4; i++) { char p[n]; p[0] = (char)i; t += p[0]; if (i == 2) break; } return t; }'
+# C11 6.7.9p3: one may not be initialised, and the control refuses it too - so
+# this is `reject` rather than a refusal of our own.
+reject vla_initialised 'int main(void) { int n = 4; char p[n] = { 1 }; return p[0]; }'
 # `__asm__` after a declarator RENAMES THE SYMBOL. glibc redirects its
 # large-file functions this way, and it only became visible once `__GNUC__`
 # was defined - a skipped label links to whatever happens to share the name.

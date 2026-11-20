@@ -32,14 +32,15 @@ WORK=${WORK:-$SRC/tools/declared-work}
 ONLY=${ONLY:-}
 
 # ---------------------------------------------------------- the toolchains
-JBR=${JBR:-/c/Program Files/Android/Android Studio/jbr/bin}
-KDIR=${KDIR:-/c/Program Files/Android/Android Studio/plugins/Kotlin/kotlinc}
-JAVA_EXE=${JAVA_EXE:-$JBR/java.exe}
-GO=${GO:-/c/Development/toolchains/go/bin/go.exe}
-PY=${PY:-python}
-ETSC=${ETSC:-/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/node_modules/typescript/lib/tsc.js}
-SDK_TSCONFIG=${SDK_TSCONFIG:-/c/Development/toolchains/arkts/sdk/ets/build-tools/ets-loader/tsconfig.json}
-MSVC=${MSVC:-$SRC/experiments/044-swift-interface-in-the-product/with-msvc.cmd}
+#
+# ONE TABLE, TWO HARNESSES. Every path and every invocation below used to
+# live here, and `tools/efficiency.sh` needs exactly the same six
+# invocations to time them. Two copies of a toolchain command drift the day
+# one of them is fixed, which is the reason tools/patterns.sh exists, so
+# they moved into a helper both harnesses source.
+ONLY_SAVED=$ONLY
+. "$HERE/toolchains.sh"
+ONLY=$ONLY_SAVED
 
 mkdir -p "$WORK" || exit 1
 LOCK=$WORK/.lock
@@ -51,24 +52,7 @@ trap 'rm -f "$LOCK"' EXIT
 CAT=$WORK/catalogue
 rm -rf "$CAT"
 
-# What each route needs, so a missing one is named before anything runs.
-missing_tool() {
-  case $1 in
-    swift)  [ -f "$MSVC" ] || { echo "$MSVC"; return; }
-            command -v swiftc >/dev/null 2>&1 || echo "swiftc (not on PATH)" ;;
-    java)   [ -x "$JBR/javac.exe" ] || { echo "$JBR/javac.exe"; return; }
-            [ -x "$JBR/javap.exe" ] || echo "$JBR/javap.exe" ;;
-    kotlin) [ -f "$KDIR/lib/kotlin-compiler.jar" ] || { echo "$KDIR/lib/kotlin-compiler.jar"; return; }
-            [ -f "$KDIR/lib/jvm-abi-gen.jar" ] || { echo "$KDIR/lib/jvm-abi-gen.jar"; return; }
-            [ -x "$JAVA_EXE" ] || echo "$JAVA_EXE" ;;
-    go)     [ -x "$GO" ] || command -v "$GO" >/dev/null 2>&1 || echo "$GO" ;;
-    python) command -v "$PY" >/dev/null 2>&1 || { echo "$PY (not on PATH)"; return; }
-            [ -f "$SRC/tools/py-surface.py" ] || echo "$SRC/tools/py-surface.py" ;;
-    arkts)  [ -f "$ETSC" ] || { echo "$ETSC"; return; }
-            [ -f "$SDK_TSCONFIG" ] || { echo "$SDK_TSCONFIG"; return; }
-            command -v node >/dev/null 2>&1 || echo "node (not on PATH)" ;;
-  esac
-}
+# `missing_tool` is in tools/toolchains.sh, beside the paths it checks.
 
 # Ask the language's own compiler what one unit publishes. Prints the surface
 # digest, or nothing at all when the route refused - and the log is kept.
@@ -78,57 +62,11 @@ missing_tool() {
 # question here.
 declared_surface() {
   local lang=$1 dir=$2 file=$3 log=$4
-  case $lang in
-    swift)
-      MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$MSVC")" "$(cygpath -w "$BIN")" \
-        interface "$(cygpath -w "$dir/$file")" \
-        --language swift --module-name Demo --out "$(cygpath -w "$dir/out")" \
-        --root "$(cygpath -w "$dir")" --catalogue "$(cygpath -w "$CAT")" \
-        --fresh -- swiftc > "$log" 2>&1
-      ;;
-    java)
-      # Two stages, two declared tools: javac writes class files that hold the
-      # bodies, and javap prints the signatures and the folded constants.
-      "$BIN" interface "$dir/$file" \
-        --language java --module-name Demo --out "$dir/out" \
-        --root "$dir" --catalogue "$CAT" --fresh \
-        -- "$JBR/javac.exe" -- "$JBR/javap.exe" > "$log" 2>&1
-      ;;
-    kotlin)
-      # The compiler's own entry point rather than kotlinc.bat: the batch
-      # wrapper re-splits any argument holding whitespace or `=`, and the
-      # plugin option holds both.
-      "$BIN" interface "$dir/$file" \
-        --language kotlin --module-name Demo --out "$dir/out" \
-        --root "$dir" --catalogue "$CAT" --fresh \
-        -- "$JAVA_EXE" -cp "$(cygpath -w "$KDIR/lib/kotlin-compiler.jar")" \
-           org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-           -kotlin-home "$(cygpath -w "$KDIR")" \
-           "-Xplugin=$(cygpath -w "$KDIR/lib/jvm-abi-gen.jar")" > "$log" 2>&1
-      ;;
-    go)
-      # Go's unit is the package, so the route is pointed at the directory.
-      ( cd "$dir" && "$BIN" interface "$(cygpath -w "$dir")" --language go \
-          --module-name patterns --out "$(cygpath -w "$dir/out")" \
-          --root "$(cygpath -w "$dir")" --catalogue "$(cygpath -w "$CAT")" \
-          --fresh -- "$GO" -- "$GO" tool pack ) > "$log" 2>&1
-      ;;
-    python)
-      "$BIN" interface "$dir/$file" --language python --module-name lib \
-        --out "$dir/out" --root "$dir" --catalogue "$CAT" --fresh \
-        -- "$PY" -I "$SRC/tools/py-surface.py" > "$log" 2>&1
-      ;;
-    arkts)
-      # The SDK's own tsconfig: three of its settings have no flag, above all
-      # compilerOptions.ets, which is how the patched compiler learns ArkUI
-      # has a declarative grammar.
-      "$BIN" interface "$dir/$file" \
-        --language arkts --module-name Demo --out "$dir/out" \
-        --root "$dir" --catalogue "$CAT" --fresh \
-        -- node "$ETSC" --base-config "$SDK_TSCONFIG" > "$log" 2>&1
-      ;;
-  esac
-  [ $? -eq 0 ] || return 1
+  # --fresh every time: this asks the COMPILER on each variant rather than
+  # answering from a fingerprint recorded for a sibling, which is the whole
+  # question here. The invocation itself is in tools/toolchains.sh, shared
+  # with the harness that times it.
+  declared_invoke "$lang" "$dir" "$file" "$log" --fresh || return 1
   grep -m1 '^surface' "$log" | awk '{print $2}' | tr -d '\r'
 }
 

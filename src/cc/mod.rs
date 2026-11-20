@@ -39,16 +39,23 @@
 //! export symbols, because the walk and the codegen read the same tree.
 
 //! WHAT IT READS AND WHAT IT EMITS, which are now the same number for a reason
-//! rather than by accident: **44 of libuv's 62 units parse, and all 44 compile
+//! rather than by accident: **45 of libuv's 62 units parse, and all 45 compile
 //! to object files** - and the 35 of them that libuv's Linux build actually
 //! uses link into a working library, which is the claim that matters and is
-//! further down this page.** Sixteen of the rest open another platform's headers -
-//! `mach/mach.h`, `FindDirectory.h`, `kvm.h` - one reads a `uv_loop_s` member
-//! that exists only where the poll backend is used, and one calls
-//! `setproctitle`, which nothing on this machine declares. `cc` compiles that
-//! last one with a warning, under the implicit-declaration rule C89 had and C99
-//! removed; this compiler refuses it, which is a deliberate difference and the
-//! only unit where the two disagree about whether the program is valid.
+//! further down this page. Sixteen of the rest open another platform's headers -
+//! `mach/mach.h`, `FindDirectory.h`, `kvm.h` - and one reads a `uv_loop_s`
+//! member that exists only where the poll backend is used. NOTHING IS LEFT
+//! THAT THE CONTROL BUILDS AND THIS FRONT END DOES NOT.
+//!
+//! IT WAS 44 UNTIL THE IMPLICIT-DECLARATION RULE WAS IMPLEMENTED.
+//! `bsd-proctitle.c` calls `setproctitle`, which nothing on this machine
+//! declares. `cc` compiles it with a warning, under the rule C89 had and C99
+//! removed; this compiler refused it, and that was written down here as a
+//! deliberate difference - the one unit where the two disagreed about whether
+//! the program is valid. The refusal was defensible and it was still a file
+//! the control builds and this front end could not, which is red however
+//! carefully the difference is documented. See the identifier case in
+//! `parse`.
 //!
 //! The four that used to parse and not compile were all ONE gap - a struct
 //! passed or returned by value - and `x86::classify` closes it with System V's
@@ -137,9 +144,17 @@
 //!     type, and dropping one silently is the defect that cost the epoll
 //!     layout - so the compiler stops instead. Everything else gcc accepts
 //!     there affects diagnostics or optimisation and is dropped.
-//!   - IMPLICIT FUNCTION DECLARATIONS are refused, which C99 removed and
-//!     `cc` still accepts with a warning. It is the only unit of libuv where
-//!     the two disagree about whether the program is valid.
+//!   - A VARIABLE-LENGTH ARRAY IS NOT FREED UNTIL THE FUNCTION RETURNS,
+//!     except in a loop. Its storage is taken off the stack where the
+//!     declaration stands, and the stack pointer comes back at the top of
+//!     every iteration of a loop that declares one and again when the loop
+//!     ends - so a loop allocating a thousand times uses the space of one,
+//!     measured at 200,000 iterations of a kilobyte. One in a block that is
+//!     not a loop body is held until the function returns, which is later
+//!     than C99 says its lifetime ends and costs stack rather than
+//!     correctness. A function that declares one and also contains a `goto`
+//!     or a `switch` is refused by name instead: a jump can land past the
+//!     allocation, and the array would then point at whatever the frame held.
 //!   - `va_arg` OF A STRUCT, and a struct as an inline-assembly operand, are
 //!     refused by name. Neither appears in libuv.
 //!   - THE C11 ATOMIC FENCES - `__c11_atomic_thread_fence` and
@@ -193,10 +208,18 @@ pub mod x86;
 ///   attributable to an entry**, so a new refusal added tomorrow fails until it
 ///   is declared and given a case.
 ///
-/// The implicit-declaration rule is deliberately NOT here. It is not an
-/// unimplemented feature but a place where this compiler is STRICTER than the
-/// control - C99 removed implicit function declarations and gcc 13 only warns -
-/// so it has a `names` case of its own and no entry in a list of things missing.
+/// THE IMPLICIT-DECLARATION RULE WAS HERE, IN A PARAGRAPH SAYING WHY IT WAS
+/// NOT. It was not an unimplemented feature, the paragraph said, but a place
+/// where this compiler was STRICTER than the control: C99 removed implicit
+/// function declarations and gcc 13 only warns, so it had a `names` case of
+/// its own and no entry in a list of things missing.
+///
+/// That reasoning was sound and the position was not. Being stricter than the
+/// control is a difference whichever way round it runs, and this one meant a
+/// unit of libuv the control builds and this front end refused - so a suite
+/// could be green while a C compiler could not compile real C. The rule is
+/// implemented now, in `parse`'s identifier case, and its case compiles and
+/// runs like any other.
 pub struct Unimplemented {
     /// A short name for the feature.
     pub feature: &'static str,
@@ -221,10 +244,16 @@ pub const UNIMPLEMENTED: &[Unimplemented] = &[
         case: "attribute_mode",
     },
     Unimplemented {
-        feature: "a variable-length array",
-        says: "a variable-length array is not implemented",
+        feature: "a variable-length array anywhere but an ordinary local declaration",
+        says: "a variable-length array is not implemented here",
+        sites: 3,
+        case: "variable_length_array_inner",
+    },
+    Unimplemented {
+        feature: "a variable-length array in a function that also jumps",
+        says: "a variable-length array in a function that also contains",
         sites: 1,
-        case: "variable_length_array",
+        case: "variable_length_array_with_a_jump",
     },
     Unimplemented {
         feature: "asm goto",
