@@ -141,8 +141,13 @@ pub const HARNESSES: &[Harness] = &[
         // omission. All ten pass now; the point of keeping them is that the
         // next language to be added arrives red.
         asks: "every claim the crate makes about itself, in process - including one per language that fails until that language can be emitted",
-        needs: Needs::Programs(&["cargo"]),
-        cases: 789,
+        // AND `as`, BECAUSE FIVE OF THESE CASES SPAWN IT. The machine-code
+        // encoder produces assembly text and `crate::linker::assemble` hands
+        // it to the platform assembler, so this suite needs one as much as it
+        // needs cargo. Undeclared, it cost this tree two prose explanations
+        // and two commit messages saying why a Windows host reads 784 of 789.
+        needs: Needs::Programs(&["cargo", "as"]),
+        cases: 790,
     },
     Harness {
         name: "collection",
@@ -506,6 +511,59 @@ fn the_runner_keeps_no_list_of_its_own() {
 register so that the two cannot disagree"
         );
     }
+}
+
+/// THE CARGO ROW HAS TO DECLARE THE ASSEMBLER, AND IT DECLARED ONLY CARGO.
+///
+/// MEASURED, both ways, on the same commit. On this Windows host the suite
+/// reads 784 of 789 and the five failures all say `could not run \`as\`:
+/// program not found`. In Ubuntu 24.04 with GNU as 2.42 on PATH the same
+/// commit reads 789 of 789.
+///
+/// Five of these cases run our machine-code encoder end to end, and that
+/// encoder produces assembly TEXT - turning it into an object is `as`, a
+/// platform tool `crate::linker::assemble` spawns. So an assembler is a
+/// precondition of this suite exactly as much as cargo is, and the row said
+/// only cargo.
+///
+/// WHAT THAT COST IS THE POINT. `Needs` exists so a suite states its
+/// preconditions instead of failing mysteriously, and `missing_for` in
+/// tools/all.sh reads them. With the assembler undeclared, a host without one
+/// got five red rows and no register anywhere said why - so the reason was
+/// written into prose twice and into two commit messages instead, which is
+/// the undeclared gap this type was added to stop.
+///
+/// The row still RUNS where there is no assembler: `run_row` reaches cargo
+/// before it consults the needs, deliberately, because 784 answered questions
+/// beats a skipped suite. Declaring the assembler makes the gap readable
+/// without making the suite conditional.
+#[test]
+fn the_cargo_row_declares_the_assembler_its_machine_code_cases_spawn() {
+    let cargo = HARNESSES
+        .iter()
+        .find(|h| h.name == "cargo")
+        .expect("the cargo row");
+    let Needs::Programs(p) = &cargo.needs else {
+        panic!("the cargo row names the programs it needs");
+    };
+    assert!(p.contains(&"cargo"), "{p:?}");
+    assert!(
+        p.contains(&"as"),
+        "five of these cases hand assembly to `as` and the row does not say \
+so, which is how a host without one reads 784 of 789 with no stated cause: \
+{p:?}"
+    );
+
+    // AND THE REASON IS LIVE RATHER THAN HISTORICAL. If nothing in this tree
+    // emitted machine code, no case would spawn an assembler and this
+    // declaration would be cargo-cult. The machine-code class is what makes
+    // it true, so the test reads it rather than trusting the comment above.
+    assert!(
+        crate::emitter::ENCODINGS
+            .iter()
+            .any(|e| e.tag == "machine" && e.implemented),
+        "nothing emits machine code, so `as` would not be a precondition"
+    );
 }
 
 #[test]
