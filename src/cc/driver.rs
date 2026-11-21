@@ -42,6 +42,13 @@ pub struct Options {
     /// with no `as`, and it is one argument away from being unusable here.
     pub assembler_flags: Vec<String>,
     pub linker: String,
+    /// Arguments the linker needs before the objects, declared one at a time
+    /// for the same reason the assembler's are.
+    ///
+    /// `clang --target=x86_64-unknown-linux-gnu --sysroot=<dir>` is a linker
+    /// on a machine with no `cc`, and without this it was a name with nowhere
+    /// to put either argument.
+    pub linker_flags: Vec<String>,
     pub includes: Vec<PathBuf>,
     pub system_includes: Vec<PathBuf>,
     pub defines: Vec<String>,
@@ -122,7 +129,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         // because a flag the caller typed beats a default either way.
         assembler: crate::linker::platform_assembler().0,
         assembler_flags: crate::linker::platform_assembler().1,
-        linker: crate::linker::platform_linker(),
+        linker: crate::linker::platform_linker().0,
+        linker_flags: crate::linker::platform_linker().1,
         includes: Vec::new(),
         system_includes: Vec::new(),
         defines: Vec::new(),
@@ -203,13 +211,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "-S" => o.asm_only = true,
             "-c" => o.compile_only = true,
             "-H" => o.list_headers = true,
-            "--assembler" | "--assembler-flag" | "--linker" => {
+            "--assembler" | "--assembler-flag" | "--linker" | "--linker-flag" => {
                 let Some(v) = args.get(i + 1) else {
                     return Err(format!("{a} needs a value"));
                 };
                 match a {
                     "--assembler" => o.assembler = v.clone(),
                     "--assembler-flag" => o.assembler_flags.push(v.clone()),
+                    "--linker-flag" => o.linker_flags.push(v.clone()),
                     _ => o.linker = v.clone(),
                 }
                 i += 2;
@@ -458,7 +467,7 @@ expand_us={} parse_us={} files={} kb={} tokens={} cache_hits={} cache_us={}",
         objects: vec![obj.clone()],
         output: exe,
         tool: o.linker.clone(),
-        flags: Vec::new(),
+        flags: o.linker_flags.clone(),
     };
     if cfg!(target_os = "linux") {
         crate::linker::OwnLinker.link(&job)?;

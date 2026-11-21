@@ -308,11 +308,16 @@ fn emit_machine_code(
     let _ = std::fs::remove_file(&s);
     assembled?;
 
+    // AND THE LINKER'S FLAGS, which `Job` has always honoured - it puts them
+    // before the objects - and which this passed as empty. On a host whose
+    // linker is a cross compiler, `--target=` and `--sysroot=` go here or the
+    // link cannot be made at all.
+    let (cc_tool, cc_flags) = crate::linker::platform_linker();
     let job = crate::linker::Job {
         objects: vec![o.clone()],
         output: out.to_path_buf(),
-        tool: crate::linker::platform_linker(),
-        flags: Vec::new(),
+        tool: cc_tool,
+        flags: cc_flags,
     };
     // OURS WHERE OURS CAN DO IT, the same split `cc::driver` makes.
     let linked = if cfg!(target_os = "linux") {

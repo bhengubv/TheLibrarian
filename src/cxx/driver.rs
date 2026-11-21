@@ -26,6 +26,9 @@ pub struct Options {
     /// with no `as`, and it is one argument away from being unusable here.
     pub assembler_flags: Vec<String>,
     pub linker: String,
+    /// Arguments the linker needs before the objects, declared one at a time
+    /// for the same reason the assembler's are.
+    pub linker_flags: Vec<String>,
     pub includes: Vec<PathBuf>,
     pub system_includes: Vec<PathBuf>,
     pub defines: Vec<String>,
@@ -85,7 +88,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         // nine rows passed and C++ alone still said `could not run `as``.
         assembler: crate::linker::platform_assembler().0,
         assembler_flags: crate::linker::platform_assembler().1,
-        linker: crate::linker::platform_cxx_linker(),
+        linker: crate::linker::platform_cxx_linker().0,
+        linker_flags: crate::linker::platform_cxx_linker().1,
         includes: Vec::new(),
         system_includes: Vec::new(),
         defines: Vec::new(),
@@ -160,7 +164,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "-c" => o.compile_only = true,
             "-v" | "--verbose" => o.verbose = true,
             "-I" | "-D" | "-U" | "-o" | "-isystem" | "--assembler" | "--assembler-flag"
-            | "--linker" => {
+            | "--linker" | "--linker-flag" => {
                 let Some(v) = args.get(i + 1) else {
                     return Err(format!("{a} needs a value"));
                 };
@@ -172,6 +176,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     "--assembler" => o.assembler = v.clone(),
                     "--assembler-flag" => o.assembler_flags.push(v.clone()),
                     "--linker" => o.linker = v.clone(),
+                    "--linker-flag" => o.linker_flags.push(v.clone()),
                     _ => o.output = Some(PathBuf::from(v)),
                 }
                 i += 2;
@@ -369,7 +374,12 @@ pub fn run_capturing(args: &[String]) -> Result<Produced, String> {
         return Ok(produced);
     }
     let exe = o.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
-    run_tool(&o.linker, &[p(&obj), "-o".into(), p(&exe)])?;
+    // FLAGS BEFORE THE OBJECT, which is the order crate::linker::Job uses and
+    // the order a linker needs: `--sysroot=` after the input is read as a
+    // second input.
+    let mut link_args = o.linker_flags.clone();
+    link_args.extend([p(&obj), "-o".into(), p(&exe)]);
+    run_tool(&o.linker, &link_args)?;
     let _ = std::fs::remove_file(&obj);
     if chatty {
         println!("wrote       {}", exe.display());

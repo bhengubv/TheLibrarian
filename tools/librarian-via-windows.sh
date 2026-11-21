@@ -43,10 +43,13 @@ REPO=$(cd "$HERE/.." && pwd)
 WIN_BIN=${WIN_BIN:-$REPO/target/release/librarian.exe}
 [ -x "$WIN_BIN" ] || { echo "no librarian.exe at $WIN_BIN" >&2; exit 127; }
 
-# A copy of the distro's include trees on a filesystem the Windows binary can
-# read, made once with:
-#   tar -C / --dereference -cf - usr/include usr/lib/gcc/*/*/include \
-#     | tar -C "$SYSROOT" -xf -
+# A copy of the distro's include trees, and of the objects and libraries a
+# link opens, on a filesystem the Windows binary can read. `make_sysroot` in
+# tools/all.sh is the one place that makes it and the one place that says what
+# is in it. THE COMMAND USED TO BE REPEATED HERE, and it would have gone
+# stale the day that copy grew the libraries: a reader following this comment
+# would have built the include-only half and found the linker still short of
+# Scrt1.o, with two files disagreeing about what a sysroot is.
 SYSROOT=${SYSROOT:-$REPO/target/wsl-sysroot}
 DISTRO=${WSL_DISTRO_NAME:-Ubuntu-24.04}
 SHIMS=${SHIMS:-${W:-$REPO/target/wsl-check}/shims}

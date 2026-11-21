@@ -89,14 +89,49 @@ DISTRO=${WSL_DISTRO_NAME:-Ubuntu-24.04}
 # nothing to say about why.
 UNIX_SRC=$(printf '%s' "$SRC" | sed 's|^/\([a-z]\)/|/mnt/\1/|')
 
-# A copy of the distro's include trees on a filesystem the Windows binary can
-# open. tools/librarian-via-windows.sh explains why it is needed; this makes
-# it once, with that file's own command, so a fresh checkout is not red for a
-# reason nobody wrote down.
+# A copy of the distro's include trees AND OF THE OBJECTS AND LIBRARIES A
+# LINK OPENS, on a filesystem the Windows binary can read.
+# tools/librarian-via-windows.sh explains why it is needed; this is the ONE
+# place that makes it, so a fresh checkout is not red for a reason nobody
+# wrote down.
+#
+# IT CARRIED HEADERS ONLY, AND HALF A TOOLCHAIN IS NOT A TOOLCHAIN. Two
+# clangs already installed on this Windows host assemble what this tree emits
+# into an ELF object, exit 0, nothing downloaded. The LINK then failed, and
+# `ld.lld` named every file it could not open: Scrt1.o, crti.o, crtbeginS.o,
+# crtendS.o, crtn.o, and -lgcc, -lgcc_s, -lc. So this compiler could reach
+# machine code on this host and could not reach a PROGRAM - five red cases in
+# the cargo suite, with no way to go green that did not put the distro in the
+# link path.
+#
+# THE MEMBER LIST IS THE MEASURED DEMAND AND NOT A GUESS. Every name below is
+# either a file `ld.lld` asked for by name, or a file named INSIDE one of the
+# linker scripts it opens. Three of these "libraries" are scripts and not
+# objects: libc.so names /lib/x86_64-linux-gnu/libc.so.6, libc_nonshared.a
+# and the loader; libm.so names libm.so.6 and libmvec.so.1; libgcc_s.so names
+# libgcc_s.so.1 relative, to be found on the search path. The paths inside
+# them are ABSOLUTE and the linker prefixes them with the sysroot, which is
+# why BOTH spellings are below - `lib/...` and `usr/lib/...`. On the real
+# system /lib is a symlink to usr/lib; inside this copy it cannot be, because
+# a symlink the distro writes onto a DrvFs mount is not one a Windows program
+# can follow.
+#
+# WHOLE DIRECTORIES WOULD BE 706M: 666M of usr/lib/x86_64-linux-gnu and 40M
+# of the gcc directory. This list takes the copy from 47M to 54M, measured on
+# a sysroot built from scratch by this function and nothing else.
+#
+# WHAT IT DELIBERATELY DOES NOT CARRY: libc.a, 6.1M, which only a `-static`
+# link opens, and nothing here links statically. When something does, this
+# list is the place that has to say so.
 SYSROOT=${SYSROOT:-$SRC/target/wsl-sysroot}
 make_sysroot() {
-  [ -d "$SYSROOT/usr/include" ] && return 0
-  echo "    (copying the distro's headers to target/wsl-sysroot, once)"
+  # BOTH HALVES. This asked about the headers alone, so every machine that
+  # already had the include-only copy from before would have skipped the
+  # libraries for good - the upgrade would have been invisible and the five
+  # cases would have stayed red with the fix sitting in the tree.
+  [ -d "$SYSROOT/usr/include" ] \
+    && [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/Scrt1.o" ] && return 0
+  echo "    (copying the distro's headers and link libraries to target/wsl-sysroot, once)"
   mkdir -p "$SYSROOT" || return 1
   local u
   u=$(printf '%s' "$SYSROOT" | sed 's|^/\([a-z]\)/|/mnt/\1/|')
@@ -105,7 +140,38 @@ make_sysroot() {
     printf '#!/usr/bin/env bash\n'
     printf 'set -e\n'
     printf 'mkdir -p %s\n' "$u"
-    printf 'tar -C / --dereference -cf - usr/include usr/lib/gcc/*/*/include'
+    # cd /, BECAUSE THIS SHELL EXPANDS THE GLOBS AND NOT tar. `-C /` moves
+    # tar, not the shell that wrote tar's arguments, so `usr/lib/gcc/*/*/...`
+    # expanded against whatever directory bash happened to start in and
+    # reached tar as a literal asterisk: "Cannot stat". The include glob had
+    # the same latent bug all along and only worked because the shell
+    # happened to start at /.
+    printf 'cd /\n'
+    printf 'tar -C / --dereference -cf -'
+    printf ' usr/include usr/lib/gcc/*/*/include'
+    # The objects every link begins and ends with.
+    printf ' usr/lib/x86_64-linux-gnu/Scrt1.o'
+    printf ' usr/lib/x86_64-linux-gnu/crt1.o'
+    printf ' usr/lib/x86_64-linux-gnu/crti.o'
+    printf ' usr/lib/x86_64-linux-gnu/crtn.o'
+    printf ' usr/lib/gcc/*/*/crtbegin.o usr/lib/gcc/*/*/crtbeginS.o'
+    printf ' usr/lib/gcc/*/*/crtend.o usr/lib/gcc/*/*/crtendS.o'
+    # -lc, -lgcc, -lgcc_s, -lm, -lstdc++, and what their scripts name.
+    printf ' usr/lib/x86_64-linux-gnu/libc.so'
+    printf ' usr/lib/x86_64-linux-gnu/libc_nonshared.a'
+    printf ' usr/lib/x86_64-linux-gnu/libm.so'
+    printf ' usr/lib/x86_64-linux-gnu/libm.so.6'
+    printf ' usr/lib/x86_64-linux-gnu/libmvec.so.1'
+    printf ' usr/lib/x86_64-linux-gnu/libgcc_s.so.1'
+    printf ' usr/lib/x86_64-linux-gnu/libstdc++.so.6'
+    printf ' usr/lib/gcc/*/*/libgcc.a usr/lib/gcc/*/*/libgcc_eh.a'
+    printf ' usr/lib/gcc/*/*/libgcc_s.so usr/lib/gcc/*/*/libstdc++.so'
+    # The second spelling, for the absolute paths inside those scripts.
+    printf ' lib/x86_64-linux-gnu/libc.so.6'
+    printf ' lib/x86_64-linux-gnu/libm.so.6'
+    printf ' lib/x86_64-linux-gnu/libmvec.so.1'
+    printf ' lib/x86_64-linux-gnu/libgcc_s.so.1'
+    printf ' lib64/ld-linux-x86-64.so.2'
     printf ' | tar -C %s -xf -\n' "$u"
   } > "$s"
   # MSYS_NO_PATHCONV, because this shell REWRITES any argument that looks like

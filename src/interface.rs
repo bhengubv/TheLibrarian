@@ -1095,6 +1095,15 @@ pub struct Ours {
     pub assembler: Option<String>,
     /// Arguments that assembler needs, in order, before its input.
     pub assembler_flags: Vec<String>,
+    // AND NOT THE LINKER, WHICH IS A DELIBERATE ASYMMETRY. `crate::linker`
+    // declares a linker and its flags beside the assembler's, and the obvious
+    // tidy-up is to carry them here too. It would be wrong: a fact belongs in
+    // this key when it changes the RESULT, and the call this struct feeds ends
+    // in `-c` or `-fsyntax-only` every time - see `own_parse` below, which
+    // appends one or the other and no other mode exists. No link happens, so
+    // which linker would have run cannot have changed the object, and putting
+    // it in the key would split one cache entry into many that all hold the
+    // same bytes. If something here ever links, this is the comment to delete.
 }
 
 impl Ours {

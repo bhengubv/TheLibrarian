@@ -310,12 +310,6 @@ fn run(tool: &str, args: &[String]) -> Result<(), String> {
     Err(msg)
 }
 
-/// Assemble one `.s` into one `.o` with the declared assembler.
-///
-/// Not a linker, and here anyway: it is the step immediately before the link
-/// and it has the same shape - a declared external tool, its arguments, and an
-/// error worth printing. `cc::driver` had its own copy of `run` for this and
-/// for the link; one copy is better than two that drift.
 /// THE PLATFORM TOOLS THIS TREE SPAWNS, NAMED IN ONE PLACE.
 ///
 /// `cc::driver` declared them - `--assembler`, `--assembler-flag`,
@@ -329,11 +323,23 @@ fn run(tool: &str, args: &[String]) -> Result<(), String> {
 /// System V and ELF - `.type main, @function`, `.note.GNU-stack`, AT&T
 /// operands - and two clangs already installed on that machine assemble it
 /// into a 824-byte ELF object, exit 0, with `--target=x86_64-unknown-linux-gnu`
-/// and nothing downloaded. LINKING is the half that does not follow: `ld.lld`
-/// wants `Scrt1.o`, `crti.o`, `crtbeginS.o`, `libgcc` and `libc`, and the
-/// sysroot copy this tree makes carries include trees only. So the assembler
-/// and the linker are two separate choices on such a host, which is the other
-/// reason they are read separately here.
+/// and nothing downloaded. LINKING then wanted the other half of a toolchain:
+/// `ld.lld` named `Scrt1.o`, `crti.o`, `crtbeginS.o`, `crtendS.o`, `crtn.o`,
+/// `-lgcc`, `-lgcc_s` and `-lc`, and the sysroot carried include trees only.
+/// `make_sysroot` in tools/all.sh carries them now - 47MB to 54MB - and the
+/// same clang links our object into a 5,720-byte ELF which RUNS and returns 7
+/// from `int main(void){return 7;}`. The assembler and the linker stay two
+/// separate choices, because a host can have one and not the other, and this
+/// host was exactly that host for a day.
+///
+/// AND BOTH TAKE FLAGS, WHICH IS WHAT MADE THAT SYSROOT REACHABLE AT ALL. The
+/// assembler had `AS_FLAGS_ENV` from the start. The linker had no such thing,
+/// so there was nowhere to put the `--target=` and `--sysroot=` that a link on
+/// this host needs, and the only route left was a generated wrapper carrying
+/// absolute paths - which is what tools/librarian-via-windows.sh does, for the
+/// reason it states plainly: a file like that cannot be committed. Two
+/// programs spawned the same way, one of which could be configured, for no
+/// cause anybody could name.
 ///
 /// A NAME, NOT A PATH, AND NOT A SWITCH. This is deliberately not a flag that
 /// turns the step off: a host with no assembler must still FAIL the five cases
@@ -344,6 +350,8 @@ pub const AS_ENV: &str = "LIBRARIAN_AS";
 pub const AS_FLAGS_ENV: &str = "LIBRARIAN_AS_FLAGS";
 /// The program that links an object into a program.
 pub const CC_ENV: &str = "LIBRARIAN_CC";
+/// Arguments the linker needs before the objects.
+pub const CC_FLAGS_ENV: &str = "LIBRARIAN_CC_FLAGS";
 /// What a POSIX host calls its assembler.
 pub const DEFAULT_AS: &str = "as";
 /// What a POSIX host calls the driver that links.
@@ -359,6 +367,13 @@ pub const DEFAULT_CC: &str = "cc";
 pub const CXX_ENV: &str = "LIBRARIAN_CXX";
 /// What a POSIX host calls the driver that links C++.
 pub const DEFAULT_CXX: &str = "c++";
+/// Arguments the C++ linker needs before the objects.
+///
+/// SEPARATE FROM `CC_FLAGS_ENV` FOR THE REASON THE NAMES ARE SEPARATE. The
+/// two drivers reach different programs, so one shared setting would be
+/// correct only for as long as both happened to want the same arguments, and
+/// would be a second thing stated in one place for two readers.
+pub const CXX_FLAGS_ENV: &str = "LIBRARIAN_CXX_FLAGS";
 
 /// A configured name or the default, with an empty setting treated as unset.
 ///
@@ -389,16 +404,35 @@ pub fn platform_assembler() -> (String, Vec<String>) {
     )
 }
 
-/// The program to spawn to link.
-pub fn platform_linker() -> String {
-    tool_from(std::env::var(CC_ENV).ok().as_deref(), DEFAULT_CC)
+/// The linker to spawn, and the arguments it needs before the objects.
+pub fn platform_linker() -> (String, Vec<String>) {
+    (
+        tool_from(std::env::var(CC_ENV).ok().as_deref(), DEFAULT_CC),
+        flags_from(std::env::var(CC_FLAGS_ENV).ok().as_deref()),
+    )
 }
 
-/// The program to spawn to link a C++ program.
-pub fn platform_cxx_linker() -> String {
-    tool_from(std::env::var(CXX_ENV).ok().as_deref(), DEFAULT_CXX)
+/// The C++ linker to spawn, and the arguments it needs before the objects.
+pub fn platform_cxx_linker() -> (String, Vec<String>) {
+    (
+        tool_from(std::env::var(CXX_ENV).ok().as_deref(), DEFAULT_CXX),
+        flags_from(std::env::var(CXX_FLAGS_ENV).ok().as_deref()),
+    )
 }
 
+/// Assemble one `.s` into one `.o` with the declared assembler.
+///
+/// Not a linker, and here anyway: it is the step immediately before the link
+/// and it has the same shape - a declared external tool, its arguments, and an
+/// error worth printing. `cc::driver` had its own copy of `run` for this and
+/// for the link; one copy is better than two that drift.
+///
+/// THIS DOC WAS ATTACHED TO THE WRONG ITEM FOR ONE COMMIT. The block of
+/// declarations above was inserted between it and this function, so rustdoc
+/// read it as the documentation of `AS_ENV` and `assemble` had none. Nothing
+/// failed and nothing warned, which is the part worth writing down: a doc
+/// comment is bound to an item BY POSITION, and inserting anything between
+/// the two silently rehomes it.
 pub fn assemble(tool: &str, flags: &[String], asm: &Path, obj: &Path) -> Result<(), String> {
     let mut args = flags.to_vec();
     args.extend([
@@ -718,7 +752,12 @@ concludes the register is simply out of date: {missing}"
             .expect("one input file is a complete command line");
         assert_eq!(o.assembler, tool, "the C driver and the emitter disagree");
         assert_eq!(o.assembler_flags, flags);
-        assert_eq!(o.linker, platform_linker());
+        assert_eq!(o.linker, platform_linker().0);
+        // AND THE LINKER'S FLAGS, which did not exist until the sysroot grew
+        // the libraries that need `--sysroot=` to be reachable. A linker that
+        // can be named but not configured is one wrapper script away from
+        // working, and a wrapper is the thing that cannot be committed.
+        assert_eq!(o.linker_flags, platform_linker().1);
 
         // AND THE C++ DRIVER, which is the one that was missed. Both drivers
         // spawn the same assembler and DIFFERENT linkers, because C++ links
@@ -729,10 +768,11 @@ concludes the register is simply out of date: {missing}"
             .expect("one input file is a complete command line");
         assert_eq!(x.assembler, tool, "the C++ driver and the emitter disagree");
         assert_eq!(x.assembler_flags, flags);
-        assert_eq!(x.linker, platform_cxx_linker());
+        assert_eq!(x.linker, platform_cxx_linker().0);
+        assert_eq!(x.linker_flags, platform_cxx_linker().1);
         assert_ne!(
-            platform_cxx_linker(),
-            platform_linker(),
+            platform_cxx_linker().0,
+            platform_linker().0,
             "C++ links against its own runtime and must not share the C linker"
         );
     }
