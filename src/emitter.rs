@@ -301,14 +301,17 @@ fn emit_machine_code(
     let s = std::env::temp_dir().join(format!("{stem}.s"));
     let o = std::env::temp_dir().join(format!("{stem}.o"));
     std::fs::write(&s, &asm).map_err(|e| format!("{}: {e}", s.display()))?;
-    let assembled = crate::linker::assemble("as", &[], &s, &o);
+    // DECLARED RATHER THAN ASSUMED, which is what `cc::driver` next door has
+    // always done with the same two programs.
+    let (as_tool, as_flags) = crate::linker::platform_assembler();
+    let assembled = crate::linker::assemble(&as_tool, &as_flags, &s, &o);
     let _ = std::fs::remove_file(&s);
     assembled?;
 
     let job = crate::linker::Job {
         objects: vec![o.clone()],
         output: out.to_path_buf(),
-        tool: "cc".into(),
+        tool: crate::linker::platform_linker(),
         flags: Vec::new(),
     };
     // OURS WHERE OURS CAN DO IT, the same split `cc::driver` makes.

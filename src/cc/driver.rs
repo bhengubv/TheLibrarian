@@ -116,9 +116,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         syntax_only: false,
         asm_only: false,
         compile_only: false,
-        assembler: "as".into(),
-        assembler_flags: Vec::new(),
-        linker: "cc".into(),
+        // THE SAME SOURCE THE EMITTER READS. These were literals here and
+        // literals there, which is how one path could be pointed at a tool and
+        // the other could not. `--assembler` and `--linker` below still win,
+        // because a flag the caller typed beats a default either way.
+        assembler: crate::linker::platform_assembler().0,
+        assembler_flags: crate::linker::platform_assembler().1,
+        linker: crate::linker::platform_linker(),
         includes: Vec::new(),
         system_includes: Vec::new(),
         defines: Vec::new(),

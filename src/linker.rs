@@ -316,6 +316,89 @@ fn run(tool: &str, args: &[String]) -> Result<(), String> {
 /// and it has the same shape - a declared external tool, its arguments, and an
 /// error worth printing. `cc::driver` had its own copy of `run` for this and
 /// for the link; one copy is better than two that drift.
+/// THE PLATFORM TOOLS THIS TREE SPAWNS, NAMED IN ONE PLACE.
+///
+/// `cc::driver` declared them - `--assembler`, `--assembler-flag`,
+/// `--linker`, with a doc saying in as many words that
+/// `clang --target=x86_64-unknown-linux-gnu` is an assembler on a machine
+/// without `as`. `crate::emitter::emit_machine_code` ASSUMED them, passing the
+/// literals "as" and "cc". So the five machine-code cases of the cargo suite
+/// could not be pointed at anything, on a host where neither program exists.
+///
+/// MEASURED ON THE HOST THAT HAS NEITHER. The assembly this tree emits is
+/// System V and ELF - `.type main, @function`, `.note.GNU-stack`, AT&T
+/// operands - and two clangs already installed on that machine assemble it
+/// into a 824-byte ELF object, exit 0, with `--target=x86_64-unknown-linux-gnu`
+/// and nothing downloaded. LINKING is the half that does not follow: `ld.lld`
+/// wants `Scrt1.o`, `crti.o`, `crtbeginS.o`, `libgcc` and `libc`, and the
+/// sysroot copy this tree makes carries include trees only. So the assembler
+/// and the linker are two separate choices on such a host, which is the other
+/// reason they are read separately here.
+///
+/// A NAME, NOT A PATH, AND NOT A SWITCH. This is deliberately not a flag that
+/// turns the step off: a host with no assembler must still FAIL the five cases
+/// rather than skip them, which is what `tools/all.sh` arranges by reaching
+/// the cargo row before it consults the row's needs.
+pub const AS_ENV: &str = "LIBRARIAN_AS";
+/// Arguments the assembler needs before its input, space separated.
+pub const AS_FLAGS_ENV: &str = "LIBRARIAN_AS_FLAGS";
+/// The program that links an object into a program.
+pub const CC_ENV: &str = "LIBRARIAN_CC";
+/// What a POSIX host calls its assembler.
+pub const DEFAULT_AS: &str = "as";
+/// What a POSIX host calls the driver that links.
+pub const DEFAULT_CC: &str = "cc";
+/// The driver that links a C++ program.
+///
+/// A THIRD NAME AND NOT A SECOND, because C++ links against its own runtime:
+/// `cxx::driver` has always used `c++` where `cc::driver` uses `cc`, and
+/// collapsing the two would link a C++ program without libstdc++. This was
+/// found by running the suite with the other two pointed at a reachable tool
+/// and watching C++ alone still report `could not run \`as\`` - the literal,
+/// because that driver had its own.
+pub const CXX_ENV: &str = "LIBRARIAN_CXX";
+/// What a POSIX host calls the driver that links C++.
+pub const DEFAULT_CXX: &str = "c++";
+
+/// A configured name or the default, with an empty setting treated as unset.
+///
+/// PURE, so the policy is testable without touching the environment - which
+/// `cargo test` could not do safely anyway, because its cases run in parallel
+/// threads of one process and an environment variable belongs to all of them.
+pub fn tool_from(configured: Option<&str>, default: &str) -> String {
+    match configured.map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => default.to_string(),
+    }
+}
+
+/// Flags from one space-separated setting, or none.
+pub fn flags_from(configured: Option<&str>) -> Vec<String> {
+    configured
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The assembler to spawn, and the arguments it needs first.
+pub fn platform_assembler() -> (String, Vec<String>) {
+    (
+        tool_from(std::env::var(AS_ENV).ok().as_deref(), DEFAULT_AS),
+        flags_from(std::env::var(AS_FLAGS_ENV).ok().as_deref()),
+    )
+}
+
+/// The program to spawn to link.
+pub fn platform_linker() -> String {
+    tool_from(std::env::var(CC_ENV).ok().as_deref(), DEFAULT_CC)
+}
+
+/// The program to spawn to link a C++ program.
+pub fn platform_cxx_linker() -> String {
+    tool_from(std::env::var(CXX_ENV).ok().as_deref(), DEFAULT_CXX)
+}
+
 pub fn assemble(tool: &str, flags: &[String], asm: &Path, obj: &Path) -> Result<(), String> {
     let mut args = flags.to_vec();
     args.extend([
@@ -588,6 +671,69 @@ an unqualified `front end` now reads as the gap crate::go closed: {missing}"
             missing.contains("crate::go does compile Go"),
             "the gap must say what DOES exist, or a reader checks crate::go and \
 concludes the register is simply out of date: {missing}"
+        );
+    }
+
+    /// THE TWO PATHS THAT SPAWN AN ASSEMBLER MUST NAME IT THE SAME WAY, AND
+    /// ONE OF THEM USED A LITERAL.
+    ///
+    /// `cc::driver` took `--assembler` and `--linker` and documented the case
+    /// they exist for. `crate::emitter::emit_machine_code` passed "as" and
+    /// "cc" as literals, so the five machine-code cases of the cargo suite
+    /// could not be pointed anywhere - on a host with neither program they
+    /// could only fail, and the only thing a reader could do about it was
+    /// read a commit message.
+    ///
+    /// This is the fifth thing in this chain that was stated in two places
+    /// and drifted, after the timed window, the warm-up, the repetition count
+    /// and the thread count.
+    #[test]
+    fn the_emitter_and_the_c_driver_name_the_same_platform_tools() {
+        // THE POLICY, PURE. An environment variable belongs to the whole
+        // process and `cargo test` runs its cases in parallel threads of one,
+        // so a test that SET one would race every other case. The pure
+        // functions are what the policy lives in for that reason.
+        assert_eq!(tool_from(None, DEFAULT_AS), "as");
+        assert_eq!(tool_from(Some("clang"), DEFAULT_AS), "clang");
+        // An empty or blank setting is unset, not a tool called "".
+        assert_eq!(tool_from(Some(""), DEFAULT_AS), "as");
+        assert_eq!(tool_from(Some("   "), DEFAULT_AS), "as");
+        // A path with spaces around it is still that path.
+        assert_eq!(tool_from(Some(" as.cmd "), DEFAULT_AS), "as.cmd");
+
+        assert!(flags_from(None).is_empty());
+        assert_eq!(
+            flags_from(Some("--target=x86_64-unknown-linux-gnu -g")),
+            vec!["--target=x86_64-unknown-linux-gnu", "-g"]
+        );
+        // Blank is no flags rather than one empty flag, which an assembler
+        // would reject as a file it cannot find.
+        assert!(flags_from(Some("  ")).is_empty());
+
+        // AND THE C DRIVER'S DEFAULTS COME FROM HERE RATHER THAN FROM A
+        // LITERAL, which is the drift this test exists to stop.
+        let (tool, flags) = platform_assembler();
+
+        let o = crate::cc::driver::parse_args(&["t.c".to_string()])
+            .expect("one input file is a complete command line");
+        assert_eq!(o.assembler, tool, "the C driver and the emitter disagree");
+        assert_eq!(o.assembler_flags, flags);
+        assert_eq!(o.linker, platform_linker());
+
+        // AND THE C++ DRIVER, which is the one that was missed. Both drivers
+        // spawn the same assembler and DIFFERENT linkers, because C++ links
+        // against its own runtime - so this asserts the sameness and the
+        // difference, or a later tidy-up collapses the two and links a C++
+        // program without libstdc++.
+        let x = crate::cxx::driver::parse_args(&["t.cpp".to_string()])
+            .expect("one input file is a complete command line");
+        assert_eq!(x.assembler, tool, "the C++ driver and the emitter disagree");
+        assert_eq!(x.assembler_flags, flags);
+        assert_eq!(x.linker, platform_cxx_linker());
+        assert_ne!(
+            platform_cxx_linker(),
+            platform_linker(),
+            "C++ links against its own runtime and must not share the C linker"
         );
     }
 

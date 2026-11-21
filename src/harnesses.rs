@@ -147,7 +147,7 @@ pub const HARNESSES: &[Harness] = &[
         // needs cargo. Undeclared, it cost this tree two prose explanations
         // and two commit messages saying why a Windows host reads 784 of 789.
         needs: Needs::Programs(&["cargo", "as"]),
-        cases: 790,
+        cases: 791,
     },
     Harness {
         name: "collection",

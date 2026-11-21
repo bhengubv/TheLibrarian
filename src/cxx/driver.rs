@@ -80,9 +80,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         syntax_only: false,
         asm_only: false,
         compile_only: false,
-        assembler: "as".into(),
-        assembler_flags: Vec::new(),
-        linker: "c++".into(),
+        // THE SAME SOURCE THE C DRIVER AND THE EMITTER READ. This was a
+        // literal here after the other two were fixed, and the suite found it:
+        // nine rows passed and C++ alone still said `could not run `as``.
+        assembler: crate::linker::platform_assembler().0,
+        assembler_flags: crate::linker::platform_assembler().1,
+        linker: crate::linker::platform_cxx_linker(),
         includes: Vec::new(),
         system_includes: Vec::new(),
         defines: Vec::new(),
