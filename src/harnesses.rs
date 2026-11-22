@@ -70,11 +70,35 @@ pub enum Needs {
     OwnCheck(&'static str),
     /// A real C compiler, to attribute a refusal to the tree or to us. On a
     /// Windows host `tools/cc-via-wsl.sh` is the route to one.
+    ///
+    /// AND NOT A CROSS COMPILER STANDING IN FOR ONE. tools/all.sh can now
+    /// assemble and link with a clang that targets Linux, without the distro,
+    /// and using it here would be faster and wrong. The control is what
+    /// decides whether a refusal is OURS or the tree's, so replacing it
+    /// changes the verdict and not the plumbing.
+    ///
+    /// MEASURED, over the 331 C files these rows read: the distro's gcc 13
+    /// and clang 21 return the same verdict for 330 and differ on one.
+    /// `src/unix/bsd-proctitle.c` calls `setproctitle`, which has no
+    /// declaration on Linux; gcc warns and clang 21 makes it an error. This
+    /// compiler follows gcc there deliberately - `src/cc/check.sh` compiles
+    /// and RUNS that exact case - so a clang control would be stricter than
+    /// the behaviour this compiler is written to match, and would file a
+    /// failure of ours under "the tree's problem". One file in 331 is a small
+    /// number; a false green is not a small thing.
     ControlCompiler,
     /// A POSIX assembler, linker and control compiler, and the suite itself
     /// runs beside them. On a Windows host that means the distro, and
     /// `tools/librarian-via-windows.sh` is how our binary is reached from
     /// inside it.
+    ///
+    /// AND IT STAYS THE DISTRO NOW THAT A NATIVE ROUTE EXISTS, for two
+    /// different reasons worth keeping apart. `src/cc/check.sh` runs both
+    /// binaries it builds and compares their output, and a Linux ELF does not
+    /// run on Windows: that is the host's limit and not a gap in this tree.
+    /// The two sweeps execute nothing and could run anywhere, but they
+    /// attribute every failure with a control compiler, and
+    /// [`Needs::ControlCompiler`] above says why that one may not be swapped.
     PosixToolchain,
 }
 
@@ -533,10 +557,21 @@ register so that the two cannot disagree"
 /// written into prose twice and into two commit messages instead, which is
 /// the undeclared gap this type was added to stop.
 ///
-/// The row still RUNS where there is no assembler: `run_row` reaches cargo
-/// before it consults the needs, deliberately, because 784 answered questions
-/// beats a skipped suite. Declaring the assembler makes the gap readable
-/// without making the suite conditional.
+/// AND THAT CLAIM WAS WRONG WHEN IT WAS WRITTEN. This said the row still
+/// runs where there is no assembler, because `run_row` reaches cargo before
+/// it consults the needs. It does not: tools/all.sh calls `missing_for` in
+/// the loop BEFORE it calls `run_row`, so declaring the assembler turned a
+/// row that answered 786 questions into a row marked UNASKED that answers
+/// none. Measured by running it: `ONLY=cargo bash tools/all.sh` printed
+/// `cargo UNASKED - 791  as (not on PATH)`.
+///
+/// So the declaration had to be made true rather than softened. tools/all.sh
+/// now CHOOSES the assembler and linker it will spawn - the host's, or a
+/// clang targeting Linux against the sysroot copy, probed before it is
+/// trusted - and `missing_for` asks whether that chosen program can run
+/// instead of whether `/usr/bin/as` exists. The row declares what it needs,
+/// the runner provides it where it can, and a host where neither is possible
+/// is still UNASKED with the gap named.
 #[test]
 fn the_cargo_row_declares_the_assembler_its_machine_code_cases_spawn() {
     let cargo = HARNESSES

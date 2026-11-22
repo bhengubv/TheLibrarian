@@ -182,6 +182,128 @@ make_sysroot() {
     "$(printf '%s' "$s" | sed 's|^/\([a-z]\)/|/mnt/\1/|')" > "$WORK/sysroot.log" 2>&1
 }
 
+# ------------------------------------------------- the tools the cargo row spawns
+#
+# WHY ONE ROW NEEDS A DECISION HERE. Five of the 791 cases in the cargo suite
+# run our machine-code encoder end to end. That encoder produces assembly
+# TEXT, and turning text into a program is `as` and `cc` - two platform
+# programs our compiler SPAWNS. On this Windows host neither exists, so the
+# row declares `as` in its needs and `missing_for` below marked it UNASKED:
+# 791 questions not asked, where the undeclared version at least answered
+# 786. Declaring a gap explains it. It does not close it, and a declaration
+# that turns answers into silence is worse than the gap it describes.
+#
+# WHAT CLOSES IT. The assembly this tree emits is System V and ELF, and a
+# clang on PATH assembles and links it with `--target=` and a `--sysroot=`
+# pointed at the copy `make_sysroot` builds. MEASURED BEFORE IT IS TRUSTED:
+# `native_works` below builds a whole program, because a clang that cannot
+# find a sysroot would turn five honest failures into five confusing ones.
+#
+# AND ONLY THIS ROW. The other rows that want a toolchain declare
+# `control-compiler` or `posix-toolchain`, and neither may take this route. A
+# control compiler is the thing that decides whether a refusal is ours or the
+# tree's, and the two candidates do not agree: over 331 files of somebody
+# else's C the distro's gcc 13 and this clang 21 return the same verdict for
+# 330 and differ on one. A suite that RUNS what it builds cannot take it
+# either, because a Linux ELF does not run on Windows.
+#
+# BOTH REASONS LIVE IN src/harnesses.rs, BESIDE THE ROWS THEY ARE ABOUT, and
+# the first draft of this comment put them here instead - which named two
+# suites and failed the test that keeps this runner from holding a second
+# copy of the register. That test was right: a runner that knows a suite by
+# name is a runner that can disagree with the list.
+NATIVE_CC=${NATIVE_CC:-}
+NATIVE_CXX=${NATIVE_CXX:-}
+command -v clang >/dev/null 2>&1 && [ -z "$NATIVE_CC" ] && NATIVE_CC=clang
+command -v clang++ >/dev/null 2>&1 && [ -z "$NATIVE_CXX" ] && NATIVE_CXX=clang++
+CROSS_TARGET=${CROSS_TARGET:-x86_64-unknown-linux-gnu}
+
+# A path the tool can open. In this shell the repository is /c/x and a Windows
+# program needs C:/x; `cygpath` exists only in that shell, which makes it the
+# test for whether the conversion applies at all.
+host_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+# Does that compiler really assemble AND link against that sysroot? A whole
+# program, not a syntax check: the sysroot carried headers only until
+# recently, and a probe that stopped at compiling would have passed throughout
+# the time the link was impossible.
+#
+# AND WHICH LINKER IT CAN REACH IS PROBED, NOT ASSUMED. Asked plainly, this
+# clang reported `unable to execute command: program not executable`: it had
+# found an `ld` on PATH that it cannot start, because a Windows clang looking
+# for a Linux linker finds whatever the shell put there. `-fuse-ld=lld` names
+# the one that ships beside it. Both are tried, in that order, so a host whose
+# clang has no lld still gets an answer rather than this run's assumption.
+NATIVE_LINK_FLAGS=
+native_works() {
+  local w=$WORK/native-probe
+  rm -rf "$w"; mkdir -p "$w" || return 1
+  printf 'int main(void){return 0;}\n' > "$w/p.c"
+  local cand
+  for cand in "-fuse-ld=lld" ""; do
+    if "$NATIVE_CC" --target="$CROSS_TARGET" --sysroot="$(host_path "$SYSROOT")" \
+         $cand -o "$(host_path "$w/p")" "$(host_path "$w/p.c")" > "$w/log" 2>&1; then
+      NATIVE_LINK_FLAGS=$cand
+      return 0
+    fi
+  done
+  return 1
+}
+
+TOOL_AS=; TOOL_AS_FLAGS=; TOOL_CC=; TOOL_CC_FLAGS=; TOOL_CXX=; TOOL_CXX_FLAGS=
+TOOLS_HOW=none
+if command -v as >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+  # Nothing to declare: the defaults in crate::linker name exactly these.
+  TOOLS_HOW=host
+elif [ -n "$NATIVE_CC" ] && make_sysroot && native_works; then
+  TOOLS_HOW=native
+  TOOL_AS=$NATIVE_CC
+  TOOL_AS_FLAGS="--target=$CROSS_TARGET"
+  TOOL_CC=$NATIVE_CC
+  TOOL_CC_FLAGS="--target=$CROSS_TARGET --sysroot=$(host_path "$SYSROOT") $NATIVE_LINK_FLAGS"
+  # C++ links against its own runtime, which is why crate::linker carries a
+  # third name rather than a second.
+  TOOL_CXX=${NATIVE_CXX:-$NATIVE_CC}
+  TOOL_CXX_FLAGS="--target=$CROSS_TARGET --sysroot=$(host_path "$SYSROOT") $NATIVE_LINK_FLAGS"
+fi
+
+# WHAT WILL ACTUALLY BE SPAWNED, rather than the bare name.
+#
+# This is what makes a row's declaration a question about THIS RUN instead of
+# a question about /usr/bin. `as` is not on this host's PATH and never will
+# be; the route above provides one, and a row that needs an assembler should
+# be asked whether it has the assembler it is going to use.
+resolved_tool() {
+  case $1 in
+    as)  printf '%s' "${TOOL_AS:-as}" ;;
+    cc)  printf '%s' "${TOOL_CC:-cc}" ;;
+    c++) printf '%s' "${TOOL_CXX:-c++}" ;;
+    *)   printf '%s' "$1" ;;
+  esac
+}
+
+runnable() {
+  local t
+  t=$(resolved_tool "$1")
+  case $t in
+    # A declared path, which is what a shim or a toolchain outside PATH is.
+    */*|?:*) [ -f "$t" ] ;;
+    *)       command -v "$t" >/dev/null 2>&1 ;;
+  esac
+}
+
+if [ "$TOOLS_HOW" != host ]; then
+  printf 'tools: %s' "$TOOLS_HOW"
+  [ "$TOOLS_HOW" = native ] \
+    && printf ' - %s for the assembler and %s for the link, against %s' \
+         "$(resolved_tool as)" "$(resolved_tool cc)" "$SYSROOT"
+  [ "$TOOLS_HOW" = none ] \
+    && printf ' - no as/cc on PATH and no clang to stand in for them'
+  printf '\n'
+fi
+
 # ------------------------------------------------- what a row is missing
 missing_for() {
   local needs=$1
@@ -190,7 +312,7 @@ missing_for() {
     programs=*)
       local p
       for p in ${needs#programs=}; do
-        command -v "$p" >/dev/null 2>&1 || echo "$p (not on PATH)"
+        runnable "$p" || echo "$p (looked for '$(resolved_tool "$p")')"
       done
       ;;
     control-compiler)
@@ -221,7 +343,14 @@ run_row() {
   # tally line every other suite prints for itself. Both numbers are summed
   # over the lines it prints, because the doc tests report separately.
   if [ "$first" = "cargo" ]; then
-    ( cd "$SRC" && ONLY= $cmd ) > "$log" 2>&1
+    # THE DECLARED TOOLS, and empty is the same as unset - crate::linker's
+    # `tool_from` treats a blank setting as no setting, deliberately, so the
+    # `host` route passes nothing and gets `as` and `cc` exactly as before.
+    ( cd "$SRC" && ONLY= \
+        LIBRARIAN_AS="$TOOL_AS" LIBRARIAN_AS_FLAGS="$TOOL_AS_FLAGS" \
+        LIBRARIAN_CC="$TOOL_CC" LIBRARIAN_CC_FLAGS="$TOOL_CC_FLAGS" \
+        LIBRARIAN_CXX="$TOOL_CXX" LIBRARIAN_CXX_FLAGS="$TOOL_CXX_FLAGS" \
+        $cmd ) > "$log" 2>&1
     local status=$?
     awk '/^test result:/ { a += $4; f += $6 }
          END { printf "tally cargo asked=%d failed=%d\n", a + 0, f + 0 }' "$log" >> "$log"
