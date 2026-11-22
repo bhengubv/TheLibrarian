@@ -60,6 +60,13 @@ pub enum Needs {
     /// Our own binary and nothing else. The scanner reads source text, which
     /// is why these are the suites that can be asked about ten languages on
     /// one machine in one run.
+    ///
+    /// AND "NOTHING ELSE" IS THE WHOLE CLAIM, which two rows made while
+    /// spawning eight other compilers and running what they linked. It is the
+    /// cheapest thing in this enum to declare and the only one that promises
+    /// something about the script's whole body, so it is the one worth
+    /// doubting: if the script calls a program this tree did not build, this
+    /// is the wrong variant.
     OurBinary,
     /// Our binary plus these programs, each one on PATH. The runner checks
     /// them by name and reports a missing one as UNASKED.
@@ -136,22 +143,46 @@ pub const HARNESSES: &[Harness] = &[
     // whether OUR last step produces something the real runtime accepts -
     // and nothing else. A suite total over the parts can be green while the
     // subject of the claim is broken, so the claim gets its own gate.
+    //
+    // AND IT NEEDS A WHOLE TOOLCHAIN BESIDE IT, HAVING DECLARED THAT IT
+    // NEEDED NOTHING. This row said `OurBinary` - "our own binary and nothing
+    // else" - while tools/layer.sh spawns gcc, g++, rustc, swiftc, go,
+    // dotnet, java and python3, and then RUNS the program it built. On this
+    // Windows host both halves of that are the distro: there is no gcc here,
+    // and a Linux ELF does not run here either.
+    //
+    // AND IT IS THE ONE ROW THAT LINKS STATICALLY, which is why the sysroot
+    // copy in tools/all.sh is not enough for it on a Windows host: it hands
+    // our own linker gcc's crtbeginT.o, libc.a, libm.a and libstdc++.a, and
+    // the rust and swift rows name archives under a HOME directory while the
+    // go row names Go's packages under /usr/local/go. Copying all of that
+    // would be copying most of the distro, so the crossing reaches them where
+    // they lie instead.
+    //
+    // THE FALSE DECLARATION IS WHAT LOST THE SUITE. `run_row` switches on it,
+    // so the row went down the branch that hands a suite `BIN` and `WORK`
+    // while this script reads `L` and `W` - and 10 of 10 rows failed against
+    // the default in its own first lines, a path in a home directory in
+    // another operating system. The register being wrong cost more than the
+    // toolchain being absent would have.
     Harness {
         name: "layer",
         runs: "tools/layer.sh",
         asks: "for each of the ten languages, does our final step produce something the real runtime runs",
-        needs: Needs::OurBinary,
+        needs: Needs::PosixToolchain,
         cases: 10,
     },
     // AND THE LAYER ABOVE IT, THE SAME WAY. Ten rows again, one per
     // language, asking whether the instructions OUR emitter produces run.
     // Seven are red: there is no emitter for those languages yet, and a gate
     // written before the work is supposed to say so.
+    // AND THE SAME DECLARATION, FOR THE SAME REASON: every row of it ends in
+    // `-> the REAL runtime`, and five of them end in running an ELF.
     Harness {
         name: "emitter",
         runs: "tools/emitter.sh",
         asks: "for each of the ten languages, do the instructions our emitter produces run",
-        needs: Needs::OurBinary,
+        needs: Needs::PosixToolchain,
         cases: 10,
     },
     Harness {
@@ -171,7 +202,15 @@ pub const HARNESSES: &[Harness] = &[
         // needs cargo. Undeclared, it cost this tree two prose explanations
         // and two commit messages saying why a Windows host reads 784 of 789.
         needs: Needs::Programs(&["cargo", "as"]),
-        cases: 791,
+        // 791 UNTIL SIX QUESTIONS WERE ADDED, and the runner is what noticed:
+        // the run read `cargo COUNT 797 791 - asked a different number than
+        // the register declares`, with nothing failing. That is the check
+        // working rather than complaining. The six are the tests that made
+        // the layer and emitter suites provable instead of argued about -
+        // four here, one in crate::elf, one in crate::golink - and a number
+        // moved WITHOUT a reason beside it is how a suite quietly loses
+        // questions, so this is the reason.
+        cases: 797,
     },
     Harness {
         name: "collection",
@@ -535,6 +574,227 @@ fn the_runner_keeps_no_list_of_its_own() {
 register so that the two cannot disagree"
         );
     }
+}
+
+/// The text of the branch `run_row` in tools/all.sh takes for one row's
+/// declared needs. Its own `case`, and not the one in `missing_for`: both
+/// switch on the same keywords and that one comes first in the file.
+#[cfg(test)]
+fn run_row_branch(runner: &str, needs: &str) -> String {
+    let start = runner
+        .find("run_row() {")
+        .expect("tools/all.sh defines run_row");
+    let body = &runner[start..];
+    let body = &body[..body.find("\nmapfile").unwrap_or(body.len())];
+
+    // A keyword with no branch of its own falls through to `*)`, which is
+    // where every suite that needs nothing but our binary is run.
+    let head = format!("\n    {needs})");
+    let head = if body.contains(&head) {
+        head
+    } else {
+        "\n    *)".to_string()
+    };
+    let at = body.find(&head).expect("run_row has a branch for every row");
+    let rest = &body[at + head.len()..];
+    rest[..rest.find("\n      ;;").unwrap_or(rest.len())].to_string()
+}
+
+/// THE RUNNER CHOOSES A BINARY, CHECKS IT IS EXECUTABLE, AND TWO SUITES NEVER
+/// RECEIVED IT.
+///
+/// MEASURED on this Windows host before this test existed: `layer` and
+/// `emitter` failed 10 of 10 while twelve suites were green, and neither
+/// failure was about compiling anything. tools/emitter.sh printed `line 69:
+/// /c/Users/user/librarian-target/release/librarian: No such file or
+/// directory` for all ten of its rows; tools/layer.sh printed `gcc: command
+/// not found` nine times before it got that far. Both read `$L` and `$W`, and
+/// the branch of `run_row` their declaration routes them down sets `BIN` and
+/// `WORK`. So those twenty rows tested the default in their own first lines -
+/// a path in a home directory on another operating system - and the run read
+/// as our last step being broken in ten languages.
+///
+/// THE TWO SPELLINGS ARE BOTH DELIBERATE. A suite that runs in the distro
+/// beside a POSIX toolchain is handed `L` and `W`, because `L` is where
+/// tools/librarian-via-windows.sh goes; a suite that runs on the host is
+/// handed `BIN` and `WORK`. Three suites in src/cc take the first pair and
+/// nine in tools take the second. Nothing held the runner and the scripts to
+/// one spelling per row, and a mismatch costs a suite every question it asks
+/// while looking exactly like a product that does not work.
+///
+/// SO THIS READS THE RUNNER RATHER THAN RESTATING IT. It finds the branch
+/// `run_row` takes for the row's declared needs and asks whether that branch
+/// sets the name the script reads. The convention written out again here would
+/// be a second copy of it, which is the defect this whole file exists to
+/// prevent.
+#[test]
+fn every_suite_takes_its_binary_and_its_work_directory_from_the_runner() {
+    let root = repo_root();
+    let runner =
+        std::fs::read_to_string(root.join("tools/all.sh")).expect("the runner is readable");
+
+    for h in HARNESSES {
+        let Some(script) = h.script() else { continue };
+        let text = std::fs::read_to_string(root.join(script)).expect("the script is readable");
+        let needs = h.needs.tsv();
+        let branch = run_row_branch(&runner, &needs);
+
+        for (what, spellings) in [
+            ("our binary", ["L", "BIN"]),
+            ("its work directory", ["W", "WORK"]),
+        ] {
+            let reads: Vec<&str> = spellings
+                .iter()
+                .copied()
+                .filter(|n| text.contains(&format!("{n}=${{{n}:-")))
+                .collect();
+            assert_eq!(
+                reads.len(),
+                1,
+                "{script} takes {what} from {reads:?}; every suite takes it from exactly \
+one of {spellings:?}, with a default, so that the runner has one name to hand it"
+            );
+            let name = reads[0];
+            assert!(
+                branch.contains(&format!("{name}=")),
+                "{script} takes {what} from ${name}, and the `{needs}` branch of run_row in \
+tools/all.sh - the branch this row's needs select - never sets {name}. The suite falls \
+back to its own default and tests that instead, which is how a suite reports every row \
+red without ever receiving the thing under test"
+            );
+        }
+    }
+}
+
+/// AND THE CROSSING TAKES A BINARY TOO, WITH A DEFAULT NOBODY CHOSE.
+///
+/// A suite that runs in the distro is handed `L=tools/librarian-via-windows.sh`,
+/// and that script reads `WIN_BIN` with a default of
+/// `target/release/librarian.exe`. The runner, meanwhile, has already chosen a
+/// binary: it looks for release, falls back to debug, and refuses to run at all
+/// if neither is executable. It then told the crossing nothing, so what three
+/// suites tested was whichever release build happened to be on the disk.
+///
+/// MEASURED, on the commit that added this test: six source files were newer
+/// than `target/release/librarian.exe` - src/linker.rs, src/emitter.rs,
+/// src/cc/driver.rs and src/cxx/driver.rs among them - and that binary was
+/// built ten hours before the commit that changed all four. `check`, `sweep`
+/// and `sweep-obj` had just reported 518 green questions about code that was
+/// not in the tree any more.
+///
+/// A suite reporting on a binary nobody pointed it at is the same defect as a
+/// suite reporting on no binary at all, and it is harder to see: the first
+/// fails every row, and this one passes.
+#[test]
+fn the_crossing_is_handed_the_binary_the_runner_chose() {
+    let root = repo_root();
+    let runner =
+        std::fs::read_to_string(root.join("tools/all.sh")).expect("the runner is readable");
+    let crossing = std::fs::read_to_string(root.join("tools/librarian-via-windows.sh"))
+        .expect("the crossing is readable");
+
+    assert!(
+        crossing.contains("WIN_BIN=${WIN_BIN:-"),
+        "tools/librarian-via-windows.sh no longer takes the binary from $WIN_BIN; this \
+test is about the runner agreeing with it, so teach it the new name"
+    );
+    let branch = run_row_branch(&runner, "posix-toolchain");
+    assert!(
+        branch.contains("WIN_BIN="),
+        "the `posix-toolchain` branch of run_row in tools/all.sh never sets WIN_BIN, so \
+tools/librarian-via-windows.sh falls back to its own default and the suite reports on a \
+binary the runner did not choose and did not check"
+    );
+}
+
+/// AND IT HANDED THE PLATFORM TOOLS TO TWO SUBCOMMANDS OUT OF THE SET THAT
+/// SPAWN THEM.
+///
+/// MEASURED, with the two rows finally routed to the distro: `emitter` asked
+/// all 10 of its questions and failed 5 - c, c++, rust, swift and go, each one
+/// `could not run `as`: program not found` - while the five rows that end in a
+/// container passed against real runtimes. The crossing generates the wrappers
+/// that hand assembling and linking back to the distro, and then injected them
+/// as `--assembler` and `--linker` only when the subcommand was `cc` or `cxx`.
+/// `librarian emit` assembles and links as well, so five rows reached machine
+/// code with no assembler to send it to.
+///
+/// A LIST OF SUBCOMMANDS IS THE WRONG SHAPE FOR A TOOLCHAIN. [`crate::linker`]
+/// takes every platform tool from a named environment variable, and an exported
+/// name is ambient for every subcommand - including the ones written after the
+/// crossing was. So the crossing exports those names, and this test reads them
+/// from the Rust rather than spelling them again: renaming one fails here
+/// instead of quietly costing a suite five rows.
+///
+/// AND AN EXPORT ALONE DOES NOT CROSS THAT BOUNDARY, which is why this test
+/// asks for two things and the first version of it asked for one. It passed,
+/// and the five rows failed exactly as before. MEASURED, in the distro:
+/// `export PROBE=reached; cmd.exe /c "echo %PROBE%"` prints `%PROBE%`. WSL
+/// hands a variable to a Windows process only when `WSLENV` names it, so a
+/// tool exported and not listed there is a tool the binary never hears about -
+/// and a test satisfied by the export alone is a test that agrees with a
+/// mechanism that does not work.
+#[test]
+fn the_crossing_names_every_platform_tool_the_linker_reads() {
+    let crossing = std::fs::read_to_string(repo_root().join("tools/librarian-via-windows.sh"))
+        .expect("the crossing is readable");
+    let shared: String = crossing
+        .lines()
+        .filter(|l| l.trim_start().starts_with("export WSLENV="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !shared.is_empty(),
+        "tools/librarian-via-windows.sh sets no WSLENV, so nothing it exports reaches \
+the Windows binary it runs"
+    );
+    for (what, var) in [
+        ("an assembler", crate::linker::AS_ENV),
+        ("a C linker", crate::linker::CC_ENV),
+        ("a C++ linker", crate::linker::CXX_ENV),
+    ] {
+        assert!(
+            crossing.contains(&format!("export {var}=")),
+            "tools/librarian-via-windows.sh never exports {var}, so a suite running in \
+the distro has {what} for whichever subcommands that script happens to name, and none \
+for the rest"
+        );
+        assert!(
+            shared.contains(var),
+            "tools/librarian-via-windows.sh exports {var} and does not name it in \
+WSLENV, so {what} is set in the distro and absent in the Windows process that spawns it"
+        );
+    }
+}
+
+/// AND THE INSIDE OF A LINKER SCRIPT IS NOT THE CROSSING'S TO TRANSLATE.
+///
+/// It rewrites every absolute path on the command line, and the paths that
+/// cost the last five rows were not on the command line: Ubuntu's `libm.a` is
+/// a script naming `/usr/lib/x86_64-linux-gnu/libm-2.39.a`, and nothing knows
+/// that name until [`crate::elf`] reads the script. So the linker resolves such
+/// a path against a declared root, the crossing is what declares it, and both
+/// halves are needed - with the root unset the link stops at `The system cannot
+/// find the path specified` on a file that is sitting there.
+#[test]
+fn the_crossing_declares_the_root_the_linker_resolves_against() {
+    let crossing = std::fs::read_to_string(repo_root().join("tools/librarian-via-windows.sh"))
+        .expect("the crossing is readable");
+    let var = crate::elf::ROOT_ENV;
+    assert!(
+        crossing.contains(&format!("export {var}=")),
+        "tools/librarian-via-windows.sh declares no {var}, so a path named inside a \
+linker script is looked for on the one host that cannot have it"
+    );
+    let shared: String = crossing
+        .lines()
+        .filter(|l| l.trim_start().starts_with("export WSLENV="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        shared.contains(var),
+        "{var} is exported and not named in WSLENV, so the binary never receives it"
+    );
 }
 
 /// THE CARGO ROW HAS TO DECLARE THE ASSEMBLER, AND IT DECLARED ONLY CARGO.

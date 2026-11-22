@@ -774,15 +774,82 @@ fn ld_script_inputs(name: &str, text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A PATH NAMED INSIDE A LINKER SCRIPT IS A PATH ON THE MACHINE THAT WROTE IT.
+///
+/// Ubuntu's `libm.a` says `GROUP ( /usr/lib/x86_64-linux-gnu/libm-2.39.a ... )`
+/// and that is the only spelling it has. On the machine those paths describe,
+/// opening them as written is right and this name is never set.
+///
+/// Linking FOR that machine FROM another one, they are true and absent.
+/// MEASURED: tools/layer.sh asks this linker for a static program from inside
+/// WSL while the binary runs on Windows, and the link stopped at
+/// `/usr/lib/x86_64-linux-gnu/libm-2.39.a: The system cannot find the path
+/// specified` - a file that is there, under a name this host does not have.
+/// The command line can be translated by the caller and the inside of a
+/// script cannot: nothing knows those paths until the script is read, here.
+///
+/// So a root may be declared, and an input that will not open as written is
+/// looked for under it. `ld --sysroot` answers the same question the same way.
+/// As written always wins, so a host where the paths are real behaves exactly
+/// as it did.
+pub const ROOT_ENV: &str = "LIBRARIAN_ROOT";
+
+/// The declared root, if one is. Blank is the same as unset, as it is for
+/// every other declared name in this tree.
+pub(crate) fn declared_root() -> Option<PathBuf> {
+    std::env::var(ROOT_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// An input as written, or the same input under a declared root when this host
+/// does not have it as written.
+///
+/// AS WRITTEN WINS, and the order is the whole of the safety here. A machine
+/// that really has the file reads its own copy and nothing about this changes
+/// for it; a root holding an older copy of a file the machine also has cannot
+/// quietly take precedence over it. Only an absolute path is rooted: a
+/// relative one is relative to where the caller already stands, and prefixing
+/// that would be inventing a location.
+pub(crate) fn rooted(p: &Path, root: Option<&Path>) -> PathBuf {
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    let Some(root) = root else {
+        return p.to_path_buf();
+    };
+    let text = p.to_string_lossy();
+    if !(text.starts_with('/') || text.starts_with('\\')) {
+        return p.to_path_buf();
+    }
+    let candidate = root.join(text.trim_start_matches(['/', '\\']));
+    if candidate.exists() {
+        candidate
+    } else {
+        // Neither place has it, so the error names the path the script does -
+        // the one the reader can look up in the script.
+        p.to_path_buf()
+    }
+}
+
 /// Expand any linker scripts among the inputs into the files they name.
-fn expand_inputs(objects: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    fn walk(p: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn expand_inputs(objects: &[PathBuf], root: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    fn walk(
+        p: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+        root: Option<&Path>,
+    ) -> Result<(), String> {
         if depth > 8 {
             return Err(format!(
                 "{}: linker scripts are nested more than eight deep, which is a loop rather than a library",
                 p.display()
             ));
         }
+        let resolved = rooted(p, root);
+        let p = resolved.as_path();
         let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let is_elf = bytes.len() >= 4 && &bytes[0..4] == b"ELF";
         if is_elf || is_archive(&bytes) {
@@ -798,13 +865,13 @@ fn expand_inputs(objects: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             ));
         }
         for n in named {
-            walk(Path::new(&n), depth + 1, out)?;
+            walk(Path::new(&n), depth + 1, out, root)?;
         }
         Ok(())
     }
     let mut out = Vec::new();
     for p in objects {
-        walk(p, 0, &mut out)?;
+        walk(p, 0, &mut out, root)?;
     }
     Ok(out)
 }
@@ -823,7 +890,8 @@ pub fn link(objects: &[PathBuf], output: &Path, explain: bool) -> Result<(), Str
     // function.
     let mut objs: Vec<Object> = Vec::new();
     let mut shelved: Vec<Object> = Vec::new();
-    let objects = expand_inputs(objects)?;
+    let root = declared_root();
+    let objects = expand_inputs(objects, root.as_deref())?;
     for p in &objects {
         let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
         if is_archive(&bytes) {
@@ -2685,6 +2753,34 @@ GROUP ( /usr/lib/x86_64-linux-gnu/libm-2.39.a /usr/lib/x86_64-linux-gnu/libmvec.
         let e = ld_script_inputs("x.a", "GROUP ( -lm /a/b.a )").expect_err("no search path");
         assert!(e.contains("-lm"), "{e}");
         assert!(e.contains("search"), "{e}");
+    }
+
+    /// THE SCRIPT'S PATHS ARE TRUE ON THE MACHINE THAT WROTE IT.
+    ///
+    /// Which is not the machine linking, whenever this tree links for one host
+    /// from another - and that is how tools/layer.sh runs on this one. The
+    /// shape is built rather than described: a script naming a path this host
+    /// does not have, and that same file present under a root.
+    #[test]
+    fn an_input_a_script_names_is_resolved_under_the_declared_root() {
+        let dir = std::env::temp_dir().join("librarian-root-test");
+        let under = dir.join("librarian-not-a-real-prefix");
+        std::fs::create_dir_all(&under).expect("the root");
+        std::fs::write(under.join("libm-2.39.a"), b"!<arch>\n").expect("the archive");
+        let script = dir.join("libm-script.a");
+        std::fs::write(
+            &script,
+            b"GROUP ( /librarian-not-a-real-prefix/libm-2.39.a )",
+        )
+        .expect("the script");
+
+        let e = expand_inputs(std::slice::from_ref(&script), None)
+            .expect_err("that path is not on this host");
+        assert!(e.contains("libm-2.39.a"), "{e}");
+
+        let got = expand_inputs(std::slice::from_ref(&script), Some(&dir))
+            .expect("the same file, under the root");
+        assert_eq!(got, vec![under.join("libm-2.39.a")]);
     }
 
     /// An unterminated list cannot be read, and guessing where it ended would

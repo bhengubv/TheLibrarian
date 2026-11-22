@@ -393,7 +393,22 @@ archives given"
 /// `go build -work -x` leaves the file in its work directory, and it is the
 /// authoritative list: `go list -deps` named a different set, and neither the
 /// archives nor the objects carry the mapping at all.
+/// AND THE ARCHIVES IT NAMES ARE PATHS ON THE MACHINE THAT BUILT THEM, which
+/// is not always the machine linking. MEASURED: the file `go build -work`
+/// leaves on this host names `/tmp/go-build.../_pkg_.a` and nine packages
+/// under `~/.cache/go-build`, and our linker running on Windows reported
+/// `The system cannot find the path specified` on the first of them. The
+/// command line can be translated by the caller; the inside of this file
+/// cannot, because nothing knows these names until it is read here. So the
+/// same declared root [`crate::elf`] resolves a linker script's inputs
+/// against resolves these, and for the same reason.
 pub fn importcfg(path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    importcfg_rooted(path, crate::elf::declared_root().as_deref())
+}
+
+/// [`importcfg`] with the root stated instead of declared, so that a test can
+/// build the situation rather than describe it.
+fn importcfg_rooted(path: &Path, root: Option<&Path>) -> Result<Vec<(String, PathBuf)>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -407,7 +422,10 @@ the equals sign",
                 path.display()
             ));
         };
-        out.push((pkg.trim().to_string(), PathBuf::from(file.trim())));
+        out.push((
+            pkg.trim().to_string(),
+            crate::elf::rooted(Path::new(file.trim()), root),
+        ));
     }
     if out.is_empty() {
         return Err(format!(
@@ -679,6 +697,37 @@ mod tests {
         for s in all {
             assert!(s > 1_000_000, "{s} could be mistaken for a package index");
         }
+    }
+
+    /// THE ARCHIVES AN IMPORTCFG NAMES BELONG TO THE MACHINE THAT BUILT THEM.
+    ///
+    /// Which is this distro, while the linker reading them is a Windows
+    /// program - tools/layer.sh's go row, where the link stopped on
+    /// `/tmp/go-build.../_pkg_.a: The system cannot find the path specified`.
+    /// Built rather than described: a cfg naming a path this host does not
+    /// have, and that same file present under a root.
+    #[test]
+    fn an_archive_the_importcfg_names_is_resolved_under_the_declared_root() {
+        let dir = std::env::temp_dir().join("librarian-golink-root-test");
+        let under = dir.join("librarian-not-a-real-prefix");
+        std::fs::create_dir_all(&under).expect("the root");
+        std::fs::write(under.join("_pkg_.a"), b"!<arch>\n").expect("the archive");
+        let cfg = dir.join("importcfg.link");
+        std::fs::write(
+            &cfg,
+            b"packagefile main=/librarian-not-a-real-prefix/_pkg_.a\n",
+        )
+        .expect("the cfg");
+
+        let as_written = importcfg_rooted(&cfg, None).expect("one package");
+        assert_eq!(
+            as_written[0].1,
+            PathBuf::from("/librarian-not-a-real-prefix/_pkg_.a"),
+            "with no root the path is the one the file gives"
+        );
+
+        let rooted = importcfg_rooted(&cfg, Some(&dir)).expect("one package");
+        assert_eq!(rooted[0].1, under.join("_pkg_.a"));
     }
 
     /// A builtin reference resolves out of the generated table and not out of

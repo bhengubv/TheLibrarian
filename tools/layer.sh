@@ -105,7 +105,14 @@ if command -v go >/dev/null 2>&1; then
   CFG=$(find "$WORK" -name importcfg.link 2>/dev/null | head -1)
   if [ -n "$CFG" ] && go tool compile -o hello.o hello.go >/dev/null 2>&1; then
     cp "$CFG" icfg.link
-    echo "packagefile main=$W/hello.o" >> icfg.link
+    # RELATIVE, BECAUSE THIS FILE CAN CROSS A HOST BOUNDARY. Every other path
+    # in an importcfg is go's own, absolute, into its build cache - the linker
+    # resolves those. This line is OUR object, and it sits in the directory
+    # the linker is run from. Spelled absolutely it read `/mnt/c/...`, which
+    # is this machine's name for a file on the Windows side: a name the binary
+    # doing the link cannot open and no root can supply, because the file is
+    # not on the machine the root describes. Relative is true on either host.
+    echo "packagefile main=hello.o" >> icfg.link
     # GO'S BUILTIN `println` WRITES TO STANDARD ERROR, not standard output.
     # It is the only way to print without importing anything, which is why
     # this program uses it - and the first version of this row threw stderr

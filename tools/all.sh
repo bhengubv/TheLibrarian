@@ -37,19 +37,36 @@ set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
 
-# Release first: three of these suites run the binary thousands of times and
-# the debug build is a different experience. Either is correct.
+# Release first WHERE BOTH ARE CURRENT: three of these suites run the binary
+# thousands of times and the debug build is a different experience. Either is
+# correct, and a binary older than the tree is not - which is the part this
+# used to get wrong. It took the FIRST that existed, and on this host that was
+# a release build from ten hours before the commit that rewrote four of the
+# files it is made of. Three suites then reported 518 green questions about
+# code that is not in the tree any more.
+#
+# So the newest of them wins and release wins a tie.
 BIN=${BIN:-}
 if [ -z "$BIN" ]; then
   for c in target/release/librarian.exe target/release/librarian \
            target/debug/librarian.exe target/debug/librarian; do
-    [ -x "$SRC/$c" ] && { BIN=$SRC/$c; break; }
+    [ -x "$SRC/$c" ] || continue
+    [ -z "$BIN" ] || [ "$SRC/$c" -nt "$BIN" ] || continue
+    BIN=$SRC/$c
   done
 fi
 [ -n "$BIN" ] && [ -x "$BIN" ] || {
   echo "no librarian binary in target/; build one first"
   exit 1
 }
+# AND IT SAYS SO WHEN THE NEWEST IS STILL BEHIND. The newest of two stale
+# binaries is not a current one, and nothing here may build: that is the
+# caller's decision every time. So the run states the gap in one line and
+# carries on rather than deciding for them - and a green run with this line
+# above it is a green run about code that has been edited since.
+STALE=$(find "$SRC/src" -name '*.rs' -newer "$BIN" 2>/dev/null | wc -l | tr -d ' ')
+[ "${STALE:-0}" -eq 0 ] || printf 'note: %s source file(s) are newer than %s, which was built before them\n' \
+  "$STALE" "${BIN#"$SRC"/}"
 
 WORK=${WORK:-$SRC/tools/all-work}
 ONLY=${ONLY:-}
@@ -120,9 +137,15 @@ UNIX_SRC=$(printf '%s' "$SRC" | sed 's|^/\([a-z]\)/|/mnt/\1/|')
 # of the gcc directory. This list takes the copy from 47M to 54M, measured on
 # a sysroot built from scratch by this function and nothing else.
 #
-# WHAT IT DELIBERATELY DOES NOT CARRY: libc.a, 6.1M, which only a `-static`
-# link opens, and nothing here links statically. When something does, this
-# list is the place that has to say so.
+# WHAT IT DELIBERATELY DOES NOT CARRY: libc.a, libm.a, libstdc++.a and
+# crtbeginT.o - the static set, which only a `-static` link opens. A row in
+# the register does link statically now, handing our own linker gcc's archives
+# for all ten languages, and the answer is still not this list: two of those
+# rows reach archives under a HOME directory and one reaches /usr/local/go,
+# and a copy big enough for them is most of the distro.
+# tools/librarian-via-windows.sh hands the binary any path this copy does not
+# hold, over the share WSL publishes - slower, and complete. So this list
+# stays what a COMPILE opens, which is where a local copy earns its disk.
 SYSROOT=${SYSROOT:-$SRC/target/wsl-sysroot}
 make_sysroot() {
   # BOTH HALVES. This asked about the headers alone, so every machine that
@@ -373,7 +396,22 @@ run_row() {
       {
         printf '#!/usr/bin/env bash\n'
         printf 'cd %s || exit 1\n' "$UNIX_SRC"
+        # RUSTUP'S OWN FILE, because nothing in this distro reads it. MEASURED:
+        # `command -v rustc` is empty in `wsl.exe -e bash` AND in `wsl.exe -e
+        # bash -l`, ~/.cargo/env is there, and no dotfile mentions cargo - so a
+        # shell that does not source it has no rust toolchain at all, and one
+        # row of one suite spawns rustc by name. This is the file rustup writes
+        # for exactly that purpose, so sourcing it is not a change to the
+        # machine. The row is the test of this line.
+        printf '[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"\n'
         printf 'export L=%s/tools/librarian-via-windows.sh\n' "$UNIX_SRC"
+        # AND THE BINARY THAT CROSSING RUNS, in the spelling the distro uses
+        # for it. The crossing has a default of its own - release - and a
+        # default is not a choice: without this line the suite reports on
+        # whatever release build is on the disk while the runner has already
+        # picked a newer one, checked it is executable, and could name it.
+        printf 'export WIN_BIN=%s\n' \
+          "$(printf '%s' "$BIN" | sed 's|^/\([a-z]\)/|/mnt/\1/|')"
         printf 'export W=%s/target/all-%s\n' "$UNIX_SRC" "$name"
         printf 'export SHIMS=%s/target/all-%s/shims\n' "$UNIX_SRC" "$name"
         printf 'export ONLY=
