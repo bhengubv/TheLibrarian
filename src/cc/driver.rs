@@ -659,6 +659,107 @@ mod tests {
         );
     }
 
+    /// TWO OPERANDS MUST NOT BE GIVEN THE SAME REGISTER.
+    ///
+    /// `x86::asm` builds its pool as `POOL` and then `free.push("%rax")`, and
+    /// `free.pop()` takes from the END - so the first `r` operand gets %rax.
+    /// The comment above it says the opposite: "%rax is last so that a
+    /// statement which also wants it by name (`a`) is more likely to get it".
+    /// Then the specific-register arm sets its register and calls
+    /// `free.retain(|x| *x != r)` without ever asking whether it was still
+    /// free.
+    ///
+    /// `src/cc/check.sh`'s `asm_specific_register` case is this exact shape
+    /// and it PASSES, because %0 and the `a` operand both render as %eax and
+    /// the instruction becomes `movl %eax, %eax` - a self-move, with x already
+    /// in %rax. The case passes while the assignment is wrong, which is why
+    /// this test reads the register rather than the exit status.
+    #[test]
+    fn two_assembly_operands_are_never_given_the_same_register() {
+        let text = asm(
+            "asm-collision",
+            "int main(void) { int x = 5; int y; \
+__asm__ (\"movl %%eax, %0\" : \"=r\"(y) : \"a\"(x)); return y; }\n",
+        );
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("movl %eax,"))
+            .unwrap_or("")
+            .to_string();
+        assert_ne!(
+            line, "movl %eax, %eax",
+            "the output operand and the `a` input were both given %rax, so the \
+template substituted the same register twice:\n{text}"
+        );
+    }
+
+    /// And the general case, where the collision is not a self-move: an `r`
+    /// output, an `r` input, and an `a` input whose register the template
+    /// names itself.
+    ///
+    /// THE FIRST VERSION OF THIS TEST COULD NOT HAVE GONE GREEN, AND THAT IS
+    /// RECORDED HERE RATHER THAN QUIETLY REPLACED. It collected every
+    /// register named by every `movl` in the whole function and asserted that
+    /// none appeared twice - but the prologue of any function with three
+    /// locals moves them through %eax several times, so the list was six long
+    /// with %eax in it three times whatever the allocator did. It was red
+    /// before the fix for a reason that had nothing to do with the fix, and
+    /// red after it for the same reason. A test that cannot go green says no
+    /// more than one that cannot go red; this is the question it was reaching
+    /// for.
+    ///
+    /// The template is emitted as ONE line with its operands substituted, so
+    /// that line is the whole evidence - and the fix is visible in it:
+    ///
+    /// ```text
+    /// before   movl %r11d, %eax; addl %eax, %eax
+    /// after    movl %r10d, %r11d; addl %eax, %r11d
+    /// ```
+    ///
+    /// The `a` operand puts `a` in %rax and the template reads %eax for
+    /// itself, so neither register operand may be handed %rax - and before
+    /// the fix the output operand was, because %rax was pushed onto the end
+    /// of the pool and `free.pop()` takes from the end.
+    #[test]
+    fn a_named_register_is_not_handed_out_to_an_r_operand_as_well() {
+        let text = asm(
+            "asm-three",
+            "int main(void) { int a = 2; int b = 3; int r; \
+__asm__ (\"movl %1, %0; addl %%eax, %0\" : \"=r\"(r) : \"r\"(b), \"a\"(a)); \
+return r; }\n",
+        );
+        // The template's own line, and nothing the surrounding code emits.
+        let line = match text.lines().map(str::trim).find(|l| l.contains("addl %eax,")) {
+            Some(l) => l.to_string(),
+            None => panic!("the template was not emitted at all:\n{text}"),
+        };
+        // `movl %1, %0` - the two register operands, in that order.
+        let first = line.split(';').next().unwrap_or("").trim().to_string();
+        let ops: Vec<String> = first
+            .strip_prefix("movl ")
+            .unwrap_or("")
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .collect();
+        assert_eq!(
+            ops.len(),
+            2,
+            "the template's first instruction is not two operands:\n  {line}"
+        );
+        for (which, r) in [("%1", &ops[0]), ("%0", &ops[1])] {
+            assert!(
+                !matches!(r.as_str(), "%rax" | "%eax" | "%ax" | "%al" | "%ah"),
+                "operand {which} was given {r}, which the `a` operand already \
+holds and the template names for itself:\n  {line}"
+            );
+        }
+        assert_ne!(
+            ops[0], ops[1],
+            "the two register operands share one register:\n  {line}"
+        );
+    }
+
     #[test]
     fn our_target_is_accepted_by_name_and_any_other_is_refused() {
         // A target we do not emit for has to be refused rather than ignored.

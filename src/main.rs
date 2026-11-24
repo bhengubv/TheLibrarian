@@ -368,6 +368,18 @@ librarian harnesses [--tsv]
   It takes the list from here rather than keeping one, so the two cannot
   disagree. --tsv is what it reads.
 
+librarian routes
+
+  Every route that answers \"what does this unit use\": its name, a tab, and
+  whether it parses with OUR compiler (`our-parse`) or with somebody else's
+  (`their-parse`). A route that parses with ours has to be told where the
+  system headers are - `src/cc/sysinclude.sh` - and a caller that drives this
+  binary needs to know which ones those are.
+
+  A harness measuring this binary takes the list from here rather than keeping
+  one, the same way tools/all.sh takes the suite register from
+  `harnesses --tsv`.
+
 librarian surface <file>...
 
   One file, every declaration it publishes, and the reason for any refusal.
@@ -710,6 +722,34 @@ fn main() {
             if let Err(e) = harnesses::harnesses_cmd(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
+            }
+            return;
+        }
+        "routes" => {
+            // THE ROUTE LIST, ASKED OF THE BINARY RATHER THAN COPIED.
+            //
+            // `tools/all.sh` reads the suite register from `harnesses --tsv`
+            // for exactly this reason, and the rule it is an instance of is
+            // the one this project keeps relearning: a fact stated in two
+            // places drifts. `experiments/020-replay-measured/measure.py`
+            // stated this one for itself, as a tuple of two names, and so the
+            // harness that produces every cost figure refused `libclang` -
+            // the only route this project has measured UNDER the bar it has
+            // to clear. `tools/efficiency.sh` then failed C on a figure from
+            // a route nobody chose.
+            //
+            // One name per line, nothing else, so a caller can read it
+            // without parsing anything.
+            for r in native::Route::ALL {
+                println!(
+                    "{}\t{}",
+                    r.name(),
+                    if r.parses_with_our_compiler() {
+                        "our-parse"
+                    } else {
+                        "their-parse"
+                    }
+                );
             }
             return;
         }

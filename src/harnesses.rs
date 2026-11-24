@@ -210,7 +210,86 @@ pub const HARNESSES: &[Harness] = &[
         // four here, one in crate::elf, one in crate::golink - and a number
         // moved WITHOUT a reason beside it is how a suite quietly loses
         // questions, so this is the reason.
-        cases: 797,
+        //
+        // 799 SINCE TWO MORE WERE ADDED, and the same check noticed again -
+        // `cargo COUNT 799 797`, nothing failing. The two are in
+        // crate::native: that every route reaches Route::ALL, and that the
+        // replay harness can be asked for every route this product offers.
+        // The second one was WRITTEN WITHOUT EVER BEING SEEN RED, which is
+        // not a test, so it was run against the committed harness before this
+        // number moved. It failed there, on the sentence it exists to print:
+        // "nothing in experiments/020-replay-measured/measure.py invokes
+        // `librarian routes`". A count that rises for a test nobody watched
+        // fail buys the suite nothing.
+        //
+        // 802 SINCE THE libclang ROUTE WAS TOLD WHERE CLANG'S HEADERS ARE.
+        // Three in crate::libclang: that the flags handed to the parse name a
+        // resource directory, that one the build named is left alone, and that
+        // the directory is found beside the library the loader was told to
+        // use. Two of the three were seen red first, on their own sentences -
+        // "the parse is not told where clang's headers are: [\"-Iinclude\"]"
+        // and "the headers beside the named library were not found". The
+        // third passed before the fix, because code that adds nothing cannot
+        // override anything; it is a guard against the fix going too far, and
+        // it is declared here as such rather than counted as a red.
+        //
+        // 811 SINCE THE FIVE FINDINGS OF THE C-SLICE READ WERE GIVEN TESTS.
+        // Nine, and EIGHT OF THEM ARE RED ON PURPOSE: each one asserts that a
+        // defect found by reading the slice is absent, and each fails on its
+        // own sentence until the defect is fixed. They are a work list in the
+        // suite rather than a paragraph in a report, which is the rule this
+        // register already applies to `hostages`, `freed` and `efficiency`.
+        //
+        //   crate::cc::x86      a packed struct with an unaligned field is
+        //                       MEMORY class, and travels on the stack (2 red)
+        //                       plus one control: an ordinary two-int struct
+        //                       still travels in a register (green)
+        //   crate::cc::driver   two inline-assembly operands are never given
+        //                       the same register, in the self-move shape
+        //                       check.sh already passes by accident, and in
+        //                       the general shape (2 red)
+        //   crate::interface    the own-parse key names the compiler that
+        //                       emitted the object (1 red)
+        //   crate::libclang     the resource directory this route now passes
+        //                       into the parse is a fact in its key (1 red)
+        //   crate::native       the fingerprint index is not shared between
+        //                       routes, and a unit's name says which route
+        //                       keyed it (2 red)
+        //
+        // 814 SINCE THE FIVE WERE FIXED, and the eight above are green on the
+        // fixes rather than on a changed question: not one of their sentences
+        // was edited to fit. Three more were added WITH the fixes and are
+        // declared here as born green, because a count that rises for a test
+        // nobody watched fail buys the suite nothing:
+        //
+        //   crate::interface    the compiler fact in the own-parse key is
+        //                       computed over the code generator's own text,
+        //                       and not over the package version alone -
+        //                       which would move for no rebuild
+        //   crate::native       no two routes share a fingerprint index, and
+        //                       a unit's name moves with its index, with the
+        //                       published policy's name following the policy
+        //                       rather than the route it ignores
+        //
+        // ONE OF THE EIGHT COULD NOT HAVE GONE GREEN AS WRITTEN, and that is
+        // recorded here because it is the same class of defect as a false
+        // PASS. `the_fingerprint_index_is_not_shared_between_routes` searched
+        // this tree's own source for a literal it also contained itself, so
+        // it would have gone on failing after the defect was gone. The needle
+        // is built from pieces now, and the test's own prose says why.
+        //
+        // AND ONE OF THE EIGHT WAS NOT A TEST AT ALL, which the fixes are
+        // what exposed. `a_named_register_is_not_handed_out_to_an_r_operand_as_well`
+        // collected every register named by every `movl` in the whole
+        // function and asserted that none repeated - and the prologue of a
+        // function with three locals moves them through %eax several times,
+        // so it was red before the fix for a reason that had nothing to do
+        // with the fix and red after it for the same reason. It asks the
+        // template's own emitted line now, which is where the defect was, and
+        // the line before the fix - recovered from the recorded red run - is
+        // in the test's own prose beside the line after it. The count does
+        // not move for a rewrite; the reason does.
+        cases: 814,
     },
     Harness {
         name: "collection",

@@ -99,6 +99,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::identity::{hash_bytes, Identity, Work};
@@ -1048,9 +1049,105 @@ pub fn key(
     })
 }
 
-/// The index `note`/`noted` kind. Named so a future second index cannot
-/// collide with it by accident.
-const FINGERPRINTS: &str = "unit-fingerprints";
+/// The index `note`/`noted` kind: THE JSON ROUTE'S, taken from the route
+/// rather than spelled here.
+///
+/// It was spelled here, as a bare string, and `src/native.rs` had a second
+/// copy of the same string which every route noted into - so a key this
+/// route computed answered an own-parse question. The route owns the mapping
+/// now, in `Route::fingerprints`, and this is the JSON route asking for its
+/// own.
+const FINGERPRINTS: &str = crate::native::Route::AstJson.fingerprints();
+
+/// THE CODE OUR OWN COMPILER IS MADE OF, EMBEDDED SO ITS KEY CAN NAME IT.
+///
+/// `Policy::Published` is the one path in this product where OUR compiler
+/// emits the object AND the key. The key it was filed under carried `cc`,
+/// `cc.version` and `cc.flags` - the EXTERNAL toolchain, which did not build
+/// it - a hand-written `unit.rules` about the publish rules, a constant
+/// `key.parser`, and the system include path. Nothing about this binary. So a
+/// change to `src/cc/x86.rs` moved no key, `catalogue::restore` handed back
+/// the bytes the previous code generator emitted, and nothing reported
+/// anything: the missed change this project calls the only fatal direction,
+/// reachable by fixing the packed-struct ABI in `cc::x86::classify`, which
+/// changes objects and touches no publish rule.
+///
+/// The libclang route has always done this right - `key.parser` is
+/// `clang_getClangVersion()`, "a different libclang is a different AST". This
+/// is the same fact about the compiler in this binary, and it has to be
+/// derived from something that MOVES when the compiler's behaviour moves.
+/// The package version does not: a dirty tree rebuilt is the same version.
+/// Its own source text does, so the text is embedded at compile time and
+/// hashed at run time.
+///
+/// WHAT IT COVERS AND WHAT IT DOES NOT. It covers every file that decides
+/// what our front end reads and what our back end writes. It does NOT cover
+/// the rustc that built this, nor the optimisation level, so two builds of
+/// identical source are one compiler here - which is the same assumption
+/// `cc.version` makes about the external toolchain, and it is recorded rather
+/// than hidden.
+///
+/// Per front end, because a change to the C++ parser is not a change to the C
+/// compiler and must not move 3340 C units. The back end is shared, so it is
+/// in both.
+const BACK_END: &[&str] = &[
+    include_str!("emitter.rs"),
+    include_str!("x64.rs"),
+    include_str!("elf.rs"),
+    include_str!("coff.rs"),
+    include_str!("ehframe.rs"),
+    include_str!("linker.rs"),
+];
+
+const C_FRONT_END: &[&str] = &[
+    include_str!("cc/mod.rs"),
+    include_str!("cc/lex.rs"),
+    include_str!("cc/pp.rs"),
+    include_str!("cc/parse.rs"),
+    include_str!("cc/ast.rs"),
+    include_str!("cc/x86.rs"),
+    include_str!("cc/publish.rs"),
+    include_str!("cc/driver.rs"),
+];
+
+const CXX_FRONT_END: &[&str] = &[
+    include_str!("cxx/mod.rs"),
+    include_str!("cxx/parse.rs"),
+    include_str!("cxx/ast.rs"),
+    include_str!("cxx/ty.rs"),
+    include_str!("cxx/exprs.rs"),
+    include_str!("cxx/body.rs"),
+    include_str!("cxx/lower.rs"),
+    include_str!("cxx/mangle.rs"),
+    include_str!("cxx/publish.rs"),
+    include_str!("cxx/driver.rs"),
+];
+
+/// One digest over a list of sources. Each file is hashed by itself and the
+/// digests are hashed in order, so nothing is copied and a file moving
+/// between positions is a different list.
+fn digest_of(parts: &[&str]) -> String {
+    let mut stream = String::with_capacity(parts.len() * 72);
+    for p in parts {
+        stream.push_str(hash_bytes(p.as_bytes()).full());
+        stream.push('\n');
+    }
+    hash_bytes(stream.as_bytes()).short().to_string()
+}
+
+/// This binary's compiler, as a short string for the key. Computed once per
+/// front end per process: about a megabyte of hashing, which is why it is
+/// behind a `OnceLock` and not recomputed per unit.
+fn ours_code(cxx: bool) -> &'static str {
+    static C: OnceLock<String> = OnceLock::new();
+    static CPP: OnceLock<String> = OnceLock::new();
+    let cell = if cxx { &CPP } else { &C };
+    cell.get_or_init(|| {
+        let front = if cxx { CXX_FRONT_END } else { C_FRONT_END };
+        format!("front {} back {}", digest_of(front), digest_of(BACK_END))
+    })
+    .as_str()
+}
 
 /// The extraction rules of the own-parse route.
 ///
@@ -1322,6 +1419,13 @@ pub fn own_parse(
         },
     );
     work.environment("key.sysinclude", ours.rendered());
+    // AND WHICH COMPILER. Under `Policy::Published` the object beside this
+    // key was emitted by THIS binary, not by `cc` above, so a fact about this
+    // binary is the difference between a shelf and a lie. See `ours_code`.
+    work.environment(
+        "key.compiler",
+        format!("librarian {} {}", env!("CARGO_PKG_VERSION"), ours_code(cxx)),
+    );
     if let Some(m) = machine {
         work.machine(m.clone());
     }
@@ -2366,6 +2470,100 @@ mod tests {
         // than failing, so the fingerprint is computable without one — which is
         // the whole point of the fingerprint.
         Toolchain::new("no-such-compiler", vec!["-std=c17".into()])
+    }
+
+    /// THE OWN-PARSE KEY MUST IDENTIFY THE COMPILER THAT MADE THE OBJECT.
+    ///
+    /// Under `--policy published` the object in the catalogue is emitted by
+    /// OUR compiler - `native::decide` says so in as many words: "the object
+    /// is produced by OUR compiler here, not by the toolchain named on the
+    /// command line". The key it is filed under carries `cc`, `cc.version`
+    /// and `cc.flags`, which describe the EXTERNAL toolchain that did not
+    /// build it, plus `unit.rules` (a hand-written string about the publish
+    /// rules), a constant `key.parser` and the system include path.
+    ///
+    /// So a change to `src/cc/x86.rs` moves no key, `catalogue::restore`
+    /// hands back the bytes the previous code generator emitted, and nothing
+    /// reports anything. That is the missed change this project calls the only
+    /// fatal direction - and it is reachable by fixing the packed-struct ABI
+    /// in `cc::x86::classify`, which changes objects and touches no publish
+    /// rule.
+    ///
+    /// The libclang route already does this right: it records
+    /// `key.parser = clang_getClangVersion()`, "a different libclang is a
+    /// different AST". Ours records a constant.
+    ///
+    /// READ FROM THE SOURCE because `own_parse` hands back an identity and
+    /// not the stream it was hashed from, and the mechanism is this tree's
+    /// own: `native::tests` reads `measure.py` and four tests in
+    /// `crate::harnesses` read `tools/all.sh` for invariants of exactly this
+    /// shape.
+    #[test]
+    fn the_own_parse_key_names_the_compiler_that_emitted_the_object() {
+        const SOURCE: &str = include_str!("interface.rs");
+        let at = SOURCE
+            .find("pub fn own_parse(")
+            .expect("own_parse is in this file");
+        let body = &SOURCE[at..];
+        // BY LINES, NOT BY A SEARCH FOR A BRACE ON ITS OWN LINE: half the
+        // files in this tree are CRLF, that pattern never matches in one, and
+        // the slice then ran to the end of the file - where every word anybody
+        // looks for is present somewhere. This test passed while asserting
+        // nothing, which is the one outcome this suite may not produce.
+        let body: String = body
+            .lines()
+            .take_while(|l| *l != "}")
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let body = body.as_str();
+        assert!(
+            body.contains("CARGO_PKG_VERSION"),
+            "own_parse's key carries no fact about THIS binary, and under \
+`--policy published` this binary is what emitted the object. Change the code \
+generator, rebuild, and every object stored by that policy is still \
+recognised"
+        );
+    }
+
+    /// THE SAME DEFECT, ASKED OF THE VALUE RATHER THAN OF THE SOURCE.
+    ///
+    /// The test above reads this file's text, because `own_parse` returns an
+    /// identity and not the stream it was hashed from. This one asks what
+    /// that fact is computed OVER, which is the half that decides whether it
+    /// works at all: a key carrying `CARGO_PKG_VERSION` and nothing else
+    /// would satisfy the text above and would not move when a dirty tree is
+    /// rebuilt, so the scenario the two of them exist for - change
+    /// `cc::x86::classify`, rebuild, serve the object the old code generator
+    /// emitted - would stand with a green suite over it.
+    ///
+    /// BORN GREEN, with the fix. It guards it; it did not find it.
+    #[test]
+    fn the_compiler_fact_is_computed_over_the_code_generator() {
+        assert!(
+            C_FRONT_END.iter().any(|s| s.contains("fn classify(")),
+            "the ABI classifier's own text is not in the stream, so fixing \
+the packed-struct class would move no key"
+        );
+        assert!(
+            BACK_END.iter().all(|s| s.len() > 1_000),
+            "a back-end source in the stream is empty, so the object writer \
+is not covered"
+        );
+        assert_ne!(
+            ours_code(false),
+            ours_code(true),
+            "a change to the C++ parser is not a change to the C compiler"
+        );
+        assert_eq!(
+            ours_code(false),
+            ours_code(false),
+            "the fact has to be stable inside one process"
+        );
+        assert_ne!(
+            digest_of(C_FRONT_END),
+            digest_of(&C_FRONT_END[..1]),
+            "the digest does not depend on the files in the list"
+        );
     }
 
     #[test]

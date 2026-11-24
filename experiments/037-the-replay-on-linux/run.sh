@@ -141,9 +141,27 @@ export COMMITS
 export JOBS
 export VERIFY_OBJECTS=${VERIFY_OBJECTS:-1}
 # Which parser answers "what does this unit use". The default is the route 020
-# published, so this script reproduces 037's own figure unless asked otherwise;
-# DERIVE=own-parse is 032's route, now wired into `build-c`.
+# published, so this script reproduces 037's own figure unless asked otherwise.
+# The legal names are `librarian routes`; this script does not keep a list and
+# the harness no longer keeps one either.
 export DERIVE=${DERIVE:-ast-json}
+
+# WHERE libclang IS, for the route that uses it.
+#
+# Exported whenever the file is there, and not conditioned on DERIVE: the
+# variable is read by one loader in one module, so naming it costs the other
+# routes nothing, and a route that needs it and cannot find it should fail with
+# the binary's own sentence about what it tried rather than with a guess made
+# here. AOSP's prebuilt ships it next to the driver - 125 MB, clang 21 - and
+# it is not on the loader path, which is the whole reason the variable exists
+# (042). Override LIBRARIAN_LIBCLANG for a libclang from anywhere else.
+LIBCLANG=${LIBRARIAN_LIBCLANG:-$(dirname "$(dirname "$CC_DRIVER")")/lib/libclang.so}
+if [ -f "$LIBCLANG" ]; then
+  export LIBRARIAN_LIBCLANG="$LIBCLANG"
+  echo "libclang: $LIBCLANG ($(stat -c %s "$LIBCLANG") bytes)"
+else
+  echo "libclang: not at $LIBCLANG - the libclang route will say so itself"
+fi
 export TMPDIR=/tmp
 
 exec python3 "$REPO/experiments/020-replay-measured/measure.py"

@@ -52,6 +52,7 @@ use std::ffi::CStr;
 use std::io;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::catalogue::Catalogue;
@@ -73,7 +74,12 @@ const LIBCLANG_RULES: &str = "libclang-v1-cursor-subtree-typedef-tags-enum-const
 /// route computed that key, so one index shared between routes would serve
 /// a JSON-derived key to answer a libclang question. The rules string keeps
 /// the keys apart; this keeps the index apart.
-const FINGERPRINTS: &str = "unit-fingerprints-libclang";
+///
+/// The value comes from `Route::fingerprints` rather than being spelled
+/// here, because `src/native.rs` had its own route-blind copy and honoured
+/// none of this. One function maps a route to its index; this is the
+/// libclang route asking for its own.
+const FINGERPRINTS: &str = crate::native::Route::Libclang.fingerprints();
 
 /// How deep a rendered subtree may go before the walk stops descending.
 ///
@@ -923,6 +929,161 @@ extern "C" fn include_seen(
     }
 }
 
+/// The arguments handed to libclang: the ones the build gave, minus anything
+/// that names a file to write, plus the directory holding clang's own headers.
+///
+/// This route writes nothing: it asks the parse for its inclusions instead of
+/// asking the driver for a depfile. A stale `-o` or `-MF` left in would have
+/// us writing into somebody else's build directory, which is the reason
+/// `interface.rs::own_parse` strips the same four flags.
+///
+/// `resource` is passed in rather than looked up here so that a test can say
+/// what was found without a clang on the machine deciding the answer.
+fn parse_flags(toolchain: &Toolchain, resource: Option<&Path>) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::with_capacity(toolchain.flags.len());
+    let mut i = 0;
+    while i < toolchain.flags.len() {
+        let f = toolchain.flags[i].as_str();
+        if matches!(f, "-o" | "-MF" | "-MT" | "-MQ") {
+            i += 2; // the flag and the path it names
+            continue;
+        }
+        if !f.is_empty() && f != "-c" {
+            flags.push(f.to_string());
+        }
+        i += 1;
+    }
+    // Clang takes the LAST resource directory it is given, so a build that
+    // named one has decided this and ours would silently override it.
+    let told = flags.iter().any(|f| f.starts_with("-resource-dir"));
+    if let (Some(dir), false) = (resource, told) {
+        flags.push(format!("-resource-dir={}", dir.display()));
+    }
+    flags
+}
+
+/// WHERE CLANG KEEPS ITS OWN HEADERS, FOR A libclang NOBODY EXECUTED.
+///
+/// A clang that runs as a program finds `stddef.h`, `stdarg.h` and the rest of
+/// its builtins relative to its own executable. A libclang that was *loaded*
+/// has no executable of its own, so it works the path out from the program
+/// that loaded it - `librarian` - and looks for them beside that. They are not
+/// there, and the parse fails on the first `#include <stddef.h>`, which in C
+/// is nearly the first line of nearly every unit.
+///
+/// That is not a theory. 037 ran with `DERIVE=libclang` against 100 commits of
+/// libuv on 2026-11-23, with the 125 MB library loaded and named in the run's
+/// own output, and **all 100 commits were skipped** with
+/// `fatal error: 'stddef.h' file not found`. The harness then refused to
+/// publish a figure - *no commit produced both numbers, so there is nothing to
+/// compare and this is not a measurement* - which is the one part of that run
+/// that worked as designed.
+///
+/// Three places are asked, in this order, and the order is the point:
+///
+/// 1. `LIBRARIAN_CLANG_RESOURCE_DIR`, for a machine where neither of the
+///    other two is right. A program that cannot be told is a program that
+///    works on one machine.
+/// 2. Beside the library the loader was told to use. This costs nothing and
+///    needs no process: a toolchain that ships `lib/libclang.so` ships
+///    `lib/clang/<version>/include` next to it, which is where AOSP's
+///    prebuilt keeps the headers that run could not find.
+/// 3. The driver's own answer, `cc -print-resource-dir`. Correct by
+///    definition and the only one that survives a layout nobody predicted,
+///    but it spends a process, so it is last and memoised - a cost
+///    measurement must not pay for this once per unit.
+///
+/// `None` means the question could not be answered, and then the parse fails
+/// with libclang's own diagnostic rather than with a guess made here.
+fn resource_dir(cc: &str) -> Option<PathBuf> {
+    static SEEN: OnceLock<Mutex<BTreeMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let named = std::env::var("LIBRARIAN_LIBCLANG").unwrap_or_default();
+    let key = format!("{cc}\n{named}");
+    let cache = SEEN.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+    }
+    let found = find_resource_dir(cc, &named);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, found.clone());
+    }
+    found
+}
+
+/// A directory is clang's resource directory if the builtins are in it. The
+/// check is for the header the failing run named, so what is tested here is
+/// the thing that failed rather than a directory's shape.
+fn holds_builtins(dir: &Path) -> bool {
+    dir.join("include/stddef.h").is_file()
+}
+
+fn find_resource_dir(cc: &str, named_library: &str) -> Option<PathBuf> {
+    if let Ok(told) = std::env::var("LIBRARIAN_CLANG_RESOURCE_DIR") {
+        let dir = PathBuf::from(told);
+        if holds_builtins(&dir) {
+            return Some(dir);
+        }
+    }
+
+    // Beside the library, in the two layouts a clang installation uses.
+    if !named_library.is_empty() {
+        if let Some(libdir) = Path::new(named_library).parent() {
+            let mut roots = vec![libdir.to_path_buf()];
+            if let Some(prefix) = libdir.parent() {
+                roots.push(prefix.join("lib"));
+                roots.push(prefix.join("lib64"));
+            }
+            let mut best: Option<(u64, PathBuf)> = None;
+            for root in roots {
+                let Ok(entries) = std::fs::read_dir(root.join("clang")) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if !holds_builtins(&dir) {
+                        continue;
+                    }
+                    // A toolchain can keep several releases side by side.
+                    // Highest wins, read as a number: "9" sorts above "21"
+                    // as text and that would pick the oldest.
+                    let major = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.split('.').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let better = match &best {
+                        Some((m, _)) => major >= *m,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((major, dir));
+                    }
+                }
+            }
+            if let Some((_, dir)) = best {
+                return Some(dir);
+            }
+        }
+    }
+
+    // The driver's own answer. One process, memoised by the caller.
+    let out = std::process::Command::new(cc)
+        .arg("-print-resource-dir")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    if dir.as_os_str().is_empty() || !holds_builtins(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
 // ------------------------------------------------------------------ the route
 
 /// Extract one unit's view with libclang, in this process.
@@ -943,26 +1104,10 @@ pub fn view(
     let project = project_root.canonicalize()?;
     let unit = source.canonicalize()?;
 
-    // The arguments, as the build gave them, minus anything that names a file
-    // to write.
-    //
-    // This route writes nothing: it asks the parse for its inclusions instead
-    // of asking the driver for a depfile. A stale `-o` or `-MF` left in would
-    // have us writing into somebody else's build directory, which is the
-    // reason `interface.rs::own_parse` strips the same four flags.
-    let mut flags: Vec<String> = Vec::with_capacity(toolchain.flags.len());
-    let mut i = 0;
-    while i < toolchain.flags.len() {
-        let f = toolchain.flags[i].as_str();
-        if matches!(f, "-o" | "-MF" | "-MT" | "-MQ") {
-            i += 2; // the flag and the path it names
-            continue;
-        }
-        if !f.is_empty() && f != "-c" {
-            flags.push(f.to_string());
-        }
-        i += 1;
-    }
+    // HELD, because it is needed twice: the parse is told where the builtin
+    // headers are, and the key has to say which ones they were.
+    let resource = resource_dir(&toolchain.cc);
+    let flags = parse_flags(toolchain, resource.as_deref());
     let args: Vec<std::ffi::CString> = flags
         .iter()
         .map(|f| std::ffi::CString::new(f.as_str()).unwrap_or_default())
@@ -1167,6 +1312,23 @@ pub fn view(
     // Which libclang answered. A different libclang is a different AST, and
     // this route's key is over an AST rather than over bytes.
     work.environment("key.parser", version);
+    // AND UNDER WHICH BUILTIN HEADERS. `-resource-dir=` decides which
+    // `stddef.h`, `stdarg.h` and `limits.h` this parse reads, so it can change
+    // the AST the key is computed over. It comes from
+    // `LIBRARIAN_CLANG_RESOURCE_DIR`, from beside `LIBRARIAN_LIBCLANG`, or
+    // from `cc -print-resource-dir` - ambient state, every one of them, and
+    // `src/cc/sysinclude.sh` states the rule: a toolchain path that affects
+    // the result is a fact in the key. `interface::Ours::rendered` obeys it
+    // for our own parser as `key.sysinclude`; this is the same obligation for
+    // a directory this route only started passing when the replay could not
+    // find `stddef.h`.
+    work.environment(
+        "key.resource-dir",
+        match &resource {
+            Some(d) => d.display().to_string().replace('\\', "/"),
+            None => "none, so libclang works it out from this executable".to_string(),
+        },
+    );
     if let Some(m) = machine {
         work.machine(m);
     }
@@ -1265,6 +1427,135 @@ mod tests {
         // catalogue holds all three without any answering for another.
         assert!(LIBCLANG_RULES.starts_with("libclang-"));
         assert_ne!(LIBCLANG_RULES, "");
+    }
+
+    #[test]
+    fn the_flags_name_clangs_own_headers_so_a_parse_can_find_stddef_h() {
+        // THE DEFECT THIS IS HERE FOR, measured and not imagined.
+        //
+        // 037 was run with DERIVE=libclang against 100 commits of libuv on
+        // 2026-11-23. The library loaded - the run printed its 125 MB path -
+        // and every single commit came back
+        //
+        //   skip: error: 1 error(s) parsing .../src/strtok.c:
+        //         fatal error: 'stddef.h' file not found
+        //
+        // because a libclang that was dlopened rather than executed works out
+        // where its own headers are from the path of the program that loaded
+        // it. That program is `librarian`, so it looks beside `librarian` and
+        // finds nothing. The driver on the same machine finds them at
+        // lib/clang/21/include because the driver is where clang expects to be.
+        //
+        // So the route must say where they are. Nothing else can: the harness
+        // does not know which library the loader picked.
+        let tc = Toolchain::new(
+            "clang",
+            vec![
+                "-c".into(),
+                "-o".into(),
+                "out/strtok.c.o".into(),
+                "-Iinclude".into(),
+            ],
+        );
+        let got = parse_flags(&tc, Some(Path::new("/t/lib/clang/21")));
+        assert!(
+            got.contains(&"-resource-dir=/t/lib/clang/21".to_string()),
+            "the parse is not told where clang's headers are: {got:?}"
+        );
+        // And still nothing that writes a file.
+        assert!(!got.iter().any(|f| f == "-o" || f == "out/strtok.c.o"));
+        assert!(got.contains(&"-Iinclude".to_string()));
+    }
+
+    #[test]
+    fn a_resource_dir_the_build_already_named_is_left_alone() {
+        // A build that knows better has said so, and clang takes the last one
+        // it is given. Appending ours would override theirs - which is the
+        // same defect as this fix, pointing the other way.
+        let tc = Toolchain::new(
+            "clang",
+            vec!["-resource-dir=/theirs".into(), "-Iinclude".into()],
+        );
+        let got = parse_flags(&tc, Some(Path::new("/t/lib/clang/21")));
+        let named: Vec<&String> = got
+            .iter()
+            .filter(|f| f.starts_with("-resource-dir"))
+            .collect();
+        assert_eq!(
+            named,
+            vec![&"-resource-dir=/theirs".to_string()],
+            "the build's own resource directory was not left alone: {got:?}"
+        );
+    }
+
+    #[test]
+    fn the_headers_are_found_beside_the_library_the_loader_was_told_to_use() {
+        // The one place the answer is knowable without running anything: the
+        // library we were handed sits in the toolchain whose headers we want.
+        let root = std::env::temp_dir().join(format!(
+            "librarian-resource-{}",
+            std::process::id()
+        ));
+        let inc = root.join("lib/clang/21/include");
+        std::fs::create_dir_all(&inc).expect("the layout is writable");
+        std::fs::write(inc.join("stddef.h"), b"/* x */").expect("writable");
+        let lib = root.join("lib/libclang.so");
+        std::fs::write(&lib, b"not a library").expect("writable");
+
+        let saved = std::env::var("LIBRARIAN_LIBCLANG").ok();
+        std::env::set_var("LIBRARIAN_LIBCLANG", &lib);
+        let got = resource_dir("no-such-clang-driver");
+        match saved {
+            Some(v) => std::env::set_var("LIBRARIAN_LIBCLANG", v),
+            None => std::env::remove_var("LIBRARIAN_LIBCLANG"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            got,
+            Some(root.join("lib/clang/21")),
+            "the headers beside the named library were not found"
+        );
+    }
+
+    /// THE RESOURCE DIRECTORY IS A TOOLCHAIN FACT AND BELONGS IN THE KEY.
+    ///
+    /// `view` now passes `-resource-dir=<dir>` into the parse, which decides
+    /// which `stddef.h`, `stdarg.h` and `limits.h` the parse reads - so it can
+    /// change the AST this route's key is computed over. It comes from
+    /// `LIBRARIAN_CLANG_RESOURCE_DIR`, or from beside `LIBRARIAN_LIBCLANG`, or
+    /// from `cc -print-resource-dir`: ambient state.
+    ///
+    /// `src/cc/sysinclude.sh` states the rule - "a toolchain path that affects
+    /// the result is a fact in the key, not ambient state" - and
+    /// `interface::Ours::rendered` obeys it for our own parser, as
+    /// `key.sysinclude`. This route records `key.parser`, the library's
+    /// version, and not the directory it is now told to use.
+    ///
+    /// Read from the source because the route cannot be run without a
+    /// libclang on the machine, and the invariant is about the key this code
+    /// builds. Same mechanism `crate::native`'s tests use on `measure.py`.
+    #[test]
+    fn the_resource_directory_this_route_uses_is_a_fact_in_its_key() {
+        const SOURCE: &str = include_str!("libclang.rs");
+        let at = SOURCE.find("pub fn view(").expect("view is in this file");
+        let body = &SOURCE[at..];
+        // BY LINES, NOT BY A SEARCH FOR A BRACE ON ITS OWN LINE: half the
+        // files in this tree are CRLF, that pattern never matches in one, and
+        // the slice then ran to the end of the file - where every word anybody
+        // looks for is present somewhere. This test passed while asserting
+        // nothing, which is the one outcome this suite may not produce.
+        let body: String = body
+            .lines()
+            .take_while(|l| *l != "}")
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let body = body.as_str();
+        assert!(
+            body.contains("key.resource"),
+            "view passes a resource directory into the parse and records no \
+fact about it, so two machines whose clang builtins differ compute the same \
+key over two different ASTs"
+        );
     }
 
     #[test]

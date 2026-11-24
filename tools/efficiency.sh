@@ -162,7 +162,7 @@ done
 # experiment named - and the day a replay comes back under 1.0 these rows still
 # will not go green until something in a run says so.
 if [ -z "$ONLY" ] || [ "$ONLY" = c ]; then
-  no c history "a route exists and it is DEARER. 037 replayed 100 commits of libuv through our own compiler's key: 54.7% of rebuilds avoided, both byte gates passing, and 2.18x the wall time of the timestamp rule it replaces. The shipped JSON route is 6.15x"
+  no c history "a route exists and it is DEARER. The cheapest one measured is libclang: 037 replayed 100 commits of libuv on 2026-11-23 with DERIVE=libclang, compared 99, avoided 237 of 362 rebuilds (65.5%), passed both byte gates - 3340 units byte-identical - and still paid 1.21x the wall time and 1.25x the processor time of the timestamp rule it replaces. Our own compiler's key is 2.18x and the shipped JSON route 6.15x, so the gap has closed from 6.15x to 1.21x and has not been crossed"
 fi
 if [ -z "$ONLY" ] || [ "$ONLY" = c++ ]; then
   no c++ history "a route exists and it is DEARER. 041 replayed 99 commits of re2: 37.1% of rebuilds avoided, both byte gates passing, and 7.29x the wall time - worse than C on both counts, because re2's median unit compiles in 11 ms and there is no denominator to move"

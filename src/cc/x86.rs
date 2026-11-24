@@ -2776,19 +2776,28 @@ jump past it would leave the array pointing at whatever the frame held",
             ));
         }
 
-        // A pool of caller-saved registers, minus anything clobbered. %rax is
-        // last so that a statement which also wants it by name ("a") is more
-        // likely to get it.
+        // A pool of caller-saved registers, minus anything clobbered.
+        //
+        // %rax IS FIRST IN THE VECTOR BECAUSE REGISTERS ARE TAKEN FROM THE
+        // BACK. The comment here used to say "%rax is last so that a statement
+        // which also wants it by name (`a`) is more likely to get it", and the
+        // code below it pushed %rax onto the end and handed out `free.pop()` -
+        // so %rax was the FIRST register given to an `r` operand, and every
+        // statement combining `r` with `a` collided on it. `check.sh`'s
+        // `asm_specific_register` case passed through the collision because
+        // the instruction it produced was `movl %eax, %eax`, a self-move with
+        // the value already in the right place.
         const POOL: [&str; 8] =
             ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9", "%r10", "%r11"];
-        let mut free: Vec<&str> = POOL
-            .iter()
-            .copied()
-            .filter(|r| !a.clobbers.iter().any(|c| reg_matches(c, r)))
-            .collect();
+        let mut free: Vec<&str> = Vec::with_capacity(9);
         if !a.clobbers.iter().any(|c| reg_matches(c, "%rax")) {
             free.push("%rax");
         }
+        free.extend(
+            POOL.iter()
+                .copied()
+                .filter(|r| !a.clobbers.iter().any(|c| reg_matches(c, r))),
+        );
 
         #[derive(Clone)]
         enum Where {
@@ -2825,6 +2834,9 @@ jump past it would leave the array pointing at whatever the frame held",
             }
 
             let mut chosen: Option<Where> = None;
+            // A NAMED REGISTER THAT IS NOT AVAILABLE, remembered so the
+            // diagnostic can say which one rather than "not implemented".
+            let mut unavailable: Option<&'static str> = None;
             for alt in body.split(',') {
                 let alt = alt.trim();
                 let Some(c) = alt.chars().next() else { continue };
@@ -2853,8 +2865,25 @@ jump past it would leave the array pointing at whatever the frame held",
                                 "the `b` constraint wants %rbx, which is callee-saved and not saved here",
                             ));
                         }
-                        free.retain(|x| *x != r);
-                        Some(Where::Reg(r))
+                        // IT HAS TO STILL BE FREE. This was
+                        // `free.retain(|x| *x != r)` - which removes it if it
+                        // is there and succeeds just the same if another
+                        // operand of this statement is already holding it, so
+                        // two operands got one register and the instruction
+                        // operated on the wrong value with nothing downstream
+                        // able to notice. Not chosen rather than refused
+                        // outright, so a later alternative in the same
+                        // constraint still gets its turn.
+                        match free.iter().position(|x| *x == r) {
+                            Some(at) => {
+                                free.remove(at);
+                                Some(Where::Reg(r))
+                            }
+                            None => {
+                                unavailable = Some(r);
+                                None
+                            }
+                        }
                     }
                     'm' | 'o' | 'V' => {
                         let Some(r) = free.pop() else {
@@ -2878,6 +2907,17 @@ jump past it would leave the array pointing at whatever the frame held",
                 }
             }
             let Some(w) = chosen else {
+                if let Some(r) = unavailable {
+                    return Err(err(
+                        a.loc,
+                        format!(
+                            "constraint `{}` wants {r}, which is clobbered or already \
+held by another operand of this statement; no second copy is allocated, and \
+sharing it would operate on the wrong value",
+                            op.constraint
+                        ),
+                    ));
+                }
                 return Err(err(
                     a.loc,
                     format!(
@@ -3537,10 +3577,29 @@ enum Eb {
 /// fields: merging is idempotent, so counting those bytes twice cannot change
 /// the answer.
 ///
-/// NOT IMPLEMENTED: a field at an offset its own alignment does not permit makes
-/// the whole object MEMORY. That cannot arise here, because there is no
-/// `__attribute__((packed))` and `layout` always aligns a field naturally - and
-/// the day there is one, this is where the check belongs.
+/// A FIELD AT AN OFFSET ITS OWN ALIGNMENT DOES NOT PERMIT MAKES THE WHOLE
+/// OBJECT MEMORY. The ABI's first classification step says so, gcc obeys it,
+/// and `classify_into` checks it on the way down.
+///
+/// THIS COMMENT USED TO SAY THE CHECK WAS NOT IMPLEMENTED AND COULD NOT
+/// ARISE, "because there is no `__attribute__((packed))` and `layout` always
+/// aligns a field naturally - and the day there is one, this is where the
+/// check belongs". Both halves stopped being true the day `packed` was
+/// implemented for libuv's epoll structures, and the sentence stayed: a
+/// five-byte packed struct with an `int` at offset 1 was classified into a
+/// general register while gcc passed the same object on the stack, so a call
+/// across that boundary read the wrong bytes and nothing downstream could
+/// notice. A precondition is only as good as the day it was written, which is
+/// why this one is now a test - `a_packed_struct_with_an_unaligned_field_is_memory_class`
+/// - and not a paragraph.
+///
+/// `layout` does still align every field of an UNPACKED record naturally: a
+/// plain member goes at `align_to(offset, align_of(ty))` and a bit-field's
+/// storage unit at `align_to(offset, falign)`. That matters, because MEMORY
+/// is the safe direction only INSIDE this compiler. Classifying an object
+/// MEMORY that gcc passes in registers is the same ABI break the other way
+/// round, so the check has to fire for the packed records and for nothing
+/// else.
 fn classify(types: &Types, ty: TypeId) -> Option<Vec<Eb>> {
     let size = types.size_of(ty);
     if size == 0 {
@@ -3577,6 +3636,21 @@ fn classify_into(
     match types.kind(ty) {
         TyKind::Record(r) => {
             for fld in &types.records[*r].fields {
+                // STEP ONE OF THE CLASSIFICATION, and the one that was
+                // missing. The offset is the absolute one inside the object
+                // being classified, not the one inside this record: a
+                // naturally-laid-out struct nested at an odd offset has
+                // unaligned fields too, and gcc classifies it by where the
+                // bytes actually are.
+                //
+                // Against the TYPE's alignment. A member-level `aligned(n)`
+                // raises where `layout` put the field and cannot make it
+                // unaligned for its type; a member-level `packed` lowers it
+                // to 1 and can, which is exactly the case this catches.
+                let need = types.align_of(fld.ty).max(1);
+                if (at + fld.offset) % need != 0 {
+                    return false;
+                }
                 if !classify_into(types, fld.ty, at + fld.offset, cls, depth + 1) {
                     return false;
                 }
@@ -3757,6 +3831,102 @@ struct Fn<'a> {
     /// variable-length array inside a loop.
     mark_base: i64,
     marks: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cc::ast::{Field, Types};
+
+    /// SYSTEM V: AN AGGREGATE WITH AN UNALIGNED FIELD IS MEMORY CLASS.
+    ///
+    /// `classify`'s own doc used to say that check was not implemented and
+    /// that it could not arise "because there is no
+    /// `__attribute__((packed))`". That precondition was false: `parse::attributes` sets `Attrs::packed` and
+    /// `parse::layout` gives every member an alignment of 1 - which is the fix
+    /// that got libuv's epoll events right. So a packed struct really can put
+    /// an `int` at offset 1, the ABI calls such an object MEMORY, and this
+    /// classifies it into a register.
+    ///
+    /// Nothing in the tree notices, because both halves of every call in
+    /// `src/cc/check.sh` come from this one plan: the ten packed cases there
+    /// assert `sizeof` and member offsets only, and not one of the twenty
+    /// `cross` cases - the only kind that can catch a wrong ABI - passes a
+    /// packed struct by value.
+    fn packed_char_then_int(t: &mut Types) -> TypeId {
+        let ch = t.char_t();
+        let i = t.int_t();
+        let r = t.new_record(Some("packed_ci".into()), false);
+        {
+            let rec = &mut t.records[r];
+            rec.fields = vec![
+                Field { name: "c".into(), ty: ch, offset: 0, bit_width: None, bit_offset: 0, align: Some(1) },
+                // At ONE, which is what `packed` does and what `int`'s own
+                // alignment forbids.
+                Field { name: "i".into(), ty: i, offset: 1, bit_width: None, bit_offset: 0, align: Some(1) },
+            ];
+            rec.size = 5;
+            rec.align = 1;
+            rec.complete = true;
+        }
+        t.add(TyKind::Record(r))
+    }
+
+    #[test]
+    fn a_packed_struct_with_an_unaligned_field_is_memory_class() {
+        let mut t = Types::new();
+        let id = packed_char_then_int(&mut t);
+        assert_eq!(
+            classify(&t, id),
+            None,
+            "System V: an object with a field at an offset its own alignment \
+does not permit is MEMORY class. This one is five bytes with an `int` at \
+offset 1 and was classified into a register, so a gcc caller passes it on the \
+stack while this callee reads it out of %rdi"
+        );
+    }
+
+    #[test]
+    fn a_packed_struct_is_passed_and_returned_in_memory() {
+        // The two places the classification is acted on, so the finding is
+        // about how the struct TRAVELS and not only about one helper.
+        let mut t = Types::new();
+        let id = packed_char_then_int(&mut t);
+        let (plan, _, stack) = plan_args(&t, &[id], false);
+        assert!(
+            matches!(plan[0], Slot::Stack(..)),
+            "a packed struct must be passed on the stack, and the plan says {:?}",
+            plan[0]
+        );
+        assert_eq!(stack, 1, "it takes one eightbyte of the argument block");
+        // And the same struct as a RETURN value is written through the hidden
+        // pointer, which is what `classify(..).is_none()` decides in
+        // `function` and in `assign_call`.
+        assert!(
+            classify(&t, id).is_none(),
+            "a packed struct returned by value needs the hidden pointer"
+        );
+    }
+
+    /// The other direction, so the fix cannot be "call everything MEMORY".
+    #[test]
+    fn an_ordinary_two_int_struct_still_travels_in_a_register() {
+        let mut t = Types::new();
+        let i = t.int_t();
+        let r = t.new_record(Some("pair".into()), false);
+        {
+            let rec = &mut t.records[r];
+            rec.fields = vec![
+                Field { name: "x".into(), ty: i, offset: 0, bit_width: None, bit_offset: 0, align: None },
+                Field { name: "y".into(), ty: i, offset: 4, bit_width: None, bit_offset: 0, align: None },
+            ];
+            rec.size = 8;
+            rec.align = 4;
+            rec.complete = true;
+        }
+        let id = t.add(TyKind::Record(r));
+        assert_eq!(classify(&t, id), Some(vec![Eb::Int]));
+    }
 }
 
 /// A diagnostic with the source line under it.

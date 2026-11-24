@@ -145,11 +145,74 @@ pub enum Route {
 }
 
 impl Route {
+    /// Every route this product offers, in one enumerable place.
+    ///
+    /// DECLARED ONCE, BECAUSE THE SECOND COPY IS WHERE A ROUTE GOES MISSING.
+    /// `experiments/020-replay-measured/measure.py` - the harness that
+    /// produces every cost figure this project quotes - kept its own tuple of
+    /// TWO route names and refused the third outright:
+    ///
+    /// ```text
+    /// DERIVE must be ast-json or own-parse, not 'libclang'
+    /// ```
+    ///
+    /// So the one route this project has measured UNDER the bar it has to
+    /// clear - 58.5% of a compile, time-weighted, on the replay's own fixture
+    /// ([035](../experiments/035-where-the-time-is/RESULT.md) against a 74.8%
+    /// bar) - was the one route the harness would not run. `tools/efficiency.sh`
+    /// then failed C and C++ on figures from the two routes that are DEARER,
+    /// 2.18x and 6.15x, with nothing in the row saying a third route existed.
+    ///
+    /// A list of routes is a fact about this enum. Anything that needs it asks
+    /// here, or asks the binary, and keeps no list of its own.
+    pub const ALL: &'static [Route] = &[Route::AstJson, Route::OwnParse, Route::Libclang];
+
     pub fn name(&self) -> &'static str {
         match self {
             Route::AstJson => "ast-json",
             Route::OwnParse => "own-parse",
             Route::Libclang => "libclang",
+        }
+    }
+
+    /// Does this route parse with OUR compiler, which has to be TOLD where
+    /// the system headers are?
+    ///
+    /// `src/cc/sysinclude.sh` is why that is a declared fact and not a guess:
+    /// a distribution puts the multiarch headers in
+    /// /usr/include/x86_64-linux-gnu and the driver keeps its own stddef.h
+    /// inside its installation, which moves with every release. clang's
+    /// driver and libclang both find their own; ours does not have any.
+    ///
+    /// It is asked here rather than spelled by each caller because the one
+    /// caller that spelled it - the replay harness - wrote `if DERIVE !=
+    /// "own-parse"`, which is right about this route and silently wrong the
+    /// moment a fourth route parses with our compiler too.
+    pub fn parses_with_our_compiler(&self) -> bool {
+        match self {
+            Route::OwnParse => true,
+            Route::AstJson | Route::Libclang => false,
+        }
+    }
+
+    /// The `note`/`noted` kind this route's fingerprint index lives under.
+    ///
+    /// DECLARED HERE, AND CONSUMED BY THE TWO MODULES THAT DO THE NOTING.
+    /// `interface::FINGERPRINTS` and `libclang::FINGERPRINTS` both take their
+    /// value from this function, so the mapping from a route to its index
+    /// exists once. `src/declared.rs` already keys its six languages this
+    /// way - one `unit-fingerprints-<name>` each - and `src/surface.rs` says
+    /// why in one line: two indexes sharing a fingerprint answer each
+    /// other's questions.
+    ///
+    /// The JSON route keeps the unsuffixed kind it has always had, so no
+    /// catalogue written before this function has to be discarded. The
+    /// own-parse route is the one that was sharing it.
+    pub const fn fingerprints(self) -> &'static str {
+        match self {
+            Route::AstJson => "unit-fingerprints",
+            Route::OwnParse => "unit-fingerprints-own-parse",
+            Route::Libclang => "unit-fingerprints-libclang",
         }
     }
 
@@ -212,7 +275,37 @@ impl Outcome {
     }
 }
 
-const FINGERPRINTS: &str = "unit-fingerprints";
+/// WHICH FINGERPRINT INDEX THIS BUILD'S KEYS BELONG IN.
+///
+/// A function and not a constant, because a note in such an index says "the
+/// bytes this unit's key was computed from have not moved" and says NOTHING
+/// about which parser computed that key. `src/libclang.rs` states the rule
+/// where it declares its own kind; this is the other half of it, and the half
+/// that was missing: there was one route-blind `FINGERPRINTS` here, `decide`
+/// consulted it BEFORE the route was consulted at all, and every route wrote
+/// its derived key back into it. So on an unchanged tree `build --route
+/// own-parse` followed by `--route libclang` recognised units against keys the
+/// first route computed, and under `--policy published` the object behind such
+/// a key was emitted by OUR compiler while the key named the external
+/// toolchain.
+///
+/// The parser is chosen by the route, EXCEPT under [`Policy::Published`],
+/// where the policy chooses it: that path never consults `route` and always
+/// parses with our own compiler, so its keys belong in our own compiler's
+/// index whatever `--route` asked for. Its fallback - our compiler cannot
+/// build the unit, so the toolchain compiles it and the JSON route keys it -
+/// files here too, and that is deliberate rather than sloppy. The object
+/// recorded is the one this policy will restore for a unit our compiler
+/// CANNOT build, and filing it in the JSON route's index instead would leave
+/// it unfindable under this policy and compiled on every build, which is the
+/// defect that broke 020's subset gate.
+fn space(policy: Policy, route: Route) -> &'static str {
+    match policy {
+        Policy::Published => Route::OwnParse.fingerprints(),
+        Policy::Eager | Policy::Deferred | Policy::Compile => route.fingerprints(),
+    }
+}
+
 /// One note per unit, so a cold build can tell "never recorded" from "recorded
 /// and something moved" without asking a compiler which it is.
 const SEEN: &str = "unit-seen";
@@ -234,8 +327,14 @@ const CLOSURES: &str = "unit-closures";
 /// of it. This is the unit's name in the declared environment, so a lookup
 /// answers "have we ever recorded this unit, under these flags, on this
 /// machine?".
-fn unit_name(source: &Path, toolchain: &Toolchain, machine: &Option<Identity>) -> Identity {
-    let mut s = String::from("librarian-unit-name-v1\n");
+fn unit_name(
+    source: &Path,
+    toolchain: &Toolchain,
+    machine: &Option<Identity>,
+    policy: Policy,
+    route: Route,
+) -> Identity {
+    let mut s = String::from("librarian-unit-name-v2\n");
     s.push_str(&source.to_string_lossy().replace('\\', "/"));
     s.push('\n');
     s.push_str(&toolchain.cc);
@@ -248,6 +347,16 @@ fn unit_name(source: &Path, toolchain: &Toolchain, machine: &Option<Identity>) -
         Some(m) => m.full(),
         None => "unmeasured",
     });
+    s.push('\n');
+    // AND WHICH ROUTE, because `CLOSURES` and `SEEN` are keyed on this name
+    // and neither means the same thing to two parsers. The three routes
+    // report what a unit reads from three different places - a depfile, our
+    // preprocessor's own list, and `clang_getInclusions` - so the closure one
+    // route recorded is what the next route's narrow fingerprint would be
+    // computed over, and "have we ever recorded this unit" would be answered
+    // yes for a route that never has. Taken from `space`, so a unit's name
+    // and its index move together and v2 is the one version bump for both.
+    s.push_str(space(policy, route));
     hash_bytes(s.as_bytes())
 }
 
@@ -304,12 +413,16 @@ fn decide(
         });
     }
 
+    // The index this policy and route key into. Everything below notes and
+    // looks up here and nowhere else.
+    let index = space(policy, route);
+
     // The unit's name is needed before the fingerprint now, because the
     // fingerprint is computed over the headers this unit reads and that list is
     // filed under the name. With no list recorded, `fingerprint` falls back to
     // the whole tree: too broad costs a derivation, too narrow serves a stale
     // key, and only one of those is a wrong answer.
-    let name = unit_name(source, toolchain, machine);
+    let name = unit_name(source, toolchain, machine, policy, route);
     let closure = catalogue.noted_list(CLOSURES, &name);
     let print = interface::fingerprint(
         source,
@@ -321,7 +434,7 @@ fn decide(
 
     // The published route, which never spends a parse on a question.
     if policy == Policy::Published {
-        if let Some(key) = catalogue.noted(FINGERPRINTS, &print) {
+        if let Some(key) = catalogue.noted(index, &print) {
             if let Recall::Recalled(manifest) = catalogue.recall(&key) {
                 catalogue.restore(&manifest, root)?;
                 return Ok(Decided {
@@ -367,7 +480,7 @@ fn decide(
                         Some(reads),
                     )?;
                     catalogue.remember(&keyed.identity, root, &[object], None)?;
-                    catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
+                    catalogue.note(index, &filed, &keyed.identity)?;
                     catalogue.note(SEEN, &name, &keyed.identity)?;
                 }
                 return Ok(Decided {
@@ -391,7 +504,7 @@ fn decide(
         // it again.
         let filed =
             interface::fingerprint(source, toolchain, headers, machine, Some(&op.reads))?;
-        catalogue.note(FINGERPRINTS, &filed, &op.identity)?;
+        catalogue.note(index, &filed, &op.identity)?;
         catalogue.note(SEEN, &name, &op.identity)?;
         return Ok(Decided {
             outcome: UnitOutcome {
@@ -409,7 +522,7 @@ fn decide(
 
     // The cheap path: a fingerprint we have seen names the key, and the key
     // names the manifest.
-    if let Some(key) = catalogue.noted(FINGERPRINTS, &print) {
+    if let Some(key) = catalogue.noted(index, &print) {
         if let Recall::Recalled(manifest) = catalogue.recall(&key) {
             catalogue.restore(&manifest, root)?;
             return Ok(Decided {
@@ -525,7 +638,7 @@ fn decide(
         };
         if let Recall::Recalled(manifest) = catalogue.recall(&keyed.identity) {
             catalogue.restore(&manifest, root)?;
-            catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
+            catalogue.note(index, &filed, &keyed.identity)?;
             return Ok(Decided {
                 outcome: UnitOutcome {
                     source: source.to_path_buf(),
@@ -539,7 +652,7 @@ fn decide(
         }
         units::compile_cost(source, toolchain, &root.join(&object))?;
         catalogue.remember(&keyed.identity, root, &[object], None)?;
-        catalogue.note(FINGERPRINTS, &filed, &keyed.identity)?;
+        catalogue.note(index, &filed, &keyed.identity)?;
         catalogue.note(SEEN, &name, &keyed.identity)?;
         return Ok(Decided {
             outcome: UnitOutcome {
@@ -618,6 +731,7 @@ pub fn build(
     // Everything past this line is work the build did not need. It is still
     // done before returning, so an interrupted build simply loses it and the
     // next one pays full price: wasteful, never wrong.
+    let index = space(policy, route);
     let deferred_us = if pending.is_empty() {
         0
     } else {
@@ -660,7 +774,7 @@ pub fn build(
                     }
                 }
             };
-            let name = unit_name(source, toolchain, &machine);
+            let name = unit_name(source, toolchain, &machine, policy, route);
             catalogue.remember(&keyed.identity, root, &[object_of(source)], None)?;
             // The fingerprint this unit was looked up under was computed before
             // its closure was known, so it was the whole-tree one. Recording
@@ -672,7 +786,7 @@ pub fn build(
                 catalogue.note_list(CLOSURES, &name, reads)?;
                 let narrow =
                     interface::fingerprint(source, toolchain, &headers, &machine, Some(reads))?;
-                catalogue.note(FINGERPRINTS, &narrow, &keyed.identity)?;
+                catalogue.note(index, &narrow, &keyed.identity)?;
             }
             catalogue.note(SEEN, &name, &keyed.identity)?;
             Ok(())
@@ -713,6 +827,158 @@ mod tests {
     }
 
     #[test]
+    fn every_route_is_in_all_and_round_trips_through_its_name() {
+        // ALL is a hand-written list beside a hand-written match, so the thing
+        // that can go wrong is a variant added to one and not the other. The
+        // match arms are what `parse` and `name` are made of, so a route
+        // missing from ALL round-trips perfectly and is still invisible to
+        // every caller that enumerates. Counted, not just iterated.
+        for r in Route::ALL {
+            assert_eq!(Route::parse(r.name()), Some(*r), "{} does not round trip", r.name());
+        }
+        for r in [Route::AstJson, Route::OwnParse, Route::Libclang] {
+            assert!(Route::ALL.contains(&r), "{} is not in Route::ALL", r.name());
+        }
+        assert_eq!(Route::ALL.len(), 3, "a route was added without reaching ALL");
+        assert_eq!(Route::parse("whichever"), None);
+    }
+
+    #[test]
+    fn the_replay_harness_can_be_asked_for_every_route_the_product_offers() {
+        // THE DEFECT THIS EXISTS FOR, and it is the one `tools/efficiency.sh`
+        // reports as "C is 2.18x dearer". The cost figure in that row comes
+        // from this harness. The harness decided for itself which routes are
+        // real, with a literal tuple of two, and refused `libclang` - the only
+        // route measured under the bar. A row cannot be answered by a harness
+        // that will not run the answer.
+        //
+        // So the harness must take the list from the binary it is measuring,
+        // the way `tools/all.sh` takes the register from `librarian harnesses
+        // --tsv`. Two things are checked, because either alone passes while the
+        // defect stands: that it ASKS, and that it keeps no list to fall back
+        // on.
+        let py = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("experiments/020-replay-measured/measure.py");
+        let text = std::fs::read_to_string(&py).expect("the replay harness is readable");
+
+        assert!(
+            text.contains("\"routes\""),
+            "the harness must ask the binary for its routes, as tools/all.sh asks \
+             it for the register; nothing in {} invokes `librarian routes`",
+            py.display()
+        );
+
+        // A line that tests membership against route names spelled in the
+        // harness is the list it is not allowed to keep. `libclang` appearing
+        // in a COMMENT is fine and wanted; appearing in a check is the bug.
+        for line in text.lines() {
+            let code = line.split('#').next().unwrap_or("");
+            let named = Route::ALL.iter().filter(|r| code.contains(r.name())).count();
+            assert!(
+                named < 2,
+                "the harness spells {named} route names in one line of code, which is \
+                 a second register: {code:?}"
+            );
+        }
+    }
+
+    /// ONE FINGERPRINT INDEX FOR THREE ROUTES, WHICH THE LIBCLANG MODULE
+    /// ALREADY SAYS IS WRONG.
+    ///
+    /// `src/libclang.rs` states the rule where it declares its own index
+    /// kind: "A note says 'the bytes this unit's key was computed from have
+    /// not moved' - it does not say WHICH route computed that key, so one
+    /// index shared between routes would serve a JSON-derived key to answer a
+    /// libclang question."
+    ///
+    /// `libclang::key` honoured it and this module did not. There was one
+    /// route-blind index kind here, `decide` consulted it BEFORE the route
+    /// was consulted at all, and every route wrote its derived key back into
+    /// it - so on an unchanged tree `build --route own-parse` followed by
+    /// `--route libclang` recognised units against keys the first route
+    /// computed, and under `--policy published` the object behind such a key
+    /// was emitted by our own compiler while the key named the external
+    /// toolchain. `CLOSURES` and `SEEN` were keyed on a route-blind
+    /// `unit_name` as well, so the closure one route recorded was what the
+    /// next route's narrow fingerprint was computed over.
+    ///
+    /// `space` and `Route::fingerprints` are the fix, and this test is what
+    /// holds it: the index is chosen once, from the policy and the route, and
+    /// no call may name a route-blind kind again.
+    ///
+    /// Read from the source, as the test above reads `measure.py`: what was
+    /// wrong was not a value this module returns but the call it made, and
+    /// only the text says which kind a call notes into.
+    ///
+    /// THE NEEDLE IS BUILT AND NOT SPELLED. A literal "noted(FINGER-
+    /// PRINTS," in this function would itself be a line of code containing
+    /// exactly what the function forbids, so the first version of this test
+    /// could never have gone green however the module was fixed - it would
+    /// have gone on reporting a defect that was no longer there, which is the
+    /// mirror image of a false PASS and just as much a lie.
+    #[test]
+    fn the_fingerprint_index_is_not_shared_between_routes() {
+        const SOURCE: &str = include_str!("native.rs");
+        // Only the code, so this module's own prose about the defect cannot
+        // satisfy or break it.
+        let code: String = SOURCE
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let needle = |call: &str| format!("{call}(FINGER{}", "PRINTS,");
+        assert!(
+            !code.contains(&needle("noted")),
+            "every route looks its key up in one route-blind index, so a key \
+computed by one is served to another. The kind, or the fingerprint, has to \
+carry the route"
+        );
+        assert!(
+            !code.contains(&needle("note")),
+            "every route files its key into one route-blind index"
+        );
+    }
+
+    /// AND THE SAME QUESTION ABOUT THE OTHER TWO INDEXES.
+    ///
+    /// A unit's name is what `CLOSURES` and `SEEN` are keyed on, and it was
+    /// built from the source path, the external compiler, its version, its
+    /// flags and the machine - nothing about which parser answered. The three
+    /// routes report `reads` from three different places (a depfile, our
+    /// preprocessor's own list, and `clang_getInclusions`), so the closure
+    /// one route recorded was what the next one's fingerprint was computed
+    /// over, and "have we ever recorded this unit" was answered yes for a
+    /// route that never had. The name carries `space` now, so the name and
+    /// the index move together.
+    #[test]
+    fn a_units_name_says_which_route_keyed_it() {
+        const SOURCE: &str = include_str!("native.rs");
+        let at = SOURCE
+            .find("fn unit_name(")
+            .expect("unit_name is in this file");
+        let body = &SOURCE[at..];
+        // BY LINES, NOT BY A SEARCH FOR A BRACE ON ITS OWN LINE: half the
+        // files in this tree are CRLF, that pattern never matches in one, and
+        // the slice then ran to the end of the file - where every word anybody
+        // looks for is present somewhere. This test passed while asserting
+        // nothing, which is the one outcome this suite may not produce.
+        let body: String = body
+            .lines()
+            .take_while(|l| *l != "}")
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let body = body.as_str();
+        assert!(
+            body.contains("route"),
+            "a unit's name carries no route, and CLOSURES and SEEN are keyed \
+on it, so one route reads the closure another recorded"
+        );
+    }
+
+    #[test]
     fn an_object_lands_beside_its_unit() {
         assert_eq!(object_of(Path::new("src/u_00.c")), "obj/u_00.o");
         assert_eq!(object_of(Path::new("main.c")), "obj/main.o");
@@ -724,25 +990,93 @@ mod tests {
         // answers "are its bytes the ones we recorded". Conflating them would
         // make every cold build look like a unit it had seen before.
         let tc = toolchain();
-        let a = unit_name(Path::new("src/a.c"), &tc, &None);
-        let b = unit_name(Path::new("src/b.c"), &tc, &None);
+        let a = unit_name(Path::new("src/a.c"), &tc, &None, Policy::Deferred, Route::AstJson);
+        let b = unit_name(Path::new("src/b.c"), &tc, &None, Policy::Deferred, Route::AstJson);
         assert_ne!(a, b, "two units must not share a name");
     }
 
     #[test]
     fn a_units_name_depends_on_the_declared_environment() {
-        let a = unit_name(Path::new("src/a.c"), &toolchain(), &None);
+        let a = unit_name(
+            Path::new("src/a.c"),
+            &toolchain(),
+            &None,
+            Policy::Deferred,
+            Route::AstJson,
+        );
         let other = Toolchain::new("no-such-compiler", vec!["-std=c11".into()]);
-        let b = unit_name(Path::new("src/a.c"), &other, &None);
+        let b = unit_name(Path::new("src/a.c"), &other, &None, Policy::Deferred, Route::AstJson);
         assert_ne!(a, b, "different flags are different work");
     }
 
     #[test]
     fn a_units_name_depends_on_the_machine() {
         let tc = toolchain();
-        let unmeasured = unit_name(Path::new("src/a.c"), &tc, &None);
-        let measured = unit_name(Path::new("src/a.c"), &tc, &Some(hash_bytes(b"uncapped")));
+        let unmeasured =
+            unit_name(Path::new("src/a.c"), &tc, &None, Policy::Deferred, Route::AstJson);
+        let measured = unit_name(
+            Path::new("src/a.c"),
+            &tc,
+            &Some(hash_bytes(b"uncapped")),
+            Policy::Deferred,
+            Route::AstJson,
+        );
         assert_ne!(unmeasured, measured);
+    }
+
+    /// THE SAME TWO DEFECTS, ASKED OF THE VALUES RATHER THAN OF THE SOURCE.
+    ///
+    /// The two tests above read this file's text, which is how a defect in
+    /// the CALL rather than in a return value gets stated at all. These two
+    /// ask the functions. BORN GREEN, with the fix, and recorded that way:
+    /// they guard it, they did not find it.
+    #[test]
+    fn no_two_routes_share_a_fingerprint_index() {
+        for a in Route::ALL {
+            for b in Route::ALL {
+                if a == b {
+                    continue;
+                }
+                assert_ne!(
+                    a.fingerprints(),
+                    b.fingerprints(),
+                    "{} and {} would answer each other's questions",
+                    a.name(),
+                    b.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_units_name_moves_with_its_index() {
+        let tc = toolchain();
+        let mut seen: Vec<(String, Identity)> = Vec::new();
+        for r in Route::ALL {
+            let n = unit_name(Path::new("src/a.c"), &tc, &None, Policy::Deferred, *r);
+            for (other, id) in &seen {
+                assert_ne!(
+                    *id, n,
+                    "{} and {} name the same unit, so one reads the closure the \
+other recorded",
+                    other,
+                    r.name()
+                );
+            }
+            seen.push((r.name().to_string(), n));
+        }
+        // And the published policy parses with our own compiler whatever
+        // `--route` says, so its name and index follow the policy.
+        assert_eq!(
+            space(Policy::Published, Route::Libclang),
+            Route::OwnParse.fingerprints(),
+            "published parses with our compiler, so its keys are our compiler's"
+        );
+        assert_eq!(
+            unit_name(Path::new("src/a.c"), &tc, &None, Policy::Published, Route::Libclang),
+            unit_name(Path::new("src/a.c"), &tc, &None, Policy::Published, Route::AstJson),
+            "under published the route decides nothing, so it must not split the name"
+        );
     }
 
     #[test]

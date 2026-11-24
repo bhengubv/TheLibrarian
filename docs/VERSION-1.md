@@ -81,7 +81,8 @@ strings that make that true, and changing any of them is a new version:
 | the JSON route's rules | `declarations-v5-typedef-tags-enum-constants-anonymous-positions-macro-locations` |
 | the own-parse route's rules | `own-parse-v2-publish-rows-macros-tested-bodies` |
 | the libclang route's rules | `libclang-v1-cursor-subtree-typedef-tags-enum-constants` |
-| the fingerprint index kinds | `unit-fingerprints`, `unit-fingerprints-libclang` |
+| the fingerprint index kinds | `unit-fingerprints`, `unit-fingerprints-own-parse`, `unit-fingerprints-libclang` |
+| the unit name | `librarian-unit-name-v2` |
 
 The machine description moved twice inside version 1, from v2 to v3 to v4, as
 the inventory grew to cover the graphics unit, the panel, the links and then

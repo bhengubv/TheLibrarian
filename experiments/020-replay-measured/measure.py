@@ -105,13 +105,27 @@ JOBS = int(os.environ.get("JOBS", "4"))
 # here: 019 ran this gate over 24 commits and this run covers 100, so leaving
 # it off would extend the precision claim onto commits the gate never saw.
 VERIFY = os.environ.get("VERIFY_OBJECTS", "1") not in ("", "0", "no")
-# Which parser answers "what does this unit use". `ast-json` is what 020
-# published and what 037 measured at 387% of a compile; `own-parse` is 032's
-# route, wired into `build-c` and measured here for the first time. The default
-# is the published one, so this file still reproduces its own result.
+# Which parser answers "what does this unit use". The default is the route 020
+# published and 037 measured at 387% of a compile, so a run that names none
+# reproduces this file's own figure.
+#
+# WHICH NAMES ARE LEGAL IS NOT DECIDED HERE, AND IT USED TO BE. This line sat
+# under it:
+#
+#     if DERIVE not in ("ast-json", "own-parse"):
+#         sys.exit("DERIVE must be ast-json or own-parse, not %r" % DERIVE)
+#
+# A tuple of two, in the harness that produces every cost figure this project
+# quotes. The route it left out is the only one measured UNDER the bar this
+# project has to clear - 58.5% of a compile, time-weighted, on this harness's
+# own fixture, against a 74.8% bar (035). So the cheapest route in the tree
+# could not be replayed, and tools/efficiency.sh failed C at 2.18x and C++ at
+# 7.29x on figures from the two routes that are dearer, with nothing in either
+# row saying a third existed.
+#
+# The list is now asked of the binary, below, once it has been resolved - the
+# same way tools/all.sh asks it for the suite register instead of keeping one.
 DERIVE = os.environ.get("DERIVE", "ast-json")
-if DERIVE not in ("ast-json", "own-parse"):
-    sys.exit("DERIVE must be ast-json or own-parse, not %r" % DERIVE)
 # WHICH COMPILER MAKES THE OBJECTS, which is a different question from which
 # parser answers "what does this unit use".
 #
@@ -172,6 +186,38 @@ if LINUX:
         LLVM_LIB = shutil.which(LLVM_LIB) or LLVM_LIB
     LIBRARIAN = os.environ.get(
         "LIBRARIAN", os.path.join(ROOT, "target", "release", "librarian"))
+
+def product_routes(binary):
+    """The routes this binary offers, asked of this binary.
+
+    One line per route: the name, a tab, and `our-parse` when that route
+    parses with our own compiler. Both facts are declared in
+    `src/native.rs::Route` and printed by `librarian routes`, so this harness
+    holds neither.
+
+    A failure here is fatal and says so. A harness that cannot tell which
+    routes exist has no business deciding that one of them does not.
+    """
+    r = subprocess.run([binary, "routes"], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("`%s routes` failed, so this harness cannot be told which "
+                 "routes exist: %s"
+                 % (binary, ((r.stderr or "") + (r.stdout or "")).strip()[:300]))
+    offered = {}
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        name = parts[0].strip()
+        if name:
+            offered[name] = len(parts) > 1 and parts[1].strip() == "our-parse"
+    if not offered:
+        sys.exit("`%s routes` printed nothing" % binary)
+    return offered
+
+
+ROUTES = product_routes(LIBRARIAN)
+if DERIVE not in ROUTES:
+    sys.exit("DERIVE must be one of %s, not %r - that list came from `%s routes`"
+             % (", ".join(sorted(ROUTES)), DERIVE, LIBRARIAN))
 
 # The driver is the one name this harness uses for "the C compiler", so
 # that the platform appears in one place rather than at every call site.
@@ -357,7 +403,14 @@ def key_isystem():
     list is read from the driver standing next to us and passed as declared
     facts, which is also how it gets into the key.
     """
-    if DERIVE != "own-parse":
+    # ASKED OF THE ROUTE, NOT OF ITS NAME. This read `if DERIVE !=
+    # "own-parse"`, which is correct about that route and silently wrong the
+    # moment another one parses with our compiler - and wrong already for
+    # POLICY=published, where OUR compiler makes the object whichever route
+    # computes the key. `build-c` refuses that combination for want of the
+    # include path, so a published run with any other route died on an error
+    # this function could have prevented.
+    if not (ROUTES.get(DERIVE, False) or POLICY == "published"):
         return []
     r = subprocess.run([DRIVER, "-E", "-Wp,-v", "-x" + LANG, os.devnull],
                        capture_output=True, text=True)
