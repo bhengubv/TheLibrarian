@@ -226,6 +226,67 @@ impl Route {
     }
 }
 
+/// One route's answer for one unit, for the routes that publish a surface.
+///
+/// DECLARED ONCE, BECAUSE IT WAS WRITTEN OUT TWICE HERE AND NOT AT ALL WHERE
+/// IT WAS NEEDED MOST. `decide` and the deferred batch in `build` each spelled
+/// this pair of arms, and `src/main.rs` - the only caller in the product of
+/// `interface::published_consistently`, the gate that asks whether a header's
+/// published surface is a property of the header - called `interface::key`
+/// directly. So `librarian unit` asked the JSON route whatever route the
+/// caller wanted, and the route carrying the C row's figure had never been
+/// through the gate the whole mechanism rests on.
+///
+/// `Route::OwnParse` is REFUSED here rather than answered. It returns no
+/// published surface at all - its `Keyed` carries `view: None` and a `reads`
+/// set instead - so there is nothing for this function to hand back. Its two
+/// callers keep an arm of their own, which falls back to the proven route when
+/// our parser cannot describe a unit: that is a policy decision about a build,
+/// and it belongs beside the build rather than in here.
+pub fn keyed_by(
+    route: Route,
+    source: &Path,
+    toolchain: &Toolchain,
+    root: &Path,
+    headers: &Headers,
+    machine: Option<Identity>,
+    catalogue: Option<&Catalogue>,
+) -> io::Result<interface::Keyed> {
+    match route {
+        Route::AstJson => interface::key(source, toolchain, root, headers, machine, catalogue),
+        Route::Libclang => {
+            crate::libclang::key(source, toolchain, root, headers, machine, catalogue)
+        }
+        Route::OwnParse => Err(io::Error::other(format!(
+            "the {} route keys a unit by what it READS and publishes no \
+surface, so it has no answer of this shape",
+            route.name()
+        ))),
+    }
+}
+
+/// The same question, for the derivation itself rather than for its key.
+///
+/// `--cost` needs the phases - the parse, the walk, the bytes read back - and
+/// a remembered key carries none of them. Same refusal for the same reason.
+pub fn view_by(
+    route: Route,
+    source: &Path,
+    toolchain: &Toolchain,
+    root: &Path,
+    machine: Option<Identity>,
+) -> io::Result<interface::UnitView> {
+    match route {
+        Route::AstJson => interface::view(source, toolchain, root, machine),
+        Route::Libclang => crate::libclang::view(source, toolchain, root, machine),
+        Route::OwnParse => Err(io::Error::other(format!(
+            "the {} route produces no view: it renders no published surface, \
+so there is nothing to walk",
+            route.name()
+        ))),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UnitOutcome {
     pub source: PathBuf,
@@ -559,21 +620,15 @@ fn decide(
         // function call in this binary. Which one answers is the whole subject
         // of 030, 031 and 032, so it is a parameter rather than a constant.
         let keyed = match route {
-            Route::AstJson => {
-                interface::key(source, toolchain, root, headers, machine.clone(), None)?
+            // THE SAME QUESTION, ASKED OF A LIBRARY RATHER THAN A PROCESS -
+            // and both arms live in `keyed_by` now, because this pair was
+            // written out here, again in the deferred batch below, and
+            // nowhere in the command that gates the claim. A missing
+            // libclang is a sentence naming what was tried, not a quiet
+            // switch to another route whose keys live in another key space.
+            Route::AstJson | Route::Libclang => {
+                keyed_by(route, source, toolchain, root, headers, machine.clone(), None)?
             }
-            // THE SAME QUESTION, ASKED OF A LIBRARY RATHER THAN A
-            // PROCESS. No fallback: a missing libclang is a sentence
-            // naming what was tried, not a quiet switch to another route
-            // whose keys live in another key space.
-            Route::Libclang => crate::libclang::key(
-                source,
-                toolchain,
-                root,
-                headers,
-                machine.clone(),
-                None,
-            )?,
             // A KEY ORACLE THAT CANNOT DESCRIBE A UNIT IS NOT A FAILED BUILD.
             // Our own compiler is a real compiler and a partial one: libuv
             // reaches C11 atomics through clang's own stdatomic.h, which
@@ -737,10 +792,8 @@ pub fn build(
     } else {
         units::batch(&pending, jobs, |(source, _print)| {
             let keyed = match route {
-                Route::AstJson => {
-                    interface::key(source, toolchain, root, &headers, machine.clone(), None)?
-                }
-                Route::Libclang => crate::libclang::key(
+                Route::AstJson | Route::Libclang => keyed_by(
+                    route,
                     source,
                     toolchain,
                     root,
@@ -1030,6 +1083,73 @@ on it, so one route reads the closure another recorded"
     /// the CALL rather than in a return value gets stated at all. These two
     /// ask the functions. BORN GREEN, with the fix, and recorded that way:
     /// they guard it, they did not find it.
+    /// THE ONE GATE UNDER THE WHOLE MECHANISM IS ASKED OF ONE ROUTE IN THREE.
+    ///
+    /// `interface::published_consistently` asks whether a header's published
+    /// surface is the same no matter which unit the compiler was asked about.
+    /// `src/main.rs` says what rests on it, beside the call: if a declaration
+    /// hashes differently depending on which unit the compiler was asked
+    /// about, then "what this header publishes" is not a property of the
+    /// header and nothing above it means anything.
+    ///
+    /// MEASURED, by reading the tree: there is exactly ONE call to it in the
+    /// product, in `unit_declarations`, and that function derives through
+    /// `interface::view` - the JSON route - whichever route the caller wants,
+    /// because the `unit` command has no way to name one. So the route
+    /// carrying the C row's figure (libclang, 1.21x) and the route carrying
+    /// the own-parse figure have never been through the gate the claim rests
+    /// on. A gate over one of three implementations is a gate on that
+    /// implementation, not on the claim.
+    ///
+    /// It matters now rather than in principle: deriving a header's surface
+    /// ONCE instead of once per dependent unit is the same claim applied, and
+    /// it cannot be measured on the route that clears the bar until that route
+    /// can be asked.
+    ///
+    /// AND IT IS NOT EVERY ROUTE. `Route::OwnParse` returns no published
+    /// surface at all - `decide` builds its `Keyed` with `view: None` and a
+    /// `reads` set instead - so there is nothing for this gate to compare and
+    /// the command has to REFUSE that route by name rather than derive by
+    /// another one and print a verdict about the wrong parser.
+    ///
+    /// RED WHEN WRITTEN, on both counts.
+    #[test]
+    fn the_agreement_gate_can_be_asked_of_the_routes_that_publish_a_surface() {
+        const MAIN: &str = include_str!("main.rs");
+        // The declared usage of the one command that runs the gate.
+        let at = MAIN
+            .find("librarian unit <source.c>")
+            .expect("the unit command is declared in the usage");
+        let declared: String = MAIN[at..]
+            .lines()
+            .take(4)
+            .collect::<Vec<&str>>()
+            .join("
+");
+        assert!(
+            declared.contains("--derive"),
+            "the only caller of the agreement gate cannot be told which route to ask about:
+{declared}"
+        );
+        // And the function behind it. BY LINES rather than by searching for a
+        // brace on its own line: this file and main.rs are both CRLF, where
+        // that pattern matches nothing and the slice runs to the end of the
+        // file - where every word anybody looks for appears somewhere.
+        let at = MAIN
+            .find("fn unit_declarations(")
+            .expect("the function behind the gate is in this file");
+        let body: String = MAIN[at..]
+            .lines()
+            .take_while(|l| *l != "}")
+            .collect::<Vec<&str>>()
+            .join("
+");
+        assert!(
+            body.contains("Route"),
+            "unit_declarations names no route, so it derives one way whatever the caller asked for, and two of three routes are never gated"
+        );
+    }
+
     #[test]
     fn no_two_routes_share_a_fingerprint_index() {
         for a in Route::ALL {

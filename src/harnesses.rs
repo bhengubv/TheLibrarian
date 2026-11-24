@@ -289,7 +289,41 @@ pub const HARNESSES: &[Harness] = &[
         // the line before the fix - recovered from the recorded red run - is
         // in the test's own prose beside the line after it. The count does
         // not move for a rewrite; the reason does.
-        cases: 814,
+        // 815 SINCE THE AGREEMENT GATE BECAME ASKABLE. One red test, and it
+        // is about the gate rather than about a route:
+        //
+        //   crate::native       the command that runs
+        //                       `interface::published_consistently` can be
+        //                       told which route to ask about. It could not,
+        //                       and there is exactly one caller of that gate
+        //                       in the product, so the claim the whole
+        //                       mechanism rests on - a header's published
+        //                       surface is a property of the header - had
+        //                       only ever been gated on the JSON route. The
+        //                       libclang route carries the C row's measured
+        //                       figure and had never been through it.
+        // 817 SINCE A HEADER CAN BE ASKED WHAT IT PUBLISHES. One red test
+        // and one guard born with the change:
+        //
+        //   crate::libclang     a header's surface carries the macro
+        //                       definitions a dependent can expand, and the
+        //                       parse asks for the preprocessing record
+        //                       without which libclang reports none. RED:
+        //                       this route had no header surface at all, and
+        //                       `interface.rs` already says why one holding
+        //                       declarations alone may never be consulted by
+        //                       a fingerprint - a macro-only header changing
+        //                       is a real libuv commit.
+        //                       It also passed on its FIRST run, before
+        //                       anything existed, because a test that reads
+        //                       its own file matches itself. Third time in
+        //                       this tree; every needle is split now.
+        //   crate::libclang     the surface stream moves when a macro moves,
+        //                       when a declaration moves, and for a macro
+        //                       defined as nothing against one not defined -
+        //                       and carries nothing about where the file
+        //                       lives. Born green.
+        cases: 817,
     },
     Harness {
         name: "collection",

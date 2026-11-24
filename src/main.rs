@@ -111,7 +111,8 @@ librarian measure <path-to-csproj> [--runs N] [--catalogue <dir>]
 
 librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
                [--root <dir>] [--explain] [--cost] [--runs N]
-               [--catalogue <dir>] -- <cc> [flags...]
+               [--derive ast-json|libclang] [--catalogue <dir>]
+               -- <cc> [flags...]
 
   Compute the identity of one or more C translation units, under either of the
   two answers to \"what does this unit read\":
@@ -131,6 +132,21 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
   remembered against a cheap fingerprint of the bytes it came from: the
   compiler is asked only when those bytes move. --fresh bypasses that and
   always asks, which is what a determinism check has to do.
+
+  --derive  which parser answers \"what does this unit use\". `librarian routes`
+          lists them and this command takes the names from that enum rather
+          than keeping a list. Default ast-json, which is what this command
+          asked whatever anybody wanted until now - and this command is the
+          only place `published_consistently` runs, the gate that asks whether
+          a header's published surface is the same no matter which unit the
+          compiler was asked about. So the libclang route - the one measured
+          UNDER the bar, and the one carrying the C row's figure - had never
+          been through it.
+
+          own-parse is refused here and says so: it keys a unit by what it
+          reads and renders no published surface, so there is nothing for the
+          gate to compare. `librarian build-c --derive own-parse` is where
+          that route is used.
 
   Everything the compiler needs is declared after `--`, never taken from the
   environment, so the toolchain is a fact in the key rather than ambient state.
@@ -368,6 +384,29 @@ librarian harnesses [--tsv]
   It takes the list from here rather than keeping one, so the two cannot
   disagree. --tsv is what it reads.
 
+librarian header-surface <header>... [--root <dir>] [--explain]
+                         -- <cc> [flags...]
+
+  WHAT A HEADER PUBLISHES, from a parse of that header alone: every project
+  file the parse reached, each with its own identity over the declarations it
+  publishes and the macros it defines.
+
+  One parse answers for more than one file. 066 measured one parse of
+  `src/unix/internal.h` answering for SEVEN of the ten headers libuv's units
+  read - three of which cannot be parsed on their own at all - and three such
+  parses covering nine of the ten at 183.9 ms against the 7835.7 ms it takes
+  to derive the same declarations once per unit.
+
+  A header that cannot be parsed on its own is refused with the compiler's own
+  sentence. That is not an error in the header: `include/uv/threadpool.h` is
+  written to be included after `uv.h`, which is where `struct uv__queue` comes
+  from. Ask about a header that reaches it instead.
+
+  This route only. The surface is NOT consulted by any fingerprint and no key
+  is computed from it: what it covers is declarations and macro definitions,
+  and a header can change a dependent in ways neither of those carries. What
+  would earn an index the right to consult it is a gate over object bytes.
+
 librarian routes
 
   Every route that answers \"what does this unit use\": its name, a tab, and
@@ -462,6 +501,13 @@ fn main() {
         }
         "cc-batch" => {
             if let Err(e) = cmd_cc_batch(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "header-surface" => {
+            if let Err(e) = cmd_header_surface(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -1493,6 +1539,117 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a header publishes, asked of the header rather than of its readers.
+///
+/// The compiler and every flag come after `--`, like every other command here
+/// and for the reason 008 established: a toolchain configured by ambient state
+/// is a toolchain whose identity cannot be written down. It matters twice over
+/// for this one - a surface derived under different flags from the unit that
+/// reads the header would disagree with it for a reason that has nothing to do
+/// with the header.
+fn cmd_header_surface(args: &[String]) -> Result<(), String> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("header-surface needs the compiler and its flags after `--`")?;
+    let (mine, theirs) = (&args[..split], &args[split + 1..]);
+    let cc = theirs
+        .first()
+        .ok_or("nothing after `--`: name the compiler to use")?;
+    let toolchain = units::Toolchain::new(cc.clone(), theirs[1..].to_vec());
+
+    let mut headers: Vec<PathBuf> = Vec::new();
+    let mut root = PathBuf::from(".");
+    let mut explain = false;
+    let mut i = 0;
+    while i < mine.len() {
+        match mine[i].as_str() {
+            "--root" => {
+                root = PathBuf::from(mine.get(i + 1).ok_or("--root needs a value")?);
+                i += 2;
+            }
+            "--explain" => {
+                explain = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}"))
+            }
+            other => {
+                headers.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Err("header-surface needs at least one header".into());
+    }
+
+    println!("route libclang");
+    let mut refused = 0usize;
+    for header in &headers {
+        let name = header.to_string_lossy().replace('\\', "/");
+        match libclang::header_surface(header, &toolchain, &root) {
+            Ok(s) => {
+                println!();
+                println!(
+                    "{}  {} file(s) in {} ms",
+                    name,
+                    s.by_file.len(),
+                    benchmarking::ms(s.micros)
+                );
+                println!(
+                    "  {:<34} {:<14} {:>6} {:>7}",
+                    "FILE", "SURFACE", "DECLS", "MACROS"
+                );
+                for f in s.by_file.values() {
+                    println!(
+                        "  {:<34} {:<14} {:>6} {:>7}",
+                        f.file,
+                        f.identity.short(),
+                        f.declarations.len(),
+                        f.macros.len()
+                    );
+                }
+                if explain {
+                    // EVERY ROW, because the first question anybody asks of
+                    // two surfaces that disagree is WHICH row - and a count
+                    // cannot answer it.
+                    for f in s.by_file.values() {
+                        println!();
+                        println!("  --- {} {} ---", f.file, f.identity.short());
+                        for (name, id) in &f.declarations {
+                            println!("  D	{name}	{}", id.short());
+                        }
+                        for (name, body) in &f.macros {
+                            println!("  M	{name}	{}", body.chars().take(90).collect::<String>());
+                        }
+                    }
+                    println!();
+                    println!("  parser {}", s.parser);
+                }
+            }
+            // REFUSED, AND THE RUN CONTINUES. A header that is only meaningful
+            // after another is refused by the parse, and that refusal is the
+            // measurement 066 is built on - so it is printed per header and
+            // does not take the other headers with it.
+            Err(why) => {
+                refused += 1;
+                println!();
+                println!("{name}  REFUSED");
+                println!("  {}", why.to_string().replace('\n', " "));
+            }
+        }
+    }
+    println!();
+    println!(
+        "{} of {} header(s) answered on their own",
+        headers.len() - refused,
+        headers.len()
+    );
+    Ok(())
+}
+
 /// Both answers to "what does a C translation unit read", side by side.
 ///
 /// The compiler and every flag come after `--` rather than from the
@@ -1518,6 +1675,7 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
     let mut root = PathBuf::from(".");
     let mut explain = false;
     let mut cost = false;
+    let mut route = native::Route::AstJson;
     let mut runs = 5usize;
     let mut catalogue: Option<PathBuf> = None;
     let mut i = 0;
@@ -1564,6 +1722,13 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
                 ));
                 i += 2;
             }
+            "--derive" => {
+                let v = mine.get(i + 1).ok_or("--derive needs a value")?;
+                route = native::Route::parse(v).ok_or_else(|| {
+                    format!("unknown route: {v}; `librarian routes` lists them")
+                })?;
+                i += 2;
+            }
             "--explain" => {
                 explain = true;
                 i += 1;
@@ -1605,10 +1770,22 @@ fn cmd_unit(args: &[String]) -> Result<(), String> {
             if !cost {
                 return Err("--jobs is only meaningful with --cost".into());
             }
+            // A BATCH FIGURE FROM ANOTHER ROUTE WOULD BE A FIGURE ABOUT
+            // ANOTHER PARSER. This report measures the JSON route, and a
+            // silent default is how a number ends up quoted against the
+            // wrong route - which is exactly what `tools/efficiency.sh`
+            // did to the C row.
+            if !matches!(route, native::Route::AstJson) {
+                return Err(format!(
+                    "--jobs measures the ast-json route only, and you asked for \
+{}; drop --jobs for the per-unit table, which honours every route",
+                    route.name()
+                ));
+            }
             return unit_cost_batch(&sources, &toolchain, &root, jobs, runs);
         }
         return unit_declarations(
-            &sources, &toolchain, &root, &catalogue, machine, explain, cost, runs, fresh,
+            &sources, &toolchain, &root, &catalogue, machine, explain, cost, runs, fresh, route,
         );
     }
     if cost {
@@ -1782,7 +1959,23 @@ fn unit_declarations(
     cost: bool,
     runs: usize,
     fresh: bool,
+    route: native::Route,
 ) -> Result<(), String> {
+    // A ROUTE THAT PUBLISHES NOTHING CANNOT BE GATED, AND SAYING SO IS THE
+    // WHOLE POINT. Deriving by another route and printing a verdict would be
+    // a report about a parser nobody asked for.
+    if matches!(route, native::Route::OwnParse) {
+        return Err(format!(
+            "the {} route keys a unit by what it reads and renders no published \
+surface, so this command's consistency gate has nothing to compare; \
+`librarian build-c --derive own-parse` is where that route is used",
+            route.name()
+        ));
+    }
+    // WHICH PARSER ANSWERED, printed before any figure. A table that does not
+    // say which route produced it is a table that can be quoted against the
+    // wrong one.
+    println!("route {}", route.name());
     if cost {
         println!(
             "{:<18} {:>9} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8}",
@@ -1798,7 +1991,7 @@ fn unit_declarations(
         let headers = interface::headers_of(root).map_err(|e| e.to_string())?;
         for source in sources {
             let extract = units::series(runs, || {
-                interface::view(source, toolchain, root, None).map(|v| v.micros)
+                native::view_by(route, source, toolchain, root, None).map(|v| v.micros)
             })
             .map_err(|e| e.to_string())?;
             let compile = units::series(runs, || {
@@ -1807,15 +2000,15 @@ fn unit_declarations(
             .map_err(|e| e.to_string())?;
             let syntax = units::series(runs, || units::syntax_only_cost(source, toolchain))
                 .map_err(|e| e.to_string())?;
-            let view = interface::view(source, toolchain, root, None)
+            let view = native::view_by(route, source, toolchain, root, None)
                 .map_err(|e| e.to_string())?;
             // Populate, then measure the steady state: what it costs to ask
             // when the bytes have not moved. This is the figure comparable to
             // C#'s 4.2 ms recognition, and the one 010 did not have.
-            interface::key(source, toolchain, root, &headers, None, Some(&index))
+            native::keyed_by(route, source, toolchain, root, &headers, None, Some(&index))
                 .map_err(|e| e.to_string())?;
             let warm = units::series(runs, || {
-                interface::key(source, toolchain, root, &headers, None, Some(&index))
+                native::keyed_by(route, source, toolchain, root, &headers, None, Some(&index))
                     .map(|k| k.micros)
                     .map_err(|e| std::io::Error::other(e.to_string()))
             })
@@ -1925,7 +2118,8 @@ fn unit_declarations(
     );
     let mut views = Vec::new();
     for source in sources {
-        let keyed = interface::key(
+        let keyed = native::keyed_by(
+            route,
             source,
             toolchain,
             root,

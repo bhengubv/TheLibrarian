@@ -67,6 +67,34 @@ use crate::units::Toolchain;
 /// version that is in `src/` rather than in a harness.
 const LIBCLANG_RULES: &str = "libclang-v1-cursor-subtree-typedef-tags-enum-constants";
 
+/// The rules of a HEADER's surface, which is a different question from a
+/// unit's key and therefore a key space of its own.
+///
+/// It covers what a dependent can see through a `#include`: the declarations
+/// this header publishes, each rendered as the unit route renders it, AND the
+/// preprocessor definitions it provides. The macros are the half that decides
+/// whether this may ever be consulted by an index. `src/interface.rs` says why,
+/// where it explains what the byte fingerprint covers:
+///
+///   A macro-only header changes - `src/uv-common.h` adjusting a buffer size,
+///   which is a real libuv commit. [...] Covered, and this is the case that
+///   rules out deriving the closure from `published`.
+///
+/// [066](../experiments/066-the-surface-per-header/RESULT.md) measured the
+/// same thing from the other side: of the ten headers libuv's units read,
+/// `uv/errno.h` and `uv/version.h` publish NOTHING through this route, being
+/// nothing but macros - and two of 037's eleven shared-header commits touch
+/// exactly those two.
+///
+/// What it does NOT cover is stated here rather than discovered later: a
+/// pragma that changes layout without changing a declaration's rendering, and
+/// anything a header does that is neither a declaration nor a definition. So
+/// this surface is not yet a thing a fingerprint may consult, and nothing in
+/// this file consults it. It is derivable, and what it is worth is 066's
+/// measurement: 23.8x fewer derivations for the same declarations.
+const HEADER_RULES: &str =
+    "libclang-header-v1-published-declarations-and-macro-definitions";
+
 /// The note kind for this route's fingerprint index.
 ///
 /// A kind of its own, and not `interface`'s. A note says "the bytes this
@@ -164,11 +192,28 @@ mod ffi {
     pub const CXCURSOR_ENUM_CONSTANT_DECL: c_int = 7;
     pub const CXCURSOR_TYPEDEF_DECL: c_int = 20;
     pub const CXCURSOR_STRING_LITERAL: c_int = 109;
+    /// A `#define`, which libclang reports only when asked to keep a
+    /// preprocessing record. 501, read out of the installed `Index.h`
+    /// (`CXCursor_MacroDefinition`, line 2284 of clang-r574158's copy) rather
+    /// than remembered: these are ABI, and a wrong constant is a silent wrong
+    /// answer.
+    pub const CXCURSOR_MACRO_DEFINITION: c_int = 501;
+    /// A use of a macro, and an `#include` line. 502 and 503 in the same
+    /// header. Both appear ONLY with a preprocessing record, and neither is a
+    /// declaration - which is why they have to be named here rather than left
+    /// to fall through a walk that assumes everything it sees is one.
+    pub const CXCURSOR_MACRO_EXPANSION: c_int = 502;
+    pub const CXCURSOR_INCLUSION_DIRECTIVE: c_int = 503;
     pub const CXTYPE_INVALID: c_int = 0;
     pub const CXEVAL_INT: c_int = 1;
     pub const CXEVAL_FLOAT: c_int = 2;
     pub const CXEVAL_STR_LITERAL: c_int = 4;
     pub const CXDIAGNOSTIC_ERROR: c_int = 3;
+    /// `CXTranslationUnit_DetailedPreprocessingRecord`, line 696 of the same
+    /// header. Without it the preprocessor's own definitions are not in the
+    /// tree at all, so a walk looking for them finds nothing and reports an
+    /// empty answer rather than an error.
+    pub const DETAILED_PREPROCESSING_RECORD: c_uint = 0x01;
     pub const CHILD_VISIT_BREAK: c_int = 0;
     pub const CHILD_VISIT_CONTINUE: c_int = 1;
     pub const CHILD_VISIT_RECURSE: c_int = 2;
@@ -640,6 +685,52 @@ extern "C" fn wide_probe(cur: CXCursor, _parent: CXCursor, data: *mut c_void) ->
     ffi::CHILD_VISIT_RECURSE
 }
 
+/// One `#define`, by the name it is spelled and the tokens that define it.
+///
+/// THE TOKENS, BECAUSE THERE IS NOTHING ELSE. A macro has no type, no AST
+/// subtree and no value libclang will evaluate - it is text until somebody
+/// expands it. `put_tokens` above reads tokens for the same reason, and the
+/// first token of a definition's extent is the macro's own name, so what
+/// defines it is everything after that. A function-like macro keeps its
+/// parameter list, which is how `F(x)` stays distinct from `F`.
+///
+/// A definition with no tokens after its name is a macro defined as nothing,
+/// and that is recorded as an empty body rather than dropped: defined-as-empty
+/// and not defined at all are different things to a `#ifdef`.
+fn macro_row(cur: CXCursor, w: &mut Walk) -> c_int {
+    let Some((file, _)) = w.attribution(cur) else {
+        // Not in the project: a compiler builtin, or the toolchain's own
+        // headers, which declared environment stands for.
+        return ffi::CHILD_VISIT_CONTINUE;
+    };
+    let lib = w.lib;
+    let name = text(lib, (lib.clang_getCursorSpelling)(cur));
+    if name.is_empty() {
+        return ffi::CHILD_VISIT_CONTINUE;
+    }
+    let tu = (lib.clang_Cursor_getTranslationUnit)(cur);
+    if tu.is_null() {
+        return ffi::CHILD_VISIT_CONTINUE;
+    }
+    let mut toks: *mut ffi::CXToken = std::ptr::null_mut();
+    let mut n: c_uint = 0;
+    (lib.clang_tokenize)(tu, (lib.clang_getCursorExtent)(cur), &mut toks, &mut n);
+    let mut body = String::new();
+    if !toks.is_null() {
+        let list = unsafe { std::slice::from_raw_parts(toks, n as usize) };
+        for tok in list.iter().skip(1) {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(&text(lib, (lib.clang_getTokenSpelling)(tu, *tok)));
+        }
+        (lib.clang_disposeTokens)(tu, toks, n);
+    }
+    let key = within(&w.root.clone(), Some(&file));
+    w.macros.entry(key).or_default().insert(name, body);
+    ffi::CHILD_VISIT_CONTINUE
+}
+
 fn has_wide_literal(lib: &Lib, cur: CXCursor) -> bool {
     if wide_literal(lib, cur) {
         return true;
@@ -786,6 +877,20 @@ struct Walk<'a> {
     /// The first uncitable declaration, which is a refusal.
     refused: Option<String>,
     anon: usize,
+    /// Preprocessor definitions, by project file and then by name.
+    ///
+    /// Empty unless the parse kept a preprocessing record, which only a
+    /// header surface asks for - so a unit's view is exactly the view it
+    /// always was.
+    macros: BTreeMap<String, BTreeMap<String, String>>,
+    /// Is the file being parsed a HEADER being asked about itself?
+    ///
+    /// A unit's own declarations are published to nobody and are hashed
+    /// wholesale into its identity - there is nothing for a dependent to cite.
+    /// A header asked about itself is the opposite case: its declarations are
+    /// exactly what dependents cite, so they have to publish under their
+    /// names. One flag, read in one place, rather than a second walk.
+    header: bool,
 }
 
 impl Walk<'_> {
@@ -820,13 +925,45 @@ impl Walk<'_> {
         if !full.starts_with(&self.root) {
             return None;
         }
-        let is_unit = full == self.unit;
+        // In header mode nothing is "the unit": the file being parsed is being
+        // asked what it publishes.
+        let is_unit = !self.header && full == self.unit;
         Some((full, is_unit))
     }
 }
 
 extern "C" fn top(cur: CXCursor, _parent: CXCursor, data: *mut c_void) -> c_int {
     let w = unsafe { &mut *(data as *mut Walk) };
+    // THE PREPROCESSOR'S OWN CURSORS, WHICH ARE NOT DECLARATIONS.
+    //
+    // All three appear only when the parse kept a preprocessing record, which
+    // a unit's view does not ask for - so none of this can fire on the unit
+    // path and a unit's key is the key it always was.
+    //
+    // MEASURED, AND IT IS WHY THE LAST TWO ARE NAMED HERE: with the record on
+    // and only the definition handled, the other two fell through to the
+    // declaration path and were PUBLISHED as declarations. `uv/errno.h`'s
+    // surface came back with rows called `EDOM`, `__linux__` and `errno.h` -
+    // a macro this header tests for, a predefined macro, and a file name -
+    // and because their renders carry extents, the same header derived
+    // through two different parses disagreed:
+    //
+    //   via src/unix/internal.h   include/uv/errno.h  7052ed8dcf20
+    //   on its own                include/uv/errno.h  418e8d05dec0
+    //
+    // A header's surface that depends on who parsed it is not a property of
+    // the header, which is the one thing this whole mechanism rests on.
+    //
+    // A `#define` is collected as itself. An expansion is a USE, and what a
+    // header publishes is the definition, not the uses it makes. An
+    // `#include` line is covered by the included file's own surface.
+    let kind = (w.lib.clang_getCursorKind)(cur);
+    if kind == ffi::CXCURSOR_MACRO_DEFINITION {
+        return macro_row(cur, w);
+    }
+    if kind == ffi::CXCURSOR_MACRO_EXPANSION || kind == ffi::CXCURSOR_INCLUSION_DIRECTIVE {
+        return ffi::CHILD_VISIT_CONTINUE;
+    }
     let Some((file, is_unit)) = w.attribution(cur) else {
         return ffi::CHILD_VISIT_CONTINUE;
     };
@@ -1093,17 +1230,35 @@ fn find_resource_dir(cc: &str, named_library: &str) -> Option<PathBuf> {
 /// `clang_getInclusions` rather than from a depfile, so this route runs **one**
 /// parse and no second process at all - where the JSON route runs a compiler
 /// and reads tens of megabytes back.
-pub fn view(
+/// One open translation unit, and the toolchain facts the key needs from it.
+struct Open {
+    index: ffi::CXIndex,
+    tu: ffi::CXTranslationUnit,
+    /// Which builtin headers this parse read, for the key to record.
+    resource: Option<PathBuf>,
+    /// What the parse itself cost.
+    micros: u128,
+}
+
+/// Open one translation unit, the one way this route opens them.
+///
+/// DECLARED ONCE because there are two callers now - a unit's view and a
+/// header's surface - and the flags, the resource directory and the refusal
+/// on a parse error are exactly the things that must not differ between them.
+/// A header surface derived under different flags from the unit that reads it
+/// would disagree with it for a reason that has nothing to do with the header.
+///
+/// `options` is libclang's parse option word: 0 for a unit, and
+/// `DETAILED_PREPROCESSING_RECORD` for a surface, which is the only way the
+/// preprocessor's own definitions appear in the tree at all. A unit's view
+/// passes 0 and so is byte-for-byte the parse it always was.
+fn open_tu(
+    lib: &Lib,
     source: &Path,
     toolchain: &Toolchain,
-    project_root: &Path,
-    machine: Option<Identity>,
-) -> io::Result<UnitView> {
+    options: c_uint,
+) -> io::Result<Open> {
     let start = Instant::now();
-    let lib = Lib::load().map_err(io::Error::other)?;
-    let project = project_root.canonicalize()?;
-    let unit = source.canonicalize()?;
-
     // HELD, because it is needed twice: the parse is told where the builtin
     // headers are, and the key has to say which ones they were.
     let resource = resource_dir(&toolchain.cc);
@@ -1117,8 +1272,7 @@ pub fn view(
     // canonicalised one. On Windows `canonicalize()` returns a verbatim
     // path - the one with the backslash-question-mark prefix - and that is
     // not a path every consumer accepts. `interface.rs` hands the compiler
-    // `source` for the same reason. The canonical form above exists only to
-    // compare against what libclang reports back.
+    // `source` for the same reason.
     let unit_c = std::ffi::CString::new(rel(source))
         .map_err(|_| io::Error::other("the unit's path contains a NUL"))?;
 
@@ -1133,7 +1287,7 @@ pub fn view(
         argv.len() as c_int,
         std::ptr::null_mut(),
         0,
-        0,
+        options,
     );
     if tu.is_null() {
         (lib.clang_disposeIndex)(index);
@@ -1142,7 +1296,7 @@ pub fn view(
             source.display()
         )));
     }
-    let parsed = start.elapsed().as_micros();
+    let micros = start.elapsed().as_micros();
 
     // UNKNOWN IS NEVER "UNCHANGED". A parse with errors publishes a shorter
     // list, and every comparison built on it would be wrong in the direction
@@ -1155,7 +1309,7 @@ pub fn view(
         let d = (lib.clang_getDiagnostic)(tu, i);
         if (lib.clang_getDiagnosticSeverity)(d) >= ffi::CXDIAGNOSTIC_ERROR {
             if errors == 0 {
-                first = text(&lib, (lib.clang_formatDiagnostic)(d, 0));
+                first = text(lib, (lib.clang_formatDiagnostic)(d, 0));
             }
             errors += 1;
         }
@@ -1171,6 +1325,39 @@ pub fn view(
             first.chars().take(160).collect::<String>()
         )));
     }
+    Ok(Open {
+        index,
+        tu,
+        resource,
+        micros,
+    })
+}
+
+pub fn view(
+    source: &Path,
+    toolchain: &Toolchain,
+    project_root: &Path,
+    machine: Option<Identity>,
+) -> io::Result<UnitView> {
+    let start = Instant::now();
+    let lib = Lib::load().map_err(io::Error::other)?;
+    let project = project_root.canonicalize()?;
+    let unit = source.canonicalize()?;
+
+    // THE ONE WAY THIS ROUTE OPENS A TRANSLATION UNIT, with the flags, the
+    // builtin-header directory and the refusal on a parse error all in
+    // `open_tu` - because a header's surface is now derived through the same
+    // function, and those are precisely the things that must not differ
+    // between the two. `0` is the option word a unit has always been parsed
+    // with; a surface adds the preprocessing record and nothing else.
+    let opened = open_tu(&lib, source, toolchain, 0)?;
+    let index = opened.index;
+    let tu = opened.tu;
+    let resource = opened.resource;
+    // The parse, now timed inside `open_tu` rather than from this function's
+    // first line, so it no longer includes loading libclang and resolving two
+    // paths. A reported phase, never part of a key.
+    let parsed = opened.micros;
 
     let walk_start = Instant::now();
     let cursor = (lib.clang_getTranslationUnitCursor)(tu);
@@ -1198,6 +1385,12 @@ pub fn view(
         own_names: BTreeSet::new(),
         refused: None,
         anon: 0,
+        // A unit's parse keeps no preprocessing record, so nothing can land
+        // here. Empty, and not optional: a field that may be absent is a
+        // field somebody forgets.
+        macros: BTreeMap::new(),
+        // A unit, so its own declarations are published to nobody.
+        header: false,
     };
     (lib.clang_visitChildren)(cursor, top, &mut walk as *mut Walk as *mut c_void);
 
@@ -1354,6 +1547,216 @@ pub fn view(
             parse: 0,
             walk: walk_us,
         },
+    })
+}
+
+/// What one project file publishes, as something that can be compared.
+#[derive(Clone, Debug)]
+pub struct FileSurface {
+    /// The file, relative to the project root.
+    pub file: String,
+    /// What it publishes, by name, each over the rules, the name and the
+    /// render - the same identity the unit route gives that declaration.
+    pub declarations: BTreeMap<String, Identity>,
+    /// What it defines, by name, with the tokens that define it.
+    pub macros: BTreeMap<String, String>,
+    /// Over the rows and nothing else - NOT over the path.
+    ///
+    /// A surface that moved with its own path would move when the tree moved,
+    /// which is the defect 031 found in 026's published names: a name carrying
+    /// an absolute path and a line number, "the opposite of what this project
+    /// keys on".
+    pub identity: Identity,
+}
+
+/// Every project file one parse reached, each with its own surface.
+#[derive(Clone, Debug)]
+pub struct Surfaces {
+    pub by_file: BTreeMap<String, FileSurface>,
+    /// Which libclang answered. A different libclang is a different answer.
+    pub parser: String,
+    pub micros: u128,
+}
+
+/// The stream a file's surface is hashed from.
+///
+/// Sorted by name on both halves, because a dependent cites a declaration by
+/// NAME and never by position - the unit route's `published` is a sorted map
+/// for the same reason. The kind letter keeps the two halves apart, so a macro
+/// and a declaration of one name cannot be mistaken for each other.
+fn surface_stream(
+    declarations: &BTreeMap<String, Identity>,
+    macros: &BTreeMap<String, String>,
+) -> String {
+    let mut s = String::from(HEADER_RULES);
+    for (name, id) in declarations {
+        s.push_str("\nD\t");
+        s.push_str(name);
+        s.push('\t');
+        s.push_str(id.full());
+    }
+    for (name, body) in macros {
+        s.push_str("\nM\t");
+        s.push_str(name);
+        s.push('\t');
+        s.push_str(body);
+    }
+    s
+}
+
+/// What a HEADER publishes, derived from a parse of that header alone.
+///
+/// WHY THIS EXISTS, AND WHAT IT IS NOT YET ALLOWED TO DO.
+///
+/// [037](../experiments/037-the-replay-on-linux/RESULT.md) measured where this
+/// route loses: not the price of a question - 58.5% of a compile against a
+/// 74.8% bar - but how many are asked. On the eleven commits that touch a
+/// shared header the timestamp rule rebuilds 333 units and identity derives
+/// for all 333 to avoid 249 compiles. On `a4d2bec8` that is 34 full unit
+/// parses to answer one question about `uv/errno.h`.
+///
+/// [066](../experiments/066-the-surface-per-header/RESULT.md) measured the
+/// alternative, with stubs the harness wrote and this product's own `unit`
+/// command reading them: one parse of `src/unix/internal.h` answers for SEVEN
+/// of the ten headers libuv's units read - including three that cannot be
+/// parsed alone at all - and three such parses cover nine of the ten at
+/// **183.9 ms against 7835.7 ms**, 23.8x fewer derivations for the same
+/// declarations, with the agreement gate passing over units and stubs
+/// together.
+///
+/// NOTHING CONSULTS THIS YET, AND THAT IS DELIBERATE. A fingerprint that
+/// consulted a surface instead of header bytes would serve a stale object the
+/// first time a header changed in a way the surface does not carry - a pragma
+/// that changes a layout without changing a rendering is the case this route
+/// has no answer for. `HEADER_RULES` says what is in, and what is in is not
+/// yet everything. What earns the index change is a gate over object bytes,
+/// which is 010's method and the only one this project accepts for a missed
+/// change.
+///
+/// A header that cannot be parsed on its own is refused by `open_tu`, with the
+/// compiler's own sentence: `include/uv/threadpool.h` wants `struct uv__queue`
+/// from `uv.h`, and 066's table is what that refusal produces. It is not an
+/// error in the header. The answer for such a header is a surface derived from
+/// one that reaches it.
+pub fn header_surface(
+    header: &Path,
+    toolchain: &Toolchain,
+    project_root: &Path,
+) -> io::Result<Surfaces> {
+    let start = Instant::now();
+    let lib = Lib::load().map_err(io::Error::other)?;
+    let project = project_root.canonicalize()?;
+    let this = header.canonicalize()?;
+
+    // THE PREPROCESSING RECORD IS THE WHOLE DIFFERENCE from a unit's parse.
+    // Without it libclang reports no definition at all and the macro half of
+    // every surface would be silently empty.
+    let opened = open_tu(&lib, header, toolchain, ffi::DETAILED_PREPROCESSING_RECORD)?;
+    let cursor = (lib.clang_getTranslationUnitCursor)(opened.tu);
+
+    let mut owners = Owners {
+        lib: &lib,
+        pairs: Vec::new(),
+    };
+    (lib.clang_visitChildren)(
+        cursor,
+        collect_owners,
+        &mut owners as *mut Owners as *mut c_void,
+    );
+
+    let mut walk = Walk {
+        lib: &lib,
+        root: project.clone(),
+        unit: this.clone(),
+        resolved: HashMap::new(),
+        owners: &owners,
+        published: BTreeMap::new(),
+        own_stream: String::new(),
+        own_names: BTreeSet::new(),
+        refused: None,
+        anon: 0,
+        macros: BTreeMap::new(),
+        // THE HEADER IS BEING ASKED ABOUT ITSELF, so its declarations publish
+        // under their names instead of being hashed into a unit's identity.
+        header: true,
+    };
+    (lib.clang_visitChildren)(cursor, top, &mut walk as *mut Walk as *mut c_void);
+    let parser = text(&lib, (lib.clang_getClangVersion)());
+    (lib.clang_disposeTranslationUnit)(opened.tu);
+    (lib.clang_disposeIndex)(opened.index);
+
+    if let Some(why) = walk.refused {
+        return Err(io::Error::other(format!(
+            "{} in {}, so it cannot be keyed precisely ({} in all)",
+            why,
+            header.display(),
+            walk.anon
+        )));
+    }
+
+    // Group what the parse found by the file it came from. One parse answers
+    // for every project file it reached, which is 066's measurement: a header
+    // that cannot be parsed alone is still answered by one that includes it.
+    let mut declarations: BTreeMap<String, BTreeMap<String, Identity>> = BTreeMap::new();
+    for (name, decl) in &walk.published {
+        let file = within(&project, decl.file.as_deref());
+        if file.is_empty() {
+            continue;
+        }
+        let mut stream = String::from(LIBCLANG_RULES);
+        stream.push('\n');
+        stream.push_str(name);
+        stream.push('\n');
+        stream.push_str(&decl.render);
+        declarations
+            .entry(file)
+            .or_default()
+            .insert(name.clone(), hash_bytes(stream.as_bytes()));
+    }
+
+    let mut by_file: BTreeMap<String, FileSurface> = BTreeMap::new();
+    let empty_d: BTreeMap<String, Identity> = BTreeMap::new();
+    let empty_m: BTreeMap<String, String> = BTreeMap::new();
+    let files: BTreeSet<String> = declarations
+        .keys()
+        .chain(walk.macros.keys())
+        .cloned()
+        .collect();
+    for file in files {
+        let d = declarations.get(&file).unwrap_or(&empty_d);
+        let m = walk.macros.get(&file).unwrap_or(&empty_m);
+        let identity = hash_bytes(surface_stream(d, m).as_bytes());
+        by_file.insert(
+            file.clone(),
+            FileSurface {
+                file,
+                // HELD, NOT COUNTED. A count tells you two surfaces differ and
+                // nothing about where, and the first thing anybody asks of a
+                // disagreement is which row it is.
+                declarations: d.clone(),
+                macros: m.clone(),
+                identity,
+            },
+        );
+    }
+
+    // A PARSE THAT FOUND NOTHING IS NOT AN ANSWER. Same reason `view` refuses
+    // it: a surface over nothing would compare equal to every other surface
+    // over nothing, and the first thing built on it would recognise
+    // everything.
+    if by_file.is_empty() {
+        return Err(io::Error::other(format!(
+            "nothing of {} was found inside {} - either it publishes nothing \
+and defines nothing, or the project root is not where it is",
+            header.display(),
+            project.display()
+        )));
+    }
+
+    Ok(Surfaces {
+        by_file,
+        parser,
+        micros: start.elapsed().as_micros(),
     })
 }
 
@@ -1555,6 +1958,161 @@ mod tests {
             "view passes a resource directory into the parse and records no \
 fact about it, so two machines whose clang builtins differ compute the same \
 key over two different ASTs"
+        );
+    }
+
+    /// A HEADER'S SURFACE HAS TO CARRY THE MACROS A DEPENDENT CAN EXPAND,
+    /// AND WITHOUT THEM IT MAY NEVER BE CONSULTED BY A FINGERPRINT.
+    ///
+    /// `src/interface.rs` settles this where it says why the fingerprint
+    /// covers header BYTES rather than what a header publishes:
+    ///
+    ///   A macro-only header changes - `src/uv-common.h` adjusting a buffer
+    ///   size, which is a real libuv commit. [...] Covered, and this is the
+    ///   case that rules out deriving the closure from `published`.
+    ///
+    /// and beside `UnitView::reads`: the expansion lands in the unit's own
+    /// stream, so the key moves, "but a fingerprint that did not cover that
+    /// header would hit, and the moved key would never be computed".
+    ///
+    /// 066 measured the same thing from the other side. Of the ten headers
+    /// libuv's units read, `include/uv/errno.h` and `include/uv/version.h`
+    /// publish NOTHING through this route - they are nothing but macros, and
+    /// this route keys declarations. Two of 037's eleven shared-header
+    /// commits touch exactly those two headers.
+    ///
+    /// So this route may have a per-header surface, and 066 measured it as
+    /// worth 23.8x fewer derivations for the same published declarations - but
+    /// a surface holding declarations alone is a surface no index may ever
+    /// consult, because a macro edit would hit and serve the key the OLD macro
+    /// produced. The macros belong in the surface, from the one place that
+    /// knows them: the preprocessing record of the parse that read the header.
+    ///
+    /// EVERY NEEDLE IS BUILT FROM PIECES, AND THAT IS THE THIRD TIME IN THIS
+    /// TREE. A test that reads the file it lives in matches ITSELF: this one
+    /// passed on its first run, before a line of the thing it asks about
+    /// existed, because an assertion naming a function is itself a line of
+    /// this file that names that function. `crate::native`'s
+    /// `the_fingerprint_index_is_not_shared_between_routes` did the same, and
+    /// so did the register's note about it. `concat!` would not help; the
+    /// literal has to be split so that no line of this file holds it whole.
+    ///
+    /// RED WHEN WRITTEN, once the needles stopped matching themselves: this
+    /// route has no header surface at all, and asks libclang for no
+    /// preprocessing record.
+    /// THE SURFACE STREAM, WHICH IS WHERE A COMPARISON EITHER WORKS OR LIES.
+    ///
+    /// Five ways a surface could compare equal to a surface it is not, asked
+    /// of the pure function that builds the stream - so these are
+    /// measurements and not readings of the source. BORN GREEN, with
+    /// `header_surface`: they guard it, they did not find it.
+    #[test]
+    fn a_surface_carries_what_a_dependent_sees_and_nothing_about_where_it_lives() {
+        let id = |s: &str| hash_bytes(s.as_bytes());
+        let decls: BTreeMap<String, Identity> = [
+            ("uv_loop_t".to_string(), id("a")),
+            ("uv_run".to_string(), id("b")),
+        ]
+        .into();
+        let macros: BTreeMap<String, String> =
+            [("UV_VERSION_MINOR".to_string(), "52".to_string())].into();
+        let base = surface_stream(&decls, &macros);
+
+        // A MACRO VALUE MOVING is the case declarations cannot carry, and the
+        // reason this half exists: `uv/version.h` and `uv/errno.h` publish no
+        // declaration at all, and two of 037's eleven shared-header commits
+        // touch exactly those two.
+        let moved: BTreeMap<String, String> =
+            [("UV_VERSION_MINOR".to_string(), "53".to_string())].into();
+        assert_ne!(
+            base,
+            surface_stream(&decls, &moved),
+            "a definition changed its value and the surface did not move"
+        );
+
+        // DEFINED AS NOTHING IS NOT NOT DEFINED. `#ifdef` can tell them apart,
+        // so a surface that cannot is a surface that misses a change.
+        let present: BTreeMap<String, String> =
+            [("UV_VERSION_MINOR".to_string(), String::new())].into();
+        assert_ne!(
+            surface_stream(&decls, &present),
+            surface_stream(&decls, &BTreeMap::new()),
+            "defined as empty and absent hash the same"
+        );
+
+        // A DECLARATION MOVING MOVES IT TOO.
+        let other: BTreeMap<String, Identity> = [
+            ("uv_loop_t".to_string(), id("a")),
+            ("uv_run".to_string(), id("c")),
+        ]
+        .into();
+        assert_ne!(
+            base,
+            surface_stream(&other, &macros),
+            "a published declaration changed and the surface did not move"
+        );
+
+        // ONE NAME, TWO KINDS, NOT EACH OTHER.
+        let as_decl: BTreeMap<String, Identity> = [("X".to_string(), id("same"))].into();
+        let as_macro: BTreeMap<String, String> = [("X".to_string(), "same".to_string())].into();
+        assert_ne!(
+            surface_stream(&as_decl, &BTreeMap::new()),
+            surface_stream(&BTreeMap::new(), &as_macro),
+            "a declaration and a definition of one name are indistinguishable"
+        );
+
+        // AND IT SAYS WHOSE RULES IT IS UNDER, so no other scheme's stream can
+        // be mistaken for it.
+        assert!(
+            base.starts_with(HEADER_RULES),
+            "the stream does not name the rules it was built under"
+        );
+    }
+
+    #[test]
+    fn a_header_surface_carries_the_macros_a_dependent_can_expand() {
+        const SOURCE: &str = include_str!("libclang.rs");
+        let split = |a: &str, b: &str| format!("{a}{b}");
+        assert!(
+            SOURCE.contains(&split("fn header", "_surface(")),
+            "this route cannot derive a header's surface on its own, so the \
+only way to ask what a header publishes is to parse every unit that reads it"
+        );
+        assert!(
+            SOURCE.contains(&split("CXCURSOR_MACRO", "_DEFINITION")),
+            "the surface names no definition of the preprocessor's own kind, \
+so a header that is nothing but those would have an EMPTY surface - and an \
+index consulting it would serve the key the old value produced"
+        );
+        assert!(
+            SOURCE.contains(&split("DETAILED", "_PREPROCESSING")),
+            "libclang reports none of them unless the parse asks for a \
+preprocessing record, so a surface built without that option is empty of them \
+whatever the walk looks for"
+        );
+        assert!(
+            SOURCE.contains(&split("macro", "-definitions")),
+            "the header surface's rules string does not say what it covers, \
+and a key space that does not name what it covers is how two schemes come to \
+answer each other's questions"
+        );
+        // AND THE TWO KINDS THAT CAME WITH THE RECORD AND ARE NOT
+        // DECLARATIONS. MEASURED: with the record on and only the definition
+        // handled, a use of a macro and an `#include` line fell through to the
+        // declaration path and were PUBLISHED as declarations - uv/errno.h
+        // came back with rows called `EDOM`, `__linux__` and `errno.h`, and
+        // because their renders carry extents the same header derived through
+        // two different parses disagreed: 7052ed8dcf20 via src/unix/internal.h
+        // against 418e8d05dec0 on its own. It is 0 declarations and 87
+        // definitions, and 5dac186475aa through both parses, now that these
+        // two are named.
+        assert!(
+            SOURCE.contains(&split("CXCURSOR_MACRO", "_EXPANSION")),
+            "a use of a macro is not named, so the walk treats it as a declaration and publishes it"
+        );
+        assert!(
+            SOURCE.contains(&split("CXCURSOR_INCLUSION", "_DIRECTIVE")),
+            "an `#include` line is not named, so the walk treats it as a declaration and publishes a file name as something a dependent can cite"
         );
     }
 
