@@ -36,7 +36,7 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Swift program in this subset uses.
-pub const PUNCT: &str = "()+,.";
+pub const PUNCT: &str = "()+-*/,.";
 
 /// Turn Swift source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -123,19 +123,63 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `*` and `/`, which bind tighter than `+` and `-`.
+    ///
+    /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
+    /// single loop over all four reads `7 + 5 * 2` as `(7 + 5) * 2` and gets
+    /// 24 where Swift gets 17 - and both numbers look like answers.
+    fn term(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let star = match self.peek() {
+                Some(Token::Punct('*')) => true,
+                Some(Token::Punct('/')) => false,
+                _ => break,
+            };
             self.at += 1;
             let (b, tb) = self.primary()?;
-            if ta != tb || ta == Ty::Str {
-                return Err("`+` on anything but two integers. Swift joins \
-two strings with `+` and that needs a call this subset does not make, and it \
-refuses to mix a string with a number as Go does"
-                    .into());
-            }
+            self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(RegOp::Add { dst, a, b });
+            self.ops.push(if star {
+                RegOp::Mul { dst, a, b }
+            } else {
+                RegOp::Div { dst, a, b }
+            });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// The one type rule these four operators share, in one place so that
+    /// four operators cannot grow three different messages about it.
+    fn ints(&self, ta: Ty, tb: Ty) -> Result<(), String> {
+        if ta != tb || ta == Ty::Str {
+            return Err("`+` on anything but two integers. Swift joins two \
+strings with `+` and that needs a call this subset does not make, and it \
+refuses to mix a string with a number as Go does"
+                .into());
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
+            self.at += 1;
+            let (b, tb) = self.term()?;
+            self.ints(ta, tb)?;
+            let dst = self.fresh()?;
+            self.ops.push(if plus {
+                RegOp::Add { dst, a, b }
+            } else {
+                RegOp::Sub { dst, a, b }
+            });
             a = dst;
             ta = Ty::Int;
         }
@@ -153,52 +197,62 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         next: 1,
     };
 
-    // TOP LEVEL. No function, no class, no package clause.
-    r.word("print")?;
-    r.punct('(')?;
-    let mut args: Vec<(Reg, Ty)> = Vec::new();
-    loop {
-        args.push(r.expr()?);
-        if matches!(r.peek(), Some(Token::Punct(','))) {
-            r.at += 1;
-            continue;
+    // TOP LEVEL, ONE STATEMENT AFTER ANOTHER. No function, no class, no
+    // package clause - and no limit of one, which is what stopped a Swift
+    // program of five lines from compiling with a front end that had
+    // everything else it needed.
+    //
+    // REGISTER 0 IS THE FORMAT, REUSED PER STATEMENT: the operations run in
+    // order and each call reads v0 straight after the `Str` that wrote it, so
+    // one slot serves every line while the argument registers stay distinct.
+    let mut ops: Vec<RegOp> = Vec::new();
+    while r.at < tokens.len() {
+        r.word("print")?;
+        r.punct('(')?;
+        r.ops.clear();
+        let mut args: Vec<(Reg, Ty)> = Vec::new();
+        loop {
+            args.push(r.expr()?);
+            if matches!(r.peek(), Some(Token::Punct(','))) {
+                r.at += 1;
+                continue;
+            }
+            break;
         }
-        break;
-    }
-    r.punct(')')?;
-    if r.at != tokens.len() {
-        return Err(format!(
-            "{} token(s) after the statement. This subset reads one `print`",
-            tokens.len() - r.at
-        ));
-    }
+        r.punct(')')?;
 
-    // THE SEPARATOR IS THE LANGUAGE'S, and it is what tells this row from
-    // Go's: the same two arguments print as `librarian 7` here and
-    // `librarian7` there.
-    let mut format = String::new();
-    for (i, (_, ty)) in args.iter().enumerate() {
-        if i > 0 {
-            format.push_str(SEPARATOR);
+        // THE SEPARATOR IS THE LANGUAGE'S, and it is what tells this row from
+        // Go's: the same two arguments print as `librarian 7` here and
+        // `librarian7` there.
+        let mut format = String::new();
+        for (i, (_, ty)) in args.iter().enumerate() {
+            if i > 0 {
+                format.push_str(SEPARATOR);
+            }
+            format.push_str(match ty {
+                Ty::Int => "%d",
+                Ty::Str => "%s",
+            });
         }
-        format.push_str(match ty {
-            Ty::Int => "%d",
-            Ty::Str => "%s",
+        format.push_str(TERMINATOR);
+
+        ops.push(RegOp::Str {
+            dst: 0,
+            text: format,
+        });
+        ops.extend(r.ops.drain(..));
+        let mut call_args = vec![0u8];
+        call_args.extend(args.iter().map(|(r, _)| *r));
+        ops.push(RegOp::Call {
+            name: "printf".into(),
+            args: call_args,
         });
     }
-    format.push_str(TERMINATOR);
-
-    let mut ops = vec![RegOp::Str {
-        dst: 0,
-        text: format,
-    }];
-    ops.extend(r.ops);
-    let mut call_args = vec![0u8];
-    call_args.extend(args.iter().map(|(r, _)| *r));
-    ops.push(RegOp::Call {
-        name: "printf".into(),
-        args: call_args,
-    });
+    if ops.is_empty() {
+        return Err("the program has no statements, so it prints nothing and \
+a gate over its output would pass on an empty file"
+            .into());
+    }
     ops.push(RegOp::Return { status: 0 });
 
     Ok(RegisterProgram {
@@ -268,8 +322,19 @@ mod tests {
 
     #[test]
     fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
-        let e = compile("print(\"a\") print(\"b\")").expect_err("one statement");
-        assert!(e.contains("one `print`"), "{e}");
+        // TWO STATEMENTS NOW COMPILE, and this assertion used to be that
+        // they could not. A test of a limit has to go when the limit does,
+        // or the suite is asserting the absence of work that is finished.
+        let two = compile("print(\"a\")\nprint(\"b\")").expect("two statements");
+        assert_eq!(
+            two.ops
+                .iter()
+                .filter(|o| matches!(o, RegOp::Call { .. }))
+                .count(),
+            2,
+            "two statements have to become two calls: {:?}",
+            two.ops
+        );
         let e = compile("puts(\"a\")").expect_err("not `print`");
         assert!(e.contains("expected `print`"), "{e}");
         let e = compile("print(\"a\" + \"b\")").expect_err("string addition");

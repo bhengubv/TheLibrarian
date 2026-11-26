@@ -185,6 +185,38 @@ pub const HARNESSES: &[Harness] = &[
         needs: Needs::PosixToolchain,
         cases: 10,
     },
+    // THE PRODUCT CLAIM ITSELF, WHICH NO ROW ABOVE ASKS.
+    //
+    // `emitter` reports ten green and that is ten SNIPPETS: every row of it
+    // feeds a front end a program written as a constant beside the encoder,
+    // and Rust's whole program is `println!("librarian {}", 3 + 4)`. On
+    // 2026-11-26 `emit` was given the ability to take a file, and handed a
+    // real source file from a real codebase seven of the ten stopped inside
+    // the LEXER on a single character - Java on `=`, Python on `-`.
+    //
+    // So the thing this project exists to do - a codebase in, an app out, ten
+    // times - had no gate, and the suite that looked like one could not fail:
+    // its subject was written beside it. `green-is-not-a-product` in one row.
+    //
+    // This one reads ten calculators off disk, one per language, and the
+    // runtime's own output decides. It is RED by ten when it is written,
+    // which is the state of the work rather than a defect in the suite.
+    Harness {
+        name: "calculator",
+        runs: "tools/calculator.sh",
+        asks: "for each of the ten languages, does a calculator read off disk compile here and print the right four answers on its own runtime",
+        // POSIX-TOOLCHAIN, THE SAME AS `emitter`, AND THE REGISTER'S OWN
+        // TEST IS WHY. This row first declared `own-check`, and
+        // `every_suite_takes_its_binary_and_its_work_directory_from_the_runner`
+        // refused it: all.sh's own-check branch never sets `L`, so the suite
+        // would fall back to its own default path and report ten rows about a
+        // binary nobody built. Five rows here assemble and link, which is what
+        // `posix-toolchain` means, and the four runtimes beyond that - dotnet,
+        // java, python3 and an Ark host - are named by the row that cannot
+        // reach one, exactly as `emitter` does it.
+        needs: Needs::PosixToolchain,
+        cases: 10,
+    },
     Harness {
         name: "cargo",
         runs: "cargo test",
@@ -323,14 +355,97 @@ pub const HARNESSES: &[Harness] = &[
         //                       defined as nothing against one not defined -
         //                       and carries nothing about where the file
         //                       lives. Born green.
-        cases: 817,
+        // 824 SINCE A KEY CAN BE REBUILT FROM HEADER SURFACES INSTEAD OF
+        // FROM A PARSE OF THE UNIT. Seven, all red first - `rebuild_key` did
+        // not exist, `own_names` was not carried out of a parse, and the
+        // use-set closure was written out twice with no name:
+        //
+        //   crate::interface    the use-set closes through a chain and
+        //                       terminates on a cycle. Declared once now,
+        //                       because both routes' `view` and the rebuild
+        //                       all close the same set.
+        //   crate::libclang     a rebuilt key closes the use-set over the NEW
+        //                       surfaces, so a header newly publishing a name
+        //                       this unit already writes is cited and the key
+        //                       moves. Reusing the recorded citation list
+        //                       would have missed it with `own` unmoved.
+        //   crate::libclang     a rebuild refuses a header the unit read that
+        //                       no surface reached - which `by_file` cannot
+        //                       tell from a header that publishes nothing.
+        //   crate::libclang     a rebuild refuses when a macro the unit could
+        //                       expand moved, because `own` is post-expansion
+        //                       and is the one input a rebuild cannot
+        //                       recompute.
+        //   crate::libclang     a rebuild refuses two surfaces that disagree
+        //                       about one name, which is 010's gate 1 failing.
+        //   crate::libclang     a rebuild refuses surfaces from two different
+        //                       libclangs.
+        //   crate::libclang     one fact list builds both keys: exactly one
+        //                       `Work::new` in the file, and both callers go
+        //                       through it.
+        //
+        // AND ONE THAT WENT RED FROM THAT CHANGE RATHER THAN BEING WRITTEN
+        // FOR IT, which is the register's own record that the suite works:
+        // `the_resource_directory_this_route_uses_is_a_fact_in_its_key` reads
+        // `view`'s body for `key.resource`, and extracting the fact list into
+        // `unit_work` moved the fact out of that body while leaving it in the
+        // key. The string was NOT put back - one fact list is the point - so
+        // the test now asks where the list is, and separately that `view`
+        // reaches its key through that list. No new case: the same question,
+        // able to find its answer.
+        //
+        // 827 SINCE THAT REBUILD CAN BE ASKED ACROSS COMMITS. Three, all red
+        // first - there was no record, so nothing a parse produced could
+        // outlive the process that produced it:
+        //
+        //   crate::libclang     a record reads back as what was written, and
+        //                       renders to itself a second time. Gate 0 for
+        //                       067: every question it asks compares a key
+        //                       rebuilt now against a key recorded then, so a
+        //                       record that drops a field reports a key that
+        //                       MOVED - a false finding, not a visible fault.
+        //   crate::libclang     an unreadable record is refused and names the
+        //                       line: no version line, an identity that will
+        //                       not parse, a name belonging to no unit, a row
+        //                       nobody writes. 067 runs unattended over a
+        //                       hundred commits, where a skipped unit is a
+        //                       question not asked counted as answered.
+        //   crate::libclang     a value that would not read back is refused
+        //                       when WRITTEN - a tab in a path or a parser
+        //                       string would return as two fields, and the
+        //                       damage would surface a commit later as a
+        //                       moved key in a record nobody would doubt.
+        //
+        // 828 SINCE THE TEN LANGUAGES CAN BE HANDED A FILE. One, red first,
+        // because the two comment syntaxes in this tree CONFLICT:
+        //
+        //   crate::tokens      Python divides where the others comment. `//`
+        //                      opens a line comment in every C-shaped
+        //                      language here and is FLOOR DIVISION in
+        //                      Python, so the comment style is a parameter.
+        //                      RED: the shared lexer read `str(7 // 5)` as
+        //                      `str(7` and refused the program for an
+        //                      unclosed call - a confusing error about a
+        //                      correct line. It also asserts `#` is still
+        //                      refused for the others, where it is Rust's
+        //                      attribute sigil and must not be skipped.
+        cases: 828,
     },
     Harness {
         name: "collection",
         runs: "tools/collection.sh",
         asks: "every file of the frozen Collection: keyed, or refused with a named cause",
         needs: Needs::OurBinary,
-        cases: 100,
+        // 110 SINCE THE TEN CALCULATORS JOINED THE COLLECTION. This suite
+        // walks every file under collection/, so adding
+        // collection/calculator/ added ten questions - and the runner caught
+        // the gap rather than absorbing it, which is what the count is for.
+        //
+        // The ten are not duplicates of the per-language files already here:
+        // those are one declaration each, for the scanner to publish a
+        // surface from. These are whole programs with four operators and five
+        // statements, which is a different question about the same language.
+        cases: 110,
     },
     Harness {
         name: "ten",

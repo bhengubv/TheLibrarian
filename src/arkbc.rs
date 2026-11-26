@@ -51,6 +51,28 @@ use crate::lowering::{Op, StackProgram};
 pub mod op {
     /// `acc = reg + acc`. An inline-cache slot and a register.
     pub const ADD2: u8 = 0x0a;
+    /// `sub2`, `mul2`, `div2` and `mod2`, which follow `add2`.
+    ///
+    /// CONFIRMED BY RUNNING AND NOT BY READING. Every other number in this
+    /// writer was read out of an `.abc` that `es2abc` produced on this
+    /// machine, because the published ISA covers bytecode 12.0.6.0 and this
+    /// SDK writes 24.0.0.0. There is no `es2abc` on this machine, so these
+    /// four could not be read that way.
+    ///
+    /// What they were checked against instead is the real Ark virtual
+    /// machine, which IS here. `tools/calculator.sh` runs the `.abc` and
+    /// compares four printed answers against `12`, `2`, `35` and `1`. A wrong
+    /// opcode does not pass that, and nor does a right opcode with its
+    /// operands the wrong way round: `7 - 5` would print `-2`. The runtime is
+    /// the judge, which is the standard every other row of that gate is held
+    /// to.
+    pub const SUB2: u8 = 0x0b;
+    /// See [`SUB2`].
+    pub const MUL2: u8 = 0x0c;
+    /// See [`SUB2`].
+    pub const DIV2: u8 = 0x0d;
+    /// See [`SUB2`].
+    pub const MOD2: u8 = 0x0e;
     /// Call what is in the accumulator with one argument from a register.
     pub const CALLARG1: u8 = 0x2a;
     /// Load a string constant into the accumulator, by region index.
@@ -158,9 +180,18 @@ instructions carry"
 
     /// `acc = v{left} + acc`, where the accumulator already holds the right.
     fn add_reg(&mut self, left: u32) -> Result<(), String> {
+        self.binary_reg(op::ADD2, left)
+    }
+
+    /// One register dance for all five arithmetic opcodes.
+    ///
+    /// The accumulator already holds the RIGHT operand and `v` names the
+    /// left, which is how `add2` was written above - and an order that only
+    /// matters for the three that are not commutative.
+    fn binary_reg(&mut self, opcode: u8, left: u32) -> Result<(), String> {
         let slot = self.next_slot()?;
         let r = self.reg(left)?;
-        self.code.push(op::ADD2);
+        self.code.push(opcode);
         self.code.push(slot);
         self.code.push(r);
         Ok(())
@@ -198,6 +229,33 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
                 b.code.push(rr);
                 b.add_reg(left)?;
                 // The result replaces the pair.
+                b.depth = left;
+                b.push_acc()?;
+            }
+            // THE SAME SHAPE AS THE ADDITION ABOVE, with the opcode
+            // chosen - and the operand ORDER is the part that cannot be
+            // reasoned about, only run. `add2` is commutative and these three
+            // are not: `sub2` with its operands the wrong way round prints
+            // `-2` for `7 - 5`, which is a calculator that looks like it
+            // works until somebody reads it. `tools/calculator.sh` runs the
+            // .abc on the real virtual machine and checks all four answers,
+            // which is what settles it.
+            Op::SubInt | Op::MulInt | Op::DivInt | Op::RemInt => {
+                if b.depth < 2 {
+                    return Err(format!("{o:?} with fewer than two operands"));
+                }
+                let opcode = match o {
+                    Op::SubInt => op::SUB2,
+                    Op::MulInt => op::MUL2,
+                    Op::DivInt => op::DIV2,
+                    _ => op::MOD2,
+                };
+                let right = b.depth - 1;
+                let left = b.depth - 2;
+                let rr = b.reg(right)?;
+                b.code.push(op::LDA);
+                b.code.push(rr);
+                b.binary_reg(opcode, left)?;
                 b.depth = left;
                 b.push_acc()?;
             }

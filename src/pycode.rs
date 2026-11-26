@@ -74,6 +74,17 @@ pub mod op {
     /// `NB_ADD`, the first entry of `opcode._nb_ops`. Addition of two ints
     /// and concatenation of two strings are the same instruction.
     pub const NB_ADD: u8 = 0;
+    /// The rest of `opcode._nb_ops`, READ OUT OF THE INTERPRETER rather than
+    /// remembered: the table is alphabetical by name, so these hold across
+    /// 3.11 to 3.14, and the whole list was printed from `opcode._nb_ops` on
+    /// this machine before any of them was written here.
+    pub const NB_FLOOR_DIVIDE: u8 = 2;
+    /// See [`NB_FLOOR_DIVIDE`].
+    pub const NB_MULTIPLY: u8 = 5;
+    /// See [`NB_FLOOR_DIVIDE`].
+    pub const NB_REMAINDER: u8 = 6;
+    /// See [`NB_FLOOR_DIVIDE`].
+    pub const NB_SUBTRACT: u8 = 10;
 
     /// How many inline cache entries follow each instruction, in ENTRIES.
     /// Each entry is two bytes.
@@ -209,6 +220,23 @@ pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
             // after it is for.
             Op::AddInt | Op::Concat => {
                 b.emit(op::BINARY_OP, op::NB_ADD, op::CACHES_BINARY_OP, 2, 1);
+            }
+            // `//` AND NOT `/`. Python's `/` is true division and returns
+            // a float, so `7 / 5` is 1.4 and `str()` of it is "1.4". The
+            // stack form carries integers only, so the operator that matches
+            // it is floor division - which is also what the Python program on
+            // disk writes.
+            Op::SubInt => {
+                b.emit(op::BINARY_OP, op::NB_SUBTRACT, op::CACHES_BINARY_OP, 2, 1)
+            }
+            Op::MulInt => {
+                b.emit(op::BINARY_OP, op::NB_MULTIPLY, op::CACHES_BINARY_OP, 2, 1)
+            }
+            Op::DivInt => {
+                b.emit(op::BINARY_OP, op::NB_FLOOR_DIVIDE, op::CACHES_BINARY_OP, 2, 1)
+            }
+            Op::RemInt => {
+                b.emit(op::BINARY_OP, op::NB_REMAINDER, op::CACHES_BINARY_OP, 2, 1)
             }
             Op::IntToStr => b.call_on_top("str")?,
             Op::PrintLine => {

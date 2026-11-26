@@ -402,10 +402,47 @@ librarian header-surface <header>... [--root <dir>] [--explain]
   written to be included after `uv.h`, which is where `struct uv__queue` comes
   from. Ask about a header that reaches it instead.
 
-  This route only. The surface is NOT consulted by any fingerprint and no key
-  is computed from it: what it covers is declarations and macro definitions,
-  and a header can change a dependent in ways neither of those carries. What
-  would earn an index the right to consult it is a gate over object bytes.
+  This route only. The surface is NOT consulted by any fingerprint and the
+  index computes no key from it: what it covers is declarations and macro
+  definitions, and a header can change a dependent in ways neither of those
+  carries. `rebuild-check` below does compute a key from it, and checks that
+  key against the one a parse produces - which is necessary and is not
+  enough. What would earn an index the right to consult it is a gate over
+  object bytes.
+
+librarian rebuild-check <source>... --header <h>... [--root <dir>]
+                        [--record <file>] [--from <file>] [--explain]
+                        -- <cc> [flags...]
+
+  A UNIT'S KEY WITHOUT PARSING THE UNIT. Each header named is parsed once;
+  each unit's key is then rebuilt by closing its use-set again over those
+  surfaces, with no parse of the unit at all. 066 measured the saving this is
+  built on: three parses answer for nine of libuv's ten headers, 183.9 ms
+  against the 7835.7 ms it takes to derive the same declarations once per
+  unit.
+
+  Without --from, every unit IS parsed, and the parsed key and the rebuilt
+  key must be equal. A disagreement is a defect and exits non-zero. One thing
+  this mode cannot test is the macro half: both sides take it from the same
+  parse, so that comparison passes by construction, and the run says so.
+
+  --record <file> writes down what a rebuild needs and a parse alone can
+  produce - each unit's own declarations, every name they write, what it read,
+  and per file the identity of its macro half. --from <file> rebuilds from a
+  record instead of parsing, which is how the question is asked ACROSS
+  commits: write the record at one commit, check out the next, and ask whether
+  the key rebuilt from the new headers is the key that was recorded.
+
+  A unit `rebuild_key` refuses is reported as one that must be parsed, with
+  the reason. That is not a failure and it is not a guess - it is the
+  measurement. Four things are refused rather than answered: a header the unit
+  read that no surface reached, a macro that moved in any file it reads, two
+  surfaces from different libclangs or different builtin headers, and a name
+  two surfaces disagree about.
+
+  AND A MOVED KEY IS NOT A VERDICT. Whether a key that moved SHOULD have
+  moved is a question about object bytes, which is 010's method and
+  experiment 067's job. This command is what that experiment drives.
 
 librarian routes
 
@@ -508,6 +545,13 @@ fn main() {
         }
         "header-surface" => {
             if let Err(e) = cmd_header_surface(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "rebuild-check" => {
+            if let Err(e) = cmd_rebuild_check(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -633,7 +677,31 @@ fn main() {
                 },
                 None => std::path::PathBuf::from("a.out"),
             };
-            if let Err(e) = emitter::emit_cmd(lang, &out) {
+            // A REAL SOURCE FILE, WHEN ONE IS NAMED. Any argument that
+            // is not the language and not part of `-o` is the program to
+            // compile; with none, each front end falls back to the snippet
+            // written beside it, which is what tools/emitter.sh asks for.
+            let mut src: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "-o" {
+                    i += 2;
+                    continue;
+                }
+                src = Some(args[i].clone());
+                i += 1;
+            }
+            let text = match &src {
+                Some(p) => match std::fs::read_to_string(p) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        eprintln!("error: {p}: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            if let Err(e) = emitter::emit_cmd(lang, &out, text.as_deref()) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -1647,6 +1715,353 @@ fn cmd_header_surface(args: &[String]) -> Result<(), String> {
         headers.len() - refused,
         headers.len()
     );
+    Ok(())
+}
+
+/// A UNIT'S KEY WITHOUT PARSING THE UNIT, AGAINST THE KEY A PARSE PRODUCES.
+///
+/// WHAT THIS IS FOR. 037 measured where identity loses on C, and it is not
+/// the price of a question - libclang extraction is 58.5% of a compile
+/// against a 74.8% bar - but how many are asked. On the eleven commits that
+/// touch a shared header, the timestamp rule rebuilds 333 units and this
+/// route derives for all 333 to avoid 249 compiles. 066 measured the
+/// alternative: three header parses answer for nine of the ten headers
+/// libuv's units read, 183.9 ms against 7835.7 ms. This command is where that
+/// second number is turned into keys and CHECKED, because a cheaper answer
+/// that is a different answer is not an answer.
+///
+/// TWO QUESTIONS, AND ONLY ONE OF THEM IS A GATE.
+///
+/// Without `--from`, it parses each unit AND rebuilds its key from the
+/// surfaces, and the two must agree. A disagreement is a defect and this
+/// command exits non-zero on one. What it does NOT test is the macro half:
+/// `rebuild_key` compares the macro identity the unit last saw against the
+/// one these surfaces carry, and in this mode both come from the same parse,
+/// so that comparison passes by construction. The run says so in a line
+/// rather than letting a green read as more than it is.
+///
+/// With `--from <record>`, it rebuilds from a record written at an EARLIER
+/// commit and reports, per unit, whether the key moved - which is the real
+/// question, and not one this command can mark pass or fail on its own. A key
+/// that moved is right if the unit's object moved and wrong if it did not,
+/// and object bytes are 010's method and experiment 067's job.
+///
+/// `machine` is `None` on both sides, deliberately: a machine fact in one key
+/// and not the other would read as a disagreement about declarations.
+fn cmd_rebuild_check(args: &[String]) -> Result<(), String> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("rebuild-check needs the compiler and its flags after `--`")?;
+    let (mine, theirs) = (&args[..split], &args[split + 1..]);
+    let cc = theirs
+        .first()
+        .ok_or("nothing after `--`: name the compiler to use")?;
+    let toolchain = units::Toolchain::new(cc.clone(), theirs[1..].to_vec());
+
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut headers: Vec<PathBuf> = Vec::new();
+    let mut root = PathBuf::from(".");
+    let mut record_to: Option<PathBuf> = None;
+    let mut from: Option<PathBuf> = None;
+    let mut explain = false;
+    let mut i = 0;
+    while i < mine.len() {
+        match mine[i].as_str() {
+            "--root" => {
+                root = PathBuf::from(mine.get(i + 1).ok_or("--root needs a value")?);
+                i += 2;
+            }
+            "--header" => {
+                headers.push(PathBuf::from(
+                    mine.get(i + 1).ok_or("--header needs a value")?,
+                ));
+                i += 2;
+            }
+            "--record" => {
+                record_to = Some(PathBuf::from(
+                    mine.get(i + 1).ok_or("--record needs a value")?,
+                ));
+                i += 2;
+            }
+            "--from" => {
+                from = Some(PathBuf::from(mine.get(i + 1).ok_or("--from needs a value")?));
+                i += 2;
+            }
+            "--explain" => {
+                explain = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}"))
+            }
+            other => {
+                sources.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Err("rebuild-check needs at least one --header: the surfaces are what a key is rebuilt from, and with none of them there is nothing to rebuild from".into());
+    }
+
+    println!("route libclang");
+
+    // THE HEADERS FIRST, and a refusal is printed and survived: 066 measured
+    // that three of libuv's ten headers cannot be parsed on their own, and the
+    // answer for those is a surface from a header that reaches them. A run
+    // that stopped on the first refusal could not ask the question at all.
+    let mut surfaces: Vec<libclang::Surfaces> = Vec::new();
+    let mut refused_headers = 0usize;
+    let mut header_micros = 0u128;
+    for header in &headers {
+        let name = header.to_string_lossy().replace('\\', "/");
+        match libclang::header_surface(header, &toolchain, &root) {
+            Ok(s) => {
+                header_micros += s.micros;
+                surfaces.push(s);
+            }
+            Err(why) => {
+                refused_headers += 1;
+                println!("  {name}  REFUSED  {}", why.to_string().replace('\n', " "));
+            }
+        }
+    }
+    if surfaces.is_empty() {
+        return Err(
+            "no header answered on its own, so there is no surface to rebuild a key from".into(),
+        );
+    }
+    println!(
+        "{} of {} header(s) answered, in {} ms",
+        headers.len() - refused_headers,
+        headers.len(),
+        benchmarking::ms(header_micros)
+    );
+
+    // The macro half of every file these parses reached, as it is NOW.
+    let mut now_macros: std::collections::BTreeMap<String, identity::Identity> =
+        std::collections::BTreeMap::new();
+    for s in &surfaces {
+        for (file, f) in &s.by_file {
+            now_macros.insert(file.clone(), f.macro_identity.clone());
+        }
+    }
+
+    if let Some(path) = &from {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let record = libclang::Record::parse(&text).map_err(|e| e.to_string())?;
+        // SAID, NOT SILENTLY ABSORBED. A record made under another libclang or
+        // another set of builtin headers is not comparable with these
+        // surfaces, and every difference below would be attributable to that
+        // rather than to the code.
+        if record.parser != surfaces[0].parser {
+            println!(
+                "note: the record was written by {} and these surfaces come from {}, so a moved key below may be the parser and not the code",
+                record.parser, surfaces[0].parser
+            );
+        }
+        let resource_now = surfaces[0]
+            .resource
+            .as_ref()
+            .map(|p| p.display().to_string().replace('\\', "/"));
+        if record.resource != resource_now {
+            println!(
+                "note: the record was written under builtin headers {:?} and this run uses {:?}, so a moved key below may be those and not the code",
+                record.resource, resource_now
+            );
+        }
+
+        println!();
+        println!("  {:<44} {:>9}  {}", "UNIT", "REBUILD", "VERDICT");
+        let (mut same, mut moved, mut parse_me) = (0usize, 0usize, 0usize);
+        let mut rebuild_micros = 0u128;
+        for (source, was) in &record.units {
+            if !sources.is_empty()
+                && !sources
+                    .iter()
+                    .any(|s| s.to_string_lossy().replace('\\', "/") == *source)
+            {
+                continue;
+            }
+            match libclang::rebuild_key(
+                Path::new(source),
+                &toolchain,
+                None,
+                &was.own,
+                &was.own_names,
+                &was.reads,
+                &record.macros,
+                &surfaces,
+            ) {
+                Ok(r) => {
+                    rebuild_micros += r.micros;
+                    if r.identity == was.identity {
+                        same += 1;
+                        println!(
+                            "  {:<44} {:>9}  same key {}",
+                            source,
+                            benchmarking::ms(r.micros),
+                            r.identity.short()
+                        );
+                    } else {
+                        moved += 1;
+                        println!(
+                            "  {:<44} {:>9}  MOVED {} -> {}",
+                            source,
+                            benchmarking::ms(r.micros),
+                            was.identity.short(),
+                            r.identity.short()
+                        );
+                        if explain {
+                            println!("{}", r.canonical);
+                        }
+                    }
+                }
+                // NOT A FAILURE AND NOT A GUESS: the unit has to be parsed,
+                // and saying which units those are is the measurement. A
+                // scheme whose refusals cover every unit is the timestamp
+                // rule with extra steps, and this is the column that shows it.
+                Err(why) => {
+                    parse_me += 1;
+                    println!(
+                        "  {:<44} {:>9}  must be parsed: {}",
+                        source,
+                        "-",
+                        why.to_string().replace('\n', " ")
+                    );
+                }
+            }
+        }
+        println!();
+        println!(
+            "{same} same, {moved} moved, {parse_me} must be parsed; {} ms of rebuilding over {} ms of header parsing",
+            benchmarking::ms(rebuild_micros),
+            benchmarking::ms(header_micros)
+        );
+        println!(
+            "whether a moved key is right is not a question this command can answer: that is object bytes, and experiment 067 asks it"
+        );
+        return Ok(());
+    }
+
+    if sources.is_empty() {
+        return Err(
+            "rebuild-check needs at least one source to parse, or --from <record> to rebuild from"
+                .into(),
+        );
+    }
+
+    println!();
+    println!(
+        "  {:<40} {:>9} {:>9}  {}",
+        "UNIT", "PARSE", "REBUILD", "VERDICT"
+    );
+    let mut record = libclang::Record {
+        parser: surfaces[0].parser.clone(),
+        resource: surfaces[0]
+            .resource
+            .as_ref()
+            .map(|p| p.display().to_string().replace('\\', "/")),
+        macros: now_macros.clone(),
+        units: std::collections::BTreeMap::new(),
+    };
+    let (mut agree, mut disagree, mut parse_me) = (0usize, 0usize, 0usize);
+    let (mut parse_micros, mut rebuild_micros) = (0u128, 0u128);
+    for source in &sources {
+        let name = source.to_string_lossy().replace('\\', "/");
+        let v = libclang::view(source, &toolchain, &root, None)
+            .map_err(|why| format!("{name}: {why}"))?;
+        parse_micros += v.micros;
+        record.units.insert(
+            name.clone(),
+            libclang::Recorded {
+                own: v.own.clone(),
+                identity: v.identity.clone(),
+                own_names: v.own_names.clone(),
+                reads: v.reads.clone(),
+            },
+        );
+        match libclang::rebuild_key(
+            source,
+            &toolchain,
+            None,
+            &v.own,
+            &v.own_names,
+            &v.reads,
+            &now_macros,
+            &surfaces,
+        ) {
+            Ok(r) => {
+                rebuild_micros += r.micros;
+                if r.identity == v.identity {
+                    agree += 1;
+                    println!(
+                        "  {:<40} {:>9} {:>9}  agree {}",
+                        name,
+                        benchmarking::ms(v.micros),
+                        benchmarking::ms(r.micros),
+                        r.identity.short()
+                    );
+                } else {
+                    disagree += 1;
+                    println!(
+                        "  {:<40} {:>9} {:>9}  DISAGREE parse {} rebuild {}",
+                        name,
+                        benchmarking::ms(v.micros),
+                        benchmarking::ms(r.micros),
+                        v.identity.short(),
+                        r.identity.short()
+                    );
+                    if explain {
+                        println!("  --- what the parse keyed on ---");
+                        println!("{}", v.canonical);
+                        println!("  --- what the rebuild keyed on ---");
+                        println!("{}", r.canonical);
+                    }
+                }
+            }
+            Err(why) => {
+                parse_me += 1;
+                println!(
+                    "  {:<40} {:>9} {:>9}  must be parsed: {}",
+                    name,
+                    benchmarking::ms(v.micros),
+                    "-",
+                    why.to_string().replace('\n', " ")
+                );
+            }
+        }
+    }
+
+    if let Some(path) = &record_to {
+        let text = record.render().map_err(|e| e.to_string())?;
+        std::fs::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!();
+        println!(
+            "wrote {} unit(s) and {} file(s) of macros to {}",
+            record.units.len(),
+            record.macros.len(),
+            path.display()
+        );
+    }
+
+    println!();
+    println!(
+        "{agree} agree, {disagree} disagree, {parse_me} must be parsed; {} ms of rebuilding against {} ms of parsing",
+        benchmarking::ms(rebuild_micros),
+        benchmarking::ms(parse_micros)
+    );
+    // WHAT THIS GREEN DOES NOT COVER, in the run that produces it.
+    println!(
+        "the macro half is not under test here: both sides took it from this same parse, so that comparison passed by construction. --from <record> is where it is asked"
+    );
+    if disagree > 0 {
+        return Err(format!(
+            "{disagree} unit(s) whose key rebuilt from the surfaces is not the key the parse computed - a rebuilt key that is a different key may not be served"
+        ));
+    }
     Ok(())
 }
 

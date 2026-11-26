@@ -156,6 +156,50 @@ pub struct Published {
     pub mentions: BTreeSet<String>,
 }
 
+/// Close a unit's use-set over what the headers published.
+///
+/// DECLARED ONCE BECAUSE IT IS THE CORRECTNESS OF THE WHOLE SCHEME, and it was
+/// written out twice - here and in `crate::libclang::view` - with a third
+/// caller now wanting it: a key rebuilt from per-header surfaces instead of
+/// from a parse of the unit. Three copies of a transitive closure is three
+/// chances for one of them to stop closing.
+///
+/// A unit's own declarations name things; some of those names are published by
+/// a project header; and a published declaration NAMES THINGS OF ITS OWN. A
+/// unit that uses `uv_loop_t` depends on `struct uv_loop_s` whether or not it
+/// ever writes that name, so the set is closed until it stops growing.
+///
+/// Over-approximated from names, deliberately. `interface.rs`'s own argument:
+/// clang's `isUsed` bit is not this relation, because it is absent on types,
+/// and over-approximation costs a rebuild where under-approximation ships a
+/// wrong answer.
+pub fn close_use_set(
+    own_names: &BTreeSet<String>,
+    published: &BTreeMap<String, Published>,
+) -> BTreeSet<String> {
+    let mut used: BTreeSet<String> = own_names
+        .iter()
+        .filter(|n| published.contains_key(*n))
+        .cloned()
+        .collect();
+    loop {
+        let mut added = false;
+        for name in used.clone() {
+            if let Some(p) = published.get(&name) {
+                for m in &p.mentions {
+                    if published.contains_key(m) && used.insert(m.clone()) {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    used
+}
+
 /// Where extraction's time goes.
 ///
 /// Experiment 010 reported extraction at 90% of a compile and named two causes
@@ -193,6 +237,15 @@ pub struct UnitView {
     /// Project declarations this unit uses, by name, each keyed on what the
     /// header published. Sorted.
     pub uses: Vec<(String, Identity)>,
+    /// Every identifier this unit's OWN declarations name, before any filtering
+    /// against what the headers published.
+    ///
+    /// Carried because it is what a key rebuilt from per-header surfaces needs
+    /// and cannot derive: the use-set has to be closed again against the NEW
+    /// surfaces, since a header can newly publish a name this unit was already
+    /// writing. Keeping only the names that were published last time would miss
+    /// exactly that, and miss it silently.
+    pub own_names: BTreeSet<String>,
     /// Everything the project headers published, used or not.
     pub published: BTreeMap<String, Published>,
     /// Every project file this unit actually read, from the compiler's own
@@ -294,29 +347,7 @@ pub fn view(
         ..
     } = scope;
 
-    // Close the use-set: a declaration this unit uses may itself name another,
-    // and a change to that one reaches this unit through the first. Missing
-    // this would be a false negative, which is the failure that matters.
-    let mut used: BTreeSet<String> = own_names
-        .iter()
-        .filter(|n| published.contains_key(*n))
-        .cloned()
-        .collect();
-    loop {
-        let mut added = false;
-        for name in used.clone() {
-            if let Some(p) = published.get(&name) {
-                for m in &p.mentions {
-                    if published.contains_key(m) && used.insert(m.clone()) {
-                        added = true;
-                    }
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-    }
+    let used = close_use_set(&own_names, &published);
 
     let own = hash_bytes(own_stream.as_bytes());
     let uses: Vec<(String, Identity)> = used
@@ -342,6 +373,7 @@ pub fn view(
     Ok(UnitView {
         source: source.to_path_buf(),
         own,
+        own_names,
         reads,
         uses,
         published,
@@ -1851,6 +1883,47 @@ fn rel(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// THE CLOSURE CLOSES, AND IT STOPS.
+    ///
+    /// Declared once now, because three callers want it: both routes' `view`
+    /// and `libclang::rebuild_key`. A transitive closure that stops one step
+    /// early is a false negative - a unit that depends on a changed
+    /// declaration through another one and never hears about it - and a
+    /// closure that does not terminate is a build that hangs. Both are checked
+    /// here on a chain long enough that one step would not do.
+    #[test]
+    fn the_use_set_closes_through_a_chain_and_terminates_on_a_cycle() {
+        let decl = |mentions: &[&str]| Published {
+            name: String::new(),
+            file: "include/uv.h".to_string(),
+            identity: hash_bytes(b"x"),
+            mentions: mentions.iter().map(|s| s.to_string()).collect(),
+        };
+        let mut published: BTreeMap<String, Published> = BTreeMap::new();
+        // a -> b -> c -> d, and e nobody reaches.
+        published.insert("a".into(), decl(&["b"]));
+        published.insert("b".into(), decl(&["c"]));
+        published.insert("c".into(), decl(&["d"]));
+        published.insert("d".into(), decl(&[]));
+        published.insert("e".into(), decl(&[]));
+        // And a cycle, which a closure written as a single pass over a queue
+        // it is also pushing to will loop on.
+        published.insert("x".into(), decl(&["y"]));
+        published.insert("y".into(), decl(&["x"]));
+
+        let own: BTreeSet<String> = ["a", "x", "not_published"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let used = close_use_set(&own, &published);
+        let got: Vec<&str> = used.iter().map(|s| s.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["a", "b", "c", "d", "x", "y"],
+            "the closure did not reach the end of the chain, or pulled in what nothing names"
+        );
+    }
+
     fn node(text: &str) -> Value {
         json::parse(text).expect("test fixture should parse")
     }
@@ -2857,6 +2930,7 @@ is not covered"
         UnitView {
             source: PathBuf::from("src/x.c"),
             own: hash_bytes(b"own"),
+            own_names: BTreeSet::new(),
             uses: Vec::new(),
             reads: Vec::new(),
             published,

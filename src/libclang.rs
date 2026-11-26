@@ -1333,6 +1333,53 @@ fn open_tu(
     })
 }
 
+
+/// The facts a unit's key is built from, in one place.
+///
+/// Extracted from [`view`] when [`rebuild_key`] needed to produce the SAME
+/// canonical from per-header surfaces. A second copy of this list would agree
+/// with the first until somebody added a fact to one of them, and the symptom
+/// would be a cache that serves a stale object only on the cheap path.
+fn unit_work(
+    source: &Path,
+    toolchain: &Toolchain,
+    own: &Identity,
+    uses: &[(String, Identity)],
+    parser: &str,
+    resource: Option<&Path>,
+    machine: Option<Identity>,
+) -> Work {
+    let mut work = Work::new(format!("{} -c {}", toolchain.cc, rel(source)));
+    work.input(format!("{} (declarations)", rel(source)), own.clone());
+    for (name, identity) in uses {
+        work.cites(name.clone(), identity.clone());
+    }
+    work.environment("unit.scheme", "libclang");
+    work.environment("unit.rules", LIBCLANG_RULES);
+    work.environment("cc", toolchain.cc.clone());
+    work.environment("cc.version", toolchain.version());
+    work.environment("cc.flags", toolchain.flags.join(" "));
+    // Which libclang answered. A different libclang is a different AST, and
+    // this route's key is over an AST rather than over bytes.
+    work.environment("key.parser", parser.to_string());
+    // AND UNDER WHICH BUILTIN HEADERS. `-resource-dir=` decides which
+    // `stddef.h`, `stdarg.h` and `limits.h` this parse reads, so it can change
+    // the AST the key is computed over - ambient state, and
+    // `src/cc/sysinclude.sh` states the rule: a toolchain path that affects
+    // the result is a fact in the key.
+    work.environment(
+        "key.resource-dir",
+        match resource {
+            Some(d) => d.display().to_string().replace('\\', "/"),
+            None => "none, so libclang works it out from this executable".to_string(),
+        },
+    );
+    if let Some(m) = machine {
+        work.machine(m);
+    }
+    work
+}
+
 pub fn view(
     source: &Path,
     toolchain: &Toolchain,
@@ -1461,30 +1508,11 @@ pub fn view(
         })
         .collect();
 
-    // Close the use-set: a declaration this unit uses may itself name another,
-    // and a change to that one reaches this unit through the first. Missing
-    // this would be a false negative, which is the failure that matters.
-    let mut used: BTreeSet<String> = walk
-        .own_names
-        .iter()
-        .filter(|n| published.contains_key(*n))
-        .cloned()
-        .collect();
-    loop {
-        let mut added = false;
-        for name in used.clone() {
-            if let Some(p) = published.get(&name) {
-                for m in &p.mentions {
-                    if published.contains_key(m) && used.insert(m.clone()) {
-                        added = true;
-                    }
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-    }
+    // THE SHARED CLOSURE. Written out here and in `interface::view` until a
+    // third caller wanted it - a key rebuilt from per-header surfaces - and
+    // three copies of a transitive closure is three chances for one to stop
+    // closing.
+    let used = crate::interface::close_use_set(&walk.own_names, &published);
 
     let own = hash_bytes(walk.own_stream.as_bytes());
     let uses: Vec<(String, Identity)> = used
@@ -1492,44 +1520,30 @@ pub fn view(
         .map(|n| (n.clone(), published[n].identity.clone()))
         .collect();
 
-    let mut work = Work::new(format!("{} -c {}", toolchain.cc, rel(source)));
-    work.input(format!("{} (declarations)", rel(source)), own.clone());
-    for (name, identity) in &uses {
-        work.cites(name.clone(), identity.clone());
-    }
-    work.environment("unit.scheme", "libclang");
-    work.environment("unit.rules", LIBCLANG_RULES);
-    work.environment("cc", toolchain.cc.clone());
-    work.environment("cc.version", toolchain.version());
-    work.environment("cc.flags", toolchain.flags.join(" "));
-    // Which libclang answered. A different libclang is a different AST, and
-    // this route's key is over an AST rather than over bytes.
-    work.environment("key.parser", version);
-    // AND UNDER WHICH BUILTIN HEADERS. `-resource-dir=` decides which
-    // `stddef.h`, `stdarg.h` and `limits.h` this parse reads, so it can change
-    // the AST the key is computed over. It comes from
-    // `LIBRARIAN_CLANG_RESOURCE_DIR`, from beside `LIBRARIAN_LIBCLANG`, or
-    // from `cc -print-resource-dir` - ambient state, every one of them, and
-    // `src/cc/sysinclude.sh` states the rule: a toolchain path that affects
-    // the result is a fact in the key. `interface::Ours::rendered` obeys it
-    // for our own parser as `key.sysinclude`; this is the same obligation for
-    // a directory this route only started passing when the replay could not
-    // find `stddef.h`.
-    work.environment(
-        "key.resource-dir",
-        match &resource {
-            Some(d) => d.display().to_string().replace('\\', "/"),
-            None => "none, so libclang works it out from this executable".to_string(),
-        },
+    // THE KEY, BUILT IN ONE PLACE. `rebuild_key` has to produce a
+    // byte-identical canonical from per-header surfaces instead of from this
+    // parse, and two hand-written copies of a fact list agree until one of
+    // them is edited.
+    let work = unit_work(
+        source,
+        toolchain,
+        &own,
+        &uses,
+        &version,
+        resource.as_deref(),
+        machine,
     );
-    if let Some(m) = machine {
-        work.machine(m);
-    }
 
     let walk_us = walk_start.elapsed().as_micros();
     Ok(UnitView {
         source: source.to_path_buf(),
         own,
+        // WHAT A REBUILD WITHOUT A PARSE NEEDS. Not the names that were used,
+        // which is `uses`, but every name this unit's own declarations write -
+        // because the next build has to close the set again against the NEW
+        // surfaces, and a header can newly publish a name this unit was
+        // already writing.
+        own_names: walk.own_names.clone(),
         reads: inclusions.out.into_iter().collect(),
         uses,
         published,
@@ -1560,6 +1574,24 @@ pub struct FileSurface {
     pub declarations: BTreeMap<String, Identity>,
     /// What it defines, by name, with the tokens that define it.
     pub macros: BTreeMap<String, String>,
+    /// For each declaration, every identifier its own render names.
+    ///
+    /// NOT IN THE IDENTITY, because it is derived from the render the identity
+    /// already covers - and it is carried anyway, because a key rebuilt from
+    /// surfaces has to close the use-set, and a closure needs the edges. A
+    /// surface holding only name-to-identity would let a dependent recompute
+    /// the identities of the declarations it already knew it used, and miss
+    /// every one it reaches only through another.
+    pub mentions: BTreeMap<String, BTreeSet<String>>,
+    /// Over the MACRO rows alone, and the condition a rebuilt key rests on.
+    ///
+    /// A unit's `own` stream holds its declarations AFTER expansion, so a
+    /// macro moving in a header it reads changes `own` - and `own` is the one
+    /// thing a rebuild from surfaces cannot recompute without parsing the
+    /// unit. Separated from `identity` so the question has an answer that is a
+    /// comparison rather than a judgement: declarations may move freely, and
+    /// `rebuild_key` refuses the moment this does.
+    pub macro_identity: Identity,
     /// Over the rows and nothing else - NOT over the path.
     ///
     /// A surface that moved with its own path would move when the tree moved,
@@ -1573,8 +1605,24 @@ pub struct FileSurface {
 #[derive(Clone, Debug)]
 pub struct Surfaces {
     pub by_file: BTreeMap<String, FileSurface>,
+    /// Every project file this parse read, relative to the root and sorted -
+    /// the same list `view` reports as a unit's `reads`.
+    ///
+    /// The coverage set, and it is not `by_file.keys()`: a header that
+    /// publishes nothing and defines nothing is reached and has no row. A
+    /// rebuild that could not tell those two apart would treat an unparsed
+    /// header as an empty one.
+    pub reached: BTreeSet<String>,
     /// Which libclang answered. A different libclang is a different answer.
     pub parser: String,
+    /// Which builtin headers this parse read, as `view` records it.
+    ///
+    /// Carried for the same reason `view` puts it in the key: `-resource-dir`
+    /// decides which `stddef.h` the parse saw, so it can change the AST the
+    /// identities were computed over. A key rebuilt from these surfaces has to
+    /// state the same fact or two machines would agree while their builtins
+    /// differ.
+    pub resource: Option<PathBuf>,
     pub micros: u128,
 }
 
@@ -1595,6 +1643,24 @@ fn surface_stream(
         s.push('\t');
         s.push_str(id.full());
     }
+    for (name, body) in macros {
+        s.push_str("\nM\t");
+        s.push_str(name);
+        s.push('\t');
+        s.push_str(body);
+    }
+    s
+}
+
+/// The macro half of a surface, hashed on its own.
+///
+/// The same rows `surface_stream` writes, with the same prefix, so the two
+/// cannot be confused with each other; `surface_stream` itself is untouched
+/// because 066's figures are measured against it and a changed stream is a
+/// changed answer to the same question.
+fn macro_stream(macros: &BTreeMap<String, String>) -> String {
+    let mut s = String::from(HEADER_RULES);
+    s.push_str("\nmacros-only");
     for (name, body) in macros {
         s.push_str("\nM\t");
         s.push_str(name);
@@ -1681,7 +1747,25 @@ pub fn header_surface(
         header: true,
     };
     (lib.clang_visitChildren)(cursor, top, &mut walk as *mut Walk as *mut c_void);
+
+    // WHICH PROJECT FILES THIS PARSE REACHED, by the same visitor `view` uses
+    // for a unit's `reads`. A surface without it cannot be checked for
+    // coverage: a header that publishes nothing and defines nothing produces
+    // no row, so presence in `by_file` proves nothing, and a key rebuilt
+    // without noticing a missing header is narrower than the one it replaces.
+    let mut inclusions = Inclusions {
+        lib: &lib,
+        root: project.clone(),
+        out: BTreeSet::new(),
+    };
+    (lib.clang_getInclusions)(
+        opened.tu,
+        include_seen,
+        &mut inclusions as *mut Inclusions as *mut c_void,
+    );
+
     let parser = text(&lib, (lib.clang_getClangVersion)());
+    let resource = opened.resource.clone();
     (lib.clang_disposeTranslationUnit)(opened.tu);
     (lib.clang_disposeIndex)(opened.index);
 
@@ -1698,6 +1782,7 @@ pub fn header_surface(
     // for every project file it reached, which is 066's measurement: a header
     // that cannot be parsed alone is still answered by one that includes it.
     let mut declarations: BTreeMap<String, BTreeMap<String, Identity>> = BTreeMap::new();
+    let mut mentions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for (name, decl) in &walk.published {
         let file = within(&project, decl.file.as_deref());
         if file.is_empty() {
@@ -1709,14 +1794,21 @@ pub fn header_surface(
         stream.push('\n');
         stream.push_str(&decl.render);
         declarations
-            .entry(file)
+            .entry(file.clone())
             .or_default()
             .insert(name.clone(), hash_bytes(stream.as_bytes()));
+        // The edges, beside the nodes, so a dependent can close the use-set
+        // again from the surfaces alone.
+        mentions
+            .entry(file)
+            .or_default()
+            .insert(name.clone(), decl.mentions.clone());
     }
 
     let mut by_file: BTreeMap<String, FileSurface> = BTreeMap::new();
     let empty_d: BTreeMap<String, Identity> = BTreeMap::new();
     let empty_m: BTreeMap<String, String> = BTreeMap::new();
+    let empty_n: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let files: BTreeSet<String> = declarations
         .keys()
         .chain(walk.macros.keys())
@@ -1729,12 +1821,14 @@ pub fn header_surface(
         by_file.insert(
             file.clone(),
             FileSurface {
-                file,
+                file: file.clone(),
+                macro_identity: hash_bytes(macro_stream(m).as_bytes()),
                 // HELD, NOT COUNTED. A count tells you two surfaces differ and
                 // nothing about where, and the first thing anybody asks of a
                 // disagreement is which row it is.
                 declarations: d.clone(),
                 macros: m.clone(),
+                mentions: mentions.get(&file).unwrap_or(&empty_n).clone(),
                 identity,
             },
         );
@@ -1755,7 +1849,9 @@ and defines nothing, or the project root is not where it is",
 
     Ok(Surfaces {
         by_file,
+        reached: inclusions.out,
         parser,
+        resource,
         micros: start.elapsed().as_micros(),
     })
 }
@@ -1775,9 +1871,713 @@ fn rel(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// A unit's key, rebuilt from per-header surfaces with NO parse of the unit.
+///
+/// WHAT THIS IS FOR. 037 measured where identity loses on C: not the price of
+/// a question - 58.5% of a compile against a 74.8% bar - but how many are
+/// asked. On the eleven commits that touch a shared header, the timestamp rule
+/// rebuilds 333 units and this route derives for all 333 to avoid 249
+/// compiles. 066 measured the alternative: three header parses answer for nine
+/// of the ten headers libuv's units read, 183.9 ms against 7835.7 ms. This is
+/// the function that turns the second number into a key.
+///
+/// WHY IT CAN BE THE SAME KEY. A unit's key is its own declarations, hashed,
+/// plus one citation per published declaration it uses. The citations are
+/// identities a HEADER published, and 010's gate 1 - `published_consistently`,
+/// which 066 ran over 35 units and 6 stubs together - says those are a
+/// property of the header. So every citation is recomputable from the header,
+/// and the key itself is built by `unit_work`, the same function `view` calls.
+///
+/// THE THINGS IT REFUSES, because each one would make the key narrower than
+/// the one it replaces while looking like an answer:
+///
+/// 1. **A header the unit read that no surface reached.** Checked against
+///    `Surfaces::reached` and not against `by_file`, because a header that
+///    publishes nothing and defines nothing is reached and has no row - so
+///    presence cannot tell an unparsed header from an empty one.
+/// 2. **A macro that moved.** `own` is this unit's declarations AFTER
+///    expansion, so a macro moving in any header it reads changes `own`, and
+///    `own` is the one input a rebuild cannot recompute. `macro_identity` is
+///    that comparison. This is why a surface carries macros at all, and
+///    `src/interface.rs` had already said so: a macro-only header changing is
+///    "the case that rules out deriving the closure from `published`".
+/// 3. **Two libclangs, or two sets of builtin headers.** `view` puts both in
+///    the key, so joining identities computed under different ones would state
+///    one fact and be wrong about the other.
+/// 4. **A name two surfaces disagree about.** 010's gate 1 is the claim that
+///    there is nothing to choose between; a disagreement here is that claim
+///    failing, and picking one would hide it.
+///
+/// AND IT IS NOT WIRED INTO THE INDEX. What this returns has never been
+/// checked against object bytes on real history, which is 010's method and the
+/// only evidence this project accepts for a missed change. Agreeing with
+/// `view` is necessary and is not a licence to serve an object.
+#[derive(Clone, Debug)]
+pub struct Rebuilt {
+    pub identity: Identity,
+    pub canonical: String,
+    /// What the use-set closed to this time. A caller compares it against the
+    /// recorded one to see whether a header newly published a name this unit
+    /// was already writing.
+    pub uses: Vec<(String, Identity)>,
+    pub micros: u128,
+}
+
+pub fn rebuild_key(
+    source: &Path,
+    toolchain: &Toolchain,
+    machine: Option<Identity>,
+    own: &Identity,
+    own_names: &BTreeSet<String>,
+    reads: &[String],
+    before: &BTreeMap<String, Identity>,
+    surfaces: &[Surfaces],
+) -> io::Result<Rebuilt> {
+    let start = Instant::now();
+    if surfaces.is_empty() {
+        return Err(io::Error::other(
+            "no surface was given, and a key over no published declaration would recognise every unit in the project",
+        ));
+    }
+
+    // ONE PARSER AND ONE SET OF BUILTINS, or the identities being joined were
+    // computed over different ASTs.
+    let parser = &surfaces[0].parser;
+    let resource = &surfaces[0].resource;
+    for s in surfaces {
+        if &s.parser != parser {
+            return Err(io::Error::other(format!(
+                "two surfaces came from different libclangs, so their declaration identities are over different ASTs: {} and {}",
+                parser, s.parser
+            )));
+        }
+        if &s.resource != resource {
+            return Err(io::Error::other(
+                "two surfaces were parsed under different builtin headers, so their declaration identities are over different ASTs",
+            ));
+        }
+    }
+
+    // COVERAGE FIRST. A missing header does not make a wrong key look wrong:
+    // it makes it look like a header that published nothing.
+    let mut reached: BTreeSet<&str> = BTreeSet::new();
+    for s in surfaces {
+        reached.extend(s.reached.iter().map(|f| f.as_str()));
+    }
+    for file in reads {
+        if !reached.contains(file.as_str()) {
+            return Err(io::Error::other(format!(
+                "{} read {}, and no surface reached it - a key rebuilt without it would be the key of a unit that never read it",
+                rel(source),
+                file
+            )));
+        }
+    }
+
+    // THEN THE MACRO HALVES, every file this unit read.
+    for file in reads {
+        let now = surfaces
+            .iter()
+            .find_map(|s| s.by_file.get(file))
+            .map(|f| f.macro_identity.clone());
+        let then = before.get(file).cloned();
+        if now != then {
+            return Err(io::Error::other(format!(
+                "a macro moved in {}, so {}'s own declarations expand differently and its recorded stream is stale - this unit has to be parsed",
+                file,
+                rel(source)
+            )));
+        }
+    }
+
+    // What every surface publishes, joined.
+    let mut published: BTreeMap<String, crate::interface::Published> = BTreeMap::new();
+    for s in surfaces {
+        for (file, surface) in &s.by_file {
+            for (name, identity) in &surface.declarations {
+                if let Some(seen) = published.get(name) {
+                    if &seen.identity != identity {
+                        return Err(io::Error::other(format!(
+                            "{} is published as {} by {} and as {} by {}, so what a header publishes is not a property of the header and nothing built on it means anything",
+                            name,
+                            seen.identity.short(),
+                            seen.file,
+                            identity.short(),
+                            file
+                        )));
+                    }
+                    continue;
+                }
+                published.insert(
+                    name.clone(),
+                    crate::interface::Published {
+                        name: name.clone(),
+                        file: file.clone(),
+                        identity: identity.clone(),
+                        mentions: surface.mentions.get(name).cloned().unwrap_or_default(),
+                    },
+                );
+            }
+        }
+    }
+
+    // THE SAME CLOSURE THE PARSE WOULD HAVE RUN, over the recorded names and
+    // the new surfaces - so a header that newly publishes a name this unit was
+    // already writing enters the set, which reusing last build's citation list
+    // would have missed.
+    let used = crate::interface::close_use_set(own_names, &published);
+    let uses: Vec<(String, Identity)> = used
+        .iter()
+        .map(|n| (n.clone(), published[n].identity.clone()))
+        .collect();
+
+    let work = unit_work(
+        source,
+        toolchain,
+        own,
+        &uses,
+        parser,
+        resource.as_deref(),
+        machine,
+    );
+    Ok(Rebuilt {
+        identity: work.identity(),
+        canonical: work.canonical(),
+        uses,
+        micros: start.elapsed().as_micros(),
+    })
+}
+
+/// The first line of a record, and the reason a stale one is a refusal.
+pub const RECORD_VERSION: &str = "rebuild-check 1";
+
+/// WHAT A REBUILD NEEDS FROM THE LAST BUILD, WRITTEN DOWN.
+///
+/// `rebuild_key` takes four things only a parse produces - `own`, `own_names`,
+/// `reads`, and per file the identity of its macro half - and the reason they
+/// are a file rather than four arguments is that the question the C row turns
+/// on is asked ACROSS COMMITS. A record written at commit N and read at N+1 is
+/// the only way to ask whether a key rebuilt from the new headers ALONE is the
+/// key the parse would have computed, and 037's replay is driven by a script
+/// that holds no Rust values between runs.
+///
+/// IT IS TEXT, one tagged row per fact, because the first thing anybody does
+/// with a disagreement is read the record. Nothing else reads this format:
+/// `librarian rebuild-check` writes it and reads it back, and the round trip
+/// is a test rather than a hope.
+///
+/// THE PARSER AND THE BUILTIN HEADERS ARE IN IT because a record made under a
+/// different libclang is not comparable with this run, and a run that notices
+/// must say so rather than report a difference it caused itself.
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub parser: String,
+    pub resource: Option<String>,
+    /// Per project file, the identity of its macro half, as the recorded parse
+    /// saw it. This is the half `rebuild_key` compares to decide whether a
+    /// unit's own declarations can still expand the way they did.
+    pub macros: BTreeMap<String, Identity>,
+    pub units: BTreeMap<String, Recorded>,
+}
+
+/// One unit, as the last build left it.
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    pub own: Identity,
+    pub identity: Identity,
+    pub own_names: BTreeSet<String>,
+    pub reads: Vec<String>,
+}
+
+impl Record {
+    /// REFUSES RATHER THAN MANGLES. A tab inside a value splits into two
+    /// fields on the way back in, and a record that reads back as something
+    /// else is worse than no record: it reports a key that moved.
+    fn one_row(what: &str, value: &str) -> io::Result<()> {
+        if value.contains('\t') || value.contains('\n') {
+            return Err(io::Error::other(format!(
+                "{what} holds a tab or a newline and this record is one row per fact, so it would not read back as itself: {value:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn render(&self) -> io::Result<String> {
+        let mut out = String::new();
+        out.push_str(RECORD_VERSION);
+        out.push('\n');
+        Self::one_row("the parser", &self.parser)?;
+        out.push_str("parser\t");
+        out.push_str(&self.parser);
+        out.push('\n');
+        let resource = self.resource.clone().unwrap_or_else(|| "-".to_string());
+        Self::one_row("the resource directory", &resource)?;
+        out.push_str("resource\t");
+        out.push_str(&resource);
+        out.push('\n');
+        for (file, id) in &self.macros {
+            Self::one_row("a file name", file)?;
+            out.push_str("M\t");
+            out.push_str(file);
+            out.push('\t');
+            out.push_str(id.full());
+            out.push('\n');
+        }
+        for (source, unit) in &self.units {
+            Self::one_row("a source name", source)?;
+            out.push_str("U\t");
+            out.push_str(source);
+            out.push('\t');
+            out.push_str(unit.own.full());
+            out.push('\t');
+            out.push_str(unit.identity.full());
+            out.push('\n');
+            for name in &unit.own_names {
+                Self::one_row("a declared name", name)?;
+                out.push_str("N\t");
+                out.push_str(source);
+                out.push('\t');
+                out.push_str(name);
+                out.push('\n');
+            }
+            for file in &unit.reads {
+                Self::one_row("a file name", file)?;
+                out.push_str("R\t");
+                out.push_str(source);
+                out.push('\t');
+                out.push_str(file);
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn parse(text: &str) -> io::Result<Record> {
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or_default().trim_end_matches('\r');
+        if first != RECORD_VERSION {
+            return Err(io::Error::other(format!(
+                "this is not a rebuild-check record: its first line is {first:?} and not {RECORD_VERSION:?}"
+            )));
+        }
+        let mut record = Record::default();
+        for (n, line) in lines.enumerate() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let at = n + 2;
+            let f: Vec<&str> = line.split('\t').collect();
+            let fields = |want: usize| -> io::Result<()> {
+                if f.len() == want {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "line {at}: a {:?} row has {want} fields and this one has {}",
+                        f[0],
+                        f.len()
+                    )))
+                }
+            };
+            let identity = |s: &str| -> io::Result<Identity> {
+                Identity::from_hex(s).ok_or_else(|| {
+                    io::Error::other(format!("line {at}: {s:?} is not an identity"))
+                })
+            };
+            // A unit's names and reads come after its own row, so a row that
+            // names no unit is a truncated or reordered record and not a unit
+            // with nothing to say.
+            let orphan = |kind: &str, source: &str| -> io::Error {
+                io::Error::other(format!(
+                    "line {at}: {kind} for {source:?}, which has no row of its own before it"
+                ))
+            };
+            match f[0] {
+                "parser" => {
+                    fields(2)?;
+                    record.parser = f[1].to_string();
+                }
+                "resource" => {
+                    fields(2)?;
+                    record.resource = if f[1] == "-" {
+                        None
+                    } else {
+                        Some(f[1].to_string())
+                    };
+                }
+                "M" => {
+                    fields(3)?;
+                    let id = identity(f[2])?;
+                    record.macros.insert(f[1].to_string(), id);
+                }
+                "U" => {
+                    fields(4)?;
+                    let own = identity(f[2])?;
+                    let id = identity(f[3])?;
+                    record.units.insert(
+                        f[1].to_string(),
+                        Recorded {
+                            own,
+                            identity: id,
+                            own_names: BTreeSet::new(),
+                            reads: Vec::new(),
+                        },
+                    );
+                }
+                "N" => {
+                    fields(3)?;
+                    record
+                        .units
+                        .get_mut(f[1])
+                        .ok_or_else(|| orphan("a declared name", f[1]))?
+                        .own_names
+                        .insert(f[2].to_string());
+                }
+                "R" => {
+                    fields(3)?;
+                    record
+                        .units
+                        .get_mut(f[1])
+                        .ok_or_else(|| orphan("a file read", f[1]))?
+                        .reads
+                        .push(f[2].to_string());
+                }
+                other => {
+                    return Err(io::Error::other(format!(
+                        "line {at}: {other:?} is not a row this record has"
+                    )))
+                }
+            }
+        }
+        Ok(record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A SURFACE THAT CAN BUILD A KEY, made by hand so these tests need no
+    /// libclang. The identities are arbitrary; what is under test is the join,
+    /// the closure and the four refusals.
+    fn surfaces_of(
+        file: &str,
+        decls: &[(&str, &str)],
+        mentions: &[(&str, &[&str])],
+        macros: &[(&str, &str)],
+    ) -> Surfaces {
+        let declarations: BTreeMap<String, Identity> = decls
+            .iter()
+            .map(|(n, body)| (n.to_string(), hash_bytes(body.as_bytes())))
+            .collect();
+        let macros: BTreeMap<String, String> = macros
+            .iter()
+            .map(|(n, body)| (n.to_string(), body.to_string()))
+            .collect();
+        let mentions: BTreeMap<String, BTreeSet<String>> = mentions
+            .iter()
+            .map(|(n, names)| {
+                (
+                    n.to_string(),
+                    names.iter().map(|s| s.to_string()).collect(),
+                )
+            })
+            .collect();
+        let mut by_file = BTreeMap::new();
+        by_file.insert(
+            file.to_string(),
+            FileSurface {
+                file: file.to_string(),
+                identity: hash_bytes(surface_stream(&declarations, &macros).as_bytes()),
+                macro_identity: hash_bytes(macro_stream(&macros).as_bytes()),
+                declarations,
+                macros,
+                mentions,
+            },
+        );
+        Surfaces {
+            reached: [file.to_string()].into_iter().collect(),
+            by_file,
+            parser: "clang-for-a-test".to_string(),
+            resource: None,
+            micros: 0,
+        }
+    }
+
+    /// The macro halves as they stood when `own` was derived, for a rebuild
+    /// that should be allowed to proceed.
+    fn unchanged_macros(s: &Surfaces) -> BTreeMap<String, Identity> {
+        s.by_file
+            .iter()
+            .map(|(f, surface)| (f.clone(), surface.macro_identity.clone()))
+            .collect()
+    }
+
+    fn a_toolchain() -> Toolchain {
+        // A compiler that does not exist, so `version()` returns "unknown"
+        // deterministically and nothing in these tests runs a process.
+        Toolchain::new("no-such-compiler-for-a-test", vec!["-O2".into()])
+    }
+
+    /// A REBUILD CLOSES THE USE-SET AGAIN, AND THAT IS THE POINT.
+    ///
+    /// The cheap thing to do would be to keep last build's citation list and
+    /// look up each name's new identity. That misses two cases, both of which
+    /// leave the unit's own declarations untouched:
+    ///
+    /// - a header newly publishes a name this unit was ALREADY writing, and
+    /// - a declaration this unit uses newly names another published one.
+    ///
+    /// Either way the citation list grows while `own` does not move, so a
+    /// rebuild that trusted the recorded list would compute the old key for a
+    /// unit whose object has to change. RED FIRST: `rebuild_key` did not
+    /// exist, and `own_names` was not carried out of a parse at all, so there
+    /// was nothing to close over.
+    #[test]
+    fn a_rebuilt_key_closes_the_use_set_over_the_new_surfaces() {
+        let tc = a_toolchain();
+        let own = hash_bytes(b"this unit's own declarations");
+        let own_names: BTreeSet<String> = ["uv_loop_t", "buf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let reads = vec!["include/uv.h".to_string()];
+
+        // Before: the header publishes `uv_loop_t`, which names `uv_loop_s`.
+        // `buf` is a name this unit writes and nothing publishes.
+        let before = surfaces_of(
+            "include/uv.h",
+            &[("uv_loop_t", "typedef struct uv_loop_s uv_loop_t"), ("uv_loop_s", "struct uv_loop_s { int x; }")],
+            &[("uv_loop_t", &["uv_loop_s"][..])],
+            &[],
+        );
+        let macros = unchanged_macros(&before);
+        let first = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &own,
+            &own_names,
+            &reads,
+            &macros,
+            std::slice::from_ref(&before),
+        )
+        .expect("a covered header with no macro movement rebuilds");
+        let cited: Vec<&str> = first.uses.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            cited,
+            vec!["uv_loop_s", "uv_loop_t"],
+            "the transitive mention was not closed over"
+        );
+
+        // After: the header also publishes `buf`, a name this unit was already
+        // writing. The unit's own stream has not moved.
+        let after = surfaces_of(
+            "include/uv.h",
+            &[
+                ("uv_loop_t", "typedef struct uv_loop_s uv_loop_t"),
+                ("uv_loop_s", "struct uv_loop_s { int x; }"),
+                ("buf", "extern char buf[64]"),
+            ],
+            &[("uv_loop_t", &["uv_loop_s"][..])],
+            &[],
+        );
+        let second = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &own,
+            &own_names,
+            &reads,
+            &unchanged_macros(&after),
+            std::slice::from_ref(&after),
+        )
+        .expect("the header still covers the unit");
+        let cited: Vec<&str> = second.uses.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            cited,
+            vec!["buf", "uv_loop_s", "uv_loop_t"],
+            "a newly published name the unit already writes was not cited"
+        );
+        assert_ne!(
+            first.identity, second.identity,
+            "the key did not move although this unit now cites a declaration it did not before"
+        );
+    }
+
+    /// A HEADER NO SURFACE REACHED IS A REFUSAL AND NOT AN EMPTY HEADER.
+    ///
+    /// The distinction cannot be made from `by_file`: a header that publishes
+    /// nothing and defines nothing is reached and has no row. So a rebuild
+    /// that checked rows would read an unparsed header as one that published
+    /// nothing, and compute the key of a unit that never read it.
+    #[test]
+    fn a_rebuild_refuses_a_header_the_unit_read_that_no_surface_reached() {
+        let tc = a_toolchain();
+        let s = surfaces_of("include/uv.h", &[("uv_run", "int uv_run(void)")], &[], &[]);
+        let mut macros = unchanged_macros(&s);
+        macros.insert("src/uv-common.h".to_string(), hash_bytes(b"whatever"));
+        let err = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &hash_bytes(b"own"),
+            &BTreeSet::new(),
+            &["include/uv.h".to_string(), "src/uv-common.h".to_string()],
+            &macros,
+            std::slice::from_ref(&s),
+        )
+        .expect_err("a header nothing reached was accepted");
+        let said = err.to_string();
+        assert!(
+            said.contains("src/uv-common.h") && said.contains("no surface reached it"),
+            "the refusal does not name the header or why: {said}"
+        );
+    }
+
+    /// A MACRO THAT MOVED MEANS THIS UNIT HAS TO BE PARSED.
+    ///
+    /// `own` holds the unit's declarations AFTER expansion, so a macro moving
+    /// in a header it reads changes `own` - and `own` is the one input a
+    /// rebuild cannot recompute. This is the whole reason a surface carries
+    /// macros, and `src/interface.rs` had already named the case: a
+    /// macro-only header changing is the one that "rules out deriving the
+    /// closure from `published`".
+    #[test]
+    fn a_rebuild_refuses_when_a_macro_the_unit_could_expand_moved() {
+        let tc = a_toolchain();
+        let then = surfaces_of(
+            "src/uv-common.h",
+            &[("uv_run", "int uv_run(void)")],
+            &[],
+            &[("UV_BUF", "1024")],
+        );
+        let now = surfaces_of(
+            "src/uv-common.h",
+            &[("uv_run", "int uv_run(void)")],
+            &[],
+            &[("UV_BUF", "2048")],
+        );
+        // Every declaration is identical; only the macro moved.
+        assert_eq!(
+            then.by_file["src/uv-common.h"].declarations,
+            now.by_file["src/uv-common.h"].declarations,
+            "this fixture is meant to move the macro and nothing else"
+        );
+        let err = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &hash_bytes(b"own"),
+            &BTreeSet::new(),
+            &["src/uv-common.h".to_string()],
+            &unchanged_macros(&then),
+            std::slice::from_ref(&now),
+        )
+        .expect_err("a moved macro was accepted and the stale own stream reused");
+        let said = err.to_string();
+        assert!(
+            said.contains("src/uv-common.h") && said.contains("has to be parsed"),
+            "the refusal does not name the header or what must happen: {said}"
+        );
+    }
+
+    /// TWO SURFACES THAT DISAGREE ABOUT ONE NAME IS GATE 1 FAILING.
+    ///
+    /// 010's gate 1 is the claim that what a header publishes is a property of
+    /// the header. If two parses disagree, there is nothing to choose between
+    /// them and choosing would hide it.
+    #[test]
+    fn a_rebuild_refuses_two_surfaces_that_disagree_about_one_name() {
+        let tc = a_toolchain();
+        let a = surfaces_of("include/uv.h", &[("uv_run", "one rendering")], &[], &[]);
+        let b = surfaces_of("src/uv-common.h", &[("uv_run", "another rendering")], &[], &[]);
+        let mut macros = unchanged_macros(&a);
+        macros.extend(unchanged_macros(&b));
+        let err = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &hash_bytes(b"own"),
+            &BTreeSet::new(),
+            &["include/uv.h".to_string(), "src/uv-common.h".to_string()],
+            &macros,
+            &[a, b],
+        )
+        .expect_err("two renderings of one name were joined");
+        let said = err.to_string();
+        assert!(
+            said.contains("uv_run") && said.contains("not a property of the header"),
+            "the refusal does not name the declaration or the claim it breaks: {said}"
+        );
+    }
+
+    /// TWO LIBCLANGS NEVER JOIN.
+    #[test]
+    fn a_rebuild_refuses_surfaces_from_two_different_libclangs() {
+        let tc = a_toolchain();
+        let a = surfaces_of("include/uv.h", &[("uv_run", "r")], &[], &[]);
+        let mut b = surfaces_of("src/uv-common.h", &[("uv_stop", "r")], &[], &[]);
+        b.parser = "a different clang".to_string();
+        let mut macros = unchanged_macros(&a);
+        macros.extend(unchanged_macros(&b));
+        let err = rebuild_key(
+            Path::new("src/unit.c"),
+            &tc,
+            None,
+            &hash_bytes(b"own"),
+            &BTreeSet::new(),
+            &["include/uv.h".to_string(), "src/uv-common.h".to_string()],
+            &macros,
+            &[a, b],
+        )
+        .expect_err("identities over two different ASTs were joined");
+        assert!(
+            err.to_string().contains("different libclangs"),
+            "the refusal does not say what differed: {err}"
+        );
+    }
+
+    /// ONE FACT LIST BUILDS BOTH KEYS.
+    ///
+    /// The parsed key and the rebuilt key have to be the same key, and the
+    /// cheapest way for that to stop being true is a second hand-written copy
+    /// of the fact list in one of them. Read from the source, because the
+    /// invariant is about the code rather than about a run: this file must
+    /// contain exactly one `Work::new` for a unit, inside `unit_work`, and
+    /// both callers must go through it.
+    #[test]
+    fn one_fact_list_builds_both_the_parsed_and_the_rebuilt_key() {
+        const SOURCE: &str = include_str!("libclang.rs");
+        // SPLIT, because this test reads the file it is written in. The needle
+        // spelled out here would be one of its own matches - which has now
+        // happened three times in this tree, the last one in 066, where a red
+        // test passed on its first run before anything existed.
+        let needle = format!("{}::{}(", "Work", "new");
+        let builders = SOURCE.matches(needle.as_str()).count();
+        assert_eq!(
+            builders, 1,
+            "a unit's facts are listed in {builders} places, so the parsed and \
+rebuilt keys agree only until one of them is edited"
+        );
+        let callers = [
+            format!("pub fn {}(", "view"),
+            format!("pub fn {}(", "rebuild_key"),
+        ];
+        for caller in &callers {
+            let caller = caller.as_str();
+            let at = SOURCE.find(caller).expect("both callers are in this file");
+            let body: String = SOURCE[at..]
+                .lines()
+                .take_while(|l| *l != "}")
+                .collect::<Vec<&str>>()
+                .join("\n");
+            assert!(
+                body.contains(&format!("{}(", "unit_work")),
+                "{caller} does not build its key through the one fact list"
+            );
+        }
+    }
 
     #[test]
     fn an_anonymous_type_s_position_is_not_in_its_render() {
@@ -1940,24 +2740,39 @@ mod tests {
     #[test]
     fn the_resource_directory_this_route_uses_is_a_fact_in_its_key() {
         const SOURCE: &str = include_str!("libclang.rs");
-        let at = SOURCE.find("pub fn view(").expect("view is in this file");
-        let body = &SOURCE[at..];
         // BY LINES, NOT BY A SEARCH FOR A BRACE ON ITS OWN LINE: half the
         // files in this tree are CRLF, that pattern never matches in one, and
         // the slice then ran to the end of the file - where every word anybody
         // looks for is present somewhere. This test passed while asserting
         // nothing, which is the one outcome this suite may not produce.
-        let body: String = body
-            .lines()
-            .take_while(|l| *l != "}")
-            .collect::<Vec<&str>>()
-            .join("\n");
-        let body = body.as_str();
+        let body_of = |signature: &str| -> String {
+            let at = SOURCE
+                .find(signature)
+                .expect("the function is in this file");
+            SOURCE[at..]
+                .lines()
+                .take_while(|l| *l != "}")
+                .collect::<Vec<&str>>()
+                .join("\n")
+        };
+        // IN TWO HALVES, BECAUSE THE KEY IS NOT BUILT IN `view` ANY MORE.
+        // `rebuild_key` builds the same key without parsing the unit, and both
+        // routes go through `unit_work` so that there is ONE fact list rather
+        // than two that drift. The fact is therefore checked where the list
+        // is, and the second half is what keeps this test honest: if anybody
+        // gives `view` a `Work` of its own again, the list checked above stops
+        // being the list `view` uses, and this goes red rather than passing
+        // about the wrong function.
         assert!(
-            body.contains("key.resource"),
-            "view passes a resource directory into the parse and records no \
-fact about it, so two machines whose clang builtins differ compute the same \
-key over two different ASTs"
+            body_of("fn unit_work(").contains("key.resource"),
+            "the key this route builds records no fact about the resource \
+directory it passes into the parse, so two machines whose clang builtins \
+differ compute the same key over two different ASTs"
+        );
+        assert!(
+            body_of("pub fn view(").contains("unit_work("),
+            "view builds its key somewhere other than unit_work, so the fact \
+list checked above is not the one view uses"
         );
     }
 
@@ -2137,6 +2952,159 @@ answer each other's questions"
         }
         // A machine that HAS a libclang on its loader path will have loaded
         // one of the fallback names, which is not a failure of this test.
+    }
+
+    fn a_record() -> Record {
+        let mut units = BTreeMap::new();
+        units.insert(
+            "src/unix/core.c".to_string(),
+            Recorded {
+                own: hash_bytes(b"own"),
+                identity: hash_bytes(b"key"),
+                own_names: ["uv_loop_t", "uv__queue"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                reads: vec!["include/uv.h".to_string(), "src/uv-common.h".to_string()],
+            },
+        );
+        units.insert(
+            "src/fs-poll.c".to_string(),
+            Recorded {
+                own: hash_bytes(b"own2"),
+                identity: hash_bytes(b"key2"),
+                own_names: BTreeSet::new(),
+                reads: vec!["include/uv.h".to_string()],
+            },
+        );
+        let mut macros = BTreeMap::new();
+        macros.insert("include/uv.h".to_string(), hash_bytes(b"m1"));
+        macros.insert("src/uv-common.h".to_string(), hash_bytes(b"m2"));
+        Record {
+            parser: "libclang.so.21 (clang 21.1.0)".to_string(),
+            resource: Some("/usr/lib/clang/21".to_string()),
+            macros,
+            units,
+        }
+    }
+
+    /// GATE 0 FOR THIS COMMAND, AND IT COMES FIRST.
+    ///
+    /// Every question 067 asks is a comparison between a key rebuilt now and
+    /// a key recorded then. A record that drops a field does not show up as a
+    /// wrong answer: it shows up as a key that MOVED, which is the shape of
+    /// every false finding this project has had. 010 asked whether our own
+    /// keys were stable between two runs before it asked anything about
+    /// missed changes, and this is the same question about the file those
+    /// runs now travel in.
+    ///
+    /// A unit with no own names and one read is in here deliberately: an
+    /// empty set and a one-element list are where a row-per-fact format loses
+    /// the difference between nothing and absent.
+    #[test]
+    fn a_record_reads_back_as_what_was_written() {
+        let before = a_record();
+        let text = before.render().expect("nothing in it holds a tab");
+        let after = Record::parse(&text).expect("what we just wrote is readable");
+
+        assert_eq!(after.parser, before.parser);
+        assert_eq!(after.resource, before.resource);
+        assert_eq!(after.macros, before.macros);
+        assert_eq!(after.units.len(), before.units.len(), "a unit went missing");
+        for (source, was) in &before.units {
+            let now = after.units.get(source).expect("every unit comes back");
+            assert_eq!(&now.own, &was.own, "{source}: own moved through the file");
+            assert_eq!(
+                &now.identity, &was.identity,
+                "{source}: the recorded key moved through the file"
+            );
+            assert_eq!(
+                &now.own_names, &was.own_names,
+                "{source}: the names the use-set closes over moved through the file"
+            );
+            assert_eq!(
+                &now.reads, &was.reads,
+                "{source}: the read list moved through the file"
+            );
+        }
+        // AND RENDERING IT AGAIN IS THE SAME BYTES, which is the half that
+        // catches a field read into the wrong place: a round trip can agree
+        // on every accessor and still not be the same record.
+        assert_eq!(
+            after.render().expect("still renders"),
+            text,
+            "the record does not render to itself"
+        );
+    }
+
+    /// A ROW THAT CANNOT BE READ IS A REFUSAL THAT NAMES THE LINE.
+    ///
+    /// 067 runs this over a hundred commits unattended. A record it cannot
+    /// read has to stop the run and say where, because the alternative - a
+    /// skipped unit - is a question not asked counted as a question answered,
+    /// which `tools/all.sh` exists to prevent.
+    #[test]
+    fn an_unreadable_record_is_refused_and_names_the_line() {
+        let text = a_record().render().expect("renders");
+
+        let no_version = text.lines().skip(1).collect::<Vec<&str>>().join("\n");
+        let why = Record::parse(&no_version).expect_err("not a record");
+        assert!(
+            why.to_string().contains("not a rebuild-check record"),
+            "a file that is not a record should say so: {why}"
+        );
+
+        let bad_identity = text.replace("M\tinclude/uv.h\t", "M\tinclude/uv.h\tnot-a-hash ");
+        let why = Record::parse(&bad_identity).expect_err("that is not an identity");
+        assert!(
+            why.to_string().contains("is not an identity"),
+            "an identity that will not parse should say so: {why}"
+        );
+
+        // A name for a unit that has no row of its own. Dropping it would
+        // narrow that unit's use-set silently, which is the one failure mode
+        // `rebuild_key` cannot detect from the inside.
+        let orphan = format!("{text}N\tsrc/no-such-unit.c\tuv_loop_t\n");
+        let why = Record::parse(&orphan).expect_err("no unit owns that name");
+        assert!(
+            why.to_string().contains("no row of its own"),
+            "a name belonging to no unit should say so: {why}"
+        );
+
+        let unknown = format!("{text}Z\tsomething\telse\n");
+        let why = Record::parse(&unknown).expect_err("no such row");
+        assert!(
+            why.to_string().contains("is not a row this record has"),
+            "a row nobody writes should say so: {why}"
+        );
+    }
+
+    /// A VALUE THAT WOULD NOT READ BACK IS REFUSED ON THE WAY OUT.
+    ///
+    /// The format is one row per fact and the fields are tab separated, so a
+    /// path or a parser string holding a tab would come back as two fields -
+    /// and the failure would surface at the NEXT commit, as a key that moved,
+    /// in a record nobody would think to doubt. Refused where it is written,
+    /// which is the only place the real value is still in hand.
+    #[test]
+    fn a_value_that_would_not_read_back_is_refused_when_written() {
+        let mut record = a_record();
+        record.parser = "libclang\twith a tab".to_string();
+        let why = record.render().expect_err("that cannot be written");
+        assert!(
+            why.to_string().contains("one row per fact"),
+            "it should say why it will not write it: {why}"
+        );
+
+        let mut record = a_record();
+        record
+            .macros
+            .insert("src/a\tfile.h".to_string(), hash_bytes(b"m3"));
+        let why = record.render().expect_err("that cannot be written");
+        assert!(
+            why.to_string().contains("one row per fact"),
+            "a file name with a tab in it should be refused too: {why}"
+        );
     }
 }
 

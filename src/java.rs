@@ -48,7 +48,7 @@ pub use crate::tokens::{describe, Token};
 /// Declared rather than shared with the other front ends: `!` is Rust's and
 /// `:` is Swift's, and a lexer that accepted every language's punctuation
 /// would read a program none of them could have written.
-pub const PUNCT: &str = "{}();[].+,";
+pub const PUNCT: &str = "{}();[].+-*/,";
 
 /// Turn Java source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -139,10 +139,45 @@ literals and `+` and nothing else",
         }
     }
 
+    /// `*` and `/`, which bind tighter than `+` and `-`.
+    ///
+    /// INTEGERS ONLY, AND THAT IS JAVA'S RULE RATHER THAN THIS SUBSET'S: `+`
+    /// is the one operator Java overloads for strings, and `"a" * 2` does not
+    /// compile there either.
+    ///
+    /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
+    /// single loop over all four reads `7 + 5 * 2` as `(7 + 5) * 2` and gets
+    /// 24 where Java gets 17 - and both numbers look like answers.
+    fn term(&mut self) -> Result<Ty, String> {
+        let mut left = self.primary()?;
+        loop {
+            let star = match self.peek() {
+                Some(Token::Punct('*')) => true,
+                Some(Token::Punct('/')) => false,
+                _ => break,
+            };
+            self.at += 1;
+            let right = self.primary()?;
+            if left != Ty::Int || right != Ty::Int {
+                return Err("`*` or `/` is given something that is not an \
+integer. `+` is the only operator Java overloads for strings"
+                    .into());
+            }
+            self.ops.push(if star { Op::MulInt } else { Op::DivInt });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
     /// `a + b + c`, left to right, with the binder deciding what each `+` is.
     fn expr(&mut self) -> Result<Ty, String> {
-        let mut left = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        let mut left = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
             self.at += 1;
             // WHERE THE RIGHT OPERAND'S OPERATIONS BEGIN, because a
             // conversion belonging to the LEFT one is inserted before them
@@ -150,7 +185,20 @@ literals and `+` and nothing else",
             // from the end assumed it was exactly one, which `1 + ("a" +
             // "b")` is not.
             let mark = self.ops.len();
-            let right = self.primary()?;
+            let right = self.term()?;
+            // `-` HAS NO SECOND MEANING, which is the whole difference from
+            // `+` below: there is nothing for the binder to decide, so a
+            // string operand is a refusal rather than a choice.
+            if !plus {
+                if left != Ty::Int || right != Ty::Int {
+                    return Err("`-` is given something that is not an \
+integer. Java does not subtract strings"
+                        .into());
+                }
+                self.ops.push(Op::SubInt);
+                left = Ty::Int;
+                continue;
+            }
             // THE ONE DECISION THIS LAYER MAKES, and the reason a parser
             // cannot lower as it goes: the same `+` is two different
             // operations and only the types say which.

@@ -48,7 +48,7 @@ use crate::tokens::{describe, Token};
 /// The punctuation a Kotlin program in this subset uses. No `[`, `]` or `;`
 /// in the grammar above, and a semicolon is accepted where Java requires
 /// one - which is the difference the parser leans on.
-pub const PUNCT: &str = "{}();.+,";
+pub const PUNCT: &str = "{}();.+-*/,";
 
 /// Turn Kotlin source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -120,9 +120,40 @@ literals and `+` and nothing else",
         }
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `*` and `/`, which bind tighter than `+` and `-`.
+    ///
+    /// Integers only. Kotlin's `/` on two Ints is integer division, the same
+    /// as Java's, and the two share a JVM encoder below this - but the
+    /// REFUSAL is this language's, and the row is about Kotlin.
+    fn term(&mut self) -> Result<Ty, String> {
         let mut left = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let star = match self.peek() {
+                Some(Token::Punct('*')) => true,
+                Some(Token::Punct('/')) => false,
+                _ => break,
+            };
+            self.at += 1;
+            let right = self.primary()?;
+            if left != Ty::Int || right != Ty::Int {
+                return Err("`*` or `/` is given something that is not an \
+integer. Kotlin overloads `+` for strings and neither of these"
+                    .into());
+            }
+            self.ops.push(if star { Op::MulInt } else { Op::DivInt });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    fn expr(&mut self) -> Result<Ty, String> {
+        let mut left = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
             self.at += 1;
             // WHERE THE RIGHT OPERAND'S OPERATIONS BEGIN, because a
             // conversion belonging to the LEFT one is inserted before them
@@ -130,7 +161,17 @@ literals and `+` and nothing else",
             // from the end assumed it was exactly one, which `1 + ("a" +
             // "b")` is not.
             let mark = self.ops.len();
-            let right = self.primary()?;
+            let right = self.term()?;
+            if !plus {
+                if left != Ty::Int || right != Ty::Int {
+                    return Err("`-` is given something that is not an \
+integer. Kotlin does not subtract strings"
+                        .into());
+                }
+                self.ops.push(Op::SubInt);
+                left = Ty::Int;
+                continue;
+            }
             left = match (left, right) {
                 (Ty::Int, Ty::Int) => {
                     self.ops.push(Op::AddInt);

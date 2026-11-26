@@ -30,7 +30,7 @@ use crate::lowering::StackProgram;
 use crate::tokens::Token;
 
 /// The punctuation an ArkTS program in this subset uses.
-pub const PUNCT: &str = "();+,.";
+pub const PUNCT: &str = "();+-*/%,.";
 
 /// Turn ArkTS source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -107,10 +107,48 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `*`, `/` and `%`, which bind tighter than `+` and `-`.
+    ///
+    /// NUMBERS ONLY. ArkTS coerces for `+` the way JavaScript does - that is
+    /// the line `crate::python` refuses to write - but `"a" * 2` is NaN
+    /// rather than a string, and this form has no NaN, so it is refused.
+    fn term(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
         let mut left = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let which = match self.peek() {
+                Some(Token::Punct('*')) => '*',
+                Some(Token::Punct('/')) => '/',
+                Some(Token::Punct('%')) => '%',
+                _ => break,
+            };
+            self.at += 1;
+            let right = self.primary()?;
+            if left != Ty::Int || right != Ty::Int {
+                return Err(format!(
+                    "`{which}` is given something that is not a number. \
+ArkTS would make it NaN, and this form has no NaN to hold"
+                ));
+            }
+            self.ops.push(match which {
+                '*' => Op::MulInt,
+                '%' => Op::RemInt,
+                _ => Op::DivInt,
+            });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    fn expr(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
             self.at += 1;
             // WHERE THE RIGHT OPERAND'S OPERATIONS BEGIN. A conversion that
             // belongs to the LEFT operand has to be inserted before them,
@@ -118,7 +156,20 @@ impl<'a> Reader<'a> {
             // `1 + ("a" + "b")` is three - so this is a mark rather than a
             // count backwards from the end.
             let mark = self.ops.len();
-            let right = self.primary()?;
+            let right = self.term()?;
+            // `-` DOES NOT COERCE EVEN HERE. ArkTS turns `"a" - 1` into NaN
+            // rather than a string, so unlike `+` there is nothing for the
+            // binder to choose and a string operand is a refusal.
+            if !plus {
+                if left != Ty::Int || right != Ty::Int {
+                    return Err("`-` is given something that is not a \
+number. ArkTS would make it NaN, and this form has no NaN to hold"
+                        .into());
+                }
+                self.ops.push(Op::SubInt);
+                left = Ty::Int;
+                continue;
+            }
             left = match (left, right) {
                 (Ty::Int, Ty::Int) => {
                     self.ops.push(Op::AddInt);
@@ -156,29 +207,38 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         ops: Vec::new(),
     };
 
-    // TOP LEVEL, like Swift's and unlike the other eight.
-    r.word("print")?;
-    r.punct('(')?;
-    let t = r.expr()?;
-    if matches!(r.peek(), Some(Token::Punct(','))) {
-        return Err("`print` is given more than one argument. This subset \
+    // TOP LEVEL, like Swift's and unlike the other eight - and ONE STATEMENT
+    // AFTER ANOTHER. This read exactly one `print` and refused whatever
+    // followed, which is what stopped a five-line calculator from compiling
+    // with a front end that had every operator it needed.
+    let mut statements = 0usize;
+    while r.at < tokens.len() {
+        r.word("print")?;
+        r.punct('(')?;
+        let t = r.expr()?;
+        if matches!(r.peek(), Some(Token::Punct(','))) {
+            return Err("`print` is given more than one argument. This subset \
 takes one, and joins with `+` where Swift separates"
+                .into());
+        }
+        r.punct(')')?;
+        // TypeScript's semicolon is optional.
+        if matches!(r.peek(), Some(Token::Punct(';'))) {
+            r.at += 1;
+        }
+        // `print` CONVERTS WHAT IT IS GIVEN, as JavaScript's does.
+        if t == Ty::Int {
+            r.ops.push(Op::IntToStr);
+        }
+        r.ops.push(Op::PrintLine);
+        statements += 1;
+    }
+    if statements == 0 {
+        return Err("the program has no statements, so it prints nothing and \
+a gate over its output would pass on an empty file"
             .into());
     }
-    r.punct(')')?;
-    // TypeScript's semicolon is optional.
-    if matches!(r.peek(), Some(Token::Punct(';'))) {
-        r.at += 1;
-    }
-    if r.at != tokens.len() {
-        return Err("this subset reads one `print` and found more after it".into());
-    }
-    // `print` CONVERTS WHAT IT IS GIVEN, as JavaScript's does.
-    if t == Ty::Int {
-        r.ops.push(Op::IntToStr);
-    }
     let mut ops = r.ops;
-    ops.push(Op::PrintLine);
     ops.push(Op::Return);
     Ok(StackProgram {
         name: "arkts".into(),
@@ -252,16 +312,28 @@ mod tests {
         let e = compile("console.log(\"x\")").expect_err("not `print`");
         assert!(e.contains("expected `print`"), "{e}");
 
-        let e = compile("print(\"x\") print(\"y\")").expect_err("one statement");
-        assert!(e.contains("one `print`"), "{e}");
+        // TWO STATEMENTS NOW COMPILE, and this assertion used to be that
+        // they could not. A test of a limit has to go when the limit does,
+        // or the suite asserts the absence of work that is finished.
+        let two = compile("print(\"x\");\nprint(\"y\");").expect("two statements");
+        assert_eq!(
+            two.ops.iter().filter(|o| matches!(o, crate::lowering::Op::PrintLine)).count(),
+            2,
+            "two statements have to become two: {:?}",
+            two.ops
+        );
 
         // `print` CONVERTS ITS ARGUMENT, as JavaScript's does, so a number
         // on its own is legal and the binder owes the conversion.
         let p = compile("print(3 + 4)").expect("print converts");
         assert!(p.ops.contains(&Op::IntToStr), "{:?}", p.ops);
 
+        // AN EMPTY PROGRAM IS STILL REFUSED, and the sentence changed when
+        // the statement loop arrived: there is no first `print` to expect any
+        // more, there are no statements at all. The refusal is what this
+        // asserts, not the wording of the old one.
         let e = compile("").expect_err("nothing at all");
-        assert!(e.contains("expected `print`"), "{e}");
+        assert!(e.contains("no statements"), "{e}");
     }
 
     #[test]

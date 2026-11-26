@@ -45,7 +45,7 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Go program in this subset uses.
-pub const PUNCT: &str = "{}()+,.";
+pub const PUNCT: &str = "{}()+-*/,.";
 
 /// Turn Go source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -130,31 +130,75 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `*` and `/`, which bind tighter than `+` and `-`.
+    ///
+    /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
+    /// single loop over all four reads `7 + 5 * 2` as `(7 + 5) * 2` and gets
+    /// 24 where Go gets 17 - and both numbers look like answers.
+    fn term(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let star = match self.peek() {
+                Some(Token::Punct('*')) => true,
+                Some(Token::Punct('/')) => false,
+                _ => break,
+            };
             self.at += 1;
             let (b, tb) = self.primary()?;
-            // GO DOES NOT CONVERT. `"a" + 1` is a compile error in Go and a
-            // concatenation in Java, on the same characters - which is the
-            // one place this subset can show the two languages apart.
-            if ta != tb {
-                return Err(format!(
-                    "`+` is given a {} and a {}. Go has no implicit \
+            self.ints(ta, tb)?;
+            let dst = self.fresh()?;
+            self.ops.push(if star {
+                RegOp::Mul { dst, a, b }
+            } else {
+                RegOp::Div { dst, a, b }
+            });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// The one type rule these four operators share, in one place so that
+    /// four operators cannot grow three different messages about it.
+    fn ints(&self, ta: Ty, tb: Ty) -> Result<(), String> {
+        // GO DOES NOT CONVERT. `"a" + 1` is a compile error in Go and a
+        // concatenation in Java, on the same characters - which is the one
+        // place this subset can show the two languages apart.
+        if ta != tb {
+            return Err(format!(
+                "an operator is given a {} and a {}. Go has no implicit \
 conversion between them, so this does not compile - Java would join them, \
 which is the difference between the two front ends rather than a limit of \
 this one",
-                    name_of(ta),
-                    name_of(tb)
-                ));
-            }
-            if ta == Ty::Str {
-                return Err("`+` on two strings needs a call into the C \
+                name_of(ta),
+                name_of(tb)
+            ));
+        }
+        if ta == Ty::Str {
+            return Err("arithmetic on two strings needs a call into the C \
 library, which this subset does not make. Integers only"
-                    .into());
-            }
+                .into());
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
+            self.at += 1;
+            let (b, tb) = self.term()?;
+            self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(RegOp::Add { dst, a, b });
+            self.ops.push(if plus {
+                RegOp::Add { dst, a, b }
+            } else {
+                RegOp::Sub { dst, a, b }
+            });
             a = dst;
             ta = Ty::Int;
         }
@@ -188,21 +232,22 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     r.punct(')')?;
     r.punct('{')?;
 
+    // ONE CALL PER STATEMENT. This refused the second `print` outright -
+    // "this subset makes one call" - on the grounds that one format string
+    // lived in v0. It still does: the format is rebuilt per statement and
+    // written to v0 again, and because the operations run in order each call
+    // reads it straight after the `Str` that wrote it.
     let mut statements = 0usize;
-    let mut format = String::new();
-    let mut args: Vec<Reg> = Vec::new();
+    let mut ops: Vec<RegOp> = Vec::new();
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
         }
-        if statements == 1 {
-            // One call, because the format string is built once and lives in
-            // v0. A second `print` would need a second format and a second
-            // call, which is more machinery than the subset has earned.
-            return Err("a second `print`. This subset makes one call".into());
-        }
         r.word("print")?;
         r.punct('(')?;
+        r.ops.clear();
+        let mut format = String::new();
+        let mut args: Vec<Reg> = Vec::new();
         loop {
             let (reg, ty) = r.expr()?;
             // THE FORMAT IS BUILT FROM THE TYPES, which is what a `print`
@@ -223,6 +268,18 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         if matches!(r.peek(), Some(Token::Punct(';'))) {
             r.at += 1;
         }
+        format.push('\n');
+        ops.push(RegOp::Str {
+            dst: 0,
+            text: format,
+        });
+        ops.extend(r.ops.drain(..));
+        let mut call_args = vec![0u8];
+        call_args.extend(args);
+        ops.push(RegOp::Call {
+            name: "printf".into(),
+            args: call_args,
+        });
         statements += 1;
     }
     r.punct('}')?;
@@ -238,21 +295,6 @@ row it would satisfy asks what it printed"
             .into());
     }
 
-    // The format string goes in v0, ahead of everything the body produced,
-    // because `printf` wants it first and the register form names its
-    // operands rather than ordering them.
-    format.push('\n');
-    let mut ops = vec![RegOp::Str {
-        dst: 0,
-        text: format,
-    }];
-    ops.extend(r.ops);
-    let mut call_args = vec![0u8];
-    call_args.extend(args);
-    ops.push(RegOp::Call {
-        name: "printf".into(),
-        args: call_args,
-    });
     ops.push(RegOp::Return { status: 0 });
 
     Ok(RegisterProgram {
@@ -318,9 +360,16 @@ System.out.println(\"a\" + 1); } }",
             .expect_err("string addition needs a call");
         assert!(e.contains("Integers only"), "{e}");
 
-        let e = compile("package main\nfunc main() { print(\"x\") print(\"y\") }")
-            .expect_err("one call only");
-        assert!(e.contains("one call"), "{e}");
+        // TWO STATEMENTS NOW COMPILE, and this assertion used to be that
+        // they could not. A test of a limit has to go when the limit does,
+        // or the suite asserts the absence of work that is finished.
+        let two = compile("package main\nfunc main() { print(\"x\") print(\"y\") }").expect("two statements");
+        assert_eq!(
+            two.ops.iter().filter(|o| matches!(o, RegOp::Call { .. })).count(),
+            2,
+            "two statements have to become two: {:?}",
+            two.ops
+        );
 
         let e = compile("package main\nfunc main() { }").expect_err("prints nothing");
         assert!(e.contains("prints nothing"), "{e}");

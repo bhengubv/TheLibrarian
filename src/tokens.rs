@@ -28,11 +28,33 @@ pub enum Token {
     Punct(char),
 }
 
+/// Which comment syntax a language has.
+///
+/// A PARAMETER AND NOT A CONSTANT, because the two choices CONFLICT. `//`
+/// opens a comment in every C-shaped language here and is FLOOR DIVISION in
+/// Python, so a lexer that reads `//` as a comment turns `str(7 // 5)` into
+/// `str(7` and then refuses the program for an unclosed call - a confusing
+/// error about a correct line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Comments {
+    /// `//` to the end of the line, and `/* ... */`.
+    Slashes,
+    /// `#` to the end of the line. `//` is left alone, as two punctuation
+    /// characters for the parser to make what it likes of.
+    Hash,
+}
+
 /// Turn source into tokens, accepting only the punctuation named.
 ///
-/// Both comment forms are read past, because a program with a comment in it
-/// is an ordinary program and refusing one would be a surprising limit.
+/// Both C-shaped comment forms are read past, because a program with a
+/// comment in it is an ordinary program and refusing one would be a
+/// surprising limit.
 pub fn lex(src: &str, punct: &str) -> Result<Vec<Token>, String> {
+    lex_with(src, punct, Comments::Slashes)
+}
+
+/// As [`lex`], with the comment syntax named.
+pub fn lex_with(src: &str, punct: &str, comments: Comments) -> Result<Vec<Token>, String> {
     let b: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut out = Vec::new();
@@ -42,13 +64,19 @@ pub fn lex(src: &str, punct: &str) -> Result<Vec<Token>, String> {
             i += 1;
             continue;
         }
-        if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+        if comments == Comments::Hash && c == '#' {
             while i < b.len() && b[i] != '\n' {
                 i += 1;
             }
             continue;
         }
-        if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+        if comments == Comments::Slashes && c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if comments == Comments::Slashes && c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
             let mut j = i + 2;
             loop {
                 if j + 1 >= b.len() {
@@ -164,6 +192,34 @@ mod tests {
     fn an_unterminated_literal_or_comment_is_refused() {
         assert!(lex("\"open", "").expect_err("no quote").contains("never closed"));
         assert!(lex("/* open", "").expect_err("no close").contains("never closed"));
+    }
+
+    /// THE TWO SYNTAXES CONFLICT AND THAT IS WHY IT IS A PARAMETER. The
+    /// same four characters are a comment in one language and an operator in
+    /// the other, and getting it wrong is silent: `7 // 5` becomes `7`.
+    #[test]
+    fn python_divides_where_the_others_comment() {
+        assert_eq!(
+            lex_with("7 // 5", "/", Comments::Hash).expect("lexes"),
+            vec![
+                Token::Int(7),
+                Token::Punct('/'),
+                Token::Punct('/'),
+                Token::Int(5)
+            ]
+        );
+        assert_eq!(
+            lex_with("7 // 5", "/", Comments::Slashes).expect("lexes"),
+            vec![Token::Int(7)]
+        );
+        assert_eq!(
+            lex_with("# a\nx", "", Comments::Hash).expect("lexes"),
+            vec![Token::Word("x".into())]
+        );
+        // And `#` is not a comment for the others, where it is Rust's
+        // attribute sigil and must be refused rather than skipped.
+        let e = lex_with("# a", "", Comments::Slashes).expect_err("not declared");
+        assert!(e.contains("not a character this reads"), "{e}");
     }
 
     #[test]

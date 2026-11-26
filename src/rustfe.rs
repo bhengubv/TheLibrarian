@@ -31,15 +31,19 @@
 //! ```text
 //! fn main() {
 //!     println!("TEXT {} TEXT", EXPR, ...);
+//!     ... as many as you like
 //! }
 //! ```
+//!
+//! where EXPR is integer arithmetic over `+ - * /` with the usual
+//! precedence and parentheses.
 
 use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Rust program in this subset uses. `!` is the one no
 /// other front end here declares.
-pub const PUNCT: &str = "{}();!+,.";
+pub const PUNCT: &str = "{}();!+-*/%,.";
 
 /// Turn Rust source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -120,19 +124,74 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `*`, `/` and `%`, which bind tighter than `+` and `-`.
+    ///
+    /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
+    /// single loop over all four operators reads `7 + 5 * 2` as `(7 + 5) * 2`
+    /// and gets 24 where Rust gets 17 - and both numbers look like answers.
+    fn term(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let op = match self.peek() {
+                Some(Token::Punct('*')) => '*',
+                Some(Token::Punct('/')) => '/',
+                Some(Token::Punct('%')) => '%',
+                _ => break,
+            };
             self.at += 1;
             let (b, tb) = self.primary()?;
-            if ta != tb || ta == Ty::Str {
-                return Err("`+` on anything but two integers. Rust has no \
-implicit conversion either, and `String + &str` needs an owned left operand \
-this subset cannot make"
-                    .into());
-            }
+            self.ints(ta, tb, op)?;
             let dst = self.fresh()?;
-            self.ops.push(RegOp::Add { dst, a, b });
+            self.ops.push(match op {
+                '*' => RegOp::Mul { dst, a, b },
+                // `%` IS NOT IN THE REGISTER FORM. It is in the stack form
+                // because ArkTS needs it to divide integers at all, and
+                // nothing on this side has asked for it - so it is refused by
+                // name rather than quietly turned into a division.
+                '%' => {
+                    return Err("`%` is not an operator this front end lowers \
+yet. The register form has no remainder, and turning it into a division would \
+compute something else"
+                        .into())
+                }
+                _ => RegOp::Div { dst, a, b },
+            });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// The one type rule these operators have, in one place so that four
+    /// operators cannot end up with three different messages about it.
+    fn ints(&self, ta: Ty, tb: Ty, op: char) -> Result<(), String> {
+        if ta != tb || ta == Ty::Str {
+            return Err(format!(
+                "`{op}` on anything but two integers. Rust has no implicit \
+conversion either, and `String + &str` needs an owned left operand this \
+subset cannot make"
+            ));
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.term()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Punct('+')) => '+',
+                Some(Token::Punct('-')) => '-',
+                _ => break,
+            };
+            self.at += 1;
+            let (b, tb) = self.term()?;
+            self.ints(ta, tb, op)?;
+            let dst = self.fresh()?;
+            self.ops.push(if op == '+' {
+                RegOp::Add { dst, a, b }
+            } else {
+                RegOp::Sub { dst, a, b }
+            });
             a = dst;
             ta = Ty::Int;
         }
@@ -156,36 +215,89 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     r.punct(')')?;
     r.punct('{')?;
 
-    r.word("println")?;
-    // THE `!` IS THE POINT. Without it this is a call to a function called
-    // `println`, which Rust does not have, and the error should say so
-    // rather than compiling something else.
-    r.punct('!').map_err(|_| {
-        "`println` without `!`. It is a macro, and a function of that name \
-does not exist".to_string()
-    })?;
-    r.punct('(')?;
+    // ONE STATEMENT AT A TIME UNTIL `main` CLOSES. This read exactly one
+    // `println!` and then demanded the closing brace, which is why a
+    // five-line calculator could not be compiled by a front end that had
+    // every operator it needed but no second statement.
+    //
+    // REGISTER 0 IS THE FORMAT STRING, REUSED PER STATEMENT. The operations
+    // run in order and each `Call` reads 0 immediately after the `Str` that
+    // wrote it, so one slot serves every line; `fresh` starts at 1 and the
+    // argument registers are never reused, which keeps `check` able to say
+    // that nothing reads an unwritten register.
+    let mut ops: Vec<RegOp> = Vec::new();
+    while !matches!(r.peek(), Some(Token::Punct('}'))) {
+        r.word("println")?;
+        // THE `!` IS THE POINT. Without it this is a call to a function
+        // called `println`, which Rust does not have, and the error should
+        // say so rather than compiling something else.
+        r.punct('!').map_err(|_| {
+            "`println` without `!`. It is a macro, and a function of that \
+name does not exist".to_string()
+        })?;
+        r.punct('(')?;
 
-    let template = match r.peek().cloned() {
-        Some(Token::Str(s)) => {
+        let template = match r.peek().cloned() {
+            Some(Token::Str(s)) => {
+                r.at += 1;
+                s
+            }
+            other => {
+                return Err(format!(
+                    "`println!` wants a format literal first, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+
+        r.ops.clear();
+        let mut args: Vec<(Reg, Ty)> = Vec::new();
+        while matches!(r.peek(), Some(Token::Punct(','))) {
             r.at += 1;
-            s
+            args.push(r.expr()?);
         }
-        other => {
-            return Err(format!(
-                "`println!` wants a format literal first, found {}",
-                describe(other.as_ref())
-            ))
-        }
-    };
+        r.punct(')')?;
+        r.punct(';')?;
 
-    let mut args: Vec<(Reg, Ty)> = Vec::new();
-    while matches!(r.peek(), Some(Token::Punct(','))) {
-        r.at += 1;
-        args.push(r.expr()?);
+        // THE FORMAT IS THE PROGRAMMER'S AND THE HOLES ARE COUNTED. A `{}`
+        // with no argument, or an argument with no `{}`, is a compile error
+        // in Rust and is one here.
+        let holes = template.matches("{}").count();
+        if holes != args.len() {
+            return Err(format!(
+                "the format has {holes} `{{}}` and {} argument(s) follow it. \
+Rust checks this at compile time and so does this",
+                args.len()
+            ));
+        }
+        let mut format = String::new();
+        let mut rest = template.as_str();
+        for (_, ty) in &args {
+            let at = rest.find("{}").expect("counted above");
+            format.push_str(&rest[..at]);
+            format.push_str(match ty {
+                Ty::Int => "%d",
+                Ty::Str => "%s",
+            });
+            rest = &rest[at + 2..];
+        }
+        format.push_str(rest);
+        // `println!` ends the line; `print!` would not, and this subset has
+        // only the one.
+        format.push('\n');
+
+        ops.push(RegOp::Str {
+            dst: 0,
+            text: format,
+        });
+        ops.extend(r.ops.drain(..));
+        let mut call_args = vec![0u8];
+        call_args.extend(args.iter().map(|(r, _)| *r));
+        ops.push(RegOp::Call {
+            name: "printf".into(),
+            args: call_args,
+        });
     }
-    r.punct(')')?;
-    r.punct(';')?;
     r.punct('}')?;
     if r.at != tokens.len() {
         return Err(format!(
@@ -193,45 +305,11 @@ does not exist".to_string()
             tokens.len() - r.at
         ));
     }
-
-    // THE FORMAT IS THE PROGRAMMER'S AND THE HOLES ARE COUNTED. A `{}` with
-    // no argument, or an argument with no `{}`, is a compile error in Rust
-    // and is one here.
-    let holes = template.matches("{}").count();
-    if holes != args.len() {
-        return Err(format!(
-            "the format has {holes} `{{}}` and {} argument(s) follow it. \
-Rust checks this at compile time and so does this",
-            args.len()
-        ));
+    if ops.is_empty() {
+        return Err("`main` has no statements, so this program prints nothing \
+and a gate over its output would pass on an empty file"
+            .into());
     }
-    let mut format = String::new();
-    let mut rest = template.as_str();
-    for (_, ty) in &args {
-        let at = rest.find("{}").expect("counted above");
-        format.push_str(&rest[..at]);
-        format.push_str(match ty {
-            Ty::Int => "%d",
-            Ty::Str => "%s",
-        });
-        rest = &rest[at + 2..];
-    }
-    format.push_str(rest);
-    // `println!` ends the line; `print!` would not, and this subset has only
-    // the one.
-    format.push('\n');
-
-    let mut ops = vec![RegOp::Str {
-        dst: 0,
-        text: format,
-    }];
-    ops.extend(r.ops);
-    let mut call_args = vec![0u8];
-    call_args.extend(args.iter().map(|(r, _)| *r));
-    ops.push(RegOp::Call {
-        name: "printf".into(),
-        args: call_args,
-    });
     ops.push(RegOp::Return { status: 0 });
 
     Ok(RegisterProgram {

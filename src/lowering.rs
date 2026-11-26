@@ -182,6 +182,28 @@ pub enum Op {
     Str(String),
     /// Pop two integers, push their sum.
     AddInt,
+    /// Pop two integers, push the second minus the first.
+    ///
+    /// THE ORDER MATTERS AND IT IS THE ONE EVERY STACK MACHINE USES: the left
+    /// operand is pushed first, so it is the DEEPER of the two. `AddInt` and
+    /// a multiplication can be written either way round and nobody notices;
+    /// these three cannot, and a calculator printing `5 - 7` for `7 - 5` is
+    /// the whole reason this gate computes rather than prints.
+    SubInt,
+    /// Pop two integers, push their product.
+    MulInt,
+    /// Pop two integers, push the second divided by the first, truncated
+    /// toward zero.
+    DivInt,
+    /// Pop two integers, push the remainder of the second divided by the
+    /// first.
+    ///
+    /// Here because ArkTS divides the way TypeScript does - 7 / 5 is 1.4 - so
+    /// an ArkTS program that wants the integer takes the remainder off first.
+    /// Our forms carry no floats at all, and emitting a truncating divide for
+    /// a language whose `/` is not one would print 1 here and 1.4 on the real
+    /// Ark virtual machine, which is the runtime that judges it.
+    RemInt,
     /// Pop an integer, push its decimal text.
     IntToStr,
     /// Pop two strings, push the second followed by the first.
@@ -242,7 +264,12 @@ impl StackProgram {
         for (i, op) in self.ops.iter().enumerate() {
             let (pops, pushes) = match op {
                 Op::Int(_) | Op::Str(_) => (0, 1),
-                Op::AddInt | Op::Concat => (2, 1),
+                Op::AddInt
+                | Op::SubInt
+                | Op::MulInt
+                | Op::DivInt
+                | Op::RemInt
+                | Op::Concat => (2, 1),
                 Op::IntToStr => (1, 1),
                 Op::PrintLine => (1, 0),
                 Op::Return => (0, 0),
@@ -293,6 +320,16 @@ pub enum RegOp {
     Str { dst: Reg, text: String },
     /// `dst = a + b`, as integers.
     Add { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a - b`, as integers.
+    Sub { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a * b`, as integers.
+    Mul { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a / b`, as integers, truncated toward zero.
+    ///
+    /// DIVISION BY ZERO IS NOT CHECKED HERE and the machine traps on it, which
+    /// is what C does with the same program. Said rather than left to be
+    /// discovered: this form has no way to raise anything.
+    Div { dst: Reg, a: Reg, b: Reg },
     /// Call a function the linker will resolve, with these registers as its
     /// arguments in order. The result is discarded.
     ///
@@ -349,7 +386,10 @@ impl RegisterProgram {
         for o in &self.ops {
             match o {
                 RegOp::Int { dst, .. } | RegOp::Str { dst, .. } => seen(*dst),
-                RegOp::Add { dst, a, b } => {
+                RegOp::Add { dst, a, b }
+                | RegOp::Sub { dst, a, b }
+                | RegOp::Mul { dst, a, b }
+                | RegOp::Div { dst, a, b } => {
                     seen(*dst);
                     seen(*a);
                     seen(*b);
@@ -389,6 +429,13 @@ runs and prints something"
                 RegOp::Add { dst, a, b } => {
                     read(*a, &written, "an addition")?;
                     read(*b, &written, "an addition")?;
+                    written[*dst as usize] = true;
+                }
+                RegOp::Sub { dst, a, b }
+                | RegOp::Mul { dst, a, b }
+                | RegOp::Div { dst, a, b } => {
+                    read(*a, &written, "an arithmetic operation")?;
+                    read(*b, &written, "an arithmetic operation")?;
                     written[*dst as usize] = true;
                 }
                 RegOp::Call { name, args } => {

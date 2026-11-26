@@ -114,6 +114,38 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
                 text.push_str(&format!("  addq {}(%rbp), %rax\n", slot(*b)));
                 text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
             }
+            // THE LEFT OPERAND GOES IN %rax AND THE RIGHT IS SUBTRACTED FROM
+            // IT. `subq b, a` is a - b in AT&T order, which is the order a
+            // calculator printing `7 - 5 = 2` depends on and the one that
+            // reads backwards to anybody used to Intel syntax.
+            RegOp::Sub { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax\n", slot(*a)));
+                text.push_str(&format!("  subq {}(%rbp), %rax\n", slot(*b)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
+            // `imulq src, dst` is the two-operand form, which takes its
+            // destination in a register - the one-operand `imulq` would write
+            // %rdx:%rax and clobber a register this frame is using.
+            RegOp::Mul { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax\n", slot(*a)));
+                text.push_str(&format!("  imulq {}(%rbp), %rax\n", slot(*b)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
+            // DIVISION IS THE ONE THAT NEEDS A SECOND REGISTER. `idivq`
+            // divides %rdx:%rax, so the high half has to be the sign
+            // extension of the low one or the quotient is nonsense - `cqto`
+            // is that sign extension, and leaving it out is the classic way
+            // to get a correct-looking divide that is wrong for negatives.
+            //
+            // A zero divisor traps, the same as the C program would. This
+            // form has no way to raise anything, which is said here rather
+            // than left to be found.
+            RegOp::Div { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax\n", slot(*a)));
+                text.push_str("  cqto\n");
+                text.push_str(&format!("  idivq {}(%rbp)\n", slot(*b)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
             RegOp::Call { name, args } => {
                 if args.len() > ARG_REGISTERS.len() {
                     return Err(format!(

@@ -386,13 +386,34 @@ fn through(
 /// objects from `gcc`, `rustc`, `swiftc` and `go tool compile`. But a row
 /// should use the strongest input available to it, and for C, C++ and C# that
 /// is the real front end in this tree.
-pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
+/// AND IT TAKES A REAL SOURCE FILE NOW. `source` is the text of a file the
+/// caller named; `None` keeps the snippet beside each front end, which is what
+/// `tools/emitter.sh` asks for.
+///
+/// WHY THAT MATTERED. Every front end here already had `compile(text)`, and
+/// seven of the ten languages could only ever be handed a constant written
+/// beside the encoder - Rust's is `println!("librarian {}", 3 + 4)`. So the
+/// gate could be ten green rows while nothing in the tree had read a line of
+/// anybody's Rust, Swift, Go, Java, Kotlin, Python or ArkTS. Ten rows about
+/// ten snippets is not ten languages, and the only way to find out what these
+/// front ends do not cover is to give them somebody's real program.
+pub fn emit_cmd(
+    language: &str,
+    out: &std::path::Path,
+    source: Option<&str>,
+) -> Result<(), String> {
     match language {
-        "c" => through(C_SOURCE, "c", out, crate::cc::driver::run, &[]),
-        "c++" | "cpp" | "cxx" => {
-            through(CXX_SOURCE, "cpp", out, crate::cxx::driver::run, &[])
+        "c" => through(source.unwrap_or(C_SOURCE), "c", out, crate::cc::driver::run, &[]),
+        "c++" | "cpp" | "cxx" => through(
+            source.unwrap_or(CXX_SOURCE),
+            "cpp",
+            out,
+            crate::cxx::driver::run,
+            &[],
+        ),
+        "c#" | "cs" => {
+            through(source.unwrap_or(CS_SOURCE), "cs", out, crate::cs::driver::run, &[])
         }
-        "c#" | "cs" => through(CS_SOURCE, "cs", out, crate::cs::driver::run, &[]),
         // A ROW HAS TO TELL ITS LANGUAGE FROM THE ONE BESIDE IT.
         //
         // These three passed, through `crate::x64`, on a program this tree
@@ -405,13 +426,14 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
         // number where Java's joins them, on the same characters - which is
         // what makes this a question about Go.
         "go" => {
-            let program = crate::go::compile(crate::go::DEMO)?;
+            let text = source.unwrap_or(crate::go::DEMO);
+            let program = crate::go::compile(text)?;
             emit_machine_code(&program, out)?;
             println!(
                 "wrote {} - {} operation(s) from {} line(s) of Go",
                 out.display(),
                 program.ops.len(),
-                crate::go::DEMO.lines().count()
+                text.lines().count()
             );
             Ok(())
         }
@@ -421,24 +443,26 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
         // Swift puts the separator its own `print` documents between them.
         // One encoder, four questions.
         "rust" => {
-            let program = crate::rustfe::compile(crate::rustfe::DEMO)?;
+            let text = source.unwrap_or(crate::rustfe::DEMO);
+            let program = crate::rustfe::compile(text)?;
             emit_machine_code(&program, out)?;
             println!(
                 "wrote {} - {} operation(s) from {} line(s) of Rust",
                 out.display(),
                 program.ops.len(),
-                crate::rustfe::DEMO.lines().count()
+                text.lines().count()
             );
             Ok(())
         }
         "swift" => {
-            let program = crate::swift::compile(crate::swift::DEMO)?;
+            let text = source.unwrap_or(crate::swift::DEMO);
+            let program = crate::swift::compile(text)?;
             emit_machine_code(&program, out)?;
             println!(
                 "wrote {} - {} operation(s) from {} line(s) of Swift",
                 out.display(),
                 program.ops.len(),
-                crate::swift::DEMO.lines().count()
+                text.lines().count()
             );
             Ok(())
         }
@@ -451,7 +475,9 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .ok_or("the output needs a name: a JVM class has to match its file")?;
-            let program = crate::java::compile(&crate::java::demo(&name))?;
+            let own = crate::java::demo(&name);
+            let text = source.unwrap_or(&own);
+            let program = crate::java::compile(text)?;
             let (class, pool) = crate::jvm::encode(&program)?;
             let bytes = class.write_with(pool);
             std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -460,7 +486,7 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 out.display(),
                 bytes.len(),
                 program.ops.len(),
-                crate::java::demo(&name).lines().count()
+                text.lines().count()
             );
             Ok(())
         }
@@ -472,7 +498,8 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .ok_or("the output needs a name: a JVM class has to match its file")?;
-            let program = crate::kotlin::compile(crate::kotlin::DEMO, &name)?;
+            let text = source.unwrap_or(crate::kotlin::DEMO);
+            let program = crate::kotlin::compile(text, &name)?;
             let (class, pool) = crate::jvm::encode(&program)?;
             let bytes = class.write_with(pool);
             std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -481,7 +508,7 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 out.display(),
                 bytes.len(),
                 program.ops.len(),
-                crate::kotlin::DEMO.lines().count()
+                text.lines().count()
             );
             Ok(())
         }
@@ -491,7 +518,8 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "m".into());
             let _ = &name;
-            let program = crate::python::compile(crate::python::DEMO)?;
+            let text = source.unwrap_or(crate::python::DEMO);
+            let program = crate::python::compile(text)?;
             let code = crate::pycode::encode(&program)?;
             // THE SOURCE THIS CLAIMS TO BE THE COMPILATION OF. A hash-based
             // `.pyc` keys on it, and a file naming a source it is not the
@@ -505,7 +533,7 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 // THE SOURCE THIS IS THE COMPILATION OF, now that there
                 // is one. It used to be a line of Python written beside the
                 // encoder to stand in for the program nobody could read.
-                crate::python::DEMO.as_bytes(),
+                text.as_bytes(),
                 &code,
                 crate::pyc::Layout::Py311To313,
             );
@@ -526,7 +554,8 @@ pub fn emit_cmd(language: &str, out: &std::path::Path) -> Result<(), String> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "m".into());
             let _ = &name;
-            let program = crate::arkts::compile(crate::arkts::DEMO)?;
+            let text = source.unwrap_or(crate::arkts::DEMO);
+            let program = crate::arkts::compile(text)?;
             let file = crate::arkbc::file(&program)?;
             let bytes = file.write()?;
             std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -596,7 +625,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&out);
-        let r = emit_cmd(language, &out);
+        let r = emit_cmd(language, &out, None);
         let wrote = out.exists();
         let _ = std::fs::remove_file(&out);
         r?;
@@ -661,7 +690,7 @@ mod tests {
     #[test]
     fn a_language_outside_the_ten_is_refused_by_name() {
         let out = std::env::temp_dir().join("librarian-emit-eleventh.out");
-        let e = emit_cmd("fortran", &out).expect_err("not one of the ten");
+        let e = emit_cmd("fortran", &out, None).expect_err("not one of the ten");
         assert!(e.contains("not one of the ten"), "{e}");
     }
 

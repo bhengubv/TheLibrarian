@@ -40,11 +40,14 @@ use crate::tokens::Token;
 /// No `;` and no `:`. The colon's absence is deliberate: it is how a block
 /// opens, and a program with one is outside this subset, so it is refused at
 /// the character rather than parsed into something else.
-pub const PUNCT: &str = "()+,.";
+pub const PUNCT: &str = "()+-*/%,.";
 
 /// Turn Python source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    crate::tokens::lex(src, PUNCT)
+    // `#` COMMENTS AND `//` AS AN OPERATOR, which is one decision and not
+        // two: the shared lexer reads `//` as a line comment for every other
+        // language here, and in Python it is floor division.
+    crate::tokens::lex_with(src, PUNCT, crate::tokens::Comments::Hash)
 }
 
 /// What an expression evaluates to.
@@ -130,12 +133,80 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `*`, `//` and `%`, which bind tighter than `+` and `-`.
+    ///
+    /// `//` IS ONE OPERATOR SPELLED WITH TWO CHARACTERS and the lexer hands
+    /// them over separately, because in Python `//` is not a comment.
+    ///
+    /// A LONE `/` IS REFUSED BY NAME. Python's `/` is true division and
+    /// returns a float - `7 / 5` is 1.4 - and the stack form holds integers
+    /// only. Truncating it silently would compile a program that prints 1
+    /// where Python prints 1.4, which is a different program wearing the same
+    /// source.
+    fn term(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
         let mut left = self.primary()?;
-        while matches!(self.peek(), Some(Token::Punct('+'))) {
+        loop {
+            let which = match self.peek() {
+                Some(Token::Punct('*')) => '*',
+                Some(Token::Punct('/')) => '/',
+                Some(Token::Punct('%')) => '%',
+                _ => break,
+            };
             self.at += 1;
+            if which == '/' {
+                if matches!(self.peek(), Some(Token::Punct('/'))) {
+                    self.at += 1;
+                } else {
+                    return Err("`/` is true division in Python and gives a \
+float, which this form has no room for. `//` is the integer one, and \
+truncating `/` quietly would print 1 where Python prints 1.4"
+                        .into());
+                }
+            }
             let right = self.primary()?;
+            if left != Ty::Int || right != Ty::Int {
+                return Err(format!(
+                    "`{which}` is given a {} and a {}. Python has no such \
+operator between them",
+                    name_of(left),
+                    name_of(right)
+                ));
+            }
+            self.ops.push(match which {
+                '*' => Op::MulInt,
+                '%' => Op::RemInt,
+                _ => Op::DivInt,
+            });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    fn expr(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.term()?;
+        loop {
+            let plus = match self.peek() {
+                Some(Token::Punct('+')) => true,
+                Some(Token::Punct('-')) => false,
+                _ => break,
+            };
+            self.at += 1;
+            let right = self.term()?;
+            if !plus {
+                if left != Ty::Int || right != Ty::Int {
+                    return Err(format!(
+                        "`-` is given a {} and a {}, which is a TypeError in \
+Python",
+                        name_of(left),
+                        name_of(right)
+                    ));
+                }
+                self.ops.push(Op::SubInt);
+                left = Ty::Int;
+                continue;
+            }
             // PYTHON DOES NOT COERCE, and the refusal names the remedy
             // because the remedy is what the programmer has to type.
             if left != right {
@@ -180,25 +251,39 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         ops: Vec::new(),
     };
 
-    r.word("print")?;
-    r.punct('(')?;
-    let t = r.expr()?;
-    if matches!(r.peek(), Some(Token::Punct(','))) {
-        return Err("`print` is given more than one argument. Python's \
+    // ONE STATEMENT PER LINE UNTIL THE TOKENS RUN OUT. This read exactly
+    // one `print` and refused anything after it, which is what stopped a
+    // five-line calculator from compiling with a front end that had every
+    // operator it needed.
+    //
+    // No indentation handling, because nothing in this subset opens a block:
+    // every statement is a `print` at the left margin, and a program that
+    // indents one gets the lexer's own error about the token it found.
+    let mut statements = 0usize;
+    while r.at < tokens.len() {
+        r.word("print")?;
+        r.punct('(')?;
+        let t = r.expr()?;
+        if matches!(r.peek(), Some(Token::Punct(','))) {
+            return Err("`print` is given more than one argument. Python's \
 separates several with a space, as Swift's does, and this subset takes one"
+                .into());
+        }
+        r.punct(')')?;
+        // `print` CONVERTS WHAT IT IS GIVEN - Python's calls str() on it. It
+        // is `+` that refuses to, and that is not the same rule.
+        if t == Ty::Int {
+            r.ops.push(Op::IntToStr);
+        }
+        r.ops.push(Op::PrintLine);
+        statements += 1;
+    }
+    if statements == 0 {
+        return Err("the program has no statements, so it prints nothing and \
+a gate over its output would pass on an empty file"
             .into());
     }
-    r.punct(')')?;
-    if r.at != tokens.len() {
-        return Err("this subset reads one `print` and found more after it".into());
-    }
-    // `print` CONVERTS WHAT IT IS GIVEN - Python's calls str() on it. It is
-    // `+` that refuses to, and that is not the same rule.
-    if t == Ty::Int {
-        r.ops.push(Op::IntToStr);
-    }
     let mut ops = r.ops;
-    ops.push(Op::PrintLine);
     ops.push(Op::Return);
     Ok(StackProgram {
         name: "python".into(),
@@ -280,8 +365,16 @@ System.out.println(\"a\" + 1); } }",
         let e = compile("puts(\"x\")").expect_err("not `print`");
         assert!(e.contains("expected `print`"), "{e}");
 
-        let e = compile("print(\"x\") print(\"y\")").expect_err("one statement");
-        assert!(e.contains("one `print`"), "{e}");
+        // TWO STATEMENTS NOW COMPILE, and this assertion used to be that
+        // they could not. A test of a limit has to go when the limit does,
+        // or the suite asserts the absence of work that is finished.
+        let two = compile("print(\"x\")\nprint(\"y\")").expect("two statements");
+        assert_eq!(
+            two.ops.iter().filter(|o| matches!(o, Op::PrintLine)).count(),
+            2,
+            "two statements have to become two: {:?}",
+            two.ops
+        );
 
         // `print` CONVERTS ITS ARGUMENT - Python's calls str() on it - so
         // this is legal, and only `+` refuses to.

@@ -64,6 +64,15 @@ pub mod op {
     pub const SWAP: u8 = 0x5f;
     /// Pop two ints, push their sum.
     pub const IADD: u8 = 0x60;
+    /// `isub`. The JVM subtracts the TOP of the stack from the one beneath
+    /// it, which is the order the stack form pushes its operands in.
+    pub const ISUB: u8 = 0x64;
+    /// `imul`.
+    pub const IMUL: u8 = 0x68;
+    /// `idiv`, which truncates toward zero and throws on a zero divisor.
+    pub const IDIV: u8 = 0x6c;
+    /// `irem`.
+    pub const IREM: u8 = 0x70;
     /// Return from a void method.
     pub const RETURN: u8 = 0xb1;
     /// Push a static field's value.
@@ -134,6 +143,10 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
                 push_constant(&mut body, i);
             }
             Op::AddInt => body.push(op::IADD),
+            Op::SubInt => body.push(op::ISUB),
+            Op::MulInt => body.push(op::IMUL),
+            Op::DivInt => body.push(op::IDIV),
+            Op::RemInt => body.push(op::IREM),
             Op::IntToStr => {
                 let m = pool.method_ref(
                     "java/lang/String",
