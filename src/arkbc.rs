@@ -73,6 +73,28 @@ pub mod op {
     pub const DIV2: u8 = 0x0d;
     /// See [`SUB2`].
     pub const MOD2: u8 = 0x0e;
+    /// `acc = (reg == acc)`, the same operand shape as the five above.
+    ///
+    /// READ OFF THE REAL DISASSEMBLER. `ark_disasm` IS on this machine even
+    /// though `es2abc` is not, so this and the two jumps below were settled
+    /// the way the first batch of opcodes was: write the byte into a body we
+    /// control and ask the tool what it is called. It answered `eq 0x1, v0`
+    /// for this one, `jmp` for 0x4e and `jeqz` for 0x50 - which is better
+    /// evidence than the published ISA, four major versions behind this SDK.
+    pub const EQ: u8 = 0x0f;
+    /// Jump, with a signed two-byte offset.
+    ///
+    /// THE OFFSET IS FROM THE JUMP'S OWN ADDRESS. Written with a zero operand
+    /// the disassembler put its label ON the jump, which is what says so -
+    /// and the JVM next door measures the same way while CPython does not.
+    ///
+    /// TWO BYTES AND NOT ONE, though a one-byte form exists at 0x4d: an arm
+    /// of this calculator is comfortably longer than the 127 bytes that
+    /// reaches, and an offset that does not fit is a jump into the middle of
+    /// an instruction.
+    pub const JMP_IMM16: u8 = 0x4e;
+    /// Jump if the accumulator is zero or otherwise false, same operand.
+    pub const JEQZ_IMM16: u8 = 0x50;
     /// Call what is in the accumulator with one argument from a register.
     pub const CALLARG1: u8 = 0x2a;
     /// Load a string constant into the accumulator, by region index.
@@ -190,6 +212,37 @@ instructions carry"
         self.binary_reg(op::ADD2, left)
     }
 
+    /// A jump whose destination is not known yet.
+    ///
+    /// Returns where the two offset bytes are, for [`Builder::land`].
+    fn jump(&mut self, opcode: u8) -> usize {
+        self.code.push(opcode);
+        let at = self.code.len();
+        self.code.extend([0u8, 0u8]);
+        at
+    }
+
+    /// Point a jump made by [`Builder::jump`] at where the body now ends.
+    ///
+    /// THE OFFSET IS FROM THE JUMP'S OWN ADDRESS, which is one before the
+    /// bytes this fills in. Little-endian and signed, like every other
+    /// operand here.
+    fn land(&mut self, at: usize) -> Result<(), String> {
+        let from = at as i64 - 1;
+        let delta = self.code.len() as i64 - from;
+        let narrow = i16::try_from(delta).map_err(|_| {
+            format!(
+                "a jump would move {delta} bytes, and the offset is a signed \
+two-byte number. An arm this long needs the four-byte form, which this writer \
+does not emit - and a wrapped offset lands in the middle of an instruction"
+            )
+        })?;
+        let bytes = narrow.to_le_bytes();
+        self.code[at] = bytes[0];
+        self.code[at + 1] = bytes[1];
+        Ok(())
+    }
+
     /// One register dance for all five arithmetic opcodes.
     ///
     /// The accumulator already holds the RIGHT operand and `v` names the
@@ -219,9 +272,12 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
     // the program would print whatever the stack last left there. `depth` is
     // the most the stack ever holds, so starting the locals at it keeps the
     // two apart by construction rather than by care.
+    // EVERY OPERATION AND NOT JUST THE OUTER ONES, because a branch holds
+    // programs: a local first stored inside an arm would otherwise get no
+    // register at all.
     let mut locals: std::collections::BTreeMap<String, u32> =
         std::collections::BTreeMap::new();
-    for o in &program.ops {
+    for o in program.every() {
         if let Op::Store(name) | Op::Load(name) = o {
             if !locals.contains_key(name) {
                 let at = depth as u32 + locals.len() as u32;
@@ -230,7 +286,29 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
         }
     }
 
-    for o in &program.ops {
+    emit(&program.ops, &mut b, &locals)?;
+
+    if !matches!(program.ops.last(), Some(Op::Return)) {
+        b.code.push(op::RETURN_UNDEFINED);
+    }
+
+    Ok(Encoded {
+        code: b.code,
+        strings: b.strings,
+        registers: b.registers,
+    })
+}
+
+/// Write the body for a list of operations.
+///
+/// SEPARATE FROM `encode` BECAUSE A BRANCH HOLDS PROGRAMS, and because the
+/// register numbering for the named locals is decided before any of it.
+fn emit(
+    ops: &[Op],
+    b: &mut Builder,
+    locals: &std::collections::BTreeMap<String, u32>,
+) -> Result<(), String> {
+    for o in ops {
         match o {
             Op::Int(v) => {
                 b.code.push(op::LDAI);
@@ -306,6 +384,72 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
                 b.code.push(call);
                 b.push_acc()?;
             }
+            // `readStr()`, THE OTHER GLOBAL OUR HOST PUTS THERE, and the same
+            // three instructions as the integer read above - which is the
+            // point: neither is a language feature, both are what this
+            // environment provides, and the ArkTS file that calls them says
+            // so in its own comment.
+            Op::ReadStr => {
+                let name = b.string("readStr")?;
+                let load = b.next_slot()?;
+                b.code.push(op::TRYLDGLOBALBYNAME);
+                b.code.push(load);
+                b.code.extend(name.to_le_bytes());
+                let call = b.next_slot()?;
+                b.code.push(op::CALLARG0);
+                b.code.push(call);
+                b.push_acc()?;
+            }
+            // `eq`, WHICH COMPARES THE TEXT because that is what JavaScript's
+            // `==` does to two strings. No `equals` call as on the JVM and no
+            // `strcmp` as on the processor: one instruction, the same shape as
+            // the arithmetic above.
+            // ONE OPCODE FOR BOTH KINDS, as in CPython and unlike the JVM:
+            // `eq` compares whatever is in the accumulator against the
+            // register.
+            Op::EqStr | Op::EqInt => {
+                if b.depth < 2 {
+                    return Err("a comparison with fewer than two operands".into());
+                }
+                let right = b.depth - 1;
+                let left = b.depth - 2;
+                let rr = b.reg(right)?;
+                b.code.push(op::LDA);
+                b.code.push(rr);
+                b.binary_reg(op::EQ, left)?;
+                b.depth = left;
+                b.push_acc()?;
+            }
+            // `jeqz` OVER THE FIRST ARM AND `jmp` OVER THE SECOND, with both
+            // offsets filled in once the arms are written.
+            //
+            // THE CONDITION GOES THROUGH THE ACCUMULATOR, because that is the
+            // only thing `jeqz` reads - everything in this writer lives in a
+            // register and Ark has no test against one.
+            Op::If { then, otherwise } => {
+                if b.depth < 1 {
+                    return Err("a branch with no condition".into());
+                }
+                let top = b.depth - 1;
+                let cr = b.reg(top)?;
+                b.code.push(op::LDA);
+                b.code.push(cr);
+                b.depth = top;
+                let start = b.depth;
+
+                let over_then = b.jump(op::JEQZ_IMM16);
+                emit(then, b, locals)?;
+                let over_else = b.jump(op::JMP_IMM16);
+                b.land(over_then)?;
+                // THE SECOND ARM STARTS WHERE THE FIRST ONE DID. Both leave
+                // the stack as they found it - `depth` refuses a program
+                // where they do not - so this is putting the writer back
+                // rather than guessing.
+                b.depth = start;
+                emit(otherwise, b, locals)?;
+                b.land(over_else)?;
+                b.depth = start;
+            }
             // THE TOP OF THE STACK MOVES INTO THE LOCAL'S REGISTER. Two
             // instructions and not one: Ark has no register-to-register move,
             // so the value goes through the accumulator.
@@ -375,16 +519,7 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
             Op::Return => b.code.push(op::RETURN_UNDEFINED),
         }
     }
-
-    if !matches!(program.ops.last(), Some(Op::Return)) {
-        b.code.push(op::RETURN_UNDEFINED);
-    }
-
-    Ok(Encoded {
-        code: b.code,
-        strings: b.strings,
-        registers: b.registers,
-    })
+    Ok(())
 }
 
 /// The whole `.abc`, with the encoded body in its global record.
@@ -515,6 +650,108 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), slots.len(), "two sites share a slot: {slots:?}");
         assert!(slots.len() >= 3, "the demo has at least three: {slots:?}");
+    }
+
+    /// Every instruction boundary in a body, walked the way the virtual
+    /// machine walks it. A jump that does not land on one of these is a jump
+    /// into the middle of an instruction.
+    fn boundaries(code: &[u8]) -> Vec<usize> {
+        let mut at = Vec::new();
+        let mut i = 0usize;
+        while i < code.len() {
+            at.push(i);
+            i += match code[i] {
+                op::LDAI => 5,
+                op::TRYLDGLOBALBYNAME => 4,
+                op::ADD2 | op::SUB2 | op::MUL2 | op::DIV2 | op::MOD2 | op::EQ => 3,
+                op::CALLARG1 => 3,
+                op::LDA_STR => 3,
+                op::JMP_IMM16 | op::JEQZ_IMM16 => 3,
+                op::LDA | op::STA | op::CALLARG0 => 2,
+                op::RETURN_UNDEFINED => 1,
+                other => panic!("unknown opcode {other:#04x} at {i} in {code:02x?}"),
+            };
+        }
+        assert_eq!(i, code.len(), "the body ends inside an instruction");
+        at
+    }
+
+    /// THE OFFSET IS FROM THE JUMP'S OWN ADDRESS, which the disassembler is
+    /// what settled - and being out by the instruction's own length lands in
+    /// the middle of the next one.
+    #[test]
+    fn a_branch_lands_on_an_instruction_and_not_inside_one() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Str("+".into()),
+                Op::Str("+".into()),
+                Op::EqStr,
+                Op::If {
+                    then: vec![Op::Str("yes".into()), Op::PrintLine],
+                    otherwise: vec![Op::Str("no".into()), Op::PrintLine],
+                },
+                Op::Return,
+            ],
+        };
+        let e = encode(&p).expect("encodes");
+        let at = boundaries(&e.code);
+        assert!(e.code.contains(&op::EQ), "no comparison: {:02x?}", e.code);
+
+        let j = at
+            .iter()
+            .copied()
+            .find(|&i| e.code[i] == op::JEQZ_IMM16)
+            .expect("the conditional jump");
+        let off = i16::from_le_bytes([e.code[j + 1], e.code[j + 2]]) as i64;
+        let target = (j as i64 + off) as usize;
+        assert!(
+            at.contains(&target),
+            "the jump lands inside an instruction: {:02x?}",
+            e.code
+        );
+        assert_eq!(
+            e.code[target - 3],
+            op::JMP_IMM16,
+            "the else arm does not start after the then arm's jump"
+        );
+
+        let j = at
+            .iter()
+            .copied()
+            .find(|&i| e.code[i] == op::JMP_IMM16)
+            .expect("the unconditional jump");
+        let off = i16::from_le_bytes([e.code[j + 1], e.code[j + 2]]) as i64;
+        let target = (j as i64 + off) as usize;
+        assert!(at.contains(&target), "{:02x?}", e.code);
+        assert_eq!(e.code[target], op::RETURN_UNDEFINED, "{:02x?}", e.code);
+    }
+
+    /// A local first stored INSIDE an arm still gets a register, and it is
+    /// above the operand stack like every other one.
+    #[test]
+    fn a_local_inside_a_branch_gets_a_register_of_its_own() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::If {
+                    then: vec![Op::Int(7), Op::Store("n".into())],
+                    otherwise: vec![Op::Int(8), Op::Store("n".into())],
+                },
+                Op::Load("n".into()),
+                Op::IntToStr,
+                Op::PrintLine,
+                Op::Return,
+            ],
+        };
+        let e = encode(&p).expect("encodes");
+        boundaries(&e.code);
+        let depth = p.depth().expect("balances");
+        assert!(
+            e.registers as usize > depth,
+            "the local shares the operand stack's registers"
+        );
     }
 
     #[test]

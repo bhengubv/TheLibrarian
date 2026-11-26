@@ -45,7 +45,10 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Go program in this subset uses.
-pub const PUNCT: &str = "{}()+-*/,.&";
+///
+/// `=` arrived with `==`, and only as half of it: this subset has no
+/// assignment, so a single `=` is refused where the comparison wants two.
+pub const PUNCT: &str = "{}()+-*/,.&=";
 
 /// Turn Go source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -68,6 +71,14 @@ struct Reader<'a> {
     next: Reg,
     /// Which register holds each `var`, and what it holds.
     vars: std::collections::BTreeMap<String, (Reg, Ty)>,
+    /// The program, which statements append to.
+    out: Vec<RegOp>,
+    /// The next unused label number.
+    labels: u32,
+    /// Whether the program imported `fmt`, which a Go file that reads has to.
+    imported_fmt: bool,
+    /// How many statements printed something.
+    statements: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -212,6 +223,219 @@ library, which this subset does not make. Integers only"
         }
         Ok((a, ta))
     }
+
+    /// Move the statement's expression operations into the program.
+    fn flush(&mut self) {
+        let taken = std::mem::take(&mut self.ops);
+        self.out.extend(taken);
+    }
+
+    /// The next unused label number.
+    fn label(&mut self) -> u32 {
+        let n = self.labels;
+        self.labels += 1;
+        n
+    }
+
+    /// `A == B` on two strings, leaving 1 or 0 in a register.
+    ///
+    /// `==` COMPARES TEXT IN GO, and that is worth saying beside this
+    /// language in particular: Go refuses `+` between a string and a number,
+    /// and yet `==` between two strings is the ordinary comparison. The
+    /// strictness is about CONVERSION rather than about operators.
+    fn condition(&mut self) -> Result<Reg, String> {
+        self.ops.clear();
+        let (a, ta) = self.expr()?;
+        for _ in 0..2 {
+            self.punct('=')
+                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
+        }
+        let (b, tb) = self.expr()?;
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.flush();
+            self.out.push(RegOp::EqInt { dst, a, b });
+            return Ok(dst);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err(format!(
+                "`==` is given a {} and a {}. This subset compares text and \
+nothing else",
+                name_of(ta),
+                name_of(tb)
+            ));
+        }
+        let dst = self.fresh()?;
+        self.flush();
+        self.out.push(RegOp::EqStr { dst, a, b });
+        Ok(dst)
+    }
+
+    /// `{ ... }` - statements until the brace closes.
+    fn block(&mut self) -> Result<(), String> {
+        self.punct('{')?;
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(())
+    }
+
+    /// `if COND { ... } else if COND { ... } else { ... }`.
+    ///
+    /// NO PARENTHESES ROUND THE CONDITION, which Go does not merely allow
+    /// but expects - `gofmt` takes them out.
+    fn if_statement(&mut self) -> Result<(), String> {
+        self.word("if")?;
+        let cond = self.condition()?;
+        let other = self.label();
+        let end = self.label();
+        self.out.push(RegOp::JumpIfZero { cond, to: other });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: end });
+        self.out.push(RegOp::Label(other));
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                self.if_statement()?;
+            } else {
+                self.block()?;
+            }
+        }
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
+    /// One statement: a `var`, a `fmt.Scan`, an `if`, or a `print`.
+    fn statement(&mut self) -> Result<(), String> {
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
+        // `var NAME int` or `var NAME string`, which is where a Go variable
+        // comes from. No initialiser: GO'S ZERO VALUE is 0 for a number and
+        // the empty string for a string, and that is what the register holds
+        // until something writes it - which is why both are emitted rather
+        // than left as whatever the frame had.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "var") {
+            self.at += 1;
+            let name = self.named("`var`")?;
+            let ty = match self.peek().cloned() {
+                Some(Token::Word(t)) if t == "int" => Ty::Int,
+                Some(Token::Word(t)) if t == "string" => Ty::Str,
+                other => {
+                    return Err(format!(
+                        "`var {name}` wants `int` or `string`, found {}. \
+Those are the two types this subset has",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            self.at += 1;
+            let dst = self.fresh()?;
+            self.out.push(match ty {
+                Ty::Int => RegOp::Int { dst, value: 0 },
+                Ty::Str => RegOp::Str {
+                    dst,
+                    text: String::new(),
+                },
+            });
+            self.vars.insert(name, (dst, ty));
+            if matches!(self.peek(), Some(Token::Punct(';'))) {
+                self.at += 1;
+            }
+            return Ok(());
+        }
+        // `fmt.Scan(&NAME)`. The `&` is not decoration: `fmt.Scan` writes
+        // through a pointer, and Go requires the address exactly as C's
+        // `scanf` does - which is what this lowers to.
+        //
+        // WHAT IT READS FOLLOWS THE VARIABLE'S TYPE, which is what
+        // `fmt.Scan` itself does: it looks at what it was handed.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "fmt") {
+            if !self.imported_fmt {
+                return Err("`fmt` is used and not imported. Go refuses that \
+and so does this"
+                    .into());
+            }
+            self.at += 1;
+            self.punct('.')?;
+            self.word("Scan")?;
+            self.punct('(')?;
+            self.punct('&')?;
+            let name = self.named("`fmt.Scan`")?;
+            self.punct(')')?;
+            if matches!(self.peek(), Some(Token::Punct(';'))) {
+                self.at += 1;
+            }
+            let (dst, ty) = *self.vars.get(&name).ok_or_else(|| {
+                format!("`fmt.Scan(&{name})` names something no `var` declared")
+            })?;
+            self.out.push(match ty {
+                Ty::Int => RegOp::ReadInt { dst },
+                Ty::Str => RegOp::ReadStr { dst },
+            });
+            return Ok(());
+        }
+        self.word("print")?;
+        self.punct('(')?;
+        self.ops.clear();
+        let mut format = String::new();
+        let mut args: Vec<Reg> = Vec::new();
+        loop {
+            let (reg, ty) = self.expr()?;
+            // THE FORMAT IS BUILT FROM THE TYPES, which is what a `print`
+            // with no format has to do - Go's own builtin does the same
+            // thing inside the runtime.
+            format.push_str(match ty {
+                Ty::Int => "%d",
+                Ty::Str => "%s",
+            });
+            args.push(reg);
+            if matches!(self.peek(), Some(Token::Punct(','))) {
+                self.at += 1;
+                continue;
+            }
+            break;
+        }
+        self.punct(')')?;
+        if matches!(self.peek(), Some(Token::Punct(';'))) {
+            self.at += 1;
+        }
+        format.push('\n');
+        self.out.push(RegOp::Str {
+            dst: 0,
+            text: format,
+        });
+        self.flush();
+        let mut call_args = vec![0u8];
+        call_args.extend(args);
+        self.out.push(RegOp::Call {
+            name: "printf".into(),
+            args: call_args,
+        });
+        self.statements += 1;
+        Ok(())
+    }
+
+    /// A name, or an error naming what wanted one.
+    fn named(&mut self, what: &str) -> Result<String, String> {
+        match self.peek().cloned() {
+            Some(Token::Word(n)) => {
+                self.at += 1;
+                Ok(n)
+            }
+            other => Err(format!(
+                "{what} wants a name, found {}",
+                describe(other.as_ref())
+            )),
+        }
+    }
 }
 
 fn name_of(t: Ty) -> &'static str {
@@ -231,6 +455,10 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         // v0 is the format string the call needs; see below.
         next: 1,
         vars: std::collections::BTreeMap::new(),
+        out: Vec::new(),
+        labels: 0,
+        imported_fmt: false,
+        statements: 0,
     };
 
     r.word("package")?;
@@ -240,13 +468,12 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     // C library's `scanf` - but a Go file calling `fmt.Scan` without the
     // import does not compile in Go, so one that leaves it out should not
     // compile here either.
-    let mut imported_fmt = false;
     if matches!(r.peek(), Some(Token::Word(w)) if w == "import") {
         r.at += 1;
         match r.peek().cloned() {
             Some(Token::Str(p)) if p == "fmt" => {
                 r.at += 1;
-                imported_fmt = true;
+                r.imported_fmt = true;
             }
             other => {
                 return Err(format!(
@@ -262,116 +489,18 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     r.punct(')')?;
     r.punct('{')?;
 
-    // ONE CALL PER STATEMENT. This refused the second `print` outright -
-    // "this subset makes one call" - on the grounds that one format string
-    // lived in v0. It still does: the format is rebuilt per statement and
-    // written to v0 again, and because the operations run in order each call
-    // reads it straight after the `Str` that wrote it.
-    let mut statements = 0usize;
-    let mut ops: Vec<RegOp> = Vec::new();
+    // ONE CALL PER STATEMENT, and a statement may now be a block - so
+    // `statement` is a method on the reader rather than this loop's body: an
+    // `if` arm is a list of statements and one of those can be another `if`.
+    //
+    // THE FORMAT STRING STILL LIVES IN v0, rebuilt per statement and written
+    // there again, and because the operations run in order each call reads it
+    // straight after the `Str` that wrote it.
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
         }
-        // `var NAME int`, which is where a Go variable comes from. No
-        // initialiser: Go's zero value is 0 and that is what the register
-        // holds until something writes it.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "var") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`var` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.word("int")?;
-            let dst = r.fresh()?;
-            ops.push(RegOp::Int { dst, value: 0 });
-            r.vars.insert(name, (dst, Ty::Int));
-            if matches!(r.peek(), Some(Token::Punct(';'))) {
-                r.at += 1;
-            }
-            continue;
-        }
-        // `fmt.Scan(&NAME)`. The `&` is not decoration: `fmt.Scan` writes
-        // through a pointer, and Go requires the address exactly as C's
-        // `scanf` does - which is what this lowers to.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "fmt") {
-            if !imported_fmt {
-                return Err("`fmt` is used and not imported. Go refuses that \
-and so does this".into());
-            }
-            r.at += 1;
-            r.punct('.')?;
-            r.word("Scan")?;
-            r.punct('(')?;
-            r.punct('&')?;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`fmt.Scan` wants the address of a variable, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct(')')?;
-            if matches!(r.peek(), Some(Token::Punct(';'))) {
-                r.at += 1;
-            }
-            let (dst, _) = *r.vars.get(&name).ok_or_else(|| {
-                format!("`fmt.Scan(&{name})` names something no `var` declared")
-            })?;
-            ops.push(RegOp::ReadInt { dst });
-            continue;
-        }
-        r.word("print")?;
-        r.punct('(')?;
-        r.ops.clear();
-        let mut format = String::new();
-        let mut args: Vec<Reg> = Vec::new();
-        loop {
-            let (reg, ty) = r.expr()?;
-            // THE FORMAT IS BUILT FROM THE TYPES, which is what a `print`
-            // with no format has to do - Go's own builtin does the same
-            // thing inside the runtime.
-            format.push_str(match ty {
-                Ty::Int => "%d",
-                Ty::Str => "%s",
-            });
-            args.push(reg);
-            if matches!(r.peek(), Some(Token::Punct(','))) {
-                r.at += 1;
-                continue;
-            }
-            break;
-        }
-        r.punct(')')?;
-        if matches!(r.peek(), Some(Token::Punct(';'))) {
-            r.at += 1;
-        }
-        format.push('\n');
-        ops.push(RegOp::Str {
-            dst: 0,
-            text: format,
-        });
-        ops.extend(r.ops.drain(..));
-        let mut call_args = vec![0u8];
-        call_args.extend(args);
-        ops.push(RegOp::Call {
-            name: "printf".into(),
-            args: call_args,
-        });
-        statements += 1;
+        r.statement()?;
     }
     r.punct('}')?;
     if r.at != tokens.len() {
@@ -380,12 +509,13 @@ and so does this".into());
             tokens.len() - r.at
         ));
     }
-    if statements == 0 {
+    if r.statements == 0 {
         return Err("`main` is empty, so the program prints nothing and the \
 row it would satisfy asks what it printed"
             .into());
     }
 
+    let mut ops = r.out;
     ops.push(RegOp::Return { status: 0 });
 
     Ok(RegisterProgram {
@@ -468,6 +598,61 @@ System.out.println(\"a\" + 1); } }",
         let e = compile("package main\nfunc main() { print(\"x\") } extra")
             .expect_err("trailing");
         assert!(e.contains("after `main` closes"), "{e}");
+    }
+
+    /// WHAT `fmt.Scan` READS FOLLOWS THE VARIABLE'S TYPE, which is what
+    /// `fmt.Scan` itself does - it looks at what it was handed - and `var`
+    /// gives each one Go's zero value first.
+    #[test]
+    fn a_scan_reads_what_the_variable_is() {
+        let p = compile(
+            "package main\nimport \"fmt\"\nfunc main() {\n var n int\n \
+fmt.Scan(&n)\n var op string\n fmt.Scan(&op)\n print(op, n)\n}\n",
+        )
+        .expect("one of each");
+        p.check().expect("balanced");
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::ReadInt { .. })), "{:?}", p.ops);
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::ReadStr { .. })), "{:?}", p.ops);
+        // The zero values, emitted rather than left to the frame: 0 and "".
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::Int { value: 0, .. })));
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::Str { text, .. } if text.is_empty())));
+
+        let e = compile(
+            "package main\nimport \"fmt\"\nfunc main() {\n var x float64\n \
+fmt.Scan(&x)\n print(x)\n}\n",
+        )
+        .expect_err("two types, and that is not one of them");
+        assert!(e.contains("`int` or `string`"), "{e}");
+    }
+
+    /// GO REFUSES CONVERSION AND NOT COMPARISON, which is worth a test beside
+    /// this language: `"a" + 1` does not compile and `op == "+"` is the
+    /// ordinary operator.
+    #[test]
+    fn strings_compare_even_though_they_do_not_convert() {
+        let p = compile(
+            "package main\nimport \"fmt\"\nfunc main() {\n var op string\n \
+fmt.Scan(&op)\n if op == \"+\" {\n print(\"a\")\n } else if op == \"-\" {\n \
+print(\"b\")\n } else {\n print(\"c\")\n }\n}\n",
+        )
+        .expect("a chain");
+        p.check().expect("no arm reads what another arm wrote");
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::EqStr { .. })).count(),
+            2,
+            "{:?}",
+            p.ops
+        );
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::Label(_))).count(),
+            4,
+            "{:?}",
+            p.ops
+        );
+        // And the conversion rule is unchanged.
+        let e = compile("package main\nfunc main() { print(\"a\" + 1) }")
+            .expect_err("still no implicit conversion");
+        assert!(e.contains("no implicit"), "{e}");
     }
 
     #[test]

@@ -107,12 +107,21 @@ impl<'a> Reader<'a> {
             self.punct(')')?;
             self.punct('!')?;
             self.punct('!')?;
-            self.punct('.')?;
-            self.word("toInt")?;
-            self.punct('(')?;
-            self.punct(')')?;
-            self.ops.push(Op::ReadInt);
-            return Ok(Ty::Int);
+            // `.toInt()` IS OPTIONAL, AND WHAT IT CHANGES IS THE TYPE. With
+            // it the line becomes a number; without it the line IS the
+            // value, which is what reading an operator wants. Kotlin says
+            // the same thing: `readLine()!!` is a `String` and `.toInt()` is
+            // a method on it.
+            if matches!(self.peek(), Some(Token::Punct('.'))) {
+                self.at += 1;
+                self.word("toInt")?;
+                self.punct('(')?;
+                self.punct(')')?;
+                self.ops.push(Op::ReadInt);
+                return Ok(Ty::Int);
+            }
+            self.ops.push(Op::ReadStr);
+            return Ok(Ty::Str);
         }
         if let Some(Token::Word(w)) = self.peek().cloned() {
             if let Some(ty) = self.vars.get(&w).copied() {
@@ -223,6 +232,130 @@ integer. Kotlin does not subtract strings"
         }
         Ok(left)
     }
+
+    /// `A == B` on two strings, left as 1 or 0 for the branch.
+    ///
+    /// `==` IS THE RIGHT SPELLING HERE AND THE WRONG ONE IN JAVA, on the same
+    /// two characters, and the two languages share the encoder underneath. In
+    /// Kotlin `==` calls `equals`; in Java it compares references, so
+    /// [`crate::java`] refuses it by name and reads `a.equals(b)` instead.
+    /// That is the sharpest difference the pair has, and it is one operator
+    /// wide.
+    fn condition(&mut self) -> Result<(), String> {
+        let left = self.expr()?;
+        self.punct('=').map_err(|e| {
+            format!("a condition here is `A == B`, and {e}")
+        })?;
+        self.punct('=').map_err(|e| {
+            format!("a single `=` is an assignment and not a comparison, and {e}")
+        })?;
+        let right = self.expr()?;
+        // KOTLIN'S `==` IS ONE OPERATOR OVER BOTH KINDS, and the form keeps
+        // them apart because the JVM underneath cannot: `if_icmpeq` reads two
+        // ints off the stack and `String.equals` is a call on a reference.
+        if left == Ty::Int && right == Ty::Int {
+            self.ops.push(Op::EqInt);
+            return Ok(());
+        }
+        if left != Ty::Str || right != Ty::Str {
+            return Err("`==` is given something that is not a string. This \
+subset compares text and nothing else"
+                .into());
+        }
+        self.ops.push(Op::EqStr);
+        Ok(())
+    }
+
+    /// `{ ... }`, returning the operations inside it.
+    ///
+    /// The operations come back out rather than staying in the list, because
+    /// [`Op::If`] holds its arms: the stack form's control flow is
+    /// structured, so an arm is a program and not a stretch between labels.
+    fn block(&mut self) -> Result<Vec<Op>, String> {
+        self.punct('{')?;
+        let mark = self.ops.len();
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(self.ops.split_off(mark))
+    }
+
+    /// `if (COND) { ... } else if (COND) { ... } else { ... }`.
+    fn if_statement(&mut self) -> Result<(), String> {
+        self.word("if")?;
+        self.punct('(')?;
+        self.condition()?;
+        self.punct(')')?;
+        let then = self.block()?;
+        let otherwise = if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                let mark = self.ops.len();
+                self.if_statement()?;
+                self.ops.split_off(mark)
+            } else {
+                self.block()?
+            }
+        } else {
+            Vec::new()
+        };
+        self.ops.push(Op::If { then, otherwise });
+        Ok(())
+    }
+
+    /// One statement: a `val`, an `if`, or a `println`.
+    fn statement(&mut self) -> Result<(), String> {
+        // `val NAME = EXPR`, which is how a Kotlin local comes into being.
+        // `var` would be the mutable one and nothing here reassigns, so the
+        // immutable keyword is the honest one to read.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "val") {
+            self.at += 1;
+            let name = match self.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    self.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`val` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            self.punct('=')?;
+            let ty = self.expr()?;
+            if matches!(self.peek(), Some(Token::Punct(';'))) {
+                self.at += 1;
+            }
+            self.vars.insert(name.clone(), ty);
+            self.ops.push(Op::Store(name));
+            return Ok(());
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
+        self.word("println")?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if t != Ty::Str {
+            return Err("`println` is given something that is not a string. \
+This front end has one overload and does not choose between them"
+                .into());
+        }
+        self.punct(')')?;
+        // A SEMICOLON IS OPTIONAL IN KOTLIN, which is one of the few places
+        // this subset can show the two languages apart. Java's parser
+        // requires one; this accepts it and does not ask for it.
+        if matches!(self.peek(), Some(Token::Punct(';'))) {
+            self.at += 1;
+        }
+        self.ops.push(Op::PrintLine);
+        Ok(())
+    }
 }
 
 /// Read a Kotlin program and produce the stack form.
@@ -253,49 +386,7 @@ pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
         }
-        // `val NAME = EXPR`, which is how a Kotlin local comes into being.
-        // `var` would be the mutable one and nothing here reassigns, so the
-        // immutable keyword is the honest one to read.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "val") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`val` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('=')?;
-            let ty = r.expr()?;
-            if matches!(r.peek(), Some(Token::Punct(';'))) {
-                r.at += 1;
-            }
-            r.vars.insert(name.clone(), ty);
-            r.ops.push(Op::Store(name));
-            statements += 1;
-            continue;
-        }
-        r.word("println")?;
-        r.punct('(')?;
-        let t = r.expr()?;
-        if t != Ty::Str {
-            return Err("`println` is given something that is not a string. \
-This front end has one overload and does not choose between them"
-                .into());
-        }
-        r.punct(')')?;
-        // A SEMICOLON IS OPTIONAL IN KOTLIN, which is one of the few places
-        // this subset can show the two languages apart. Java's parser
-        // requires one; this accepts it and does not ask for it.
-        if matches!(r.peek(), Some(Token::Punct(';'))) {
-            r.at += 1;
-        }
-        r.ops.push(Op::PrintLine);
+        r.statement()?;
         statements += 1;
     }
     r.punct('}')?;
@@ -384,6 +475,37 @@ System.out.println(\"x\") } }",
         assert!(ints.ops.contains(&Op::AddInt));
         let strs = compile("fun main() { println(\"a\" + \"b\") }", "T").expect("compiles");
         assert!(!strs.ops.contains(&Op::AddInt));
+    }
+
+    /// THE SHARPEST DIFFERENCE THE PAIR HAS, AND IT IS ONE CHARACTER WIDE.
+    /// Kotlin's `==` calls `equals`; Java's compares references, so the same
+    /// two characters are right here and a bug there - and the two end in the
+    /// same bytecode through the same encoder.
+    #[test]
+    fn equality_between_strings_is_the_operator_and_not_a_call() {
+        let p = compile(
+            "fun main() {\n val op = readLine()!!\n if (op == \"+\") { \
+println(\"yes\") } else { println(\"no\") }\n}",
+            "T",
+        )
+        .expect("`==` is the Kotlin way");
+        assert!(p.ops.iter().any(|o| matches!(o, Op::EqStr)), "{:?}", p.ops);
+        assert!(p.ops.iter().any(|o| matches!(o, Op::ReadStr)), "{:?}", p.ops);
+        p.depth().expect("both arms balance");
+
+        // `readLine()!!` WITHOUT `.toInt()` IS A STRING, which is what makes
+        // the two reads in this language one idiom with a suffix.
+        let kinds = p.locals().expect("the kinds work out");
+        assert_eq!(kinds, vec![("op".to_string(), crate::lowering::Kind::Str)]);
+
+        // And the Java spelling is not Kotlin's.
+        let e = compile(
+            "fun main() {\n val op = readLine()!!\n if (op.equals(\"+\")) { \
+println(\"yes\") }\n}",
+            "T",
+        )
+        .expect_err("`.equals` is not read here");
+        assert!(e.contains("`A == B`"), "{e}");
     }
 
     #[test]

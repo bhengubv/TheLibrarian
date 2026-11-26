@@ -1,33 +1,56 @@
 // A calculator you can actually use, in Rust.
 //
-// Reads two numbers, one per line, and prints all four results.
+// Reads a number, an operator and a number, one per line, and applies THAT
+// operator.
 //
-// THREE STATEMENTS TO READ ONE NUMBER, because that is what Rust's standard
-// library gives you: make a buffer you own, let `read_line` append into it,
-// then parse it. There is no `read_int` in `std` - every tighter version is
-// somebody's crate - so this is the real spelling rather than a shorter one
-// invented for the compiler.
+// RUST'S READ IS THREE STATEMENTS AND THAT IS NOT CEREMONY. `read_line`
+// appends into a buffer you own - hence `let mut` and `&mut` - and it gives
+// you TEXT. Turning text into a number is `.parse()`, a step of its own, and
+// `.unwrap()` is where a Rust programmer says what should happen if either
+// fails. Lowered here, `read_line` becomes a bounded `scanf("%63s")` and
+// `.parse()` becomes `atoi`; neither can raise, so a bad number is zero
+// where Rust would panic. Said rather than hidden.
 //
-// `&mut` is not decoration: `read_line` writes into a buffer you own and Rust
-// will not let it be borrowed any other way. `.unwrap()` is where the
-// programmer says what happens when the read fails; ours lowers to the C
-// library's `scanf`, which has no way to raise, and that difference is
-// recorded rather than hidden.
+// AND THE OPERATOR NEEDS NO `.parse()`, which is the whole reason the parse
+// is a step of its own: `chosen.trim()` is already the `&str` to compare.
 //
-// WHY IT DOES NOT ASK WHICH OPERATOR, where the C, C++ and C# calculators
-// beside it do: choosing after reading needs a comparison and a branch, and
-// the form this compiles to has neither. A gap in the compiler, written down.
+// `==` ON `&str` COMPARES TEXT, which is also true in Kotlin, Swift, Go and
+// Python and is NOT true in Java - where `==` compares references and the
+// Java file beside this one has to write `op.equals("+")`. One operator, and
+// the ten do not agree about it.
+//
+// WHAT IT CHECKS BEFORE IT DIVIDES. A divisor of zero is a hardware fault on
+// the machine side and an exception on the virtual machines - not a wrong
+// answer - so it is caught before it happens, which is what the C file beside
+// this one has always done. The seven files that could not do this until now
+// had no way to ask whether a number is zero: the only comparison the two
+// lowered forms had was on TEXT. They compare numbers too now.
 fn main() {
     let mut first = String::new();
     std::io::stdin().read_line(&mut first).unwrap();
     let a: i32 = first.trim().parse().unwrap();
 
+    let mut chosen = String::new();
+    std::io::stdin().read_line(&mut chosen).unwrap();
+    let op = chosen.trim();
+
     let mut second = String::new();
     std::io::stdin().read_line(&mut second).unwrap();
     let b: i32 = second.trim().parse().unwrap();
 
-    println!("{} + {} = {}", a, b, a + b);
-    println!("{} - {} = {}", a, b, a - b);
-    println!("{} * {} = {}", a, b, a * b);
-    println!("{} / {} = {}", a, b, a / b);
+    if op == "+" {
+        println!("{} + {} = {}", a, b, a + b);
+    } else if op == "-" {
+        println!("{} - {} = {}", a, b, a - b);
+    } else if op == "*" {
+        println!("{} * {} = {}", a, b, a * b);
+    } else if op == "/" {
+        if b == 0 {
+            println!("cannot divide by zero");
+        } else {
+            println!("{} / {} = {}", a, b, a / b);
+        }
+    } else {
+        println!("{} is not an operator I know", op);
+    }
 }

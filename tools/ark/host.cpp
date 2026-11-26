@@ -8,15 +8,16 @@
 // libark_jsruntime.so, 33 MB of it - with its entry points exported. So this
 // is the twenty lines of host program the SDK leaves out.
 //
-// WHY IT NOW PROVIDES `readInt`. A calculator that takes no input cannot be
-// told from one that prints constants, and the standalone virtual machine has
-// no standard input at all - `print`, the only way these programs produce
-// output, is the VM's own builtin for exactly this standalone case. Putting
-// functions in the global object is what a host IS for: a browser puts
-// `prompt` there, Node puts `process` there, and this puts `readInt` there.
+// WHY IT NOW PROVIDES `readInt` AND `readStr`. A calculator that takes no
+// input cannot be told from one that prints constants, and the standalone
+// virtual machine has no standard input at all - `print`, the only way these
+// programs produce output, is the VM's own builtin for exactly this standalone
+// case. Putting functions in the global object is what a host IS for: a
+// browser puts `prompt` there, Node puts `process` there, and this puts these
+// two there.
 //
-// It is NOT a claim that ArkTS has a reader. An ArkTS file calling `readInt`
-// says in its own comment that the environment provides it, the same way it
+// It is NOT a claim that ArkTS has a reader. An ArkTS file calling them says
+// in its own comment that the environment provides them, the same way it
 // would have to about `print`.
 //
 // It is NOT part of the chain. It stands beside `java`, `dotnet`, `python3`
@@ -38,6 +39,26 @@ static panda::Local<panda::JSValueRef> ReadInt(panda::JsiRuntimeCallInfo *info) 
         value = 0;
     }
     return panda::IntegerRef::New(vm, static_cast<int32_t>(value));
+}
+
+// One word from standard input.
+//
+// THE WIDTH IN THE FORMAT IS THE WHOLE SAFETY OF IT. `%s` with no width
+// writes as far as the input goes, and what it runs into is this function's
+// own frame - so the number in the format is one less than the buffer, the
+// same way `crate::x64` bounds the read it emits for the three machine-code
+// languages.
+//
+// A FAILED READ IS THE EMPTY STRING, for the reason `ReadInt` zeroes its
+// variable: the same wrong every time is a bug you can see.
+static panda::Local<panda::JSValueRef> ReadStr(panda::JsiRuntimeCallInfo *info) {
+    panda::EcmaVM *vm = info->GetVM();
+    char word[64];
+    word[0] = '\0';
+    if (std::scanf("%63s", word) != 1) {
+        word[0] = '\0';
+    }
+    return panda::StringRef::NewFromUtf8(vm, word);
 }
 
 int main(int argc, char **argv) {
@@ -64,6 +85,9 @@ int main(int argc, char **argv) {
         global->Set(vm,
                     panda::StringRef::NewFromUtf8(vm, "readInt"),
                     panda::FunctionRef::New(vm, ReadInt));
+        global->Set(vm,
+                    panda::StringRef::NewFromUtf8(vm, "readStr"),
+                    panda::FunctionRef::New(vm, ReadStr));
         ok = panda::JSNApi::Execute(vm, argv[1], entry);
     }
     panda::JSNApi::DestroyJSVM(vm);

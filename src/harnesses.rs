@@ -201,10 +201,19 @@ pub const HARNESSES: &[Harness] = &[
     // This one reads ten calculators off disk, one per language, and the
     // runtime's own output decides. It is RED by ten when it is written,
     // which is the state of the work rather than a defect in the suite.
+    //
+    // AND IT HAS ASKED AN EASIER QUESTION TWICE. First it asked for four
+    // fixed sums, which ten programs printed from their own source. Then it
+    // asked seven of the ten for all four answers and only three of them to
+    // apply the operator they were given, because the two lowered forms had
+    // no comparison and no jump - honest, and still a table where seven rows
+    // answered something different from three. Both forms have a branch now
+    // and the question is one: BE TOLD WHICH SUM TO DO, AND DO IT. Three runs
+    // per language, because one would pass a program that always multiplied.
     Harness {
         name: "calculator",
         runs: "tools/calculator.sh",
-        asks: "for each of the ten languages, does a calculator read off disk compile here and print the right four answers on its own runtime",
+        asks: "for each of the ten languages, is a calculator read off disk compiled here, told which sum to do, and does it do that one",
         // POSIX-TOOLCHAIN, THE SAME AS `emitter`, AND THE REGISTER'S OWN
         // TEST IS WHY. This row first declared `own-check`, and
         // `every_suite_takes_its_binary_and_its_work_directory_from_the_runner`
@@ -429,7 +438,47 @@ pub const HARNESSES: &[Harness] = &[
         //                      correct line. It also asserts `#` is still
         //                      refused for the others, where it is Rust's
         //                      attribute sigil and must not be skipped.
-        cases: 828,
+        //
+        // 856 SINCE THE TWO LOWERED FORMS GOT A COMPARISON AND A BRANCH.
+        // Twenty-eight more, and they are where a branch can be silently
+        // wrong rather than loud:
+        //
+        //   crate::lowering    a branch's two arms have to leave the stack as
+        //                      they found it, because ONE stack depth is
+        //                      written for the whole method - and a register
+        //                      written only on a path a jump can skip is
+        //                      refused, which is the failure `check` has
+        //                      always been for now that a jump exists.
+        //   crate::jvm         the offset is measured from the branch's OWN
+        //                      address, and a local's kind decides `istore`
+        //                      against `astore`. Either one wrong is a class
+        //                      the verifier refuses while naming an offset.
+        //   crate::pycode      the offset is in INSTRUCTION UNITS from the
+        //                      END of the jump, which is two chances to be
+        //                      out by two - and from a wrong landing the
+        //                      interpreter reads the rest of the body as
+        //                      operands. The test decodes the body and
+        //                      checks every jump lands on a boundary.
+        //   crate::arkbc       the same, with the offset from the jump's own
+        //                      address and little-endian.
+        //   the seven front    each language's own spelling of equality, and
+        //   ends               the pair that disagree: Kotlin's `==` is
+        //                      right where Java's compares references, on the
+        //                      same two characters and through the same
+        //                      encoder.
+        //
+        // 857 SINCE THE FORMS COMPARE NUMBERS AS WELL AS TEXT. One more, and
+        // it is the one that closed the last gap in the ten calculators:
+        //
+        //   crate::python      both of Python's block forms, because the
+        //                      divisor check needs the indented one -
+        //                      `if op == "/": if b == 0: ...` is a syntax
+        //                      error in Python too. The lexer counts columns
+        //                      now and emits INDENT and DEDENT, which no
+        //                      other language in this tree has, and a stray
+        //                      indent is refused rather than absorbed into a
+        //                      block it does not belong to.
+        cases: 857,
     },
     Harness {
         name: "collection",

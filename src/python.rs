@@ -12,13 +12,29 @@
 //! characters and produces a string, so those two rows are the same syntax
 //! with opposite answers.
 //!
-//! ## What this subset does not have, and it is Python's own feature
+//! ## Indentation, which is this language's own lexer problem
 //!
-//! Indentation. INDENT and DEDENT are what make Python's lexer different
-//! from every other one here, and a one-line program never produces either.
-//! So this shares [`crate::tokens`] honestly for what it covers and would
-//! not for a program with a block in it - which is refused rather than
-//! mis-read, because there is no `:` in the punctuation it declares.
+//! INDENT and DEDENT are what make Python's lexer different from every other
+//! one here: nine of the ten mark a block with `{`, which a lexer can see
+//! without counting, and Python marks it with the COLUMN a line starts in.
+//! That needs a count and a stack of the enclosing blocks' columns, so
+//! [`crate::tokens::Layout`] is a parameter and this is the only front end
+//! that passes `Indentation`.
+//!
+//! Both of Python's block forms are read:
+//!
+//! ```text
+//! if op == "+": print(str(a + b))
+//! elif op == "/":
+//!     if b == 0: print("cannot divide by zero")
+//!     else: print(str(a // b))
+//! else: print("I do not know that operator")
+//! ```
+//!
+//! A SAME-LINE BODY TAKES ONE SIMPLE STATEMENT, which is Python's rule rather
+//! than this subset's: `if a: if b: x` is a syntax error in Python too,
+//! because a compound statement needs a block. So a branch inside a branch
+//! has to be indented, and now can be.
 //!
 //! ## What it accepts
 //!
@@ -37,17 +53,23 @@ use crate::tokens::Token;
 
 /// The punctuation a Python program in this subset uses.
 ///
-/// No `;` and no `:`. The colon's absence is deliberate: it is how a block
-/// opens, and a program with one is outside this subset, so it is refused at
-/// the character rather than parsed into something else.
-pub const PUNCT: &str = "()+-*/%,.=";
+/// No `;`. The colon arrived with `if`, and what it opens here is a
+/// SAME-LINE body rather than an indented block - see the note on
+/// indentation in the module header, which is the one Python feature this
+/// subset still does not have.
+pub const PUNCT: &str = "()+-*/%,.=:";
 
 /// Turn Python source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     // `#` COMMENTS AND `//` AS AN OPERATOR, which is one decision and not
         // two: the shared lexer reads `//` as a line comment for every other
         // language here, and in Python it is floor division.
-    crate::tokens::lex_with(src, PUNCT, crate::tokens::Comments::Hash)
+    crate::tokens::lex_all(
+        src,
+        PUNCT,
+        crate::tokens::Comments::Hash,
+        crate::tokens::Layout::Indentation,
+    )
 }
 
 /// What an expression evaluates to.
@@ -136,6 +158,16 @@ found {}. Converting anything else needs the rest of Python's numeric tower",
                 self.punct(')')?;
                 self.ops.push(Op::ReadInt);
                 Ok(Ty::Int)
+            }
+            // `input()` ON ITS OWN, which is the same builtin as above
+            // without `int()` round it - and in Python that is the whole
+            // difference between reading a number and reading a word.
+            Some(Token::Word(w)) if w == "input" => {
+                self.at += 1;
+                self.punct('(')?;
+                self.punct(')')?;
+                self.ops.push(Op::ReadStr);
+                Ok(Ty::Str)
             }
             // A NAME THAT HAS BEEN ASSIGNED. Python has no declarations, so a
             // name is a variable exactly when something has already stored
@@ -272,6 +304,166 @@ difference between the two front ends",
         }
         Ok(left)
     }
+
+    /// `A == B` on two strings, left as 1 or 0 for the branch.
+    ///
+    /// `==` COMPARES TEXT IN PYTHON, and the identity comparison a Java
+    /// programmer has to avoid is spelled `is` here - so the two cannot be
+    /// confused, which is exactly the confusion [`crate::java`] refuses by
+    /// name on the same two characters.
+    fn condition(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        let left = self.expr()?;
+        for _ in 0..2 {
+            self.punct('=')
+                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
+        }
+        let right = self.expr()?;
+        // ONE SPELLING OVER BOTH KINDS, which is Python's - and two
+        // operations underneath, because ONE of the four encoders cannot do
+        // it with one instruction. The front end picks from the operand
+        // types; the interpreter would decide at run time from the values.
+        match (left, right) {
+            (Ty::Int, Ty::Int) => self.ops.push(Op::EqInt),
+            (Ty::Str, Ty::Str) => self.ops.push(Op::EqStr),
+            _ => {
+                return Err(format!(
+                    "`==` is given a {} and a {}. Python answers False \
+rather than refusing, which makes it a test that can never pass - so it is \
+refused here instead of compiled into a branch nothing takes",
+                    name_of(left),
+                    name_of(right)
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    /// Step over line ends.
+    ///
+    /// A PARSER THAT COUNTED THEM WOULD BE RE-DERIVING THE LEXER'S WORK. What
+    /// a newline means here is "the statement is over", and the lexer already
+    /// emits exactly one per logical line - so every place a statement could
+    /// begin steps over them and no place has to know how many there were.
+    fn line_ends(&mut self) {
+        while matches!(self.peek(), Some(Token::Newline)) {
+            self.at += 1;
+        }
+    }
+
+    /// The body of a branch: one simple statement on the same line, or an
+    /// indented block.
+    ///
+    /// ONE SIMPLE STATEMENT ON THE SAME LINE IS PYTHON'S OWN LIMIT. `if a: if
+    /// b: x` does not compile in Python either - a compound statement needs a
+    /// block - so a branch inside a branch is indented, and this is where the
+    /// two forms part.
+    fn body(&mut self) -> Result<Vec<crate::lowering::Op>, String> {
+        let mark = self.ops.len();
+        if matches!(self.peek(), Some(Token::Newline)) {
+            self.line_ends();
+            match self.peek() {
+                Some(Token::Indent) => self.at += 1,
+                other => {
+                    return Err(format!(
+                        "a branch with nothing after its colon wants an \
+indented block, and found {}",
+                        crate::tokens::describe(other)
+                    ))
+                }
+            }
+            loop {
+                self.line_ends();
+                if matches!(self.peek(), Some(Token::Dedent)) {
+                    self.at += 1;
+                    break;
+                }
+                if self.peek().is_none() {
+                    return Err("the program ends inside an indented block".into());
+                }
+                self.statement()?;
+            }
+        } else {
+            self.statement()?;
+        }
+        Ok(self.ops.split_off(mark))
+    }
+
+    /// `if COND: STATEMENT`, with `elif` and `else` after it.
+    ///
+    /// THE BODY IS ONE STATEMENT ON THE SAME LINE, which is real Python and
+    /// the most this subset can read: the shared lexer emits no INDENT, so an
+    /// indented block is not available to read. See the module header.
+    ///
+    /// `elif` IS AN `if` INSIDE THE `else`, which is what Python's own
+    /// compiler makes of it too - the keyword is one word rather than two,
+    /// and that is the only difference from the chain the other six write.
+    fn if_statement(&mut self, keyword: &str) -> Result<(), String> {
+        use crate::lowering::Op;
+        self.word(keyword)?;
+        self.condition()?;
+        self.punct(':')?;
+        let then = self.body()?;
+        // THE LINE ENDS BEFORE `elif` HAVE TO BE STEPPED OVER, and the
+        // dedent after a block has already been taken by `body`. So both
+        // forms of body leave the reader looking at the same thing.
+        self.line_ends();
+        let otherwise = if matches!(self.peek(), Some(Token::Word(w)) if w == "elif") {
+            let mark = self.ops.len();
+            self.if_statement("elif")?;
+            self.ops.split_off(mark)
+        } else if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            self.punct(':')?;
+            self.body()?
+        } else {
+            Vec::new()
+        };
+        self.ops.push(Op::If { then, otherwise });
+        Ok(())
+    }
+
+    /// One statement: an assignment, an `if`, or a `print`.
+    fn statement(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement("if");
+        }
+        // AN ASSIGNMENT OR A PRINT, decided by what follows the name. Two
+        // tokens of lookahead and no more: `a = ...` is an assignment and
+        // `print(...)` is a call, and nothing else is a statement here.
+        let assigning = match (self.peek().cloned(), self.t.get(self.at + 1)) {
+            (Some(Token::Word(w)), Some(Token::Punct('='))) if w != "print" => Some(w),
+            _ => None,
+        };
+        if let Some(name) = assigning {
+            self.at += 2;
+            let ty = self.expr()?;
+            // THE TYPE IS RECORDED AFTER THE EXPRESSION, not before, so that
+            // `a = a + 1` reads the OLD `a` - which is what Python does, and
+            // recording it first would let the right-hand side see a name
+            // being defined by the statement defining it.
+            self.vars.insert(name.clone(), ty);
+            self.ops.push(Op::Store(name));
+            return Ok(());
+        }
+        self.word("print")?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if matches!(self.peek(), Some(Token::Punct(','))) {
+            return Err("`print` is given more than one argument. Python's \
+separates several with a space, as Swift's does, and this subset takes one"
+                .into());
+        }
+        self.punct(')')?;
+        // `print` CONVERTS WHAT IT IS GIVEN - Python's calls str() on it. It
+        // is `+` that refuses to, and that is not the same rule.
+        if t == Ty::Int {
+            self.ops.push(Op::IntToStr);
+        }
+        self.ops.push(Op::PrintLine);
+        Ok(())
+    }
 }
 
 fn name_of(t: Ty) -> &'static str {
@@ -301,41 +493,12 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     // every statement is a `print` at the left margin, and a program that
     // indents one gets the lexer's own error about the token it found.
     let mut statements = 0usize;
-    while r.at < tokens.len() {
-        // AN ASSIGNMENT OR A PRINT, decided by what follows the name. Two
-        // tokens of lookahead and no more: `a = ...` is an assignment and
-        // `print(...)` is a call, and nothing else is a statement here.
-        let assigning = match (r.peek().cloned(), r.t.get(r.at + 1)) {
-            (Some(Token::Word(w)), Some(Token::Punct('='))) if w != "print" => Some(w),
-            _ => None,
-        };
-        if let Some(name) = assigning {
-            r.at += 2;
-            let ty = r.expr()?;
-            // THE TYPE IS RECORDED AFTER THE EXPRESSION, not before, so that
-            // `a = a + 1` reads the OLD `a` - which is what Python does, and
-            // recording it first would let the right-hand side see a name
-            // being defined by the statement defining it.
-            r.vars.insert(name.clone(), ty);
-            r.ops.push(Op::Store(name));
-            statements += 1;
-            continue;
+    loop {
+        r.line_ends();
+        if r.at >= tokens.len() {
+            break;
         }
-        r.word("print")?;
-        r.punct('(')?;
-        let t = r.expr()?;
-        if matches!(r.peek(), Some(Token::Punct(','))) {
-            return Err("`print` is given more than one argument. Python's \
-separates several with a space, as Swift's does, and this subset takes one"
-                .into());
-        }
-        r.punct(')')?;
-        // `print` CONVERTS WHAT IT IS GIVEN - Python's calls str() on it. It
-        // is `+` that refuses to, and that is not the same rule.
-        if t == Ty::Int {
-            r.ops.push(Op::IntToStr);
-        }
-        r.ops.push(Op::PrintLine);
+        r.statement()?;
         statements += 1;
     }
     if statements == 0 {
@@ -405,12 +568,78 @@ System.out.println(\"a\" + 1); } }",
         assert!(j.ops.contains(&Op::IntToStr));
     }
 
-    /// A block is outside the subset and is refused at the character, not
-    /// parsed into something else.
+    /// BOTH OF PYTHON'S BLOCK FORMS, AND THE INDENTED ONE IS NEW.
+    ///
+    /// This test has said two different things already, and each time because
+    /// the limit it asserted went away. First it asserted that `:` was not
+    /// even a character this front end read. Then that an indented body was
+    /// read as the next statement of the enclosing program, which was the
+    /// honest state when the lexer emitted no INDENT. It emits them now, so
+    /// what is left to assert is that both forms are read and that a stray
+    /// indent is refused rather than absorbed.
     #[test]
-    fn a_colon_is_not_in_the_punctuation_this_declares() {
-        let e = lex("if x:").expect_err("no blocks here");
-        assert!(e.contains("not a character this reads"), "{e}");
+    fn a_branch_takes_its_body_on_one_line_or_in_an_indented_block() {
+        let same_line = compile(
+            "op = input()\nif op == \"+\": print(\"plus\")\nelse: print(\"other\")\n",
+        )
+        .expect("a same-line body is real Python");
+        assert!(
+            same_line.ops.iter().any(|o| matches!(o, Op::If { .. })),
+            "{:?}",
+            same_line.ops
+        );
+        same_line.depth().expect("and it balances");
+
+        // AN INDENTED BLOCK, AND A BRANCH INSIDE IT - which is the shape the
+        // divisor check needs and which `if a: if b: x` cannot express,
+        // because that is a syntax error in Python too.
+        let block = compile(
+            "b = int(input())\nop = input()\nif op == \"/\":\n    if b == 0: \
+print(\"no\")\n    else: print(str(b))\nelse: print(\"other\")\n",
+        )
+        .expect("an indented block with a branch in it");
+        let nested_in_then = block.ops.iter().any(|o| match o {
+            Op::If { then, .. } => then.iter().any(|o| matches!(o, Op::If { .. })),
+            _ => false,
+        });
+        assert!(nested_in_then, "the inner branch is not inside: {:?}", block.ops);
+        block.depth().expect("every arm leaves the stack as it found it");
+
+        // A STRAY INDENT IS REFUSED BY NAME. An indented line after a
+        // complete statement is an error in Python, and absorbing it would
+        // run it in a block it does not belong to.
+        let e = compile("print(\"x\")\n    print(\"y\")\n")
+            .expect_err("that indent belongs to nothing");
+        assert!(e.contains("indented block"), "{e}");
+
+        // `elif` is an `if` inside the `else`, which is what Python's own
+        // compiler makes of it.
+        let chain = compile(
+            "op = input()\nif op == \"+\": print(\"a\")\nelif op == \"-\": print(\"b\")\nelse: print(\"c\")\n",
+        )
+        .expect("a chain");
+        let nested = chain.ops.iter().any(|o| match o {
+            Op::If { otherwise, .. } => {
+                otherwise.iter().any(|o| matches!(o, Op::If { .. }))
+            }
+            _ => false,
+        });
+        assert!(nested, "`elif` did not nest: {:?}", chain.ops);
+    }
+
+    /// `b == 0` ON TWO NUMBERS IS THE OTHER COMPARISON, and Python spells it
+    /// the same as the one on text - which is why the form carries two
+    /// operations and the front end picks from the operand types.
+    #[test]
+    fn numbers_compare_as_well_as_text() {
+        let p = compile("b = int(input())\nif b == 0: print(\"zero\")\n")
+            .expect("numbers compare");
+        assert!(p.ops.iter().any(|o| matches!(o, Op::EqInt)), "{:?}", p.ops);
+        assert!(!p.ops.iter().any(|o| matches!(o, Op::EqStr)), "{:?}", p.ops);
+
+        let e = compile("b = int(input())\nif b == \"0\": print(\"zero\")\n")
+            .expect_err("a number against a string");
+        assert!(e.contains("never pass"), "{e}");
     }
 
     #[test]

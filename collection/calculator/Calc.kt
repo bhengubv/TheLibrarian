@@ -1,28 +1,49 @@
 // A calculator you can actually use, in Kotlin.
 //
-// Reads two numbers, one per line, and prints all four results.
+// Reads a number, an operator and a number, one per line, and applies THAT
+// operator.
 //
-// `readLine()!!.toInt()` IS HOW KOTLIN READS A NUMBER, and the `!!` is not
-// decoration: `readLine()` returns `String?` because standard input can end,
-// and Kotlin will not let you call `toInt` on it until you have said what
-// should happen if it is null. `!!` says "throw", which is the choice a short
-// program makes.
+// `!!` IS NOT DECORATION. `readLine()` returns `String?` because standard
+// input can end, and Kotlin will not let you call anything on it until you
+// have said what should happen when it is null - `!!` says "throw". What
+// comes back is a `String`, so reading the OPERATOR stops there and reading a
+// NUMBER adds `.toInt()`.
 //
-// NO CLASS DECLARED HERE. Kotlin puts top-level functions in a class the
-// compiler names after the file, and ours takes that name from the output
-// path - so the gate asks for `CalcK.class` and the JVM is handed a class
-// called CalcK. The two JVM rows need two names: one output deleting the
-// other's reads as "reported success and wrote nothing" about a compiler that
-// had just written it.
+// `op == "+"` AND NOT `op.equals("+")`, AND THE JAVA FILE BESIDE THIS ONE IS
+// THE OTHER WAY ROUND. Kotlin's `==` calls `equals`; Java's compares
+// references, so the same two characters are correct here and a bug there.
+// Those two files end in the same bytecode through the same encoder, which
+// makes this the sharpest difference the pair has.
 //
-// Kotlin's `/` on two Ints is integer division, like Java's, so 7 / 5 is 1
-// without saying anything further - unlike Python beside it, which has to ask
-// for the integer explicitly.
+// NO CLASS AND NO `String[] args`. A Kotlin program's entry point is a
+// top-level function, and the class the JVM requires is named after the FILE
+// - which is why the compiler is told the name rather than reading one.
+//
+// `op == "+"` AND `b == 0` ARE THE SAME OPERATOR IN KOTLIN and two different
+// instructions underneath: comparing text on the JVM is a call to
+// `String.equals` and comparing ints is `if_icmpeq`, which reads them off the
+// stack. One spelling, two encodings, and the compiler works out which from
+// what it is given.
+//
+// THE CHECK HAPPENS BEFORE THE DIVISION, because the JVM's `idiv` throws on a
+// zero divisor rather than returning a wrong answer somebody could read.
 fun main() {
     val a = readLine()!!.toInt()
+    val op = readLine()!!
     val b = readLine()!!.toInt()
-    println("" + a + " + " + b + " = " + (a + b))
-    println("" + a + " - " + b + " = " + (a - b))
-    println("" + a + " * " + b + " = " + (a * b))
-    println("" + a + " / " + b + " = " + (a / b))
+    if (op == "+") {
+        println("" + a + " + " + b + " = " + (a + b))
+    } else if (op == "-") {
+        println("" + a + " - " + b + " = " + (a - b))
+    } else if (op == "*") {
+        println("" + a + " * " + b + " = " + (a * b))
+    } else if (op == "/") {
+        if (b == 0) {
+            println("cannot divide by zero")
+        } else {
+            println("" + a + " / " + b + " = " + (a / b))
+        }
+    } else {
+        println(op + " is not an operator I know")
+    }
 }

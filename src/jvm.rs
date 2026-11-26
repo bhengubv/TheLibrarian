@@ -41,7 +41,7 @@
 use crate::classfile::{
     ClassFile, Code, Method, Pool, ACC_PUBLIC, ACC_STATIC, ACC_SUPER,
 };
-use crate::lowering::{Op, StackProgram};
+use crate::lowering::{Kind, Op, StackProgram};
 
 /// The opcodes this encoder emits.
 ///
@@ -96,6 +96,17 @@ pub mod op {
     pub const INVOKESPECIAL: u8 = 0xb7;
     /// Create an uninitialised object of a class.
     pub const NEW: u8 = 0xbb;
+    /// Branch if the int on top of the stack is zero. A signed two-byte
+    /// offset from the opcode's OWN address, which is the part that is easy
+    /// to get wrong by two.
+    pub const IFEQ: u8 = 0x99;
+    /// Branch unconditionally, same operand shape as [`IFEQ`].
+    pub const GOTO: u8 = 0xa7;
+    /// Branch if the two ints on top of the stack are equal.
+    pub const IF_ICMPEQ: u8 = 0x9f;
+    /// Push the integer 1. `ICONST_0 + 1`, and spelled out because the
+    /// comparison below reads better with both names.
+    pub const ICONST_1: u8 = 0x04;
 }
 
 /// Push a constant pool index, choosing the width the index needs.
@@ -157,19 +168,21 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
     // Named locals get a slot each after that, in the order they are first
     // stored - the JVM numbers locals and the stack form names them, so this
     // is where the two meet.
-    let reads = program.ops.iter().any(|o| matches!(o, Op::ReadInt));
-    let mut slots: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
+    let reads = program.reads();
+    // WHAT EACH LOCAL HOLDS, WORKED OUT BY THE FORM. `istore` on a reference
+    // is a class the verifier refuses to load, and `Store` carries a name
+    // rather than a type - so the form walks the program with an abstract
+    // stack and says which locals are numbers and which are strings. This is
+    // the one encoder of the four that cannot do without the answer.
+    let mut slots: std::collections::BTreeMap<String, (u8, Kind)> =
+        std::collections::BTreeMap::new();
     let mut next_slot: u8 = if reads { 2 } else { 1 };
-    for o in &program.ops {
-        if let Op::Store(name) | Op::Load(name) = o {
-            if !slots.contains_key(name) {
-                let s = next_slot;
-                next_slot = next_slot
-                    .checked_add(1)
-                    .ok_or("more than 255 locals, which this encoder cannot number")?;
-                slots.insert(name.clone(), s);
-            }
-        }
+    for (name, kind) in program.locals()? {
+        let s = next_slot;
+        next_slot = next_slot
+            .checked_add(1)
+            .ok_or("more than 255 locals, which this encoder cannot number")?;
+        slots.insert(name, (s, kind));
     }
 
     // ONE SCANNER, CREATED ONCE, AND THAT IS NOT A TIDINESS CHOICE. A Scanner
@@ -196,12 +209,63 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
         body.push(1);
     }
 
-    for o in &program.ops {
+    emit(&program.ops, &mut body, &mut pool, &slots)?;
+
+    // A METHOD THAT RUNS OFF ITS END IS A VERIFIER ERROR, not a method that
+    // returns. The stack form may legitimately not say `Return`; nothing in
+    // the shape requires it - so the encoder owes the container one.
+    if !matches!(program.ops.last(), Some(Op::Return)) {
+        body.push(op::RETURN);
+    }
+
+    let class = ClassFile {
+        access: ACC_PUBLIC | ACC_SUPER,
+        name: program.name.clone(),
+        super_name: "java/lang/Object".into(),
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: vec![Method {
+            access: ACC_PUBLIC | ACC_STATIC,
+            name: "main".into(),
+            descriptor: "([Ljava/lang/String;)V".into(),
+            code: Some(Code {
+                // ONE DEEPER THAN THE FORM. `PrintLine` puts the stream on
+                // top of the string it is about to print, so the encoding
+                // holds one more value than the program does - and at least
+                // three when the program reads: `new` leaves a reference,
+                // `dup` a second, and `getstatic` the stream on top of both.
+                max_stack: std::cmp::max(depth + 1, if reads { 3 } else { 0 }) as u16,
+                // `args`, the Scanner if the program reads, and one per
+                // named local. Too small is a verifier error rather than a
+                // wrong answer, which is the kind of mistake to prefer.
+                max_locals: next_slot as u16,
+                bytecode: body,
+            }),
+        }],
+        source_file: Some(format!("{}.java", program.name)),
+    };
+    Ok((class, pool))
+}
+
+/// Write the bytecode for a list of operations.
+///
+/// SEPARATE FROM `encode` BECAUSE A BRANCH HOLDS PROGRAMS. [`Op::If`] carries
+/// its two arms, so emitting one means emitting a list of operations in the
+/// middle of emitting a list of operations - and the frame, the pool and the
+/// slot numbering are all decided before any of it, which is why they come in
+/// as arguments rather than being worked out here.
+fn emit(
+    ops: &[Op],
+    body: &mut Vec<u8>,
+    pool: &mut Pool,
+    slots: &std::collections::BTreeMap<String, (u8, Kind)>,
+) -> Result<(), String> {
+    for o in ops {
         match o {
-            Op::Int(v) => push_int(&mut body, &mut pool, *v),
+            Op::Int(v) => push_int(body, pool, *v),
             Op::Str(s) => {
                 let i = pool.string(s);
-                push_constant(&mut body, i);
+                push_constant(body, i);
             }
             Op::AddInt => body.push(op::IADD),
             Op::SubInt => body.push(op::ISUB),
@@ -257,60 +321,121 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
                 body.push(op::INVOKEVIRTUAL);
                 body.extend(next.to_be_bytes());
             }
-            // INTEGERS ONLY, and the verifier is what enforces it: `istore`
-            // on a reference is a class the JVM refuses to load, loudly,
-            // rather than one that runs and computes something else. Nothing
-            // here stores a string, and if a front end starts to, that
-            // refusal is where it will be told.
+            // `in.next()`, THE OTHER HALF OF THE SAME SCANNER. One token, not
+            // one line: `nextLine` would read the rest of the line the
+            // numbers came from, which after `nextInt` is an empty string -
+            // the classic Scanner trap, and the reason the stack form
+            // promises a WORD rather than a line.
+            Op::ReadStr => {
+                let next =
+                    pool.method_ref("java/util/Scanner", "next", "()Ljava/lang/String;");
+                body.push(op::ALOAD);
+                body.push(1);
+                body.push(op::INVOKEVIRTUAL);
+                body.extend(next.to_be_bytes());
+            }
+            // `a.equals(b)`, AND NOT `a == b`. On the JVM `==` compares
+            // references, so two strings holding the same text can be
+            // unequal - which is the single most common wrong answer in
+            // Java and a bug that disappears for short literals because the
+            // compiler pools them. The receiver goes under the argument and
+            // the two strings are already in that order.
+            Op::EqStr => {
+                let m = pool.method_ref(
+                    "java/lang/String",
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                );
+                body.push(op::INVOKEVIRTUAL);
+                body.extend(m.to_be_bytes());
+            }
+            // TWO INTS COMPARED, AND THE JVM HAS NO INSTRUCTION FOR IT.
+            // `if_icmpeq` is a BRANCH, not a comparison that leaves an
+            // answer - so what javac emits, and what this emits, is the
+            // branch with the two constants round it:
+            //
+            //     if_icmpeq +7 ; iconst_0 ; goto +4 ; iconst_1
+            //
+            // The offsets are fixed because the four instructions are: seven
+            // bytes from the branch to the `iconst_1`, four from the `goto`
+            // to just past it. Both are measured from the instruction's own
+            // address, like every other branch here.
+            Op::EqInt => {
+                body.push(op::IF_ICMPEQ);
+                body.extend(7i16.to_be_bytes());
+                body.push(op::ICONST_0);
+                body.push(op::GOTO);
+                body.extend(4i16.to_be_bytes());
+                body.push(op::ICONST_1);
+            }
+            // `ifeq` OVER THE FIRST ARM, `goto` OVER THE SECOND, and both
+            // offsets are patched once the arms are written because neither
+            // length is known before.
+            //
+            // THE OFFSET IS FROM THE BRANCH'S OWN ADDRESS and not from the
+            // byte after it, which is the mistake that lands two bytes short
+            // - into the middle of an instruction, where the verifier refuses
+            // the class and names an offset rather than a cause.
+            Op::If { then, otherwise } => {
+                let if_at = body.len();
+                body.push(op::IFEQ);
+                body.extend([0u8, 0u8]);
+                emit(then, body, pool, slots)?;
+                let goto_at = body.len();
+                body.push(op::GOTO);
+                body.extend([0u8, 0u8]);
+                let else_at = body.len();
+                patch(body, if_at, else_at)?;
+                emit(otherwise, body, pool, slots)?;
+                let end_at = body.len();
+                patch(body, goto_at, end_at)?;
+            }
+            // THE INSTRUCTION FOLLOWS THE LOCAL'S KIND, which the form
+            // worked out: `istore` on a reference is a class the verifier
+            // refuses to load, and `astore` on an int is the same refusal the
+            // other way round.
             Op::Store(name) => {
-                let slot = *slots.get(name).expect("every name was given a slot");
-                body.push(op::ISTORE);
+                let (slot, kind) = *slots.get(name).expect("every name was given a slot");
+                body.push(match kind {
+                    Kind::Int => op::ISTORE,
+                    Kind::Str => op::ASTORE,
+                });
                 body.push(slot);
             }
             Op::Load(name) => {
-                let slot = *slots.get(name).expect("every name was given a slot");
-                body.push(op::ILOAD);
+                let (slot, kind) = *slots.get(name).expect("every name was given a slot");
+                body.push(match kind {
+                    Kind::Int => op::ILOAD,
+                    Kind::Str => op::ALOAD,
+                });
                 body.push(slot);
             }
             Op::Return => body.push(op::RETURN),
         }
     }
+    Ok(())
+}
 
-    // A METHOD THAT RUNS OFF ITS END IS A VERIFIER ERROR, not a method that
-    // returns. The stack form may legitimately not say `Return` - nothing in
-    // the shape requires it - so the encoder owes the container one.
-    if !matches!(program.ops.last(), Some(Op::Return)) {
-        body.push(op::RETURN);
-    }
-
-    let class = ClassFile {
-        access: ACC_PUBLIC | ACC_SUPER,
-        name: program.name.clone(),
-        super_name: "java/lang/Object".into(),
-        interfaces: Vec::new(),
-        fields: Vec::new(),
-        methods: vec![Method {
-            access: ACC_PUBLIC | ACC_STATIC,
-            name: "main".into(),
-            descriptor: "([Ljava/lang/String;)V".into(),
-            code: Some(Code {
-                // ONE DEEPER THAN THE FORM. `PrintLine` puts the stream on
-                // top of the string it is about to print, so the encoding
-                // holds one more value than the program does.
-                // ONE DEEPER THAN THE FORM for `PrintLine`, and at least
-                // three when the program reads: `new` leaves a reference,
-                // `dup` a second, and `getstatic` the stream on top of both.
-                max_stack: std::cmp::max(depth + 1, if reads { 3 } else { 0 }) as u16,
-                // `args`, the Scanner if the program reads, and one per
-                // named local. Too small is a verifier error rather than a
-                // wrong answer, which is the kind of mistake to prefer.
-                max_locals: next_slot as u16,
-                bytecode: body,
-            }),
-        }],
-        source_file: Some(format!("{}.java", program.name)),
-    };
-    Ok((class, pool))
+/// Fill in a branch's two-byte offset, now that its target is known.
+///
+/// `at` is where the OPCODE is and `target` where the branch should land.
+/// The JVM measures from the opcode, so the offset is their difference - and
+/// it is signed and two bytes, so a method with an arm longer than 32 KiB
+/// needs `goto_w` instead. Refused rather than truncated: a wrapped offset
+/// lands somewhere else in the method and the class still verifies.
+fn patch(body: &mut Vec<u8>, at: usize, target: usize) -> Result<(), String> {
+    let delta = target as i64 - at as i64;
+    let narrow = i16::try_from(delta).map_err(|_| {
+        format!(
+            "a branch would jump {delta} bytes, and the offset is a signed \
+two-byte number. An arm this long needs `goto_w`, which this encoder does not \
+write"
+        )
+    })?;
+    let bytes = narrow.to_be_bytes();
+    body[at + 1] = bytes[0];
+    body[at + 2] = bytes[1];
+    Ok(())
 }
 
 #[cfg(test)]
@@ -409,6 +534,106 @@ without the emitter computing anything"
         };
         let e = encode(&p).expect_err("pops an empty stack");
         assert!(e.contains("pops an empty stack"), "{e}");
+    }
+
+    /// THE OFFSET IS MEASURED FROM THE BRANCH'S OWN ADDRESS. Two bytes out
+    /// lands in the middle of an instruction, and the verifier's complaint
+    /// names an offset rather than a cause - so this walks the bytes and
+    /// checks where each branch actually points.
+    #[test]
+    fn a_branch_lands_where_the_arms_begin_and_end() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Str("+".into()),
+                Op::Str("+".into()),
+                Op::EqStr,
+                Op::If {
+                    then: vec![Op::Str("yes".into()), Op::PrintLine],
+                    otherwise: vec![Op::Str("no".into()), Op::PrintLine],
+                },
+                Op::Return,
+            ],
+        };
+        let (class, _) = encode(&p).expect("encodes");
+        let code = &class.methods[0].code.as_ref().expect("a body").bytecode;
+
+        let if_at = code.iter().position(|b| *b == op::IFEQ).expect("the branch");
+        let off = i16::from_be_bytes([code[if_at + 1], code[if_at + 2]]) as i64;
+        let else_at = (if_at as i64 + off) as usize;
+        // The else arm starts right after the `goto` that ends the then arm.
+        assert_eq!(code[else_at - 3], op::GOTO, "{code:02x?}");
+        // And the `goto` lands past the end of the else arm.
+        let goto_at = else_at - 3;
+        let goff = i16::from_be_bytes([code[goto_at + 1], code[goto_at + 2]]) as i64;
+        let end_at = (goto_at as i64 + goff) as usize;
+        assert!(end_at > else_at, "the goto goes nowhere: {code:02x?}");
+        assert_eq!(code[end_at], op::RETURN, "{code:02x?}");
+    }
+
+    /// `equals` AND NOT `==`. On the JVM `==` compares references, so two
+    /// strings holding the same text can be unequal - and the bug hides
+    /// behind the constant pool for short literals.
+    #[test]
+    fn strings_are_compared_by_their_text() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::ReadStr,
+                Op::Str("+".into()),
+                Op::EqStr,
+                Op::If {
+                    then: vec![Op::Str("yes".into()), Op::PrintLine],
+                    otherwise: vec![],
+                },
+                Op::Return,
+            ],
+        };
+        let (class, pool) = encode(&p).expect("encodes");
+        let image = class.write_with(pool);
+        for want in [&b"equals"[..], &b"(Ljava/lang/Object;)Z"[..], &b"next"[..]] {
+            assert!(
+                image.windows(want.len()).any(|w| w == want),
+                "{} is not in the class",
+                String::from_utf8_lossy(want)
+            );
+        }
+    }
+
+    /// A STRING LOCAL GETS `astore`, AND AN INT GETS `istore`. The wrong one
+    /// is a class the JVM refuses to load.
+    #[test]
+    fn a_local_is_stored_with_the_instruction_its_kind_wants() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::ReadStr,
+                Op::Store("op".into()),
+                Op::ReadInt,
+                Op::Store("a".into()),
+                Op::Load("op".into()),
+                Op::Load("op".into()),
+                Op::EqStr,
+                Op::If { then: vec![], otherwise: vec![] },
+                Op::Load("a".into()),
+                Op::IntToStr,
+                Op::PrintLine,
+                Op::Return,
+            ],
+        };
+        let (class, _) = encode(&p).expect("encodes");
+        let code = &class.methods[0].code.as_ref().expect("a body").bytecode;
+        // Slot 1 is the Scanner, so `op` is 2 and `a` is 3.
+        assert!(
+            code.windows(2).any(|w| w == [op::ASTORE, 2]),
+            "the string local is not a reference: {code:02x?}"
+        );
+        assert!(
+            code.windows(2).any(|w| w == [op::ISTORE, 3]),
+            "the number local is not an int: {code:02x?}"
+        );
+        assert!(code.windows(2).any(|w| w == [op::ALOAD, 2]));
+        assert!(code.windows(2).any(|w| w == [op::ILOAD, 3]));
     }
 
     #[test]

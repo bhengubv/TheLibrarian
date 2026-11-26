@@ -70,6 +70,31 @@ pub mod op {
     pub const POP_TOP: u8 = 1;
     /// Return `co_consts[arg]`. New in 3.12.
     pub const RETURN_CONST: u8 = 121;
+    /// Compare the top two values; the argument says how.
+    pub const COMPARE_OP: u8 = 107;
+    /// Pop the top value and jump forward if it is false.
+    pub const POP_JUMP_IF_FALSE: u8 = 114;
+    /// Jump forward.
+    pub const JUMP_FORWARD: u8 = 110;
+
+    /// What `COMPARE_OP` carries for `==`.
+    ///
+    /// READ OFF A REAL COMPILE AND NOT WORKED OUT. `cmp_op` has `==` third,
+    /// so `2 << 4` is 32 - and CPython 3.12 emits **40**. The low four bits
+    /// are a hint for the specialising interpreter, which the general
+    /// implementation shifts away; copying what the compiler writes is right
+    /// either way, and arithmetic on the table is right only by accident.
+    pub const CMP_EQUAL: u8 = 40;
+
+    /// How many inline cache entries follow each instruction, in ENTRIES.
+    /// Each entry is two bytes.
+    pub const CACHES_CALL: usize = 3;
+    /// See [`CACHES_CALL`].
+    pub const CACHES_BINARY_OP: usize = 1;
+    /// See [`CACHES_CALL`]. Measured, like the rest: a comparison carries one
+    /// and the two jumps carry none, so a jump is two bytes and a comparison
+    /// is four.
+    pub const CACHES_COMPARE_OP: usize = 1;
 
     /// `NB_ADD`, the first entry of `opcode._nb_ops`. Addition of two ints
     /// and concatenation of two strings are the same instruction.
@@ -85,12 +110,6 @@ pub mod op {
     pub const NB_REMAINDER: u8 = 6;
     /// See [`NB_FLOOR_DIVIDE`].
     pub const NB_SUBTRACT: u8 = 10;
-
-    /// How many inline cache entries follow each instruction, in ENTRIES.
-    /// Each entry is two bytes.
-    pub const CACHES_CALL: usize = 3;
-    /// See [`CACHES_CALL`].
-    pub const CACHES_BINARY_OP: usize = 1;
 }
 
 /// The name the encoder parks a value under when it has to reorder.
@@ -190,6 +209,43 @@ constant and the program runs with the wrong value"
         Ok(())
     }
 
+    /// A jump whose destination is not known yet.
+    ///
+    /// Returns where the ARGUMENT byte is, for [`Builder::land`] to fill in.
+    /// Two bytes and no caches, which is why the argument's position is the
+    /// instruction's position plus one.
+    fn jump(&mut self, opcode: u8, pops: i32) -> usize {
+        self.emit(opcode, 0, 0, pops, 0);
+        self.code.len() - 1
+    }
+
+    /// Point a jump made by [`Builder::jump`] at where the code now ends.
+    ///
+    /// THE OFFSET IS IN INSTRUCTION UNITS AND MEASURED FROM THE END OF THE
+    /// JUMP, which is two differences from the JVM next door - that one
+    /// counts bytes from the opcode. Getting either wrong lands in the middle
+    /// of an instruction, and from there the interpreter reads the rest of
+    /// the body as operands.
+    fn land(&mut self, arg_at: usize) -> Result<(), String> {
+        let after = arg_at + 1;
+        let delta = self.code.len() - after;
+        if delta % 2 != 0 {
+            return Err(format!(
+                "a jump would move {delta} bytes, which is not a whole \
+number of instructions. Something emitted an odd number of bytes"
+            ));
+        }
+        let units = delta / 2;
+        if units > 0xff {
+            return Err("a jump further than 255 instructions, which needs \
+EXTENDED_ARG and this encoder does not write one. A truncated offset lands \
+somewhere else in the body"
+                .into());
+        }
+        self.code[arg_at] = units as u8;
+        Ok(())
+    }
+
     fn call_on_top(&mut self, callee: &str) -> Result<(), String> {
         let tmp = self.name(TEMP)?;
         let f = self.name(callee)?;
@@ -214,7 +270,50 @@ pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
     // EVERY CODE OBJECT FROM 3.11 STARTS HERE.
     b.emit(op::RESUME, 0, 0, 0, 0);
 
-    for o in &program.ops {
+    emit(&program.ops, &mut b)?;
+
+    // A MODULE BODY THAT FALLS OFF ITS END IS NOT A MODULE BODY. The stack
+    // form need not say `Return`; the container does need one.
+    if !matches!(program.ops.last(), Some(Op::Return)) {
+        let none = b.constant(Const::None)?;
+        b.emit(op::RETURN_CONST, none, 0, 0, 0);
+    }
+
+    Ok(CodeObject {
+        argcount: 0,
+        posonlyargcount: 0,
+        kwonlyargcount: 0,
+        stacksize: b.most as u32,
+        // A module body carries neither CO_OPTIMIZED nor CO_NEWLOCALS.
+        flags: 0,
+        code: b.code,
+        consts: b.consts,
+        names: b.names,
+        // A module body has no fast locals, so both of these are empty - and
+        // they have to AGREE, which is what `crate::pyc` says costs an
+        // interpreter crash when they do not.
+        localsplusnames: Vec::new(),
+        localspluskinds: Vec::new(),
+        filename: format!("{}.py", program.name),
+        name: "<module>".into(),
+        qualname: "<module>".into(),
+        firstlineno: 1,
+        // NO LINE TABLE. Every instruction then reports the module's first
+        // line in a traceback, which is a worse diagnostic and not a wrong
+        // program; writing one means encoding the position deltas, and
+        // nothing here has a source position to encode in the first place.
+        linetable: Vec::new(),
+        exceptiontable: Vec::new(),
+    })
+}
+
+/// Write the instructions for a list of operations.
+///
+/// SEPARATE FROM `encode` BECAUSE A BRANCH HOLDS PROGRAMS: [`Op::If`] carries
+/// its two arms, so emitting one means emitting a list in the middle of
+/// emitting a list.
+fn emit(ops: &[Op], b: &mut Builder) -> Result<(), String> {
+    for o in ops {
         match o {
             Op::Int(v) => {
                 let c = b.constant(Const::Int(*v))?;
@@ -257,6 +356,41 @@ pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
                 b.call_nothing("input")?;
                 b.call_on_top("int")?;
             }
+            // `input()` ON ITS OWN. The integer read above is this with
+            // `int()` round it, which is what a Python programmer writes and
+            // what Python compiles to - there is no reading instruction in
+            // the interpreter, only the builtin.
+            Op::ReadStr => b.call_nothing("input")?,
+            // `a == b`, WHICH IS THE WHOLE COMPARISON IN PYTHON. No `equals`
+            // and no `strcmp`: `==` on two strings compares their text, and
+            // the identity comparison a Java programmer has to avoid is
+            // spelled `is` here, so the two cannot be confused.
+            // ONE INSTRUCTION FOR BOTH KINDS, which is the opposite of the
+            // JVM next door: `==` in Python compares whatever it is given,
+            // and the inline cache after it is what specialises on the types.
+            // The form keeps them apart because ONE of the four encoders
+            // cannot.
+            Op::EqStr | Op::EqInt => {
+                b.emit(
+                    op::COMPARE_OP,
+                    op::CMP_EQUAL,
+                    op::CACHES_COMPARE_OP,
+                    2,
+                    1,
+                );
+            }
+            // `POP_JUMP_IF_FALSE` over the first arm, `JUMP_FORWARD` over the
+            // second. Python's jump reads the value's TRUTH rather than a
+            // boolean, so the integer the comparison leaves works without a
+            // conversion - 1 is true and 0 is false here as everywhere.
+            Op::If { then, otherwise } => {
+                let over_then = b.jump(op::POP_JUMP_IF_FALSE, 1);
+                emit(then, b)?;
+                let over_else = b.jump(op::JUMP_FORWARD, 0);
+                b.land(over_then)?;
+                emit(otherwise, b)?;
+                b.land(over_else)?;
+            }
             Op::Store(var) => {
                 let n = b.name(var)?;
                 b.emit(op::STORE_NAME, n, 0, 1, 0);
@@ -277,40 +411,7 @@ pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
             }
         }
     }
-
-    // A MODULE BODY THAT FALLS OFF ITS END IS NOT A MODULE BODY. The stack
-    // form need not say `Return`; the container does need one.
-    if !matches!(program.ops.last(), Some(Op::Return)) {
-        let none = b.constant(Const::None)?;
-        b.emit(op::RETURN_CONST, none, 0, 0, 0);
-    }
-
-    Ok(CodeObject {
-        argcount: 0,
-        posonlyargcount: 0,
-        kwonlyargcount: 0,
-        stacksize: b.most as u32,
-        // A module body carries neither CO_OPTIMIZED nor CO_NEWLOCALS.
-        flags: 0,
-        code: b.code,
-        consts: b.consts,
-        names: b.names,
-        // A module body has no fast locals, so both of these are empty - and
-        // they have to AGREE, which is what `crate::pyc` says costs an
-        // interpreter crash when they do not.
-        localsplusnames: Vec::new(),
-        localspluskinds: Vec::new(),
-        filename: format!("{}.py", program.name),
-        name: "<module>".into(),
-        qualname: "<module>".into(),
-        firstlineno: 1,
-        // NO LINE TABLE. Every instruction then reports the module's first
-        // line in a traceback, which is a worse diagnostic and not a wrong
-        // program; writing one means encoding the position deltas, and
-        // nothing here has a source position to encode in the first place.
-        linetable: Vec::new(),
-        exceptiontable: Vec::new(),
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -388,6 +489,91 @@ mod tests {
         let mut names = c.names.clone();
         names.sort();
         assert_eq!(names, vec!["_librarian_tmp", "print", "str"]);
+    }
+
+    /// THE JUMP IS IN INSTRUCTION UNITS FROM THE END OF THE JUMP, which is
+    /// two chances to be wrong by two - and from a wrong landing the
+    /// interpreter reads the rest of the body as operands. So this decodes
+    /// the body and checks where each jump points.
+    #[test]
+    fn a_branch_lands_on_an_instruction_and_not_inside_one() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Str("+".into()),
+                Op::Str("+".into()),
+                Op::EqStr,
+                Op::If {
+                    then: vec![Op::Str("yes".into()), Op::PrintLine],
+                    otherwise: vec![Op::Str("no".into()), Op::PrintLine],
+                },
+                Op::Return,
+            ],
+        };
+        let c = encode(&p).expect("encodes");
+        // Every instruction boundary, walked from the start the way the
+        // interpreter walks it.
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i < c.code.len() {
+            starts.push(i);
+            let caches = match c.code[i] {
+                op::CALL => op::CACHES_CALL,
+                op::BINARY_OP => op::CACHES_BINARY_OP,
+                op::COMPARE_OP => op::CACHES_COMPARE_OP,
+                _ => 0,
+            };
+            i += 2 + 2 * caches;
+        }
+        assert_eq!(i, c.code.len(), "the body is not whole instructions");
+
+        let at = starts
+            .iter()
+            .copied()
+            .find(|&i| c.code[i] == op::POP_JUMP_IF_FALSE)
+            .expect("the conditional jump");
+        let target = at + 2 + 2 * c.code[at + 1] as usize;
+        assert!(
+            starts.contains(&target),
+            "the jump lands inside an instruction: {:?}",
+            c.code
+        );
+        assert_eq!(
+            c.code[target - 2],
+            op::JUMP_FORWARD,
+            "the else arm does not start after the then arm's jump"
+        );
+
+        let at = starts
+            .iter()
+            .copied()
+            .find(|&i| c.code[i] == op::JUMP_FORWARD)
+            .expect("the unconditional jump");
+        let target = at + 2 + 2 * c.code[at + 1] as usize;
+        assert!(starts.contains(&target), "{:?}", c.code);
+        assert_eq!(c.code[target], op::RETURN_CONST, "{:?}", c.code);
+    }
+
+    /// `==` AND THE NUMBER THE COMPILER ITSELF WRITES. `2 << 4` is 32 and
+    /// CPython 3.12 emits 40; the low bits are the specialiser's hint.
+    #[test]
+    fn the_comparison_carries_what_a_real_compile_carries() {
+        assert_eq!(op::CMP_EQUAL, 40);
+        assert_eq!(op::CMP_EQUAL >> 4, 2, "`==` is the third of cmp_op");
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![Op::ReadStr, Op::Str("+".into()), Op::EqStr, Op::Store("t".into())],
+        };
+        let c = encode(&p).expect("encodes");
+        assert!(
+            c.code
+                .windows(2)
+                .any(|w| w == [op::COMPARE_OP, op::CMP_EQUAL]),
+            "{:?}",
+            c.code
+        );
+        assert!(c.names.iter().any(|n| n == "input"), "{:?}", c.names);
+        assert!(!c.names.iter().any(|n| n == "int"), "a word is not a number");
     }
 
     #[test]

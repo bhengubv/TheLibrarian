@@ -36,7 +36,9 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Swift program in this subset uses.
-pub const PUNCT: &str = "()+-*/,.!=";
+///
+/// `{` and `}` arrived with `if`, which is the first thing here with a body.
+pub const PUNCT: &str = "()+-*/,.!={}";
 
 /// Turn Swift source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -64,6 +66,10 @@ struct Reader<'a> {
     /// has no named locals because its registers ARE the locals, so a front
     /// end over it only has to remember which is which.
     vars: std::collections::BTreeMap<String, (Reg, Ty)>,
+    /// The program, which statements append to.
+    out: Vec<RegOp>,
+    /// The next unused label number.
+    labels: u32,
 }
 
 impl<'a> Reader<'a> {
@@ -126,6 +132,18 @@ impl<'a> Reader<'a> {
             // DOES. Swift traps on unwrapping nil; this lowers to `scanf`,
             // which leaves the value zero. Said rather than hidden: matching
             // it needs a branch, and the register form has none.
+            // `readLine()!` ON ITS OWN, WHICH IS A LINE OF TEXT. One `!`
+            // and not two: there is no `Int(_:)` round it to unwrap, and
+            // what comes back is the `String` an operator is.
+            Some(Token::Word(w)) if w == "readLine" => {
+                self.at += 1;
+                self.punct('(')?;
+                self.punct(')')?;
+                self.punct('!')?;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::ReadStr { dst });
+                Ok((dst, Ty::Str))
+            }
             Some(Token::Word(w)) if w == "Int" => {
                 self.at += 1;
                 self.punct('(')?;
@@ -229,29 +247,96 @@ refuses to mix a string with a number as Go does"
         }
         Ok((a, ta))
     }
-}
 
-/// Read a Swift program and produce the register form.
-pub fn compile(src: &str) -> Result<RegisterProgram, String> {
-    let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
-        ops: Vec::new(),
-        next: 1,
-        vars: std::collections::BTreeMap::new(),
-    };
+    /// Move the statement's expression operations into the program.
+    fn flush(&mut self) {
+        let taken = std::mem::take(&mut self.ops);
+        self.out.extend(taken);
+    }
 
-    // TOP LEVEL, ONE STATEMENT AFTER ANOTHER. No function, no class, no
-    // package clause - and no limit of one, which is what stopped a Swift
-    // program of five lines from compiling with a front end that had
-    // everything else it needed.
-    //
-    // REGISTER 0 IS THE FORMAT, REUSED PER STATEMENT: the operations run in
-    // order and each call reads v0 straight after the `Str` that wrote it, so
-    // one slot serves every line while the argument registers stay distinct.
-    let mut ops: Vec<RegOp> = Vec::new();
-    while r.at < tokens.len() {
+    /// The next unused label number.
+    fn label(&mut self) -> u32 {
+        let n = self.labels;
+        self.labels += 1;
+        n
+    }
+
+    /// `A == B` on two strings, leaving 1 or 0 in a register.
+    ///
+    /// `==` COMPARES TEXT IN SWIFT, which it does in Rust, Kotlin and Python
+    /// and does NOT in Java - where it compares references and
+    /// [`crate::java`] refuses it by name. The same two characters, and three
+    /// different answers about what they mean.
+    fn condition(&mut self) -> Result<Reg, String> {
+        self.ops.clear();
+        let (a, ta) = self.expr()?;
+        for _ in 0..2 {
+            self.punct('=')
+                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
+        }
+        let (b, tb) = self.expr()?;
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.flush();
+            self.out.push(RegOp::EqInt { dst, a, b });
+            return Ok(dst);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err("`==` is given something that is not a string. This subset compares text and nothing else"
+                .into());
+        }
+        let dst = self.fresh()?;
+        self.flush();
+        self.out.push(RegOp::EqStr { dst, a, b });
+        Ok(dst)
+    }
+
+    /// `{ ... }` - statements until the brace closes.
+    fn block(&mut self) -> Result<(), String> {
+        self.punct('{')?;
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(())
+    }
+
+    /// `if COND { ... } else if COND { ... } else { ... }`.
+    ///
+    /// NO PARENTHESES ROUND THE CONDITION, which is Swift's rule as it is
+    /// Rust's and Go's, and not Java's or Kotlin's.
+    fn if_statement(&mut self) -> Result<(), String> {
+        self.word("if")?;
+        let cond = self.condition()?;
+        let other = self.label();
+        let end = self.label();
+        self.out.push(RegOp::JumpIfZero { cond, to: other });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: end });
+        self.out.push(RegOp::Label(other));
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                self.if_statement()?;
+            } else {
+                self.block()?;
+            }
+        }
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
+    /// One statement: a binding, an `if`, or a `print`.
+    fn statement(&mut self) -> Result<(), String> {
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
         // A BINDING OR A PRINT. `let NAME = EXPR` binds; anything else has to
         // be a `print`, and says so if it is not.
         //
@@ -259,11 +344,11 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         // statement buffer: a binding's value has to still be in its register
         // when a later statement reads it, so a binding is part of the
         // program's sequence rather than part of one line's call.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "let") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "let") {
+            self.at += 1;
+            let name = match self.peek().cloned() {
                 Some(Token::Word(n)) => {
-                    r.at += 1;
+                    self.at += 1;
                     n
                 }
                 other => {
@@ -273,26 +358,26 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
                     ))
                 }
             };
-            r.punct('=')?;
-            r.ops.clear();
-            let value = r.expr()?;
-            ops.extend(r.ops.drain(..));
-            r.vars.insert(name, value);
-            continue;
+            self.punct('=')?;
+            self.ops.clear();
+            let value = self.expr()?;
+            self.flush();
+            self.vars.insert(name, value);
+            return Ok(());
         }
-        r.word("print")?;
-        r.punct('(')?;
-        r.ops.clear();
+        self.word("print")?;
+        self.punct('(')?;
+        self.ops.clear();
         let mut args: Vec<(Reg, Ty)> = Vec::new();
         loop {
-            args.push(r.expr()?);
-            if matches!(r.peek(), Some(Token::Punct(','))) {
-                r.at += 1;
+            args.push(self.expr()?);
+            if matches!(self.peek(), Some(Token::Punct(','))) {
+                self.at += 1;
                 continue;
             }
             break;
         }
-        r.punct(')')?;
+        self.punct(')')?;
 
         // THE SEPARATOR IS THE LANGUAGE'S, and it is what tells this row from
         // Go's: the same two arguments print as `librarian 7` here and
@@ -309,18 +394,46 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         }
         format.push_str(TERMINATOR);
 
-        ops.push(RegOp::Str {
+        self.out.push(RegOp::Str {
             dst: 0,
             text: format,
         });
-        ops.extend(r.ops.drain(..));
+        self.flush();
         let mut call_args = vec![0u8];
         call_args.extend(args.iter().map(|(r, _)| *r));
-        ops.push(RegOp::Call {
+        self.out.push(RegOp::Call {
             name: "printf".into(),
             args: call_args,
         });
+        Ok(())
     }
+}
+
+/// Read a Swift program and produce the register form.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let tokens = lex(src)?;
+    let mut r = Reader {
+        t: &tokens,
+        at: 0,
+        ops: Vec::new(),
+        next: 1,
+        vars: std::collections::BTreeMap::new(),
+        out: Vec::new(),
+        labels: 0,
+    };
+
+    // TOP LEVEL, ONE STATEMENT AFTER ANOTHER, and a statement may now be a
+    // block - so `statement` is a method on the reader rather than this
+    // loop's body: an `if` arm is a list of statements and one of those can
+    // be another `if`.
+    //
+    // REGISTER 0 IS THE FORMAT, REUSED PER STATEMENT: the operations run in
+    // order and each call reads v0 straight after the `Str` that wrote it, so
+    // one slot serves every line while the argument registers stay distinct.
+    while r.at < tokens.len() {
+        r.statement()?;
+    }
+    let mut ops = r.out;
     if ops.is_empty() {
         return Err("the program has no statements, so it prints nothing and \
 a gate over its output would pass on an empty file"
@@ -391,6 +504,40 @@ mod tests {
         crate::go::compile(DEMO).expect_err("no package clause");
         crate::rustfe::compile(DEMO).expect_err("no fn main");
         compile(crate::rustfe::DEMO).expect_err("a macro is not a statement");
+    }
+
+    /// ONE `!` READS A LINE AND TWO READ A NUMBER, which is Swift's own
+    /// rule about what may be nil rather than a spelling this subset chose.
+    #[test]
+    fn one_unwrap_is_a_line_and_two_is_a_number() {
+        let word = compile("let op = readLine()!\nprint(op)\n").expect("a line");
+        assert!(word.ops.iter().any(|o| matches!(o, RegOp::ReadStr { .. })), "{:?}", word.ops);
+        let number = compile("let n = Int(readLine()!)!\nprint(n)\n").expect("a number");
+        assert!(number.ops.iter().any(|o| matches!(o, RegOp::ReadInt { .. })), "{:?}", number.ops);
+    }
+
+    /// A chain of conditions becomes labels and jumps, and every register an
+    /// arm reads is written where that arm can see it.
+    #[test]
+    fn a_chain_of_conditions_holds_together() {
+        let p = compile(
+            "let op = readLine()!\nif op == \"+\" {\n print(\"a\")\n} else if \
+op == \"-\" {\n print(\"b\")\n} else {\n print(\"c\")\n}\n",
+        )
+        .expect("a chain");
+        p.check().expect("no arm reads what another arm wrote");
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::EqStr { .. })).count(),
+            2,
+            "{:?}",
+            p.ops
+        );
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::Label(_))).count(),
+            4,
+            "{:?}",
+            p.ops
+        );
     }
 
     #[test]

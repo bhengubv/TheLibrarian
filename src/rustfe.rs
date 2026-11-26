@@ -63,11 +63,20 @@ struct Reader<'a> {
     next: Reg,
     /// Which register holds each binding, and what it holds.
     vars: std::collections::BTreeMap<String, (Reg, Ty)>,
-    /// For each `String` buffer, the register the number read into it landed
-    /// in. Rust's read is three statements - make a buffer, read into it,
-    /// parse it - and this is what carries the value from the second to the
-    /// third.
+    /// For each `String` buffer, the register holding the text read into it.
+    /// Rust's read is three statements - make a buffer, read into it, parse
+    /// it - and this is what carries the text from the second to the third.
     buffers: std::collections::BTreeMap<String, Option<Reg>>,
+    /// The program, which statements append to.
+    ///
+    /// SEPARATE FROM `ops`, WHICH IS ONE STATEMENT'S EXPRESSIONS. The format
+    /// string for a `println!` has to be written to v0 BEFORE the arguments
+    /// are computed, and the arguments are only known after they are read -
+    /// so a statement builds its expressions aside and then lands them here
+    /// in the right order.
+    out: Vec<RegOp>,
+    /// The next unused label number.
+    labels: u32,
 }
 
 impl<'a> Reader<'a> {
@@ -102,6 +111,13 @@ impl<'a> Reader<'a> {
             .checked_add(1)
             .ok_or("more than 256 virtual registers")?;
         Ok(r)
+    }
+
+    /// The next unused label number.
+    fn label(&mut self) -> u32 {
+        let n = self.labels;
+        self.labels += 1;
+        n
     }
 
     fn primary(&mut self) -> Result<(Reg, Ty), String> {
@@ -208,172 +224,198 @@ subset cannot make"
         }
         Ok((a, ta))
     }
-}
 
-/// Read a Rust program and produce the register form.
-pub fn compile(src: &str) -> Result<RegisterProgram, String> {
-    let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
-        ops: Vec::new(),
-        next: 1,
-        vars: std::collections::BTreeMap::new(),
-        buffers: std::collections::BTreeMap::new(),
-    };
+    /// Move the statement's expression operations into the program.
+    ///
+    /// `std::mem::take` RATHER THAN A DRAIN, because draining one field into
+    /// another borrows `self` twice and the compiler is right to refuse it.
+    fn flush(&mut self) {
+        let taken = std::mem::take(&mut self.ops);
+        self.out.extend(taken);
+    }
 
-    r.word("fn")?;
-    r.word("main")?;
-    r.punct('(')?;
-    r.punct(')')?;
-    r.punct('{')?;
+    /// `A == B` on two string slices, leaving 1 or 0 in a register.
+    ///
+    /// `==` ON `&str` COMPARES TEXT IN RUST, as it does in Kotlin and Python
+    /// and does NOT in Java - where it compares references and
+    /// [`crate::java`] refuses it by name. One operator, four languages,
+    /// three different answers about what it means.
+    fn condition(&mut self) -> Result<Reg, String> {
+        self.ops.clear();
+        let (a, ta) = self.expr()?;
+        for _ in 0..2 {
+            self.punct('=')
+                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
+        }
+        let (b, tb) = self.expr()?;
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.flush();
+            self.out.push(RegOp::EqInt { dst, a, b });
+            return Ok(dst);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err("`==` is given something that is not a string slice. \
+This subset compares text and nothing else"
+                .into());
+        }
+        let dst = self.fresh()?;
+        self.flush();
+        self.out.push(RegOp::EqStr { dst, a, b });
+        Ok(dst)
+    }
 
-    // ONE STATEMENT AT A TIME UNTIL `main` CLOSES. This read exactly one
-    // `println!` and then demanded the closing brace, which is why a
-    // five-line calculator could not be compiled by a front end that had
-    // every operator it needed but no second statement.
-    //
-    // REGISTER 0 IS THE FORMAT STRING, REUSED PER STATEMENT. The operations
-    // run in order and each `Call` reads 0 immediately after the `Str` that
-    // wrote it, so one slot serves every line; `fresh` starts at 1 and the
-    // argument registers are never reused, which keeps `check` able to say
-    // that nothing reads an unwritten register.
-    let mut ops: Vec<RegOp> = Vec::new();
-    while !matches!(r.peek(), Some(Token::Punct('}'))) {
+    /// `{ ... }` - statements until the brace closes.
+    ///
+    /// NOTHING COMES BACK OUT, unlike the stack form's blocks. Control flow
+    /// here is labels and jumps, so an arm is a stretch of the one
+    /// instruction list rather than a program of its own - which is the
+    /// difference [`crate::lowering::RegisterForm`] has always described.
+    fn block(&mut self) -> Result<(), String> {
+        self.punct('{')?;
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(())
+    }
+
+    /// `if COND { ... } else if COND { ... } else { ... }`.
+    ///
+    /// NO PARENTHESES ROUND THE CONDITION, which is Rust's rule and the
+    /// reason this parser is not Java's: `if (x)` would be a condition in
+    /// parentheses, which Rust's own compiler warns about.
+    fn if_statement(&mut self) -> Result<(), String> {
+        self.word("if")?;
+        let cond = self.condition()?;
+        let other = self.label();
+        let end = self.label();
+        self.out.push(RegOp::JumpIfZero { cond, to: other });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: end });
+        self.out.push(RegOp::Label(other));
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                self.if_statement()?;
+            } else {
+                self.block()?;
+            }
+        }
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
+    /// One statement.
+    fn statement(&mut self) -> Result<(), String> {
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
         // `let mut NAME = String::new();` - a buffer to read into. Nothing is
-        // emitted: this form has no strings a program can mutate, and what
-        // the buffer is FOR is the read on the next line.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "let")
-            && matches!(r.t.get(r.at + 1), Some(Token::Word(m)) if m == "mut")
+        // emitted: what the buffer is FOR is the read on the next line.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "let")
+            && matches!(self.t.get(self.at + 1), Some(Token::Word(m)) if m == "mut")
         {
-            r.at += 2;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`let mut` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('=')?;
-            r.word("String")?;
-            r.punct(':')?;
-            r.punct(':')?;
-            r.word("new")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct(';')?;
-            r.buffers.insert(name, None);
-            continue;
+            self.at += 2;
+            let name = self.binding("`let mut`")?;
+            self.punct('=')?;
+            self.word("String")?;
+            self.punct(':')?;
+            self.punct(':')?;
+            self.word("new")?;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.punct(';')?;
+            self.buffers.insert(name, None);
+            return Ok(());
         }
 
-        // `std::io::stdin().read_line(&mut NAME).unwrap();` - THE READ. The
-        // `&mut` is not decoration: `read_line` appends into a buffer you
-        // own, and Rust will not let it be borrowed any other way. `.unwrap()`
-        // is where a Rust programmer says what should happen if the read
-        // fails; this lowers to `scanf`, which has no way to raise, so the
-        // difference is recorded rather than hidden.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "std") {
-            r.at += 1;
-            r.punct(':')?;
-            r.punct(':')?;
-            r.word("io")?;
-            r.punct(':')?;
-            r.punct(':')?;
-            r.word("stdin")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct('.')?;
-            r.word("read_line")?;
-            r.punct('(')?;
-            r.punct('&')?;
-            r.word("mut")?;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`read_line` wants a buffer, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct(')')?;
-            r.punct('.')?;
-            r.word("unwrap")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct(';')?;
-            if !r.buffers.contains_key(&name) {
+        // `std::io::stdin().read_line(&mut NAME).unwrap();` - THE READ, and
+        // what it reads is TEXT. The `&mut` is not decoration: `read_line`
+        // appends into a buffer you own, and Rust will not let it be borrowed
+        // any other way. `.unwrap()` is where a Rust programmer says what
+        // should happen if the read fails; this lowers to a `scanf` that has
+        // no way to raise, so the difference is recorded rather than hidden.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "std") {
+            self.at += 1;
+            self.punct(':')?;
+            self.punct(':')?;
+            self.word("io")?;
+            self.punct(':')?;
+            self.punct(':')?;
+            self.word("stdin")?;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.punct('.')?;
+            self.word("read_line")?;
+            self.punct('(')?;
+            self.punct('&')?;
+            self.word("mut")?;
+            let name = self.binding("`read_line`")?;
+            self.punct(')')?;
+            self.punct('.')?;
+            self.word("unwrap")?;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.punct(';')?;
+            if !self.buffers.contains_key(&name) {
                 return Err(format!(
                     "`read_line` is given `{name}`, which no `let mut \
 {name} = String::new();` declared"
                 ));
             }
-            let dst = r.fresh()?;
-            ops.push(RegOp::ReadInt { dst });
-            r.buffers.insert(name, Some(dst));
-            continue;
+            let dst = self.fresh()?;
+            self.out.push(RegOp::ReadStr { dst });
+            self.buffers.insert(name, Some(dst));
+            return Ok(());
         }
 
-        // `let NAME: i32 = BUFFER.trim().parse().unwrap();` - the parse,
-        // which is where the number gets its name. The read already happened
-        // above, so this binds rather than emits.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "let") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`let` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
+        // `let NAME: i32 = BUFFER.trim().parse().unwrap();` and
+        // `let NAME = BUFFER.trim();` - THE PARSE, OR NOT.
+        //
+        // THE TYPE ANNOTATION IS WHAT DECIDES, which is what it does in Rust
+        // too: `.parse()` is generic in its return type and `: i32` is how
+        // the programmer says which. Without the annotation the binding is
+        // the `&str` that `.trim()` returns, and reading an operator is
+        // exactly that.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "let") {
+            self.at += 1;
+            let name = self.binding("`let`")?;
+            let number = if matches!(self.peek(), Some(Token::Punct(':'))) {
+                self.at += 1;
+                self.word("i32")?;
+                true
+            } else {
+                false
             };
-            r.punct(':')?;
-            r.word("i32")?;
-            r.punct('=')?;
-            let buffer = match r.peek().cloned() {
-                Some(Token::Word(b)) => {
-                    r.at += 1;
-                    b
-                }
-                other => {
-                    return Err(format!(
-                        "this `let` reads a buffer's text, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('.')?;
-            r.word("trim")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct('.')?;
-            r.word("parse")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct('.')?;
-            r.word("unwrap")?;
-            r.punct('(')?;
-            r.punct(')')?;
-            r.punct(';')?;
-            match r.buffers.get(&buffer).copied() {
-                Some(Some(reg)) => {
-                    r.vars.insert(name, (reg, Ty::Int));
-                }
+            self.punct('=')?;
+            let buffer = self.binding("this `let`")?;
+            self.punct('.')?;
+            self.word("trim")?;
+            self.punct('(')?;
+            self.punct(')')?;
+            if number {
+                self.punct('.')?;
+                self.word("parse")?;
+                self.punct('(')?;
+                self.punct(')')?;
+                self.punct('.')?;
+                self.word("unwrap")?;
+                self.punct('(')?;
+                self.punct(')')?;
+            }
+            self.punct(';')?;
+            let text = match self.buffers.get(&buffer).copied() {
+                Some(Some(reg)) => reg,
                 Some(None) => {
                     return Err(format!(
-                        "`{buffer}` is parsed before anything was read into it"
+                        "`{buffer}` is used before anything was read into it"
                     ))
                 }
                 None => {
@@ -381,23 +423,56 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
                         "`{buffer}` is not a buffer this program declared"
                     ))
                 }
+            };
+            if number {
+                // `.parse()` IS A STEP OF ITS OWN, because it is one in the
+                // language: `read_line` gave text and this turns text into a
+                // number. Lowering the read itself to `scanf("%d")` - which
+                // is what this used to do - made a program reading into a
+                // String look like one reading a number, and left no way to
+                // read a word at all.
+                let dst = self.fresh()?;
+                self.out.push(RegOp::StrToInt { dst, src: text });
+                self.vars.insert(name, (dst, Ty::Int));
+            } else {
+                self.vars.insert(name, (text, Ty::Str));
             }
-            continue;
+            return Ok(());
         }
 
-        r.word("println")?;
+        self.println()
+    }
+
+    /// A name, or an error naming what wanted one.
+    fn binding(&mut self, what: &str) -> Result<String, String> {
+        match self.peek().cloned() {
+            Some(Token::Word(n)) => {
+                self.at += 1;
+                Ok(n)
+            }
+            other => Err(format!(
+                "{what} wants a name, found {}",
+                describe(other.as_ref())
+            )),
+        }
+    }
+
+    /// `println!("TEXT {} TEXT", EXPR, ...);`
+    fn println(&mut self) -> Result<(), String> {
+        self.word("println")?;
         // THE `!` IS THE POINT. Without it this is a call to a function
         // called `println`, which Rust does not have, and the error should
         // say so rather than compiling something else.
-        r.punct('!').map_err(|_| {
+        self.punct('!').map_err(|_| {
             "`println` without `!`. It is a macro, and a function of that \
-name does not exist".to_string()
+name does not exist"
+                .to_string()
         })?;
-        r.punct('(')?;
+        self.punct('(')?;
 
-        let template = match r.peek().cloned() {
+        let template = match self.peek().cloned() {
             Some(Token::Str(s)) => {
-                r.at += 1;
+                self.at += 1;
                 s
             }
             other => {
@@ -408,14 +483,14 @@ name does not exist".to_string()
             }
         };
 
-        r.ops.clear();
+        self.ops.clear();
         let mut args: Vec<(Reg, Ty)> = Vec::new();
-        while matches!(r.peek(), Some(Token::Punct(','))) {
-            r.at += 1;
-            args.push(r.expr()?);
+        while matches!(self.peek(), Some(Token::Punct(','))) {
+            self.at += 1;
+            args.push(self.expr()?);
         }
-        r.punct(')')?;
-        r.punct(';')?;
+        self.punct(')')?;
+        self.punct(';')?;
 
         // THE FORMAT IS THE PROGRAMMER'S AND THE HOLES ARE COUNTED. A `{}`
         // with no argument, or an argument with no `{}`, is a compile error
@@ -444,17 +519,56 @@ Rust checks this at compile time and so does this",
         // only the one.
         format.push('\n');
 
-        ops.push(RegOp::Str {
+        self.out.push(RegOp::Str {
             dst: 0,
             text: format,
         });
-        ops.extend(r.ops.drain(..));
+        self.flush();
         let mut call_args = vec![0u8];
         call_args.extend(args.iter().map(|(r, _)| *r));
-        ops.push(RegOp::Call {
+        self.out.push(RegOp::Call {
             name: "printf".into(),
             args: call_args,
         });
+        Ok(())
+    }
+}
+
+/// Read a Rust program and produce the register form.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let tokens = lex(src)?;
+    let mut r = Reader {
+        t: &tokens,
+        at: 0,
+        ops: Vec::new(),
+        next: 1,
+        vars: std::collections::BTreeMap::new(),
+        buffers: std::collections::BTreeMap::new(),
+        out: Vec::new(),
+        labels: 0,
+    };
+
+    r.word("fn")?;
+    r.word("main")?;
+    r.punct('(')?;
+    r.punct(')')?;
+    r.punct('{')?;
+
+    // ONE STATEMENT AT A TIME UNTIL `main` CLOSES, and a statement may now
+    // be a block: `statement` is a method on the reader rather than this
+    // loop's body, because an `if` arm is a list of statements and one of
+    // those can be another `if`.
+    //
+    // REGISTER 0 IS THE FORMAT STRING, REUSED PER STATEMENT. The operations
+    // run in order and each `Call` reads 0 immediately after the `Str` that
+    // wrote it, so one slot serves every line; `fresh` starts at 1 and the
+    // argument registers are never reused, which keeps `check` able to say
+    // that nothing reads an unwritten register.
+    while !matches!(r.peek(), Some(Token::Punct('}'))) {
+        if r.peek().is_none() {
+            return Err("the program ends inside `main`".into());
+        }
+        r.statement()?;
     }
     r.punct('}')?;
     if r.at != tokens.len() {
@@ -463,6 +577,7 @@ Rust checks this at compile time and so does this",
             tokens.len() - r.at
         ));
     }
+    let mut ops = r.out;
     if ops.is_empty() {
         return Err("`main` has no statements, so this program prints nothing \
 and a gate over its output would pass on an empty file"
@@ -530,6 +645,76 @@ mod tests {
     fn a_rust_program_is_not_a_go_one() {
         crate::go::compile(DEMO).expect_err("a Rust macro is not Go");
         compile(crate::go::DEMO).expect_err("a Go package is not Rust");
+    }
+
+    /// THE READ GIVES TEXT AND `.parse()` MAKES IT A NUMBER, which is two
+    /// steps in Rust and is now two operations here. It used to be one: a
+    /// `read_line` into a `String` lowered straight to `scanf("%d")`, so a
+    /// program reading text looked like one reading a number and there was no
+    /// way to read a word at all.
+    #[test]
+    fn a_read_is_text_and_the_parse_is_a_step_of_its_own() {
+        let p = compile(
+            "fn main() {\n let mut s = String::new();\n \
+std::io::stdin().read_line(&mut s).unwrap();\n let n: i32 = \
+s.trim().parse().unwrap();\n println!(\"{}\", n);\n}\n",
+        )
+        .expect("the three-statement read");
+        p.check().expect("every operand is written before it is read");
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::ReadStr { .. })), "{:?}", p.ops);
+        assert!(p.ops.iter().any(|o| matches!(o, RegOp::StrToInt { .. })), "{:?}", p.ops);
+        assert!(
+            !p.ops.iter().any(|o| matches!(o, RegOp::ReadInt { .. })),
+            "a `read_line` is not a numeric read: {:?}",
+            p.ops
+        );
+
+        // WITHOUT THE TYPE ANNOTATION the binding is the `&str` that `.trim()`
+        // returns, which is what reading an operator is - and no conversion
+        // is emitted.
+        let p = compile(
+            "fn main() {\n let mut s = String::new();\n \
+std::io::stdin().read_line(&mut s).unwrap();\n let op = s.trim();\n \
+println!(\"{}\", op);\n}\n",
+        )
+        .expect("a word");
+        assert!(!p.ops.iter().any(|o| matches!(o, RegOp::StrToInt { .. })), "{:?}", p.ops);
+    }
+
+    /// A BRANCH IS LABELS AND JUMPS HERE, which is what the register form
+    /// is - against the stack form, where the arms live inside the operation.
+    #[test]
+    fn a_chain_of_conditions_becomes_labels_and_jumps_that_hold_together() {
+        let p = compile(
+            "fn main() {\n let mut s = String::new();\n \
+std::io::stdin().read_line(&mut s).unwrap();\n let op = s.trim();\n \
+if op == \"+\" {\n println!(\"a\");\n } else if op == \"-\" {\n \
+println!(\"b\");\n } else {\n println!(\"c\");\n }\n}\n",
+        )
+        .expect("a chain");
+        // `check` IS THE ASSERTION THAT MATTERS: it refuses a register
+        // written only on a path a jump can skip, and every format string
+        // here is written inside an arm.
+        p.check().expect("no arm reads what another arm wrote");
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::EqStr { .. })).count(),
+            2,
+            "{:?}",
+            p.ops
+        );
+        let labels: Vec<u32> = p
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                RegOp::Label(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 4, "two branches, two labels each: {labels:?}");
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), labels.len(), "a label is reused: {labels:?}");
     }
 
     #[test]

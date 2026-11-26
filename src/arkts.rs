@@ -30,7 +30,10 @@ use crate::lowering::StackProgram;
 use crate::tokens::Token;
 
 /// The punctuation an ArkTS program in this subset uses.
-pub const PUNCT: &str = "();+-*/%,.=";
+///
+/// `{` and `}` arrived with `if`, which is the first thing here that has a
+/// body rather than an expression.
+pub const PUNCT: &str = "();+-*/%,.={}";
 
 /// Turn ArkTS source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -94,6 +97,15 @@ impl<'a> Reader<'a> {
             self.punct(')')?;
             self.ops.push(crate::lowering::Op::ReadInt);
             return Ok(Ty::Int);
+        }
+        // `readStr()`, the other one this environment provides, and no more
+        // a language feature than `readInt` or `print`.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "readStr") {
+            self.at += 1;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.ops.push(crate::lowering::Op::ReadStr);
+            return Ok(Ty::Str);
         }
         if let Some(Token::Word(w)) = self.peek().cloned() {
             if let Some(ty) = self.vars.get(&w).copied() {
@@ -215,6 +227,133 @@ number. ArkTS would make it NaN, and this form has no NaN to hold"
         }
         Ok(left)
     }
+
+    /// `A === B` on two strings, left as 1 or 0 for the branch.
+    ///
+    /// THREE CHARACTERS AND NOT TWO, AND ARKTS IS WHY. `==` coerces - `1 ==
+    /// "1"` is true in JavaScript and in ArkTS - so `===`, which compares
+    /// without converting, is the operator a program that means it uses. Our
+    /// two operands are both strings and the two would agree here; reading
+    /// the loose one anyway would teach the wrong habit in the one language
+    /// of the ten where it matters.
+    fn condition(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        let left = self.expr()?;
+        for _ in 0..3 {
+            self.punct('=').map_err(|e| {
+                format!(
+                    "a condition here is `A === B`. ArkTS has `==` too and \
+it coerces, so this reads the strict one only - and {e}"
+                )
+            })?;
+        }
+        let right = self.expr()?;
+        // `===` OVER BOTH KINDS, and the strict operator is what makes the
+        // two-kind rule mean anything: `==` would have accepted a number
+        // against a string by converting one of them, which is the whole
+        // reason this front end refuses the loose spelling.
+        if left == Ty::Int && right == Ty::Int {
+            self.ops.push(Op::EqInt);
+            return Ok(());
+        }
+        if left != Ty::Str || right != Ty::Str {
+            return Err("`===` is given something that is not a string. This \
+subset compares text and nothing else"
+                .into());
+        }
+        self.ops.push(Op::EqStr);
+        Ok(())
+    }
+
+    /// `{ ... }`, returning the operations inside it.
+    fn block(&mut self) -> Result<Vec<crate::lowering::Op>, String> {
+        self.punct('{')?;
+        let mark = self.ops.len();
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(self.ops.split_off(mark))
+    }
+
+    /// `if (COND) { ... } else if (COND) { ... } else { ... }`.
+    fn if_statement(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        self.word("if")?;
+        self.punct('(')?;
+        self.condition()?;
+        self.punct(')')?;
+        let then = self.block()?;
+        let otherwise = if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                let mark = self.ops.len();
+                self.if_statement()?;
+                self.ops.split_off(mark)
+            } else {
+                self.block()?
+            }
+        } else {
+            Vec::new()
+        };
+        self.ops.push(Op::If { then, otherwise });
+        Ok(())
+    }
+
+    /// One statement: a `const`, an `if`, or a `print`.
+    fn statement(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        // `const NAME = EXPR;` - ArkTS insists on `const` or `let`, and
+        // nothing here reassigns, so `const` is the honest one to read.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "const") {
+            self.at += 1;
+            let name = match self.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    self.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`const` wants a name, found {}",
+                        crate::tokens::describe(other.as_ref())
+                    ))
+                }
+            };
+            self.punct('=')?;
+            let ty = self.expr()?;
+            if matches!(self.peek(), Some(Token::Punct(';'))) {
+                self.at += 1;
+            }
+            self.vars.insert(name.clone(), ty);
+            self.ops.push(Op::Store(name));
+            return Ok(());
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
+        self.word("print")?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if matches!(self.peek(), Some(Token::Punct(','))) {
+            return Err("`print` is given more than one argument. This subset \
+takes one, and joins with `+` where Swift separates"
+                .into());
+        }
+        self.punct(')')?;
+        // TypeScript's semicolon is optional.
+        if matches!(self.peek(), Some(Token::Punct(';'))) {
+            self.at += 1;
+        }
+        // `print` CONVERTS WHAT IT IS GIVEN, as JavaScript's does.
+        if t == Ty::Int {
+            self.ops.push(Op::IntToStr);
+        }
+        self.ops.push(Op::PrintLine);
+        Ok(())
+    }
 }
 
 /// Read an ArkTS program and produce the stack form.
@@ -234,50 +373,7 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     // with a front end that had every operator it needed.
     let mut statements = 0usize;
     while r.at < tokens.len() {
-        // `const NAME = EXPR;` - ArkTS insists on `const` or `let`, and
-        // nothing here reassigns, so `const` is the honest one to read.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "const") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`const` wants a name, found {}",
-                        crate::tokens::describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('=')?;
-            let ty = r.expr()?;
-            if matches!(r.peek(), Some(Token::Punct(';'))) {
-                r.at += 1;
-            }
-            r.vars.insert(name.clone(), ty);
-            r.ops.push(Op::Store(name));
-            statements += 1;
-            continue;
-        }
-        r.word("print")?;
-        r.punct('(')?;
-        let t = r.expr()?;
-        if matches!(r.peek(), Some(Token::Punct(','))) {
-            return Err("`print` is given more than one argument. This subset \
-takes one, and joins with `+` where Swift separates"
-                .into());
-        }
-        r.punct(')')?;
-        // TypeScript's semicolon is optional.
-        if matches!(r.peek(), Some(Token::Punct(';'))) {
-            r.at += 1;
-        }
-        // `print` CONVERTS WHAT IT IS GIVEN, as JavaScript's does.
-        if t == Ty::Int {
-            r.ops.push(Op::IntToStr);
-        }
-        r.ops.push(Op::PrintLine);
+        r.statement()?;
         statements += 1;
     }
     if statements == 0 {
@@ -381,6 +477,43 @@ mod tests {
         // asserts, not the wording of the old one.
         let e = compile("").expect_err("nothing at all");
         assert!(e.contains("no statements"), "{e}");
+    }
+
+    /// `===` AND NOT `==`, WHICH IS THIS LANGUAGE'S OWN HAZARD. ArkTS
+    /// inherits JavaScript's loose equality, where `1 == "1"` is true, so the
+    /// strict operator is the one a program that means it uses - and the only
+    /// one this reads.
+    #[test]
+    fn equality_is_the_strict_operator_and_the_loose_one_is_refused() {
+        let p = compile(
+            "const op = readStr();\nif (op === \"+\") {\n print(\"yes\");\n} \
+else {\n print(\"no\");\n}\n",
+        )
+        .expect("`===` is the one");
+        assert!(p.ops.iter().any(|o| matches!(o, Op::EqStr)), "{:?}", p.ops);
+        assert!(p.ops.iter().any(|o| matches!(o, Op::ReadStr)), "{:?}", p.ops);
+        p.depth().expect("both arms balance");
+
+        let e = compile("const op = readStr();\nif (op == \"+\") { print(\"y\"); }\n")
+            .expect_err("the loose one coerces");
+        assert!(e.contains("coerces"), "{e}");
+    }
+
+    /// An `else if` chain nests, and the arms leave the stack as they found
+    /// it - which is what the encoder is given one register count for.
+    #[test]
+    fn an_else_if_chain_nests() {
+        let p = compile(
+            "const op = readStr();\nif (op === \"+\") { print(\"a\"); } else \
+if (op === \"-\") { print(\"b\"); } else { print(\"c\"); }\n",
+        )
+        .expect("a chain");
+        let nested = p.ops.iter().any(|o| match o {
+            Op::If { otherwise, .. } => otherwise.iter().any(|o| matches!(o, Op::If { .. })),
+            _ => false,
+        });
+        assert!(nested, "{:?}", p.ops);
+        p.depth().expect("balances");
     }
 
     #[test]

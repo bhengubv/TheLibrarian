@@ -26,6 +26,36 @@ pub enum Token {
     Int(i32),
     /// A punctuation character the caller declared.
     Punct(char),
+    /// The end of a logical line. Only [`Layout::Indentation`] emits one.
+    Newline,
+    /// A block opens: the line is indented further than the one before it.
+    ///
+    /// THE TOKEN PYTHON HAS AND THE OTHER NINE DO NOT. Every other language
+    /// here opens a block with a character the parser can see - `{` - so its
+    /// lexer needs no memory. Python's block boundary is the COLUMN the line
+    /// starts in, which a character-by-character lexer cannot see without
+    /// counting, and the count has to be compared against a stack of the
+    /// enclosing blocks' columns. That is the one real difference between
+    /// Python's lexer and every other one in this tree.
+    Indent,
+    /// A block closes. One per level left, so a line that comes out of three
+    /// blocks at once produces three.
+    Dedent,
+}
+
+/// How a language marks where a block begins and ends.
+///
+/// A PARAMETER FOR THE SAME REASON [`Comments`] IS: the two answers are
+/// incompatible rather than a matter of degree. A lexer that counted columns
+/// for Java would emit indentation tokens for an indented `if` body that Java
+/// marks with braces, and a parser would have to ignore them everywhere.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    /// Braces, and whitespace carries nothing. Nine of the ten.
+    Braces,
+    /// Indentation, with [`Token::Newline`], [`Token::Indent`] and
+    /// [`Token::Dedent`] marking the structure. Python.
+    Indentation,
 }
 
 /// Which comment syntax a language has.
@@ -55,11 +85,97 @@ pub fn lex(src: &str, punct: &str) -> Result<Vec<Token>, String> {
 
 /// As [`lex`], with the comment syntax named.
 pub fn lex_with(src: &str, punct: &str, comments: Comments) -> Result<Vec<Token>, String> {
+    lex_all(src, punct, comments, Layout::Braces)
+}
+
+/// As [`lex_with`], with the block layout named too.
+///
+/// INDENTATION IS WHERE THE SHARED LEXER STOPS BEING SHARED, honestly. Nine
+/// of the ten languages here mark a block with a character; Python marks it
+/// with the column a line starts in, which needs a count and a stack of the
+/// enclosing columns. Everything else - identifiers, literals, punctuation -
+/// is still one lexer.
+pub fn lex_all(
+    src: &str,
+    punct: &str,
+    comments: Comments,
+    layout: Layout,
+) -> Result<Vec<Token>, String> {
     let b: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut out = Vec::new();
+    // THE COLUMNS OF THE BLOCKS WE ARE INSIDE, outermost first, and 0 is
+    // always at the bottom: a line back at column 0 has left every block.
+    let mut columns: Vec<usize> = vec![0];
+    let mut at_line_start = layout == Layout::Indentation;
+    // HOW DEEP INSIDE BRACKETS WE ARE, because a line break inside a call is
+    // not the end of a statement - Python says so too, and a lexer that
+    // emitted a newline there would end a statement in the middle of its
+    // arguments.
+    let mut brackets = 0i32;
     while i < b.len() {
+        if at_line_start {
+            // THE COLUMN THIS LINE STARTS IN. A tab counts as eight, which is
+            // what Python's own tokenizer does for a file that mixes them -
+            // and mixing them is a thing it warns about rather than a thing
+            // this has to solve.
+            let mut column = 0usize;
+            let mut j = i;
+            while j < b.len() && (b[j] == ' ' || b[j] == '\t') {
+                column += if b[j] == '\t' { 8 } else { 1 };
+                j += 1;
+            }
+            // A BLANK LINE OR A COMMENT LINE CARRIES NO INDENTATION. Python
+            // is explicit about this, and a lexer that took the column of a
+            // blank line would close every block the moment somebody left a
+            // gap between two statements.
+            let blank = j >= b.len()
+                || b[j] == '\n'
+                || b[j] == '\r'
+                || (comments == Comments::Hash && b[j] == '#');
+            if blank {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            i = j;
+            at_line_start = false;
+            let inner = *columns.last().expect("column 0 is always there");
+            if column > inner {
+                columns.push(column);
+                out.push(Token::Indent);
+            } else if column < inner {
+                while column < *columns.last().expect("column 0 is always there") {
+                    columns.pop();
+                    out.push(Token::Dedent);
+                }
+                if column != *columns.last().expect("column 0 is always there") {
+                    return Err(format!(
+                        "this line starts in column {column}, which matches \
+no block it could belong to. Python calls that an unexpected indent, and \
+guessing which block it meant would run the line in the wrong one"
+                    ));
+                }
+            }
+            continue;
+        }
         let c = b[i];
+        if c == '\n' {
+            if layout == Layout::Indentation && brackets == 0 {
+                // ONE NEWLINE PER LOGICAL LINE AND NOT PER BLANK ONE, so a
+                // parser that skips them does not have to count.
+                if !matches!(out.last(), None | Some(Token::Newline)) {
+                    out.push(Token::Newline);
+                }
+                at_line_start = true;
+            }
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
             continue;
@@ -148,11 +264,29 @@ the page"
             continue;
         }
         if punct.contains(c) {
+            if c == '(' || c == '[' {
+                brackets += 1;
+            }
+            if c == ')' || c == ']' {
+                brackets -= 1;
+            }
             out.push(Token::Punct(c));
             i += 1;
             continue;
         }
         return Err(format!("`{c}` is not a character this reads"));
+    }
+    if layout == Layout::Indentation {
+        // THE LAST LINE ENDS AND EVERY BLOCK CLOSES, whether or not the file
+        // ends with a line break. A parser that had to treat the end of the
+        // tokens as an implicit dedent would be re-deriving this.
+        if !matches!(out.last(), None | Some(Token::Newline)) {
+            out.push(Token::Newline);
+        }
+        while columns.len() > 1 {
+            columns.pop();
+            out.push(Token::Dedent);
+        }
     }
     Ok(out)
 }
@@ -165,6 +299,9 @@ pub fn describe(t: Option<&Token>) -> String {
         Some(Token::Str(s)) => format!("the string {s:?}"),
         Some(Token::Int(v)) => format!("`{v}`"),
         Some(Token::Punct(c)) => format!("`{c}`"),
+        Some(Token::Newline) => "the end of the line".into(),
+        Some(Token::Indent) => "an indented block".into(),
+        Some(Token::Dedent) => "the end of a block".into(),
     }
 }
 

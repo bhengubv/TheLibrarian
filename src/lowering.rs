@@ -233,15 +233,97 @@ pub enum Op {
     Store(String),
     /// Push the value of the local called this.
     Load(String),
+    /// Read one whitespace-separated word from standard input and push it.
+    ///
+    /// WHY A WORD AND NOT A LINE. The four runtimes behind this form read
+    /// differently - the JVM's `Scanner.next()` takes a token, CPython's
+    /// `input()` takes a line, `scanf("%s")` takes a token - and a form that
+    /// promised a LINE would be a promise two of the three break. A word is
+    /// what all of them deliver for input with one thing on each line, which
+    /// is what the programs this compiles are given.
+    ReadStr,
+    /// Pop two strings, push 1 if they hold the same text and 0 if not.
+    ///
+    /// SEPARATE FROM THE BRANCH BELOW, because they are separate in every
+    /// machine underneath: the JVM compares with `String.equals` and branches
+    /// with `ifeq`, CPython with `COMPARE_OP` and `POP_JUMP_IF_FALSE`, Ark
+    /// with `eq` and `jeqz`. Fusing them here would mean three encoders each
+    /// taking one operation apart again.
+    EqStr,
+    /// Pop two integers, push 1 if they are equal and 0 if not.
+    ///
+    /// A SECOND OPERATION AND NOT THE SAME ONE, because the JVM has to be
+    /// told: `String.equals` is a call on a reference and `if_icmpeq` reads
+    /// two ints off the stack, and giving either the other's operands is a
+    /// class its verifier refuses. CPython and Ark use one instruction for
+    /// both and do not care, which is why this split belongs to the form
+    /// rather than to a front end.
+    ///
+    /// WHY IT EXISTS AT ALL: the only thing the ten calculators could not do
+    /// once they could pick an operator was CHECK THE DIVISOR. Three of them
+    /// did - C, C++ and C# go through their own compilers - and the other
+    /// seven divided by whatever they were given, which on the machine side
+    /// is a hardware fault rather than a wrong answer. Text comparison could
+    /// not ask whether a number is zero. This can.
+    EqInt,
+    /// Pop an integer; run `then` if it is not zero and `otherwise` if it is.
+    ///
+    /// STRUCTURED, WHICH IS WHAT THIS SHAPE SAYS IT IS. [`StackForm`] has
+    /// described its control flow as structured since the chain was written
+    /// down, against [`RegisterForm`]'s "blocks and jumps" - so a branch here
+    /// is an operation with two arms inside it rather than a label and a
+    /// jump. The three encoders all turn it back into a jump, because all
+    /// three machines have jumps and none has an `if`; what they do NOT have
+    /// to do is work out where the arms begin and end, which is the part a
+    /// label would make them re-derive.
+    ///
+    /// BOTH ARMS LEAVE THE STACK AS THEY FOUND IT, and [`StackProgram::depth`]
+    /// refuses a program where one does not. A branch whose arms disagree
+    /// about the depth gives the container one `max_stack` for two different
+    /// programs, and which one runs depends on the input.
+    If {
+        /// Run when the condition is not zero.
+        then: Vec<Op>,
+        /// Run when it is. Empty for an `if` with no `else`.
+        otherwise: Vec<Op>,
+    },
     /// Leave the entry point.
     Return,
 }
 
+/// What a value in the stack form is.
+///
+/// TWO, AND THE FORM ITSELF DID NOT NEED THEM UNTIL NOW. The JVM numbers its
+/// locals and types them: `istore` on a reference is a class the verifier
+/// refuses to load. So the moment a program stores a STRING in a local - which
+/// is what reading an operator and remembering it is - something has to say
+/// which of the two it is, and the operations are what say it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Int,
+    Str,
+}
+
+impl Kind {
+    /// The word for this kind in an error message.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Int => "a number",
+            Kind::Str => "a string",
+        }
+    }
+}
+
 /// A program in the stack form: a name and a list of operations.
 ///
-/// No blocks and no jumps, which is the difference from [`RegisterForm`]
-/// rather than an omission: control flow in this shape is still structured,
-/// and nothing here needs any yet.
+/// No labels and no jumps, which is the difference from [`RegisterForm`]
+/// rather than an omission: control flow in this shape is STRUCTURED, and
+/// [`Op::If`] is what that means - a branch is an operation holding its two
+/// arms, so the arms' boundaries are in the form rather than worked out from
+/// where the jumps land.
+///
+/// This paragraph used to say "no blocks and no jumps", and that was true
+/// until the ten calculators had to be told WHICH operator to apply.
 #[derive(Clone, Debug)]
 pub struct StackProgram {
     /// What the entry point is called. The JVM wants this to match the file.
@@ -282,35 +364,7 @@ impl StackProgram {
     /// error in one of them and a silent overwrite in another. Computed once
     /// here rather than counted three times.
     pub fn depth(&self) -> Result<usize, String> {
-        let mut at = 0i32;
-        let mut most = 0i32;
-        for (i, op) in self.ops.iter().enumerate() {
-            let (pops, pushes) = match op {
-                Op::Int(_) | Op::Str(_) => (0, 1),
-                Op::AddInt
-                | Op::SubInt
-                | Op::MulInt
-                | Op::DivInt
-                | Op::RemInt
-                | Op::Concat => (2, 1),
-                Op::IntToStr => (1, 1),
-                Op::PrintLine => (1, 0),
-                Op::ReadInt | Op::Load(_) => (0, 1),
-                Op::Store(_) => (1, 0),
-                Op::Return => (0, 0),
-            };
-            at -= pops;
-            if at < 0 {
-                return Err(format!(
-                    "operation {i} ({op:?}) takes {pops} operand(s) and the \
-stack holds {} at that point. A program that pops an empty stack is not a \
-program the encoders can be asked about",
-                    at + pops
-                ));
-            }
-            at += pushes;
-            most = most.max(at);
-        }
+        let (at, most) = measure(&self.ops, 0)?;
         if at != 0 {
             return Err(format!(
                 "the program ends with {at} value(s) still on the stack. \
@@ -320,6 +374,247 @@ frame that outlives the method"
         }
         Ok(most as usize)
     }
+
+    /// Every operation in the program, the arms of its branches included.
+    ///
+    /// WHY THE ENCODERS NEED THIS AND NOT `ops`. Two of the three number
+    /// their locals before they emit a byte - the JVM's `max_locals` and
+    /// Ark's register count both go in the container ahead of the body - so
+    /// they have to see every `Store` there is. A walk over `ops` alone stops
+    /// at the outside of a branch, and a local first stored INSIDE one would
+    /// get no slot and a panic, or worse a slot somebody else is using.
+    pub fn every(&self) -> Vec<&Op> {
+        let mut out = Vec::new();
+        fn walk<'a>(ops: &'a [Op], out: &mut Vec<&'a Op>) {
+            for o in ops {
+                out.push(o);
+                if let Op::If { then, otherwise } = o {
+                    walk(then, out);
+                    walk(otherwise, out);
+                }
+            }
+        }
+        walk(&self.ops, &mut out);
+        out
+    }
+
+    /// Whether anything in the program reads from standard input.
+    ///
+    /// Asked by [`crate::jvm`] before it emits anything, because the one
+    /// Scanner a reading program needs is made in the prologue.
+    pub fn reads(&self) -> bool {
+        self.every()
+            .iter()
+            .any(|o| matches!(o, Op::ReadInt | Op::ReadStr))
+    }
+
+    /// Each named local, in the order it is first stored, and what it holds.
+    ///
+    /// WORKED OUT FROM THE OPERATIONS, because nothing else could say it.
+    /// `Store` carries a name and not a type - the four encoders number and
+    /// type their locals differently, so a type decided by a front end would
+    /// be a type three of them have to ignore - and the JVM is the one that
+    /// cannot ignore it: `istore` on a reference is a class its verifier
+    /// refuses to load. So this walks the program with an abstract stack, the
+    /// same way that verifier does, and the answer falls out of the
+    /// operations rather than being declared beside them.
+    ///
+    /// A name stored as both kinds is REFUSED. The JVM would give it one slot
+    /// and two types, and which one the frame holds would depend on the
+    /// input.
+    pub fn locals(&self) -> Result<Vec<(String, Kind)>, String> {
+        let mut known: std::collections::BTreeMap<String, Kind> =
+            std::collections::BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
+        kinds(&self.ops, &mut Vec::new(), &mut known, &mut order)?;
+        Ok(order
+            .into_iter()
+            .map(|n| {
+                let k = known[&n];
+                (n, k)
+            })
+            .collect())
+    }
+}
+
+/// How deep `ops` goes, starting from a stack already `at` deep.
+///
+/// Returns where the stack ends up and the deepest it got. Recursive because
+/// [`Op::If`] holds programs, and the arms are measured from the depth the
+/// condition leaves rather than from zero.
+fn measure(ops: &[Op], at: i32) -> Result<(i32, i32), String> {
+    let mut at = at;
+    let mut most = at;
+    for (i, op) in ops.iter().enumerate() {
+        if let Op::If { then, otherwise } = op {
+            at -= 1;
+            if at < 0 {
+                return Err(format!(
+                    "operation {i} ({op:?}) takes 1 operand and the stack \
+holds {} at that point. A program that pops an empty stack is not a program \
+the encoders can be asked about",
+                    at + 1
+                ));
+            }
+            let (then_at, then_most) = measure(then, at)?;
+            let (else_at, else_most) = measure(otherwise, at)?;
+            // BOTH ARMS HAVE TO LEAVE IT WHERE THEY FOUND IT. One `max_stack`
+            // is written for the whole method, and an arm that returns a
+            // different depth makes the figure right for one input and wrong
+            // for another.
+            if then_at != at || else_at != at {
+                return Err(format!(
+                    "a branch's arms leave the stack {then_at} and \
+{else_at} deep, where it was {at} before the branch. Both arms are statement \
+lists and have to leave it as they found it - the container is given one \
+stack depth for the whole method"
+                ));
+            }
+            most = most.max(then_most).max(else_most);
+            continue;
+        }
+        let (pops, pushes) = match op {
+            Op::Int(_) | Op::Str(_) => (0, 1),
+            Op::AddInt
+            | Op::SubInt
+            | Op::MulInt
+            | Op::DivInt
+            | Op::RemInt
+            | Op::Concat
+            | Op::EqStr
+            | Op::EqInt => (2, 1),
+            Op::IntToStr => (1, 1),
+            Op::PrintLine => (1, 0),
+            Op::ReadInt | Op::ReadStr | Op::Load(_) => (0, 1),
+            Op::Store(_) => (1, 0),
+            Op::If { .. } => unreachable!("handled above"),
+            Op::Return => (0, 0),
+        };
+        at -= pops;
+        if at < 0 {
+            return Err(format!(
+                "operation {i} ({op:?}) takes {pops} operand(s) and the \
+stack holds {} at that point. A program that pops an empty stack is not a \
+program the encoders can be asked about",
+                at + pops
+            ));
+        }
+        at += pushes;
+        most = most.max(at);
+    }
+    Ok((at, most))
+}
+
+/// Walk `ops` with an abstract stack of kinds, recording what each local
+/// holds and refusing an operation given the wrong kind.
+///
+/// This is the stack form's type check, and it exists because one encoder
+/// needs the answer rather than because the form wanted a type system. The
+/// refusals are the JVM verifier's refusals, moved to where the cause is
+/// still visible: its own message names a method and an offset.
+fn kinds(
+    ops: &[Op],
+    stack: &mut Vec<Kind>,
+    known: &mut std::collections::BTreeMap<String, Kind>,
+    order: &mut Vec<String>,
+) -> Result<(), String> {
+    for op in ops {
+        match op {
+            Op::Int(_) => stack.push(Kind::Int),
+            Op::Str(_) => stack.push(Kind::Str),
+            Op::ReadInt => stack.push(Kind::Int),
+            Op::ReadStr => stack.push(Kind::Str),
+            Op::AddInt | Op::SubInt | Op::MulInt | Op::DivInt | Op::RemInt => {
+                two(op, stack, Kind::Int)?;
+                stack.push(Kind::Int);
+            }
+            Op::Concat => {
+                two(op, stack, Kind::Str)?;
+                stack.push(Kind::Str);
+            }
+            Op::EqInt => {
+                two(op, stack, Kind::Int)?;
+                stack.push(Kind::Int);
+            }
+            Op::EqStr => {
+                two(op, stack, Kind::Str)?;
+                // AN INTEGER AND NOT A THIRD KIND. None of the three machines
+                // has a boolean in its operand stack: the JVM's `ifeq` reads
+                // an int, CPython's jump reads any object's truth, Ark's
+                // `jeqz` reads the accumulator. One is true and zero is
+                // false, which is what every one of them already does.
+                stack.push(Kind::Int);
+            }
+            Op::IntToStr => {
+                one(op, stack, Kind::Int)?;
+                stack.push(Kind::Str);
+            }
+            Op::PrintLine => {
+                one(op, stack, Kind::Str)?;
+            }
+            Op::Store(name) => {
+                let k = stack
+                    .pop()
+                    .ok_or_else(|| format!("{op:?} with nothing to store"))?;
+                match known.get(name) {
+                    None => {
+                        known.insert(name.clone(), k);
+                        order.push(name.clone());
+                    }
+                    Some(had) if *had != k => {
+                        return Err(format!(
+                            "`{name}` is stored as {} here and as {} \
+elsewhere. One local cannot hold both: the JVM would give it one slot and two \
+types, and which the frame holds would depend on the input",
+                            k.word(),
+                            had.word()
+                        ))
+                    }
+                    Some(_) => {}
+                }
+            }
+            Op::Load(name) => {
+                let k = known.get(name).copied().ok_or_else(|| {
+                    format!(
+                        "`{name}` is read before anything stores it, so \
+nothing says what it holds"
+                    )
+                })?;
+                stack.push(k);
+            }
+            Op::If { then, otherwise } => {
+                one(op, stack, Kind::Int)?;
+                // EACH ARM SEES THE SAME STACK, which is what makes a branch
+                // a branch. The depth check next door has already refused any
+                // program where they do not leave it the same either.
+                let mut a = stack.clone();
+                kinds(then, &mut a, known, order)?;
+                let mut b = stack.clone();
+                kinds(otherwise, &mut b, known, order)?;
+            }
+            Op::Return => {}
+        }
+    }
+    Ok(())
+}
+
+/// Pop one value and insist on its kind.
+fn one(op: &Op, stack: &mut Vec<Kind>, want: Kind) -> Result<(), String> {
+    match stack.pop() {
+        Some(k) if k == want => Ok(()),
+        Some(k) => Err(format!(
+            "{op:?} is given {} and wants {}",
+            k.word(),
+            want.word()
+        )),
+        None => Err(format!("{op:?} with an empty stack")),
+    }
+}
+
+/// Pop two values and insist on both kinds.
+fn two(op: &Op, stack: &mut Vec<Kind>, want: Kind) -> Result<(), String> {
+    one(op, stack, want)?;
+    one(op, stack, want)
 }
 
 // ---------------------------------------------- the register form, concretely
@@ -361,6 +656,56 @@ pub enum RegOp {
     /// is what C does with the same program. Said rather than left to be
     /// discovered: this form has no way to raise anything.
     Div { dst: Reg, a: Reg, b: Reg },
+    /// Read one whitespace-separated word from standard input; `dst` holds
+    /// the address of the text.
+    ///
+    /// A FIXED BUFFER, AND THE ENCODER OWNS IT. This form has no way to ask
+    /// for memory, so the text goes in a fixed-size slot the encoder reserves
+    /// in the frame and `dst` names where it is - which is the same answer C
+    /// gives a program that writes `char word[64]; scanf("%63s", word);`.
+    ReadStr { dst: Reg },
+    /// `dst` holds the number the text at `src` spells.
+    ///
+    /// WHY THIS EXISTS AND THE STACK FORM HAS NO EQUIVALENT. Rust reads in
+    /// three statements - make a buffer, read a LINE into it, parse the line -
+    /// and the parse is a step of its own in the language. Lowering
+    /// `read_line` straight to `scanf("%d")`, which is what this did before,
+    /// made a program that reads text into a String look like one that reads
+    /// a number, and there was then no way to read a word at all. The four
+    /// languages on the other side each have one call that reads a number
+    /// (`nextInt`, `int(input())`, `readInt`), so their form does not need
+    /// the halves apart.
+    ///
+    /// A TEXT THAT IS NOT A NUMBER BECOMES ZERO, which is what `atoi` does
+    /// and not what Rust's `.unwrap()` does - Rust would panic. Said rather
+    /// than hidden: this form has no way to raise anything.
+    StrToInt { dst: Reg, src: Reg },
+    /// `dst` is 1 if `a` and `b` hold the same number, 0 if not.
+    ///
+    /// NO CALL, UNLIKE THE STRING COMPARISON BELOW. `cmpq` and `sete` are two
+    /// instructions the processor has; comparing text is `strcmp`, which is
+    /// somebody else's code. That asymmetry is real and it is why these are
+    /// two operations here as well as on the stack side.
+    EqInt { dst: Reg, a: Reg, b: Reg },
+    /// `dst` is 1 if the strings at `a` and `b` hold the same text, 0 if not.
+    ///
+    /// A STRING COMPARISON IS A CALL ON THIS SIDE, and that is the honest
+    /// difference from the stack form: the three virtual machines have an
+    /// instruction for it and the processor does not. `strcmp` is in the same
+    /// library as the `printf` and `scanf` these programs already call.
+    EqStr { dst: Reg, a: Reg, b: Reg },
+    /// A place a jump can name.
+    ///
+    /// BLOCKS AND JUMPS, WHICH IS WHAT [`RegisterForm`] HAS ALWAYS SAID THIS
+    /// SHAPE IS. The stack form's [`Op::If`] holds its arms; here the arms
+    /// are stretches of instructions between labels, because that is what a
+    /// processor has - and keeping the two different is the whole reason this
+    /// layer has two classes.
+    Label(u32),
+    /// Go to the label with this number.
+    Jump { to: u32 },
+    /// Go to the label with this number if `cond` holds zero.
+    JumpIfZero { cond: Reg, to: u32 },
     /// Call a function the linker will resolve, with these registers as its
     /// arguments in order. The result is discarded.
     ///
@@ -416,21 +761,31 @@ impl RegisterProgram {
         let mut seen = |r: Reg| most = most.max(r as i32);
         for o in &self.ops {
             match o {
-                RegOp::Int { dst, .. } | RegOp::Str { dst, .. } | RegOp::ReadInt { dst } => seen(*dst),
+                RegOp::Int { dst, .. }
+                | RegOp::Str { dst, .. }
+                | RegOp::ReadInt { dst }
+                | RegOp::ReadStr { dst } => seen(*dst),
                 RegOp::Add { dst, a, b }
                 | RegOp::Sub { dst, a, b }
                 | RegOp::Mul { dst, a, b }
-                | RegOp::Div { dst, a, b } => {
+                | RegOp::Div { dst, a, b }
+                | RegOp::EqStr { dst, a, b }
+                | RegOp::EqInt { dst, a, b } => {
                     seen(*dst);
                     seen(*a);
                     seen(*b);
+                }
+                RegOp::StrToInt { dst, src } => {
+                    seen(*dst);
+                    seen(*src);
                 }
                 RegOp::Call { args, .. } => {
                     for a in args {
                         seen(*a);
                     }
                 }
-                RegOp::Return { .. } => {}
+                RegOp::JumpIfZero { cond, .. } => seen(*cond),
+                RegOp::Label(_) | RegOp::Jump { .. } | RegOp::Return { .. } => {}
             }
         }
         (most + 1) as usize
@@ -443,40 +798,117 @@ impl RegisterProgram {
     /// have and the stack form cannot: a stack machine cannot read an operand
     /// that was never pushed, and a register machine can.
     pub fn check(&self) -> Result<(), String> {
-        let mut written: Vec<bool> = vec![false; self.registers()];
-        let mut read = |r: Reg, written: &Vec<bool>, what: &str| -> Result<(), String> {
-            if !written.get(r as usize).copied().unwrap_or(false) {
+        // WHERE EVERY LABEL IS, FIRST, because a jump's target decides which
+        // writes a later read can count on.
+        let mut label_at: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        for (i, o) in self.ops.iter().enumerate() {
+            if let RegOp::Label(n) = o {
+                if label_at.insert(*n, i).is_some() {
+                    return Err(format!(
+                        "label {n} appears twice. A jump to it would have two \
+destinations and the encoder would pick one"
+                    ));
+                }
+            }
+        }
+        // EVERY JUMP, AS A STRETCH IT CAN SKIP. A jump at `k` to a label at
+        // `t` means the instructions between them may not run, so a write in
+        // there cannot be relied on by a read after `t`.
+        let mut skips: Vec<(usize, usize)> = Vec::new();
+        for (i, o) in self.ops.iter().enumerate() {
+            let to = match o {
+                RegOp::Jump { to } | RegOp::JumpIfZero { to, .. } => *to,
+                _ => continue,
+            };
+            let t = *label_at.get(&to).ok_or_else(|| {
+                format!("a jump names label {to}, which the program does not have")
+            })?;
+            // BACKWARDS JUMPS ARE REFUSED RATHER THAN MIS-CHECKED. A loop
+            // makes "written before read" a question about every path round
+            // it, and this check reasons about forward jumps only. Nothing
+            // lowers a loop into this form yet; when something does, this is
+            // the sentence that has to change rather than the one that
+            // quietly lets a wrong answer through.
+            if t <= i {
+                return Err(format!(
+                    "a jump at operation {i} goes backwards to label {to}. \
+This form carries no loops yet, and the check that every register is written \
+before it is read reasons about forward jumps only"
+                ));
+            }
+            skips.push((i, t));
+        }
+        // A write at `j` is reachable from a read at `i` only if no jump can
+        // step over it: that is, no jump at `k < j` lands at `t` with
+        // `j < t <= i`.
+        let reaches = |j: usize, i: usize| -> bool {
+            !skips.iter().any(|&(k, t)| k < j && j < t && t <= i)
+        };
+        let mut writes: Vec<Vec<usize>> = vec![Vec::new(); self.registers()];
+        let read = |r: Reg,
+                    at: usize,
+                    writes: &Vec<Vec<usize>>,
+                    what: &str|
+         -> Result<(), String> {
+            let w = writes.get(r as usize).map(|v| v.as_slice()).unwrap_or(&[]);
+            if w.is_empty() {
                 return Err(format!(
                     "{what} reads v{r}, which nothing has written. An \
 unwritten register is whatever the frame happened to hold, so the program \
 runs and prints something"
                 ));
             }
+            if !w.iter().any(|&j| j < at && reaches(j, at)) {
+                return Err(format!(
+                    "{what} reads v{r}, which is only written on a path a \
+jump can skip. On the other path it is whatever the frame happened to hold, \
+so the program runs and prints something"
+                ));
+            }
             Ok(())
         };
-        for o in &self.ops {
+        for (i, o) in self.ops.iter().enumerate() {
             match o {
                 RegOp::Int { dst, .. }
                 | RegOp::Str { dst, .. }
-                | RegOp::ReadInt { dst } => written[*dst as usize] = true,
+                | RegOp::ReadInt { dst }
+                | RegOp::ReadStr { dst } => writes[*dst as usize].push(i),
                 RegOp::Add { dst, a, b } => {
-                    read(*a, &written, "an addition")?;
-                    read(*b, &written, "an addition")?;
-                    written[*dst as usize] = true;
+                    read(*a, i, &writes, "an addition")?;
+                    read(*b, i, &writes, "an addition")?;
+                    writes[*dst as usize].push(i);
                 }
                 RegOp::Sub { dst, a, b }
                 | RegOp::Mul { dst, a, b }
                 | RegOp::Div { dst, a, b } => {
-                    read(*a, &written, "an arithmetic operation")?;
-                    read(*b, &written, "an arithmetic operation")?;
-                    written[*dst as usize] = true;
+                    read(*a, i, &writes, "an arithmetic operation")?;
+                    read(*b, i, &writes, "an arithmetic operation")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::EqStr { dst, a, b } => {
+                    read(*a, i, &writes, "a string comparison")?;
+                    read(*b, i, &writes, "a string comparison")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::EqInt { dst, a, b } => {
+                    read(*a, i, &writes, "a comparison")?;
+                    read(*b, i, &writes, "a comparison")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::StrToInt { dst, src } => {
+                    read(*src, i, &writes, "a conversion to a number")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::JumpIfZero { cond, .. } => {
+                    read(*cond, i, &writes, "a conditional jump")?;
                 }
                 RegOp::Call { name, args } => {
                     for a in args {
-                        read(*a, &written, &format!("the call to `{name}`"))?;
+                        read(*a, i, &writes, &format!("the call to `{name}`"))?;
                     }
                 }
-                RegOp::Return { .. } => {}
+                RegOp::Label(_) | RegOp::Jump { .. } | RegOp::Return { .. } => {}
             }
         }
         Ok(())
@@ -560,6 +992,168 @@ constant would pass the row"
         };
         let e = p.check().expect_err("v1 was never written");
         assert!(e.contains("nothing has written"), "{e}");
+    }
+
+    /// A BRANCH IS MEASURED THROUGH BOTH ARMS, and an arm that does not
+    /// leave the stack where it found it is refused - one `max_stack` is
+    /// written for the whole method.
+    #[test]
+    fn a_branch_whose_arms_disagree_about_the_stack_is_refused() {
+        let balanced = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::If {
+                    then: vec![Op::Str("a".into()), Op::PrintLine],
+                    otherwise: vec![Op::Str("b".into()), Op::PrintLine],
+                },
+            ],
+        };
+        assert_eq!(balanced.depth().expect("both arms balance"), 1);
+
+        let lopsided = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::If {
+                    then: vec![Op::Int(2)],
+                    otherwise: vec![],
+                },
+            ],
+        };
+        let e = lopsided.depth().expect_err("the then arm leaves one behind");
+        assert!(e.contains("leave the stack"), "{e}");
+    }
+
+    /// A LOCAL FIRST STORED INSIDE AN ARM STILL GETS A SLOT. A walk over the
+    /// outer operations alone would miss it, and the JVM encoder numbers
+    /// every local before it writes a byte.
+    #[test]
+    fn a_local_inside_a_branch_is_found_and_typed() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::ReadStr,
+                Op::Store("op".into()),
+                Op::Int(1),
+                Op::If {
+                    then: vec![Op::Int(7), Op::Store("n".into())],
+                    otherwise: vec![Op::Int(8), Op::Store("n".into())],
+                },
+            ],
+        };
+        assert_eq!(
+            p.locals().expect("both kinds are determined"),
+            vec![("op".to_string(), Kind::Str), ("n".to_string(), Kind::Int)]
+        );
+        assert!(p.reads(), "it reads a word");
+    }
+
+    /// ONE NAME CANNOT HOLD BOTH KINDS. The JVM would give it one slot and
+    /// two types, and which the frame holds would depend on the input.
+    #[test]
+    fn a_local_stored_as_both_a_number_and_a_string_is_refused() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::Store("x".into()),
+                Op::Str("a".into()),
+                Op::Store("x".into()),
+            ],
+        };
+        let e = p.locals().expect_err("one slot, two types");
+        assert!(e.contains("cannot hold both"), "{e}");
+    }
+
+    /// The comparison takes two strings and leaves a number, because none of
+    /// the three machines has a boolean on its operand stack.
+    #[test]
+    fn comparing_two_strings_leaves_something_a_branch_can_read() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Str("+".into()),
+                Op::Str("+".into()),
+                Op::EqStr,
+                Op::If {
+                    then: vec![Op::Str("same".into()), Op::PrintLine],
+                    otherwise: vec![],
+                },
+            ],
+        };
+        assert_eq!(p.depth().expect("balances"), 2);
+        p.locals().expect("the kinds work out");
+
+        let wrong = StackProgram {
+            name: "T".into(),
+            ops: vec![Op::Int(1), Op::Int(2), Op::EqStr, Op::Store("x".into())],
+        };
+        let e = wrong.locals().expect_err("numbers are not strings");
+        assert!(e.contains("wants a string"), "{e}");
+    }
+
+    /// A REGISTER WRITTEN ONLY ON ONE SIDE OF A BRANCH IS REFUSED, which is
+    /// the same failure `check` has always been for, now that a jump can
+    /// step over a write.
+    #[test]
+    fn a_register_written_only_on_a_path_a_jump_can_skip_is_refused() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 0, value: 0 },
+                RegOp::JumpIfZero { cond: 0, to: 1 },
+                RegOp::Int { dst: 1, value: 7 },
+                RegOp::Label(1),
+                RegOp::Call {
+                    name: "printf".into(),
+                    args: vec![1],
+                },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let e = p.check().expect_err("v1 is written only when the jump is not taken");
+        assert!(e.contains("a jump can skip"), "{e}");
+
+        // And written before the jump, it is fine.
+        let ok = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 0, value: 0 },
+                RegOp::Int { dst: 1, value: 7 },
+                RegOp::JumpIfZero { cond: 0, to: 1 },
+                RegOp::Label(1),
+                RegOp::Call {
+                    name: "printf".into(),
+                    args: vec![1],
+                },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        ok.check().expect("written before the jump");
+    }
+
+    /// A jump to a label that is not there, and a jump backwards, are both
+    /// refused by name rather than encoded.
+    #[test]
+    fn a_missing_label_and_a_backwards_jump_are_both_refused() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![RegOp::Jump { to: 9 }, RegOp::Return { status: 0 }],
+        };
+        let e = p.check().expect_err("no label 9");
+        assert!(e.contains("does not have"), "{e}");
+
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Label(1),
+                RegOp::Jump { to: 1 },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let e = p.check().expect_err("backwards");
+        assert!(e.contains("goes backwards"), "{e}");
     }
 
     #[test]

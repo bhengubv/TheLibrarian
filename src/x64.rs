@@ -54,6 +54,15 @@ fn slot(r: Reg) -> i64 {
     -8 * (r as i64 + 1)
 }
 
+/// How many bytes each word read from input gets.
+///
+/// A FIXED SIZE, STATED, AND THE FORMAT BOUNDS THE READ. `scanf("%s")` with
+/// no width writes as far as the input goes and the frame is what it runs
+/// into, so the format carries one less than this - which is what a C
+/// programmer writing `char word[64]; scanf("%63s", word);` does, and the
+/// reason the two numbers below are derived from one.
+pub const WORD: usize = 64;
+
 /// Encode a register-form program as assembly text.
 ///
 /// Text rather than an object, because that is where this layer's work ends:
@@ -65,10 +74,26 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
     program.check()?;
 
     let n = program.registers();
+    // A BUFFER PER WORD THE PROGRAM READS, ABOVE THE REGISTERS. The registers
+    // hold eight bytes each and a word does not fit in one, so the text lives
+    // in its own stretch of the frame and the register holds its address -
+    // which is exactly what a C program does with `char word[64]`.
+    //
+    // ONE BUFFER PER READ AND NOT ONE SHARED, because two words have to be
+    // readable at once: a calculator reads an operator and keeps it while it
+    // reads the second number.
+    let words = program
+        .ops
+        .iter()
+        .filter(|o| matches!(o, RegOp::ReadStr { .. }))
+        .count();
     // The frame holds every virtual register, and System V wants `%rsp`
     // sixteen-byte aligned at a call. The prologue pushes `%rbp`, so the
     // frame itself has to be a multiple of sixteen to keep it that way.
-    let frame = ((n * 8) + 15) / 16 * 16;
+    let frame = ((n * 8) + words * WORD + 15) / 16 * 16;
+    // Where the `i`th buffer starts, below every register.
+    let word_at = |i: usize| -> i64 { -((n * 8 + (i + 1) * WORD) as i64) };
+    let mut next_word = 0usize;
 
     let mut text = String::new();
     let mut rodata = String::new();
@@ -92,7 +117,6 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
         text.push_str(&format!("  subq ${frame}, %rsp\n"));
     }
 
-    let mut returned = false;
     for o in &program.ops {
         match o {
             RegOp::Int { dst, value } => {
@@ -171,6 +195,96 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
                 text.push_str("  movl $0, %eax\n");
                 text.push_str("  call scanf\n");
             }
+            // `scanf("%63s", buffer)`, AND THE REGISTER HOLDS THE ADDRESS.
+            // The width in the format is the whole safety of it: `%s` with no
+            // width writes until the input stops and runs into the rest of
+            // the frame, which is a program that works on short input and
+            // corrupts itself on long.
+            //
+            // THE BUFFER IS EMPTIED FIRST, for the same reason the integer
+            // read zeroes its slot: a read that fails leaves the buffer
+            // untouched, and an empty string is the same wrong every time
+            // where the frame's leftovers are a different wrong each run.
+            RegOp::ReadStr { dst } => {
+                let at = word_at(next_word);
+                next_word += 1;
+                let label = format!(".LC{strings}");
+                strings += 1;
+                rodata.push_str(&format!(
+                    "{label}:\n  .string \"%{}s\"\n",
+                    WORD - 1
+                ));
+                text.push_str(&format!("  movb $0, {at}(%rbp)\n"));
+                text.push_str(&format!("  leaq {at}(%rbp), %rax\n"));
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+                text.push_str(&format!("  leaq {label}(%rip), %rdi\n"));
+                text.push_str("  movq %rax, %rsi\n");
+                text.push_str("  movl $0, %eax\n");
+                text.push_str("  call scanf\n");
+            }
+            // `cmpq` AND `sete`, WHICH IS THE WHOLE COMPARISON. Two
+            // instructions and no call - the asymmetry with the string
+            // comparison below is the processor's, not this encoder's.
+            //
+            // THE LEFT OPERAND GOES IN %rax AND THE RIGHT IS SUBTRACTED FROM
+            // IT BY `cmpq`, which is the same AT&T order the subtraction
+            // above uses. For equality the order does not change the answer,
+            // and keeping it the same as its neighbour is what stops somebody
+            // copying this one into a `setl`.
+            RegOp::EqInt { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax
+", slot(*a)));
+                text.push_str(&format!("  cmpq {}(%rbp), %rax
+", slot(*b)));
+                text.push_str("  sete %al
+");
+                text.push_str("  movzbl %al, %eax
+");
+                text.push_str(&format!("  movq %rax, {}(%rbp)
+", slot(*dst)));
+            }
+            // `strcmp(a, b) == 0`, WHICH IS A CALL AND NOT AN INSTRUCTION.
+            // The three virtual machines on the other side of this layer each
+            // have one operation for this; the processor has none, so the
+            // honest encoding is the library call every C program makes.
+            //
+            // `sete` reads the flags `testl` set and writes one byte, so the
+            // rest of `%rax` has to be cleared - `movzbl` is that, and
+            // leaving it out puts whatever was in the high bits into a value
+            // the branch below reads as true.
+            RegOp::EqStr { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rdi\n", slot(*a)));
+                text.push_str(&format!("  movq {}(%rbp), %rsi\n", slot(*b)));
+                text.push_str("  call strcmp\n");
+                text.push_str("  testl %eax, %eax\n");
+                text.push_str("  sete %al\n");
+                text.push_str("  movzbl %al, %eax\n");
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
+            // `atoi(text)`, WHICH IS WHAT `.parse()` AND `Int(_:)` ARE. The
+            // result comes back in `%eax` - thirty-two bits - and the slot
+            // holds sixty-four, so `movslq` sign-extends it. Without that the
+            // top half is whatever the call left there, and a negative number
+            // reads as a large positive one.
+            RegOp::StrToInt { dst, src } => {
+                text.push_str(&format!("  movq {}(%rbp), %rdi\n", slot(*src)));
+                text.push_str("  call atoi\n");
+                text.push_str("  movslq %eax, %rax\n");
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
+            // A LABEL LOCAL TO THE FILE. `.L` is what the assembler treats as
+            // local - a name without it would be a global symbol, and two
+            // objects with the same one would collide at link time.
+            RegOp::Label(n) => {
+                text.push_str(&format!(".LJ{n}:\n"));
+            }
+            RegOp::Jump { to } => {
+                text.push_str(&format!("  jmp .LJ{to}\n"));
+            }
+            RegOp::JumpIfZero { cond, to } => {
+                text.push_str(&format!("  cmpq $0, {}(%rbp)\n", slot(*cond)));
+                text.push_str(&format!("  je .LJ{to}\n"));
+            }
             RegOp::Call { name, args } => {
                 if args.len() > ARG_REGISTERS.len() {
                     return Err(format!(
@@ -200,7 +314,6 @@ and a misplaced argument is a call that runs and reads rubbish",
                 text.push_str(&format!("  movl ${status}, %eax\n"));
                 text.push_str("  leave\n");
                 text.push_str("  ret\n");
-                returned = true;
             }
         }
     }
@@ -208,6 +321,12 @@ and a misplaced argument is a call that runs and reads rubbish",
     // A FUNCTION THAT RUNS OFF ITS END RETURNS WHATEVER IS IN `%rax`, which
     // is the result of the last call. The register form need not say
     // `Return`; the processor does need one.
+    //
+    // THE LAST OPERATION AND NOT ANY OPERATION, which it used to be. A
+    // `Return` inside a branch arm is a return on ONE path, so a program that
+    // branches and then falls off its end was getting no return at all - and
+    // that is a function whose `ret` is whatever bytes come next.
+    let returned = matches!(program.ops.last(), Some(RegOp::Return { .. }));
     if !returned {
         text.push_str("  movl $0, %eax\n");
         text.push_str("  leave\n");
@@ -335,6 +454,107 @@ mod tests {
             a.lines().filter(|l| l.contains(".string")).count(),
             1,
             "the constant was split across lines:\n{a}"
+        );
+    }
+
+    /// THE READ IS BOUNDED BY THE FORMAT, and the buffer lives below every
+    /// register rather than in one of them.
+    #[test]
+    fn reading_a_word_bounds_the_read_and_keeps_the_text_out_of_the_registers() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::ReadStr { dst: 1 },
+                RegOp::ReadStr { dst: 2 },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let a = encode(&p).expect("encodes");
+        assert!(a.contains("\"%63s\""), "the read is unbounded:\n{a}");
+        assert_eq!(WORD, 64, "and the width comes from the size");
+        // Two reads, two buffers: an operator has to survive the number read
+        // after it.
+        assert!(a.contains("-88(%rbp)") && a.contains("-152(%rbp)"), "{a}");
+        // Three registers, so the frame is at least 24 + 128 bytes.
+        let line = a.lines().find(|l| l.contains("subq $")).expect("a frame");
+        let n: i64 = line
+            .trim()
+            .trim_start_matches("subq $")
+            .split(',')
+            .next()
+            .expect("a size")
+            .parse()
+            .expect("a number");
+        assert!(n >= 24 + 128, "{line}");
+        assert_eq!(n % 16, 0, "{line}");
+    }
+
+    /// A STRING COMPARISON IS A CALL HERE, and the byte `sete` writes has to
+    /// be widened or the branch reads the leftovers above it.
+    #[test]
+    fn comparing_two_strings_calls_the_library_and_clears_the_result() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Str { dst: 1, text: "+".into() },
+                RegOp::Str { dst: 2, text: "+".into() },
+                RegOp::EqStr { dst: 3, a: 1, b: 2 },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let a = encode(&p).expect("encodes");
+        assert!(a.contains("call strcmp"), "{a}");
+        let at = a.find("sete %al").expect("the flags are read");
+        assert!(
+            a[at..].contains("movzbl %al, %eax"),
+            "the byte is not widened, so the high bits are whatever was \
+there:\n{a}"
+        );
+    }
+
+    /// A branch is a label and two jumps, and the label is file-local so two
+    /// objects cannot collide on it.
+    #[test]
+    fn a_branch_becomes_a_conditional_jump_to_a_local_label() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 1, value: 1 },
+                RegOp::JumpIfZero { cond: 1, to: 2 },
+                RegOp::Jump { to: 3 },
+                RegOp::Label(2),
+                RegOp::Label(3),
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let a = encode(&p).expect("encodes");
+        assert!(a.contains("cmpq $0, -16(%rbp)") && a.contains("je .LJ2"), "{a}");
+        assert!(a.contains("jmp .LJ3"), "{a}");
+        assert!(a.contains(".LJ2:") && a.contains(".LJ3:"), "{a}");
+        for l in a.lines().filter(|l| l.starts_with(".LJ")) {
+            assert!(l.starts_with(".L"), "a global label would collide: {l}");
+        }
+    }
+
+    /// A RETURN INSIDE A BRANCH IS A RETURN ON ONE PATH. The encoder owes the
+    /// processor one at the end either way.
+    #[test]
+    fn a_program_that_branches_and_falls_off_its_end_still_returns() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 1, value: 1 },
+                RegOp::JumpIfZero { cond: 1, to: 1 },
+                RegOp::Return { status: 0 },
+                RegOp::Label(1),
+            ],
+        };
+        let a = encode(&p).expect("encodes");
+        let body = a.split(".cfi_endproc").next().expect("a body");
+        assert_eq!(
+            body.matches("\n  ret\n").count(),
+            2,
+            "one return per path:\n{a}"
         );
     }
 

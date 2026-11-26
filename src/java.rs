@@ -55,6 +55,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     crate::tokens::lex(src, PUNCT)
 }
 
+/// What a comparison across the two types is told.
+const MIXED: &str = "`==` is given a number on one side and a string on the \
+other. Java refuses that too - there is no conversion to make them \
+comparable";
+
 /// What an expression evaluates to.
 ///
 /// Two of them, which is all the subset has - and all it needs for the one
@@ -120,21 +125,31 @@ impl<'a> Reader<'a> {
 
     /// A primary: a literal, or a parenthesised expression.
     fn primary(&mut self) -> Result<Ty, String> {
-        // `in.nextInt()`, WHICH IS HOW JAVA READS A NUMBER. The receiver has
-        // to be the Scanner this program declared: `nextInt` on anything else
-        // is a method this front end does not know, and saying so is better
-        // than reading it as a read.
+        // `in.nextInt()` AND `in.next()`, WHICH IS HOW JAVA READS. The
+        // receiver has to be the Scanner this program declared: either method
+        // on anything else is one this front end does not know, and saying so
+        // is better than reading it as a read.
+        //
+        // `next()` TAKES A WORD AND `nextLine()` WOULD NOT. After `nextInt`
+        // the rest of that line is still waiting, so `nextLine` returns the
+        // empty string - the oldest trap in Java teaching, and the reason
+        // this reads words.
         if let (Some(Token::Word(w)), Some(Token::Punct('.'))) =
             (self.peek().cloned(), self.t.get(self.at + 1))
         {
-            if self.scanner.as_deref() == Some(w.as_str())
-                && matches!(self.t.get(self.at + 2), Some(Token::Word(m)) if m == "nextInt")
-            {
-                self.at += 3;
-                self.punct('(')?;
-                self.punct(')')?;
-                self.ops.push(Op::ReadInt);
-                return Ok(Ty::Int);
+            if self.scanner.as_deref() == Some(w.as_str()) {
+                let method = match self.t.get(self.at + 2) {
+                    Some(Token::Word(m)) if m == "nextInt" => Some((Op::ReadInt, Ty::Int)),
+                    Some(Token::Word(m)) if m == "next" => Some((Op::ReadStr, Ty::Str)),
+                    _ => None,
+                };
+                if let Some((op, ty)) = method {
+                    self.at += 3;
+                    self.punct('(')?;
+                    self.punct(')')?;
+                    self.ops.push(op);
+                    return Ok(ty);
+                }
             }
         }
         if let Some(Token::Word(w)) = self.peek().cloned() {
@@ -262,6 +277,184 @@ integer. Java does not subtract strings"
         }
         Ok(left)
     }
+
+    /// `X.equals(Y)` on two strings, left as 1 or 0 for the branch.
+    ///
+    /// `equals` AND NOT `==`, AND THAT IS JAVA RATHER THAN THIS SUBSET. `==`
+    /// on two strings compares REFERENCES there: `in.next() == "+"` is false
+    /// however the input is spelled, and the same expression with two
+    /// literals is true because the compiler pools them. So the one spelling
+    /// that works is the one this reads, and `==` between strings is refused
+    /// by name rather than compiled into a comparison Java does not make.
+    fn condition(&mut self) -> Result<(), String> {
+        let left = self.expr()?;
+        // `A == B` ON TWO INTS IS RIGHT IN JAVA and on two strings is the bug
+        // below, so the operand's type decides which of the two this is
+        // rather than the operator deciding on its own.
+        if left == Ty::Int {
+            for _ in 0..2 {
+                self.punct('=').map_err(|e| {
+                    format!("a condition on numbers here is `A == B`, and {e}")
+                })?;
+            }
+            let right = self.expr()?;
+            if right != Ty::Int {
+                return Err(MIXED.into());
+            }
+            self.ops.push(Op::EqInt);
+            return Ok(());
+        }
+        if matches!(self.peek(), Some(Token::Punct('='))) {
+            return Err("`==` between two strings compares references in \
+Java, not text, so it is false however the input is spelled. Write \
+`a.equals(b)`"
+                .into());
+        }
+        self.punct('.')
+            .map_err(|e| format!("a condition here is `X.equals(Y)`, and {e}"))?;
+        self.word("equals")?;
+        self.punct('(')?;
+        let right = self.expr()?;
+        self.punct(')')?;
+        if left != Ty::Str || right != Ty::Str {
+            return Err("`equals` is given something that is not a string. \
+This subset compares text and nothing else"
+                .into());
+        }
+        self.ops.push(Op::EqStr);
+        Ok(())
+    }
+
+    /// `{ ... }`, returning the operations inside it.
+    ///
+    /// THE OPERATIONS COME BACK OUT RATHER THAN STAYING IN THE LIST, because
+    /// [`Op::If`] HOLDS its arms: the stack form's control flow is
+    /// structured, so an arm is a program and not a stretch between labels.
+    /// `split_off` is what takes it back.
+    fn block(&mut self) -> Result<Vec<Op>, String> {
+        self.punct('{')?;
+        let mark = self.ops.len();
+        while !matches!(self.peek(), Some(Token::Punct('}'))) {
+            if self.peek().is_none() {
+                return Err("the program ends inside a block".into());
+            }
+            self.statement()?;
+        }
+        self.punct('}')?;
+        Ok(self.ops.split_off(mark))
+    }
+
+    /// `if (COND) { ... } else if (COND) { ... } else { ... }`.
+    ///
+    /// `else if` IS AN `if` INSIDE THE `else`, which is what it is in the
+    /// language too - Java has no `elif` keyword, and the chain a calculator
+    /// uses to pick an operator is this nested however it is laid out.
+    fn if_statement(&mut self) -> Result<(), String> {
+        self.word("if")?;
+        self.punct('(')?;
+        self.condition()?;
+        self.punct(')')?;
+        let then = self.block()?;
+        let otherwise = if matches!(self.peek(), Some(Token::Word(w)) if w == "else") {
+            self.at += 1;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+                let mark = self.ops.len();
+                self.if_statement()?;
+                self.ops.split_off(mark)
+            } else {
+                self.block()?
+            }
+        } else {
+            Vec::new()
+        };
+        self.ops.push(Op::If { then, otherwise });
+        Ok(())
+    }
+
+    /// One statement.
+    ///
+    /// A METHOD RATHER THAN A LOOP BODY, because a block is a list of
+    /// statements and a statement can be a block - which is the shape control
+    /// flow has in every language here, and the reason this could not stay
+    /// inline in `compile`.
+    fn statement(&mut self) -> Result<(), String> {
+        // `Scanner NAME = new Scanner(System.in);` - declared once, which
+        // is what the encoder does underneath for the same reason: a Scanner
+        // buffers, so two of them on `System.in` means the first swallows
+        // everything and the second finds nothing.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "Scanner") {
+            self.at += 1;
+            let name = self
+                .name()
+                .map_err(|e| format!("`Scanner` wants a name, {e}"))?;
+            self.punct('=')?;
+            self.word("new")?;
+            self.word("Scanner")?;
+            self.punct('(')?;
+            self.word("System")?;
+            self.punct('.')?;
+            self.word("in")?;
+            self.punct(')')?;
+            self.punct(';')?;
+            if self.scanner.is_some() {
+                return Err("a second Scanner on `System.in`. The first one \
+buffers what it reads, so the second finds nothing - this is refused rather \
+than compiled into a program that reads one number and then throws"
+                    .into());
+            }
+            self.scanner = Some(name);
+            return Ok(());
+        }
+        // `int NAME = EXPR;` and `String NAME = EXPR;` - two types where
+        // there was one, which is what remembering an operator needs.
+        let declared = match self.peek() {
+            Some(Token::Word(w)) if w == "int" => Some(Ty::Int),
+            Some(Token::Word(w)) if w == "String" => Some(Ty::Str),
+            _ => None,
+        };
+        if let Some(want) = declared {
+            let keyword = if want == Ty::Int { "int" } else { "String" };
+            self.at += 1;
+            let name = self
+                .name()
+                .map_err(|e| format!("`{keyword}` wants a name, {e}"))?;
+            self.punct('=')?;
+            let ty = self.expr()?;
+            if ty != want {
+                return Err(format!(
+                    "a `{keyword}` is given something that is not one. Java \
+refuses that too"
+                ));
+            }
+            self.punct(';')?;
+            self.vars.insert(name.clone(), want);
+            self.ops.push(Op::Store(name));
+            return Ok(());
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
+            return self.if_statement();
+        }
+        // System.out.println(EXPR);
+        self.word("System")?;
+        self.punct('.')?;
+        self.word("out")?;
+        self.punct('.')?;
+        self.word("println")?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if t != Ty::Str {
+            // `println(int)` is a real overload and this does not pick
+            // overloads, so it is refused rather than printed as a string
+            // that happens to look right.
+            return Err("`println` is given something that is not a string. \
+This front end has one overload and does not choose between them"
+                .into());
+        }
+        self.punct(')')?;
+        self.punct(';')?;
+        self.ops.push(Op::PrintLine);
+        Ok(())
+    }
 }
 
 /// Read a Java program and produce the stack form.
@@ -314,89 +507,15 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
         }
-        // `Scanner NAME = new Scanner(System.in);` - declared once, which
-        // is what the encoder does underneath for the same reason: a Scanner
-        // buffers, so two of them on `System.in` means the first swallows
-        // everything and the second finds nothing.
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "Scanner") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`Scanner` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('=')?;
-            r.word("new")?;
-            r.word("Scanner")?;
-            r.punct('(')?;
-            r.word("System")?;
-            r.punct('.')?;
-            r.word("in")?;
-            r.punct(')')?;
-            r.punct(';')?;
-            if r.scanner.is_some() {
-                return Err("a second Scanner on `System.in`. The first one \
-buffers what it reads, so the second finds nothing - this is refused rather \
-than compiled into a program that reads one number and then throws"
-                    .into());
-            }
-            r.scanner = Some(name);
-            continue;
-        }
-        // `int NAME = EXPR;`
-        if matches!(r.peek(), Some(Token::Word(w)) if w == "int") {
-            r.at += 1;
-            let name = match r.peek().cloned() {
-                Some(Token::Word(n)) => {
-                    r.at += 1;
-                    n
-                }
-                other => {
-                    return Err(format!(
-                        "`int` wants a name, found {}",
-                        describe(other.as_ref())
-                    ))
-                }
-            };
-            r.punct('=')?;
-            let ty = r.expr()?;
-            if ty != Ty::Int {
-                return Err("an `int` is given something that is not one. \
-Java refuses that too".into());
-            }
-            r.punct(';')?;
-            r.vars.insert(name.clone(), Ty::Int);
-            r.ops.push(Op::Store(name));
+        let before = r.ops.len();
+        r.statement()?;
+        // A `Scanner` DECLARATION EMITS NOTHING, which is why this counts
+        // operations rather than statements: the check below asks whether the
+        // program does anything, and a program that only declares a Scanner
+        // does not.
+        if r.ops.len() > before {
             statements += 1;
-            continue;
         }
-        // System.out.println(EXPR);
-        r.word("System")?;
-        r.punct('.')?;
-        r.word("out")?;
-        r.punct('.')?;
-        r.word("println")?;
-        r.punct('(')?;
-        let t = r.expr()?;
-        if t != Ty::Str {
-            // `println(int)` is a real overload and this does not pick
-            // overloads, so it is refused rather than printed as a string
-            // that happens to look right.
-            return Err("`println` is given something that is not a string. \
-This front end has one overload and does not choose between them"
-                .into());
-        }
-        r.punct(')')?;
-        r.punct(';')?;
-        r.ops.push(Op::PrintLine);
-        statements += 1;
     }
     r.punct('}')?;
     r.punct('}')?;
@@ -523,6 +642,62 @@ main(String[] a) { System.out.println(\"x\"); } }",
     /// WHAT IT CANNOT READ, IT REFUSES BY NAME. A front end that skipped
     /// what it did not know would compile a different program from the one
     /// on the page and nothing downstream could tell.
+    /// THE ONE THAT MATTERS IN JAVA. `==` on strings compares references, so
+    /// it is false however the input is spelled - and true between two
+    /// literals, because the compiler pools them. So the bug passes every
+    /// test written with literals. It is refused by name here, and the Kotlin
+    /// file beside this one accepts the same two characters.
+    #[test]
+    fn equality_between_strings_is_equals_and_not_the_operator() {
+        let src = |cond: &str| {
+            format!(
+                "import java.util.Scanner;\npublic class T {{ public static \
+void main(String[] a) {{ Scanner in = new Scanner(System.in); String op = \
+in.next(); if ({cond}) {{ System.out.println(\"yes\"); }} }} }}"
+            )
+        };
+        let p = compile(&src("op.equals(\"+\")")).expect("`equals` is the Java way");
+        assert!(p.ops.iter().any(|o| matches!(o, Op::EqStr)), "{:?}", p.ops);
+        assert!(p.ops.iter().any(|o| matches!(o, Op::ReadStr)), "{:?}", p.ops);
+
+        let e = compile(&src("op == \"+\"")).expect_err("that compares references");
+        assert!(e.contains("compares references"), "{e}");
+
+        // And Kotlin, which shares the encoder below this, writes the one
+        // Java refuses.
+        crate::kotlin::compile(
+            "fun main() { val op = readLine()!!\n if (op == \"+\") { \
+println(\"yes\") } }",
+            "T",
+        )
+        .expect("Kotlin's `==` calls equals");
+    }
+
+    /// `else if` is an `if` inside the `else`, which is what the language
+    /// makes of it too.
+    #[test]
+    fn an_else_if_chain_nests_and_every_arm_balances() {
+        let p = compile(
+            "import java.util.Scanner;\npublic class T { public static void \
+main(String[] a) { Scanner in = new Scanner(System.in); int x = in.nextInt(); \
+String op = in.next(); if (op.equals(\"+\")) { System.out.println(\"a\"); } \
+else if (op.equals(\"-\")) { System.out.println(\"b\"); } else { \
+System.out.println(\"c\"); } } }",
+        )
+        .expect("a chain");
+        let nested = p.ops.iter().any(|o| match o {
+            Op::If { otherwise, .. } => otherwise.iter().any(|o| matches!(o, Op::If { .. })),
+            _ => false,
+        });
+        assert!(nested, "the chain did not nest: {:?}", p.ops);
+        p.depth().expect("every arm leaves the stack as it found it");
+        assert_eq!(
+            p.locals().expect("the kinds work out"),
+            vec![("x".to_string(), crate::lowering::Kind::Int),
+                 ("op".to_string(), crate::lowering::Kind::Str)]
+        );
+    }
+
     #[test]
     fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
         // A DECLARATION WITHOUT AN INITIALISER IS STILL REFUSED, and this
