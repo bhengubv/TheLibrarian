@@ -85,6 +85,13 @@ pub mod op {
     pub const STA: u8 = 0x61;
     /// Load a four-byte immediate integer into the accumulator.
     pub const LDAI: u8 = 0x62;
+    /// Call the accumulator with no arguments.
+    ///
+    /// `callarg1` above is 0x2a and this is the entry before it. CONFIRMED BY
+    /// RUNNING, like `sub2` and its three: there is no `es2abc` on this
+    /// machine to read the number out of, and the real virtual machine is
+    /// here - a wrong opcode does not produce 107 from 100 and 7.
+    pub const CALLARG0: u8 = 0x29;
     /// Return with no value.
     pub const RETURN_UNDEFINED: u8 = 0x65;
 }
@@ -202,9 +209,27 @@ instructions carry"
 pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
     // The form's own arithmetic first, so a program that cannot balance does
     // not become a register count the runtime trusts.
-    program.depth()?;
+    let depth = program.depth()?;
 
     let mut b = Builder::new();
+
+    // NAMED LOCALS GET REGISTERS ABOVE THE OPERAND STACK. This writer
+    // allocates the stack into registers 0 upwards as it goes, so a local
+    // sharing that range would be overwritten by the next expression - and
+    // the program would print whatever the stack last left there. `depth` is
+    // the most the stack ever holds, so starting the locals at it keeps the
+    // two apart by construction rather than by care.
+    let mut locals: std::collections::BTreeMap<String, u32> =
+        std::collections::BTreeMap::new();
+    for o in &program.ops {
+        if let Op::Store(name) | Op::Load(name) = o {
+            if !locals.contains_key(name) {
+                let at = depth as u32 + locals.len() as u32;
+                locals.insert(name.clone(), at);
+            }
+        }
+    }
+
     for o in &program.ops {
         match o {
             Op::Int(v) => {
@@ -257,6 +282,52 @@ pub fn encode(program: &StackProgram) -> Result<Encoded, String> {
                 b.code.push(rr);
                 b.binary_reg(opcode, left)?;
                 b.depth = left;
+                b.push_acc()?;
+            }
+            // `readInt()`, A GLOBAL OUR HOST PUTS IN THE GLOBAL OBJECT.
+            //
+            // The standalone Ark virtual machine has no standard input, and
+            // `print` - the only output these programs have - is the VM's own
+            // builtin for the standalone case. A host puts functions in the
+            // global object; that is what a host is for. So `readInt` sits
+            // beside `print`, and `tools/ark/host.cpp` is where it comes
+            // from. An ArkTS file calling it says so in its own comment
+            // rather than implying it is in the language.
+            Op::ReadInt => {
+                let name = b.string("readInt")?;
+                let load = b.next_slot()?;
+                b.code.push(op::TRYLDGLOBALBYNAME);
+                b.code.push(load);
+                b.code.extend(name.to_le_bytes());
+                // `tryldglobalbyname` leaves the callee in the accumulator,
+                // which is where `callarg0` wants it.
+                let call = b.next_slot()?;
+                b.code.push(op::CALLARG0);
+                b.code.push(call);
+                b.push_acc()?;
+            }
+            // THE TOP OF THE STACK MOVES INTO THE LOCAL'S REGISTER. Two
+            // instructions and not one: Ark has no register-to-register move,
+            // so the value goes through the accumulator.
+            Op::Store(name) => {
+                if b.depth < 1 {
+                    return Err(format!("{o:?} with nothing to store"));
+                }
+                let top = b.depth - 1;
+                let from = b.reg(top)?;
+                let to = *locals.get(name).expect("every name was given a register");
+                let to = b.reg(to)?;
+                b.code.push(op::LDA);
+                b.code.push(from);
+                b.code.push(op::STA);
+                b.code.push(to);
+                b.depth = top;
+            }
+            Op::Load(name) => {
+                let from = *locals.get(name).expect("every name was given a register");
+                let from = b.reg(from)?;
+                b.code.push(op::LDA);
+                b.code.push(from);
                 b.push_acc()?;
             }
             Op::IntToStr => {

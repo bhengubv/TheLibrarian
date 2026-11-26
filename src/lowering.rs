@@ -210,6 +210,29 @@ pub enum Op {
     Concat,
     /// Pop a string and write it to standard output, with a line ending.
     PrintLine,
+    /// Read one integer from standard input and push it.
+    ///
+    /// WHY THIS EXISTS AT ALL. The ten calculators this form first compiled
+    /// printed four sums written into their own source. A program that takes
+    /// no input cannot be told from one that prints constants - the same
+    /// defect as a compiler gate whose program is a snippet beside the
+    /// encoder - so the gate it passed proved nothing a reader would want.
+    ///
+    /// WHAT EACH RUNTIME DOES WITH IT is not the same work in each: CPython
+    /// has `int(input())` and needs two calls; the JVM has no reading
+    /// primitive and needs an object; and the Ark virtual machine standalone
+    /// has no standard input at all. The operation is one thing; whether an
+    /// encoder can honour it is per encoder, and a refusal names itself.
+    ReadInt,
+    /// Pop a value and store it in a local called this.
+    ///
+    /// BY NAME AND NOT BY SLOT, because the four encoders number their
+    /// locals differently - CPython keeps names in `co_names`, the JVM
+    /// numbers slots from the frame, Ark uses registers - and a slot chosen
+    /// here would be right for one of them and wrong for three.
+    Store(String),
+    /// Push the value of the local called this.
+    Load(String),
     /// Leave the entry point.
     Return,
 }
@@ -272,6 +295,8 @@ impl StackProgram {
                 | Op::Concat => (2, 1),
                 Op::IntToStr => (1, 1),
                 Op::PrintLine => (1, 0),
+                Op::ReadInt | Op::Load(_) => (0, 1),
+                Op::Store(_) => (1, 0),
                 Op::Return => (0, 0),
             };
             at -= pops;
@@ -318,6 +343,12 @@ pub enum RegOp {
     Int { dst: Reg, value: i32 },
     /// `dst` holds the address of this string.
     Str { dst: Reg, text: String },
+    /// Read one integer from standard input into `dst`.
+    ///
+    /// THE ONLY OPERATION HERE THAT NEEDS AN ADDRESS, because the C library
+    /// call behind it writes through a pointer. Everything else in this form
+    /// names slots and lets the encoder load them.
+    ReadInt { dst: Reg },
     /// `dst = a + b`, as integers.
     Add { dst: Reg, a: Reg, b: Reg },
     /// `dst = a - b`, as integers.
@@ -385,7 +416,7 @@ impl RegisterProgram {
         let mut seen = |r: Reg| most = most.max(r as i32);
         for o in &self.ops {
             match o {
-                RegOp::Int { dst, .. } | RegOp::Str { dst, .. } => seen(*dst),
+                RegOp::Int { dst, .. } | RegOp::Str { dst, .. } | RegOp::ReadInt { dst } => seen(*dst),
                 RegOp::Add { dst, a, b }
                 | RegOp::Sub { dst, a, b }
                 | RegOp::Mul { dst, a, b }
@@ -425,7 +456,9 @@ runs and prints something"
         };
         for o in &self.ops {
             match o {
-                RegOp::Int { dst, .. } | RegOp::Str { dst, .. } => written[*dst as usize] = true,
+                RegOp::Int { dst, .. }
+                | RegOp::Str { dst, .. }
+                | RegOp::ReadInt { dst } => written[*dst as usize] = true,
                 RegOp::Add { dst, a, b } => {
                     read(*a, &written, "an addition")?;
                     read(*b, &written, "an addition")?;

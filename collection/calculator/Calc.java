@@ -1,22 +1,31 @@
-// A basic arithmetic calculator, in Java.
+// A calculator you can actually use, in Java.
+//
+// Reads two numbers, one per line, and prints all four results.
+//
+// `new Scanner(System.in)` ONCE, and declared in the source rather than
+// hidden: a Scanner BUFFERS what it reads, so two of them on `System.in`
+// means the first swallows everything available and the second finds nothing.
+// A calculator written with two would read one number and then throw, and the
+// failure would look like bad input rather than bad code. Our compiler
+// refuses a second one by name.
 //
 // THE CLASS NAME MATCHES THE FILE, because a JVM class carries its own name
-// and the runtime refuses one that disagrees with the file it was loaded from.
+// and the runtime refuses one that disagrees with the file it came from.
 //
-// NO LOCAL VARIABLES, and that is a gap in the front end rather than a choice
-// of style: `int a = 7;` needs `=` and a declaration, which this subset does
-// not read yet. Written down rather than passed over, because the C, C++ and
-// C# calculators beside this one DO use variables and a reader should know why
-// three of the ten look different.
-//
-// `+` joining a string to a computed number is this row's question: the same
-// characters are a TypeError in Python and a compile error in Go.
+// WHY IT DOES NOT ASK WHICH OPERATOR, where the C, C++ and C# calculators
+// beside it do: choosing after reading needs a comparison and a branch, and
+// the form this compiles to has neither - it says so itself, "no blocks and
+// no jumps". A gap in the compiler, written down rather than papered over.
+import java.util.Scanner;
+
 public class Calc {
     public static void main(String[] args) {
-        System.out.println("librarian calculator");
-        System.out.println("7 + 5 = " + (7 + 5));
-        System.out.println("7 - 5 = " + (7 - 5));
-        System.out.println("7 * 5 = " + (7 * 5));
-        System.out.println("7 / 5 = " + (7 / 5));
+        Scanner in = new Scanner(System.in);
+        int a = in.nextInt();
+        int b = in.nextInt();
+        System.out.println(a + " + " + b + " = " + (a + b));
+        System.out.println(a + " - " + b + " = " + (a - b));
+        System.out.println(a + " * " + b + " = " + (a * b));
+        System.out.println(a + " / " + b + " = " + (a / b));
     }
 }

@@ -1,47 +1,47 @@
 #!/usr/bin/env bash
 #
-# THE GATE FOR THE PRODUCT CLAIM: a codebase in each of the ten languages,
-# compiled by TheLibrarian, producing an app that runs.
+# THE GATE FOR THE PRODUCT CLAIM: a program in each of the ten languages,
+# compiled by TheLibrarian, that you can give numbers to and get answers from.
 #
 #   code base + TheLibrarian ==> APP x 10
 #
-# WHY THIS EXISTS WHEN tools/emitter.sh ALREADY REPORTS TEN GREEN ROWS. Those
-# ten rows feed each front end a snippet hardcoded beside it - Rust's whole
-# program is `fn main() { println!("librarian {}", 3 + 4); }`. MEASURED on
-# 2026-11-26, the first time `emit` was able to take a file at all: handed a
-# real source file from a real codebase, seven of the ten stop inside the
-# LEXER, on one character. Java on `=`. Python on `-`. Rust on `#`. Go on a
-# backtick. Swift and Kotlin on `:`. ArkTS on `'`.
+# WHY THIS SUITE EXISTS, AND IT HAS BEEN WRONG ONCE ALREADY.
 #
-# So ten green rows there meant ten snippets, and this project reported it as
-# ten languages. A suite whose subject is a constant written beside the thing
-# it tests cannot fail, and `src/harnesses.rs` has the rule it broke: a total
-# that is green by omission is the one outcome this suite may not produce.
+# `tools/emitter.sh` reports ten of ten green and that counts ten SNIPPETS:
+# every row feeds a front end a program written as a constant beside the
+# encoder, Rust's being `println!("librarian {}", 3 + 4)`. So this suite was
+# written to read real files off disk instead.
 #
-# WHAT THIS ONE ASKS INSTEAD. One program, written once per language, read
-# from a FILE on disk that anybody can open and change:
+# Its first version still proved nothing. The ten programs printed 7+5, 7-5,
+# 7*5 and 7/5 - four sums fixed in their own source - and all ten passed. A
+# program that takes no input CANNOT BE TOLD from one that prints constants,
+# which is the same defect in a new costume: the subject was still written by
+# whoever wanted the row green.
 #
-#   collection/calculator/calc.<ext>  ->  librarian emit  ->  the real runtime
+# SO EVERY ROW IS FED NUMBERS IT COULD NOT HAVE KNOWN, and judged on what it
+# prints back. 100 and 7 are not in any of these programs. A row cannot pass
+# by printing anything it was written holding.
 #
-# and the runtime's own output is the judge. PASS means the five lines below
-# came back byte for byte. Nothing else is a pass.
+# TWO CONTRACTS, AND THE DIFFERENCE IS A GAP IN THE COMPILER RATHER THAN A
+# CHOICE OF STYLE.
 #
-# A CALCULATOR AND NOT A PRINT, for the reason emitter.sh gives for computing
-# `3 + 4` rather than printing `7`: a gate that accepts a printed constant
-# passes on a front end that cannot add. This one needs four operators, an
-# integer division that truncates, and the results interleaved with text - so
-# a row cannot pass without a lexer, a parser, a binder and a lowering that
-# handle more than one shape of statement.
+#   c, c++, c#   read a number, an operator and a number, and apply THAT
+#                operator - which needs a comparison and a branch. These
+#                three go through real front ends with real control flow.
+#   the other    read two numbers and answer all four ways, because the two
+#   six          lowered forms have no comparison and no jump - `crate::
+#                lowering` says so itself, "no blocks and no jumps". They
+#                compute from what you type; they cannot yet be told WHICH
+#                sum to do. That is the next piece of work and it is named
+#                here rather than hidden by a uniform-looking table.
 #
-# INTEGER DIVISION IS DELIBERATE AND IT IS WHERE THE LANGUAGES DIVERGE. 7/5 is
-# 1 in C, C++, C#, Java, Kotlin, Go, Rust and Swift; it is 1.4 in Python and in
-# ArkTS. Those two have to say so in their own idiom - `//` and a truncation -
-# and that is the point: ten real programs in ten languages, not one program
-# spelled ten ways.
-#
-# RED BEFORE GREEN. This suite is written before a single calculator exists,
-# and every row fails naming the file it cannot find. That is the state of the
-# work, which is the only thing a gate is for.
+# AND ONE ROW CANNOT BE WRITTEN AT ALL YET, which is why it is red. The
+# standalone Ark virtual machine has no standard input: `print` is the VM's
+# own builtin and there is no reader beside it, our host only starts the
+# machine, and the real ArkTS way to get a number from somebody is a UI
+# component or an `@ohos` API - neither of which exists without the
+# application framework. A red row written before the work is this project's
+# convention and the honest state of that one.
 set -u
 
 L=${L:-$HOME/librarian-target/release/librarian}
@@ -49,20 +49,8 @@ W=${W:-$HOME/calculator-gate}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${SRC:-$HERE/collection/calculator}
 
-# THE CONTRACT, IN ONE PLACE. Every row's program must print this and nothing
-# else. Written here rather than beside each program, so ten programs cannot
-# drift into ten different answers.
-WANT=$(printf 'librarian calculator\n7 + 5 = 12\n7 - 5 = 2\n7 * 5 = 35\n7 / 5 = 1')
-
 PASSED=0
 FAILED=0
-# Which rows ask a question no other row asks. Ten rows are not ten questions
-# where two languages share an encoder - one machine-code target for Rust,
-# Swift and Go, one JVM for Java and Kotlin - and emitter.sh learned that the
-# hard way, reporting ten greens for seven questions. Here the PROGRAMS differ
-# per language even where the encoder does not, so the count is reported and
-# not assumed.
-QUESTIONS=""
 
 say() { printf '  %-8s %-6s %s\n' "$1" "$2" "$3"; }
 pass() {
@@ -84,15 +72,16 @@ rm -rf "$W" && mkdir -p "$W" && cd "$W" || exit 1
 
 echo "######## code base + TheLibrarian ==> APP x 10 ########"
 echo
-echo "  one calculator per language, compiled by us, judged by its runtime"
+echo "  one calculator per language, compiled by us, GIVEN NUMBERS, judged on"
+echo "  what it prints back. 100 and 7 appear in none of these programs."
 echo "  sources: $SRC"
 echo
 
 # A .NET assembly needs a runtimeconfig.json beside it naming the framework to
 # load. The compiler does not write it - it is the host's file - so it is
-# written here, before the row, the same way emitter.sh does it.
+# written here, before the row.
 V=$(dotnet --list-runtimes 2>/dev/null | awk '/Microsoft.NETCore.App/{print $2}' | tail -1)
-cat > p.runtimeconfig.json <<JSON
+cat > cs.runtimeconfig.json <<JSON
 {
   "runtimeOptions": {
     "framework": { "name": "Microsoft.NETCore.App", "version": "${V:-10.0.0}" },
@@ -101,14 +90,22 @@ cat > p.runtimeconfig.json <<JSON
 }
 JSON
 
-# row <name> <language> <source> <artifact> <runner> <question>
+# THE TWO ANSWERS, for the two contracts above. Written here rather than in
+# the programs, so ten programs cannot drift into ten different answers.
+CHOSEN=$(printf '100 * 7 = 700')
+ALLFOUR=$(printf '100 + 7 = 107\n100 - 7 = 93\n100 * 7 = 700\n100 / 7 = 14')
+# Python says `//` in its own output because `//` is the operator it used -
+# Python's `/` is true division and would print 14.285714285714286.
+ALLFOUR_PY=$(printf '100 + 7 = 107\n100 - 7 = 93\n100 * 7 = 700\n100 // 7 = 14')
+
+# row <name> <language> <source> <artifact> <runner> <input> <expected>
 #
 # THE REFUSAL COMES FROM THE PRODUCT, NOT FROM THIS SCRIPT. A shell script
 # asserting that a language cannot compile a calculator is the script's
-# opinion. `librarian emit` saying so is the tree's own answer, and it is what
+# opinion; `librarian emit` saying so is the tree's own answer, and it is what
 # has to change when the work is done.
 row() {
-    local name=$1 lang=$2 src=$3 art=$4 runner=$5 question=$6
+    local name=$1 lang=$2 src=$3 art=$4 runner=$5 input=$6 want=$7
     if [ ! -f "$SRC/$src" ]; then
         fail "$name" "no calculator at collection/calculator/$src"
         return
@@ -124,43 +121,57 @@ row() {
     fi
     # THE RUNTIME IS THE JUDGE, and its exit status is not enough: a program
     # that prints the wrong arithmetic exits 0 just as happily.
-    got=$(eval "$runner" 2>/dev/null)
-    if [ "$got" = "$WANT" ]; then
-        QUESTIONS="$QUESTIONS$question
-"
-        pass "$name" "compiled here, ran on its runtime, all four answers right"
+    got=$(printf '%s' "$input" | eval "$runner" 2>/dev/null)
+    if [ "$got" = "$want" ]; then
+        pass "$name" "took the numbers it was given and answered correctly"
     else
         local one
-        one=$(printf '%s' "$got" | tr '\n' '|' | cut -c1-64)
-        fail "$name" "ran and printed \"${one:-nothing}\""
+        one=$(printf '%s' "$got" | tr '\n' '|' | cut -c1-58)
+        fail "$name" "answered \"${one:-nothing}\""
     fi
 }
 
-# ---------------------------------------------------- machine code, then a link
-row c      c      calc.c      c.out       './c.out'                c
-row c++    c++    calc.cpp    x.out       './x.out'                cxx
-row rust   rust   calc.rs     r.out       './r.out'                rust
-row swift  swift  calc.swift  s.out       './s.out'                swift
-row go     go     calc.go     g.out       './g.out'                go
+echo "  --- given 100, then *, then 7"
+row c      c      calc.c      c.out  './c.out'       '100
+*
+7
+' "$CHOSEN"
+row c++    c++    calc.cpp    x.out  './x.out'       '100
+*
+7
+' "$CHOSEN"
+row 'c#'   'c#'   calc.cs     cs.dll 'dotnet cs.dll' '100
+*
+7
+' "$CHOSEN"
 
-# ------------------------------------------------ bytecode, then a real runtime
-row 'c#'   'c#'   calc.cs     p.exe       'dotnet p.exe'           cs
-# A JVM class has to match its file, so the two JVM rows need two names: one
-# output deleting the other's is a failure that reads as "reported success and
-# wrote nothing" about a compiler that had just written it.
-row java   java   Calc.java   Calc.class  'java -cp . Calc'        java
-row kotlin kotlin Calc.kt     CalcK.class 'java -cp . CalcK'       kotlin
-# A sourceless .pyc is importable by the name of the file, so the artifact has
-# to be `calc.pyc` for `import calc` to find it.
-row python python calc.py     calc.pyc    'python3 -c "import calc"' python
+echo "  --- given 100 and 7"
+row rust   rust   calc.rs     r.out       './r.out'          '100
+7
+' "$ALLFOUR"
+row swift  swift  calc.swift  s.out       './s.out'          '100
+7
+' "$ALLFOUR"
+row go     go     calc.go     g.out       './g.out'          '100
+7
+' "$ALLFOUR"
+row java   java   Calc.java   Calc.class  'java -cp . Calc'  '100
+7
+' "$ALLFOUR"
+row kotlin kotlin Calc.kt     CalcK.class 'java -cp . CalcK' '100
+7
+' "$ALLFOUR"
+row python python calc.py     calc.pyc    'python3 -c "import calc"' '100
+7
+' "$ALLFOUR_PY"
 row arkts  arkts  calc.ets    a.abc \
     'LD_LIBRARY_PATH=${ARK_BIN:-/opt/ohos-sdk/unpacked/previewer/common/bin}:${ARK_DEP:-$HOME/arkdeps} ${ARK_HOST:-$HOME/arkhost/arkhost} a.abc' \
-    arkts
+    '100
+7
+' "$ALLFOUR"
 
-DISTINCT=$(printf '%s' "$QUESTIONS" | sed '/^$/d' | sort -u | wc -l)
 echo
-echo "  $PASSED of 10 languages turned a source file into an app that runs"
-echo "  $DISTINCT distinct question(s) answered"
+echo "  $PASSED of 10 languages took numbers from somebody and answered"
 echo
 echo "######## $PASSED passed, $FAILED failed ########"
 printf 'tally %s asked=%d failed=%d\n' calculator "$((PASSED + FAILED))" "$FAILED"

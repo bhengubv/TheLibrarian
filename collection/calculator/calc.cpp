@@ -1,32 +1,62 @@
-// A basic arithmetic calculator, in C++.
+// A calculator you can actually use, in C++.
 //
-// A CLASS WITH A CONSTRUCTOR AND MEMBER INITIALISERS, so this row is about
-// C++ rather than about C with another extension. tools/emitter.sh records
-// why: its first C++ program was the C one with `extern "C"` on the
-// declaration, which asked whether the C++ front end can compile C, and a row
-// that cannot be told from the one above it is not a test for its language.
+// Reads `A OP B` from standard input and prints `A OP B = RESULT`.
 //
-// `extern "C"` stays on printf, because without it the call is mangled and the
-// linker goes looking for a `printf` nobody defines.
+// A CLASS THAT HOLDS THE OPERANDS, with a constructor and member
+// initialisers, so this row is about C++ rather than about C with another
+// extension. tools/emitter.sh records why that matters: its first C++ program
+// was the C one with `extern "C"` on the declaration, which asked whether the
+// C++ front end can compile C, and a row that cannot be told from the one
+// above it is not a test for its language.
+//
+// `extern "C"` stays on the two C library functions, because without it the
+// calls are mangled and the linker goes looking for symbols nobody defines.
 extern "C" int printf(const char *, ...);
+extern "C" int scanf(const char *, ...);
 
 class Calculator {
 public:
     int a;
     int b;
+
     Calculator(int left, int right) : a(left), b(right) {}
+
     int sum() { return a + b; }
     int difference() { return a - b; }
     int product() { return a * b; }
     int quotient() { return a / b; }
+    int divides() { return b != 0; }
 };
 
 int main() {
-    Calculator c(7, 5);
-    printf("librarian calculator\n");
-    printf("%d + %d = %d\n", c.a, c.b, c.sum());
-    printf("%d - %d = %d\n", c.a, c.b, c.difference());
-    printf("%d * %d = %d\n", c.a, c.b, c.product());
-    printf("%d / %d = %d\n", c.a, c.b, c.quotient());
+    int a;
+    int b;
+    char op;
+
+    if (scanf("%d %c %d", &a, &op, &b) != 3) {
+        printf("give me: NUMBER OPERATOR NUMBER\n");
+        return 1;
+    }
+
+    Calculator c(a, b);
+    int r;
+    if (op == '+') {
+        r = c.sum();
+    } else if (op == '-') {
+        r = c.difference();
+    } else if (op == '*') {
+        r = c.product();
+    } else if (op == '/') {
+        if (!c.divides()) {
+            printf("cannot divide by zero\n");
+            return 1;
+        }
+        r = c.quotient();
+    } else {
+        printf("%c is not an operator I know\n", op);
+        return 1;
+    }
+
+    printf("%d %c %d = %d\n", c.a, op, c.b, r);
     return 0;
 }

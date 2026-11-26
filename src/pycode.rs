@@ -180,6 +180,16 @@ constant and the program runs with the wrong value"
     ///
     /// See the module note: CPython wants the callable under its argument, so
     /// the argument is parked and reloaded.
+    /// A call with no arguments, which `input()` is and `str()` is not.
+    fn call_nothing(&mut self, callee: &str) -> Result<(), String> {
+        let f = self.name(callee)?;
+        self.emit(op::PUSH_NULL, 0, 0, 0, 1);
+        self.emit(op::LOAD_NAME, f, 0, 0, 1);
+        // CALL pops the callable and the NULL and pushes the result.
+        self.emit(op::CALL, 0, op::CACHES_CALL, 2, 1);
+        Ok(())
+    }
+
     fn call_on_top(&mut self, callee: &str) -> Result<(), String> {
         let tmp = self.name(TEMP)?;
         let f = self.name(callee)?;
@@ -237,6 +247,23 @@ pub fn encode(program: &StackProgram) -> Result<CodeObject, String> {
             }
             Op::RemInt => {
                 b.emit(op::BINARY_OP, op::NB_REMAINDER, op::CACHES_BINARY_OP, 2, 1)
+            }
+            // `int(input())`, WHICH IS WHAT A PYTHON PROGRAMMER WRITES.
+            // Two calls: one with no arguments to read the line, and one on
+            // the result to make it a number. Nothing here is a primitive -
+            // Python has no reading instruction, it has a builtin - so this
+            // is the same code the program on disk would compile to.
+            Op::ReadInt => {
+                b.call_nothing("input")?;
+                b.call_on_top("int")?;
+            }
+            Op::Store(var) => {
+                let n = b.name(var)?;
+                b.emit(op::STORE_NAME, n, 0, 1, 0);
+            }
+            Op::Load(var) => {
+                let n = b.name(var)?;
+                b.emit(op::LOAD_NAME, n, 0, 0, 1);
             }
             Op::IntToStr => b.call_on_top("str")?,
             Op::PrintLine => {

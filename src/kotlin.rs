@@ -48,7 +48,7 @@ use crate::tokens::{describe, Token};
 /// The punctuation a Kotlin program in this subset uses. No `[`, `]` or `;`
 /// in the grammar above, and a semicolon is accepted where Java requires
 /// one - which is the difference the parser leans on.
-pub const PUNCT: &str = "{}();.+-*/,";
+pub const PUNCT: &str = "{}();.+-*/,=!";
 
 /// Turn Kotlin source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -67,6 +67,8 @@ struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<Op>,
+    /// What each `val` holds.
+    vars: std::collections::BTreeMap<String, Ty>,
 }
 
 impl<'a> Reader<'a> {
@@ -95,6 +97,30 @@ impl<'a> Reader<'a> {
     }
 
     fn primary(&mut self) -> Result<Ty, String> {
+        // `readLine()!!.toInt()`, WHICH IS HOW KOTLIN READS A NUMBER. The
+        // `!!` is not decoration: `readLine()` returns `String?` because
+        // standard input can end, and Kotlin will not let you call `toInt`
+        // on it until you have said what should happen - `!!` says "throw".
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "readLine") {
+            self.at += 1;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.punct('!')?;
+            self.punct('!')?;
+            self.punct('.')?;
+            self.word("toInt")?;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.ops.push(Op::ReadInt);
+            return Ok(Ty::Int);
+        }
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if let Some(ty) = self.vars.get(&w).copied() {
+                self.at += 1;
+                self.ops.push(Op::Load(w));
+                return Ok(ty);
+            }
+        }
         match self.peek().cloned() {
             Some(Token::Int(v)) => {
                 self.at += 1;
@@ -212,6 +238,7 @@ pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
         t: &tokens,
         at: 0,
         ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
     };
 
     // fun main() {
@@ -225,6 +252,33 @@ pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
+        }
+        // `val NAME = EXPR`, which is how a Kotlin local comes into being.
+        // `var` would be the mutable one and nothing here reassigns, so the
+        // immutable keyword is the honest one to read.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "val") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`val` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            let ty = r.expr()?;
+            if matches!(r.peek(), Some(Token::Punct(';'))) {
+                r.at += 1;
+            }
+            r.vars.insert(name.clone(), ty);
+            r.ops.push(Op::Store(name));
+            statements += 1;
+            continue;
         }
         r.word("println")?;
         r.punct('(')?;
@@ -334,8 +388,17 @@ System.out.println(\"x\") } }",
 
     #[test]
     fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
-        let e = compile("fun main() { val x = 1 }", "T").expect_err("not in the subset");
-        assert!(e.contains("not a character this reads") || e.contains("expected `println`"), "{e}");
+        // A `val` NOW COMPILES, and this assertion used to be that `=` was
+        // not even a character this front end read. A test of a limit has to
+        // go when the limit does.
+        let p = compile("fun main() { val x = 1\n println(\"a\" + x) }", "T")
+            .expect("a val and a use of it");
+        assert!(
+            p.ops.contains(&Op::Store("x".into()))
+                && p.ops.contains(&Op::Load("x".into())),
+            "{:?}",
+            p.ops
+        );
 
         let e = compile("fun other() { println(\"x\") }", "T").expect_err("not `main`");
         assert!(e.contains("expected `main`"), "{e}");

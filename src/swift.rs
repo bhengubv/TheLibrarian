@@ -36,7 +36,7 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Swift program in this subset uses.
-pub const PUNCT: &str = "()+-*/,.";
+pub const PUNCT: &str = "()+-*/,.!=";
 
 /// Turn Swift source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -60,6 +60,10 @@ struct Reader<'a> {
     at: usize,
     ops: Vec<RegOp>,
     next: Reg,
+    /// Which register holds each `let`, and what it holds. The register form
+    /// has no named locals because its registers ARE the locals, so a front
+    /// end over it only has to remember which is which.
+    vars: std::collections::BTreeMap<String, (Reg, Ty)>,
 }
 
 impl<'a> Reader<'a> {
@@ -109,6 +113,46 @@ impl<'a> Reader<'a> {
                 let dst = self.fresh()?;
                 self.ops.push(RegOp::Str { dst, text });
                 Ok((dst, Ty::Str))
+            }
+            // `Int(readLine()!)!`, WHICH IS HOW SWIFT READS A NUMBER.
+            //
+            // Both `!` marks are required and neither is decoration:
+            // `readLine()` returns `String?` because standard input can end,
+            // and `Int(_:)` returns `Int?` because the text may not be a
+            // number. A Swift programmer unwraps both, and a program that
+            // left either out would not compile in Swift either.
+            //
+            // WHAT HAPPENS WHEN THE INPUT IS NOT A NUMBER IS NOT WHAT SWIFT
+            // DOES. Swift traps on unwrapping nil; this lowers to `scanf`,
+            // which leaves the value zero. Said rather than hidden: matching
+            // it needs a branch, and the register form has none.
+            Some(Token::Word(w)) if w == "Int" => {
+                self.at += 1;
+                self.punct('(')?;
+                match self.peek().cloned() {
+                    Some(Token::Word(r)) if r == "readLine" => {
+                        self.at += 1;
+                        self.punct('(')?;
+                        self.punct(')')?;
+                        self.punct('!')?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "`Int(` is read only round `readLine()!` here, and \
+found {}. Converting anything else needs the rest of Swift's initialisers",
+                            describe(other.as_ref())
+                        ))
+                    }
+                }
+                self.punct(')')?;
+                self.punct('!')?;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::ReadInt { dst });
+                Ok((dst, Ty::Int))
+            }
+            Some(Token::Word(w)) if self.vars.contains_key(&w) => {
+                self.at += 1;
+                Ok(self.vars[&w])
             }
             Some(Token::Punct('(')) => {
                 self.at += 1;
@@ -195,6 +239,7 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         at: 0,
         ops: Vec::new(),
         next: 1,
+        vars: std::collections::BTreeMap::new(),
     };
 
     // TOP LEVEL, ONE STATEMENT AFTER ANOTHER. No function, no class, no
@@ -207,6 +252,34 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     // one slot serves every line while the argument registers stay distinct.
     let mut ops: Vec<RegOp> = Vec::new();
     while r.at < tokens.len() {
+        // A BINDING OR A PRINT. `let NAME = EXPR` binds; anything else has to
+        // be a `print`, and says so if it is not.
+        //
+        // THE OPERATIONS GO STRAIGHT INTO THE PROGRAM, not into a per-
+        // statement buffer: a binding's value has to still be in its register
+        // when a later statement reads it, so a binding is part of the
+        // program's sequence rather than part of one line's call.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "let") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`let` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            r.ops.clear();
+            let value = r.expr()?;
+            ops.extend(r.ops.drain(..));
+            r.vars.insert(name, value);
+            continue;
+        }
         r.word("print")?;
         r.punct('(')?;
         r.ops.clear();

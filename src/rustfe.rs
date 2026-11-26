@@ -43,7 +43,7 @@ use crate::tokens::{describe, Token};
 
 /// The punctuation a Rust program in this subset uses. `!` is the one no
 /// other front end here declares.
-pub const PUNCT: &str = "{}();!+-*/%,.";
+pub const PUNCT: &str = "{}();!+-*/%,.:=&";
 
 /// Turn Rust source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -61,6 +61,13 @@ struct Reader<'a> {
     at: usize,
     ops: Vec<RegOp>,
     next: Reg,
+    /// Which register holds each binding, and what it holds.
+    vars: std::collections::BTreeMap<String, (Reg, Ty)>,
+    /// For each `String` buffer, the register the number read into it landed
+    /// in. Rust's read is three statements - make a buffer, read into it,
+    /// parse it - and this is what carries the value from the second to the
+    /// third.
+    buffers: std::collections::BTreeMap<String, Option<Reg>>,
 }
 
 impl<'a> Reader<'a> {
@@ -110,6 +117,10 @@ impl<'a> Reader<'a> {
                 let dst = self.fresh()?;
                 self.ops.push(RegOp::Str { dst, text });
                 Ok((dst, Ty::Str))
+            }
+            Some(Token::Word(w)) if self.vars.contains_key(&w) => {
+                self.at += 1;
+                Ok(self.vars[&w])
             }
             Some(Token::Punct('(')) => {
                 self.at += 1;
@@ -207,6 +218,8 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         at: 0,
         ops: Vec::new(),
         next: 1,
+        vars: std::collections::BTreeMap::new(),
+        buffers: std::collections::BTreeMap::new(),
     };
 
     r.word("fn")?;
@@ -227,6 +240,151 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     // that nothing reads an unwritten register.
     let mut ops: Vec<RegOp> = Vec::new();
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
+        // `let mut NAME = String::new();` - a buffer to read into. Nothing is
+        // emitted: this form has no strings a program can mutate, and what
+        // the buffer is FOR is the read on the next line.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "let")
+            && matches!(r.t.get(r.at + 1), Some(Token::Word(m)) if m == "mut")
+        {
+            r.at += 2;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`let mut` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            r.word("String")?;
+            r.punct(':')?;
+            r.punct(':')?;
+            r.word("new")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct(';')?;
+            r.buffers.insert(name, None);
+            continue;
+        }
+
+        // `std::io::stdin().read_line(&mut NAME).unwrap();` - THE READ. The
+        // `&mut` is not decoration: `read_line` appends into a buffer you
+        // own, and Rust will not let it be borrowed any other way. `.unwrap()`
+        // is where a Rust programmer says what should happen if the read
+        // fails; this lowers to `scanf`, which has no way to raise, so the
+        // difference is recorded rather than hidden.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "std") {
+            r.at += 1;
+            r.punct(':')?;
+            r.punct(':')?;
+            r.word("io")?;
+            r.punct(':')?;
+            r.punct(':')?;
+            r.word("stdin")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct('.')?;
+            r.word("read_line")?;
+            r.punct('(')?;
+            r.punct('&')?;
+            r.word("mut")?;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`read_line` wants a buffer, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct(')')?;
+            r.punct('.')?;
+            r.word("unwrap")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct(';')?;
+            if !r.buffers.contains_key(&name) {
+                return Err(format!(
+                    "`read_line` is given `{name}`, which no `let mut \
+{name} = String::new();` declared"
+                ));
+            }
+            let dst = r.fresh()?;
+            ops.push(RegOp::ReadInt { dst });
+            r.buffers.insert(name, Some(dst));
+            continue;
+        }
+
+        // `let NAME: i32 = BUFFER.trim().parse().unwrap();` - the parse,
+        // which is where the number gets its name. The read already happened
+        // above, so this binds rather than emits.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "let") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`let` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct(':')?;
+            r.word("i32")?;
+            r.punct('=')?;
+            let buffer = match r.peek().cloned() {
+                Some(Token::Word(b)) => {
+                    r.at += 1;
+                    b
+                }
+                other => {
+                    return Err(format!(
+                        "this `let` reads a buffer's text, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('.')?;
+            r.word("trim")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct('.')?;
+            r.word("parse")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct('.')?;
+            r.word("unwrap")?;
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct(';')?;
+            match r.buffers.get(&buffer).copied() {
+                Some(Some(reg)) => {
+                    r.vars.insert(name, (reg, Ty::Int));
+                }
+                Some(None) => {
+                    return Err(format!(
+                        "`{buffer}` is parsed before anything was read into it"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "`{buffer}` is not a buffer this program declared"
+                    ))
+                }
+            }
+            continue;
+        }
+
         r.word("println")?;
         // THE `!` IS THE POINT. Without it this is a call to a function
         // called `println`, which Rust does not have, and the error should

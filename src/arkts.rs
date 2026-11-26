@@ -30,7 +30,7 @@ use crate::lowering::StackProgram;
 use crate::tokens::Token;
 
 /// The punctuation an ArkTS program in this subset uses.
-pub const PUNCT: &str = "();+-*/%,.";
+pub const PUNCT: &str = "();+-*/%,.=";
 
 /// Turn ArkTS source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -48,6 +48,8 @@ struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<crate::lowering::Op>,
+    /// What each `const` holds.
+    vars: std::collections::BTreeMap<String, Ty>,
 }
 
 impl<'a> Reader<'a> {
@@ -82,6 +84,24 @@ impl<'a> Reader<'a> {
     }
 
     fn primary(&mut self) -> Result<Ty, String> {
+        // `readInt()`, WHICH THIS ENVIRONMENT PROVIDES AND THE LANGUAGE DOES
+        // NOT - beside `print`, which the virtual machine provides and the
+        // language does not either. Both are globals, and an ArkTS file using
+        // them says so in its own comment rather than implying otherwise.
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "readInt") {
+            self.at += 1;
+            self.punct('(')?;
+            self.punct(')')?;
+            self.ops.push(crate::lowering::Op::ReadInt);
+            return Ok(Ty::Int);
+        }
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if let Some(ty) = self.vars.get(&w).copied() {
+                self.at += 1;
+                self.ops.push(crate::lowering::Op::Load(w));
+                return Ok(ty);
+            }
+        }
         use crate::lowering::Op;
         match self.peek().cloned() {
             Some(Token::Int(v)) => {
@@ -205,6 +225,7 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         t: &tokens,
         at: 0,
         ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
     };
 
     // TOP LEVEL, like Swift's and unlike the other eight - and ONE STATEMENT
@@ -213,6 +234,32 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     // with a front end that had every operator it needed.
     let mut statements = 0usize;
     while r.at < tokens.len() {
+        // `const NAME = EXPR;` - ArkTS insists on `const` or `let`, and
+        // nothing here reassigns, so `const` is the honest one to read.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "const") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`const` wants a name, found {}",
+                        crate::tokens::describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            let ty = r.expr()?;
+            if matches!(r.peek(), Some(Token::Punct(';'))) {
+                r.at += 1;
+            }
+            r.vars.insert(name.clone(), ty);
+            r.ops.push(Op::Store(name));
+            statements += 1;
+            continue;
+        }
         r.word("print")?;
         r.punct('(')?;
         let t = r.expr()?;

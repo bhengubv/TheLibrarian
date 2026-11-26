@@ -45,7 +45,7 @@ use crate::lowering::{Reg, RegOp, RegisterProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Go program in this subset uses.
-pub const PUNCT: &str = "{}()+-*/,.";
+pub const PUNCT: &str = "{}()+-*/,.&";
 
 /// Turn Go source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -66,6 +66,8 @@ struct Reader<'a> {
     /// The next free virtual register. The register form names its operands,
     /// so the front end has to allocate - which the stack form did not.
     next: Reg,
+    /// Which register holds each `var`, and what it holds.
+    vars: std::collections::BTreeMap<String, (Reg, Ty)>,
 }
 
 impl<'a> Reader<'a> {
@@ -105,6 +107,12 @@ impl<'a> Reader<'a> {
     /// A primary, leaving its value in a fresh register.
     fn primary(&mut self) -> Result<(Reg, Ty), String> {
         match self.peek().cloned() {
+            Some(Token::Word(w)) if self.vars.contains_key(&w) => {
+                self.at += 1;
+                let (reg, ty) = self.vars[&w];
+                self.at -= 0;
+                return Ok((reg, ty));
+            }
             Some(Token::Int(value)) => {
                 self.at += 1;
                 let dst = self.fresh()?;
@@ -222,10 +230,32 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         ops: Vec::new(),
         // v0 is the format string the call needs; see below.
         next: 1,
+        vars: std::collections::BTreeMap::new(),
     };
 
     r.word("package")?;
     r.word("main")?;
+    // `import "fmt"`, WHICH A GO PROGRAM THAT READS HAS TO HAVE. Nothing is
+    // resolved out of it - `fmt.Scan` is recognised below and lowered to the
+    // C library's `scanf` - but a Go file calling `fmt.Scan` without the
+    // import does not compile in Go, so one that leaves it out should not
+    // compile here either.
+    let mut imported_fmt = false;
+    if matches!(r.peek(), Some(Token::Word(w)) if w == "import") {
+        r.at += 1;
+        match r.peek().cloned() {
+            Some(Token::Str(p)) if p == "fmt" => {
+                r.at += 1;
+                imported_fmt = true;
+            }
+            other => {
+                return Err(format!(
+                    "the only import this subset resolves is \"fmt\", and found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        }
+    }
     r.word("func")?;
     r.word("main")?;
     r.punct('(')?;
@@ -242,6 +272,67 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
+        }
+        // `var NAME int`, which is where a Go variable comes from. No
+        // initialiser: Go's zero value is 0 and that is what the register
+        // holds until something writes it.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "var") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`var` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.word("int")?;
+            let dst = r.fresh()?;
+            ops.push(RegOp::Int { dst, value: 0 });
+            r.vars.insert(name, (dst, Ty::Int));
+            if matches!(r.peek(), Some(Token::Punct(';'))) {
+                r.at += 1;
+            }
+            continue;
+        }
+        // `fmt.Scan(&NAME)`. The `&` is not decoration: `fmt.Scan` writes
+        // through a pointer, and Go requires the address exactly as C's
+        // `scanf` does - which is what this lowers to.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "fmt") {
+            if !imported_fmt {
+                return Err("`fmt` is used and not imported. Go refuses that \
+and so does this".into());
+            }
+            r.at += 1;
+            r.punct('.')?;
+            r.word("Scan")?;
+            r.punct('(')?;
+            r.punct('&')?;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`fmt.Scan` wants the address of a variable, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct(')')?;
+            if matches!(r.peek(), Some(Token::Punct(';'))) {
+                r.at += 1;
+            }
+            let (dst, _) = *r.vars.get(&name).ok_or_else(|| {
+                format!("`fmt.Scan(&{name})` names something no `var` declared")
+            })?;
+            ops.push(RegOp::ReadInt { dst });
+            continue;
         }
         r.word("print")?;
         r.punct('(')?;

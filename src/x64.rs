@@ -146,6 +146,31 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
                 text.push_str(&format!("  idivq {}(%rbp)\n", slot(*b)));
                 text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
             }
+            // `scanf("%d", &slot)`, WHICH IS THE ONE OPERATION HERE THAT
+            // NEEDS AN ADDRESS. Everything else names a slot and the encoder
+            // loads it; `scanf` writes THROUGH a pointer, so the slot's
+            // address is computed with `leaq` and passed.
+            //
+            // THE SLOT IS ZEROED FIRST, deliberately. If the input is not a
+            // number, `scanf` returns 0 and leaves the slot untouched - which
+            // would be whatever the frame happened to hold, and the program
+            // would print a number nobody typed. Zero is wrong too, but it is
+            // the same wrong every time, which is the difference between a
+            // bug you can see and one you cannot.
+            //
+            // `%al` is zeroed for the same reason as the call below: `scanf`
+            // is variadic and reads it to decide whether to spill the vector
+            // registers.
+            RegOp::ReadInt { dst } => {
+                let label = format!(".LC{strings}");
+                strings += 1;
+                rodata.push_str(&format!("{label}:\n  .string \"%d\"\n"));
+                text.push_str(&format!("  movq $0, {}(%rbp)\n", slot(*dst)));
+                text.push_str(&format!("  leaq {label}(%rip), %rdi\n"));
+                text.push_str(&format!("  leaq {}(%rbp), %rsi\n", slot(*dst)));
+                text.push_str("  movl $0, %eax\n");
+                text.push_str("  call scanf\n");
+            }
             RegOp::Call { name, args } => {
                 if args.len() > ARG_REGISTERS.len() {
                     return Err(format!(

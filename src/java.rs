@@ -48,7 +48,7 @@ pub use crate::tokens::{describe, Token};
 /// Declared rather than shared with the other front ends: `!` is Rust's and
 /// `:` is Swift's, and a lexer that accepted every language's punctuation
 /// would read a program none of them could have written.
-pub const PUNCT: &str = "{}();[].+-*/,";
+pub const PUNCT: &str = "{}();[].+-*/,=";
 
 /// Turn Java source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -74,6 +74,12 @@ struct Reader<'a> {
     /// close enough to an expression tree that lowering is walking it, which
     /// is what `crate::lowering` says about this shape.
     ops: Vec<Op>,
+    /// What each declared local holds.
+    vars: std::collections::BTreeMap<String, Ty>,
+    /// The name the program gave its Scanner, once it declares one. A program
+    /// that calls `nextInt` on anything else is refused by name rather than
+    /// read as a read.
+    scanner: Option<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -114,6 +120,30 @@ impl<'a> Reader<'a> {
 
     /// A primary: a literal, or a parenthesised expression.
     fn primary(&mut self) -> Result<Ty, String> {
+        // `in.nextInt()`, WHICH IS HOW JAVA READS A NUMBER. The receiver has
+        // to be the Scanner this program declared: `nextInt` on anything else
+        // is a method this front end does not know, and saying so is better
+        // than reading it as a read.
+        if let (Some(Token::Word(w)), Some(Token::Punct('.'))) =
+            (self.peek().cloned(), self.t.get(self.at + 1))
+        {
+            if self.scanner.as_deref() == Some(w.as_str())
+                && matches!(self.t.get(self.at + 2), Some(Token::Word(m)) if m == "nextInt")
+            {
+                self.at += 3;
+                self.punct('(')?;
+                self.punct(')')?;
+                self.ops.push(Op::ReadInt);
+                return Ok(Ty::Int);
+            }
+        }
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if let Some(ty) = self.vars.get(&w).copied() {
+                self.at += 1;
+                self.ops.push(Op::Load(w));
+                return Ok(ty);
+            }
+        }
         match self.peek().cloned() {
             Some(Token::Int(v)) => {
                 self.at += 1;
@@ -241,7 +271,23 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         t: &tokens,
         at: 0,
         ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
+        scanner: None,
     };
+
+    // `import java.util.Scanner;`, WHICH JAVA REQUIRES for the short name
+    // used below. Nothing is resolved out of it - the encoder knows the class
+    // - but a file using `Scanner` without the import does not compile in
+    // Java, so one that leaves it out should not compile here.
+    if matches!(r.peek(), Some(Token::Word(w)) if w == "import") {
+        r.at += 1;
+        r.word("java")?;
+        r.punct('.')?;
+        r.word("util")?;
+        r.punct('.')?;
+        r.word("Scanner")?;
+        r.punct(';')?;
+    }
 
     // public class NAME {
     r.word("public")?;
@@ -267,6 +313,69 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     while !matches!(r.peek(), Some(Token::Punct('}'))) {
         if r.peek().is_none() {
             return Err("the program ends inside `main`".into());
+        }
+        // `Scanner NAME = new Scanner(System.in);` - declared once, which
+        // is what the encoder does underneath for the same reason: a Scanner
+        // buffers, so two of them on `System.in` means the first swallows
+        // everything and the second finds nothing.
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "Scanner") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`Scanner` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            r.word("new")?;
+            r.word("Scanner")?;
+            r.punct('(')?;
+            r.word("System")?;
+            r.punct('.')?;
+            r.word("in")?;
+            r.punct(')')?;
+            r.punct(';')?;
+            if r.scanner.is_some() {
+                return Err("a second Scanner on `System.in`. The first one \
+buffers what it reads, so the second finds nothing - this is refused rather \
+than compiled into a program that reads one number and then throws"
+                    .into());
+            }
+            r.scanner = Some(name);
+            continue;
+        }
+        // `int NAME = EXPR;`
+        if matches!(r.peek(), Some(Token::Word(w)) if w == "int") {
+            r.at += 1;
+            let name = match r.peek().cloned() {
+                Some(Token::Word(n)) => {
+                    r.at += 1;
+                    n
+                }
+                other => {
+                    return Err(format!(
+                        "`int` wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct('=')?;
+            let ty = r.expr()?;
+            if ty != Ty::Int {
+                return Err("an `int` is given something that is not one. \
+Java refuses that too".into());
+            }
+            r.punct(';')?;
+            r.vars.insert(name.clone(), Ty::Int);
+            r.ops.push(Op::Store(name));
+            statements += 1;
+            continue;
         }
         // System.out.println(EXPR);
         r.word("System")?;
@@ -416,18 +525,29 @@ main(String[] a) { System.out.println(\"x\"); } }",
     /// on the page and nothing downstream could tell.
     #[test]
     fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
-        // A declaration the LEXER can read, so the PARSER is what refuses
-        // it. With `int x = 1;` the lexer stops at `=` first, which is also
-        // correct and is a different question - asked just below.
+        // A DECLARATION WITHOUT AN INITIALISER IS STILL REFUSED, and this
+        // assertion used to be that no declaration could be read at all.
+        // Java allows `int x;` and this subset does not: a local nothing
+        // wrote is whatever the frame held, so the value has to come from the
+        // program rather than from luck.
         let e = compile("public class T { public static void main(String[] a) \
 { int x; } }")
-            .expect_err("a declaration is not in the subset");
-        assert!(e.contains("expected `System`"), "{e}");
+            .expect_err("a declaration needs its value");
+        assert!(e.contains("expected `=`"), "{e}");
 
-        let e = compile("public class T { public static void main(String[] a) \
-{ int x = 1; } }")
-            .expect_err("`=` is not in the subset either");
-        assert!(e.contains("not a character this reads"), "{e}");
+        // AND ONE WITH AN INITIALISER NOW COMPILES, which is what a
+        // calculator needs in order to hold the number it read. A test of a
+        // limit has to go when the limit does, or the suite is asserting that
+        // finished work is absent.
+        let p = compile("public class T { public static void main(String[] a) \
+{ int x = 1; System.out.println(\"a\" + x); } }")
+            .expect("a declaration and a use of it");
+        assert!(
+            p.ops.contains(&Op::Store("x".into()))
+                && p.ops.contains(&Op::Load("x".into())),
+            "{:?}",
+            p.ops
+        );
 
         let e = compile("class T {}").expect_err("no `public`");
         assert!(e.contains("expected `public`"), "{e}");

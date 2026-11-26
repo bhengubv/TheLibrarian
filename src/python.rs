@@ -40,7 +40,7 @@ use crate::tokens::Token;
 /// No `;` and no `:`. The colon's absence is deliberate: it is how a block
 /// opens, and a program with one is outside this subset, so it is refused at
 /// the character rather than parsed into something else.
-pub const PUNCT: &str = "()+-*/%,.";
+pub const PUNCT: &str = "()+-*/%,.=";
 
 /// Turn Python source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -61,6 +61,10 @@ struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<crate::lowering::Op>,
+    /// What each name holds, and the reason this is a map rather than a set:
+    /// `print(a)` has to know whether `a` needs `str()` round it, and Python
+    /// decides that from the value rather than from a declaration.
+    vars: std::collections::BTreeMap<String, Ty>,
 }
 
 impl<'a> Reader<'a> {
@@ -106,6 +110,42 @@ impl<'a> Reader<'a> {
                 self.at += 1;
                 self.ops.push(Op::Str(s));
                 Ok(Ty::Str)
+            }
+            // `int(input())`, WHICH IS HOW A PYTHON PROGRAMMER READS A
+            // NUMBER. Two builtins, not a statement of its own: `input()`
+            // gives a line and `int()` makes it a number, and refusing either
+            // half would mean inventing a spelling this language does not
+            // have.
+            Some(Token::Word(w)) if w == "int" => {
+                self.at += 1;
+                self.punct('(')?;
+                match self.peek().cloned() {
+                    Some(Token::Word(i)) if i == "input" => {
+                        self.at += 1;
+                        self.punct('(')?;
+                        self.punct(')')?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "`int(` is read only round `input()` here, and \
+found {}. Converting anything else needs the rest of Python's numeric tower",
+                            crate::tokens::describe(other.as_ref())
+                        ))
+                    }
+                }
+                self.punct(')')?;
+                self.ops.push(Op::ReadInt);
+                Ok(Ty::Int)
+            }
+            // A NAME THAT HAS BEEN ASSIGNED. Python has no declarations, so a
+            // name is a variable exactly when something has already stored
+            // into it - and a name that has not is `NameError` at run time
+            // there and a refusal here, which is the better of the two.
+            Some(Token::Word(w)) if self.vars.contains_key(&w) => {
+                self.at += 1;
+                let ty = self.vars[&w];
+                self.ops.push(Op::Load(w));
+                Ok(ty)
             }
             // `str(...)` IS THE PROGRAM'S OWN CONVERSION, which is the whole
             // reason this language's demo has a call in it and nobody
@@ -249,6 +289,7 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         t: &tokens,
         at: 0,
         ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
     };
 
     // ONE STATEMENT PER LINE UNTIL THE TOKENS RUN OUT. This read exactly
@@ -261,6 +302,25 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     // indents one gets the lexer's own error about the token it found.
     let mut statements = 0usize;
     while r.at < tokens.len() {
+        // AN ASSIGNMENT OR A PRINT, decided by what follows the name. Two
+        // tokens of lookahead and no more: `a = ...` is an assignment and
+        // `print(...)` is a call, and nothing else is a statement here.
+        let assigning = match (r.peek().cloned(), r.t.get(r.at + 1)) {
+            (Some(Token::Word(w)), Some(Token::Punct('='))) if w != "print" => Some(w),
+            _ => None,
+        };
+        if let Some(name) = assigning {
+            r.at += 2;
+            let ty = r.expr()?;
+            // THE TYPE IS RECORDED AFTER THE EXPRESSION, not before, so that
+            // `a = a + 1` reads the OLD `a` - which is what Python does, and
+            // recording it first would let the right-hand side see a name
+            // being defined by the statement defining it.
+            r.vars.insert(name.clone(), ty);
+            r.ops.push(Op::Store(name));
+            statements += 1;
+            continue;
+        }
         r.word("print")?;
         r.punct('(')?;
         let t = r.expr()?;

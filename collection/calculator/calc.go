@@ -1,23 +1,34 @@
-// A basic arithmetic calculator, in Go.
+// A calculator you can actually use, in Go.
 //
-// THE BUILTIN `print`, not `fmt.Println`, because this program is compiled by
-// our own Go front end and nothing here resolves an import of the standard
-// library yet.
+// Reads two numbers, one per line, and prints all four results.
 //
-// AND IT ENDS THE LINE. Our front end builds the format from the argument
-// types and appends the newline, which real Go's builtin `print` does not do -
-// `println` is the one that does. That is a divergence in this subset and it
-// is written down rather than worked around, because a program carrying its
-// own "\n" would print a blank line between every answer here.
+// `fmt.Scan(&a)` IS HOW GO READS A NUMBER, and the `&` is not decoration:
+// `Scan` writes through a pointer, exactly as C's `scanf` does - which is
+// what this lowers to. The `import "fmt"` is required for the same reason it
+// is required in Go: a file calling `fmt.Scan` without it does not compile
+// there, so one that leaves it out does not compile here either.
 //
-// No separator between the arguments: Go's `print` writes them touching, which
-// is exactly what tells this row from Swift's on the same two arguments.
+// `var a int` AND NO INITIALISER, because Go's zero value is 0 and that is
+// what the variable holds until `Scan` writes it.
+//
+// THE BUILTIN `print` for output, not `fmt.Println`, because nothing here
+// resolves a function out of the standard library - `fmt.Scan` is recognised
+// by name and lowered. Our `print` ends the line, which real Go's builtin
+// does not; that divergence is recorded rather than worked around.
+//
+// No separator between its arguments: Go's `print` writes them touching,
+// which is what tells this row from Swift's on the same arguments.
 package main
 
+import "fmt"
+
 func main() {
-	print("librarian calculator")
-	print("7 + 5 = ", 7+5)
-	print("7 - 5 = ", 7-5)
-	print("7 * 5 = ", 7*5)
-	print("7 / 5 = ", 7/5)
+	var a int
+	var b int
+	fmt.Scan(&a)
+	fmt.Scan(&b)
+	print(a, " + ", b, " = ", a+b)
+	print(a, " - ", b, " = ", a-b)
+	print(a, " * ", b, " = ", a*b)
+	print(a, " / ", b, " = ", a/b)
 }

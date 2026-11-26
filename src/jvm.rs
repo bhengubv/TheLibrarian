@@ -81,6 +81,21 @@ pub mod op {
     pub const INVOKEVIRTUAL: u8 = 0xb6;
     /// Call a static method.
     pub const INVOKESTATIC: u8 = 0xb8;
+    /// Duplicate the top value. Needed because `new` leaves one reference and
+    /// both the constructor call and the store want it.
+    pub const DUP: u8 = 0x59;
+    /// Load an int from a local slot.
+    pub const ILOAD: u8 = 0x15;
+    /// Store an int into a local slot.
+    pub const ISTORE: u8 = 0x36;
+    /// Load a reference from a local slot.
+    pub const ALOAD: u8 = 0x19;
+    /// Store a reference into a local slot.
+    pub const ASTORE: u8 = 0x3a;
+    /// Call a constructor or other non-virtual instance method.
+    pub const INVOKESPECIAL: u8 = 0xb7;
+    /// Create an uninitialised object of a class.
+    pub const NEW: u8 = 0xbb;
 }
 
 /// Push a constant pool index, choosing the width the index needs.
@@ -135,6 +150,52 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
     let mut pool = Pool::new();
     let mut body: Vec<u8> = Vec::new();
 
+    // THE FRAME, DECIDED BEFORE ANY OF IT IS WRITTEN, because `max_locals`
+    // goes in the container and the prologue comes first.
+    //
+    // Slot 0 is `args`. Slot 1 is the Scanner, when the program reads at all.
+    // Named locals get a slot each after that, in the order they are first
+    // stored - the JVM numbers locals and the stack form names them, so this
+    // is where the two meet.
+    let reads = program.ops.iter().any(|o| matches!(o, Op::ReadInt));
+    let mut slots: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
+    let mut next_slot: u8 = if reads { 2 } else { 1 };
+    for o in &program.ops {
+        if let Op::Store(name) | Op::Load(name) = o {
+            if !slots.contains_key(name) {
+                let s = next_slot;
+                next_slot = next_slot
+                    .checked_add(1)
+                    .ok_or("more than 255 locals, which this encoder cannot number")?;
+                slots.insert(name.clone(), s);
+            }
+        }
+    }
+
+    // ONE SCANNER, CREATED ONCE, AND THAT IS NOT A TIDINESS CHOICE. A Scanner
+    // BUFFERS what it reads from the stream. Two of them on `System.in` means
+    // the first swallows everything available and the second finds nothing -
+    // so a calculator reading two numbers would read one and then throw. The
+    // bug would look like bad input rather than bad code.
+    if reads {
+        let scanner = pool.class("java/util/Scanner");
+        let stream = pool.field_ref("java/lang/System", "in", "Ljava/io/InputStream;");
+        let init = pool.method_ref(
+            "java/util/Scanner",
+            "<init>",
+            "(Ljava/io/InputStream;)V",
+        );
+        body.push(op::NEW);
+        body.extend(scanner.to_be_bytes());
+        body.push(op::DUP);
+        body.push(op::GETSTATIC);
+        body.extend(stream.to_be_bytes());
+        body.push(op::INVOKESPECIAL);
+        body.extend(init.to_be_bytes());
+        body.push(op::ASTORE);
+        body.push(1);
+    }
+
     for o in &program.ops {
         match o {
             Op::Int(v) => push_int(&mut body, &mut pool, *v),
@@ -187,6 +248,30 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
                 body.push(op::INVOKEVIRTUAL);
                 body.extend(m.to_be_bytes());
             }
+            // `new java.util.Scanner(System.in).nextInt()` is what a Java
+            // programmer writes, and the object it needs was made once above.
+            Op::ReadInt => {
+                let next = pool.method_ref("java/util/Scanner", "nextInt", "()I");
+                body.push(op::ALOAD);
+                body.push(1);
+                body.push(op::INVOKEVIRTUAL);
+                body.extend(next.to_be_bytes());
+            }
+            // INTEGERS ONLY, and the verifier is what enforces it: `istore`
+            // on a reference is a class the JVM refuses to load, loudly,
+            // rather than one that runs and computes something else. Nothing
+            // here stores a string, and if a front end starts to, that
+            // refusal is where it will be told.
+            Op::Store(name) => {
+                let slot = *slots.get(name).expect("every name was given a slot");
+                body.push(op::ISTORE);
+                body.push(slot);
+            }
+            Op::Load(name) => {
+                let slot = *slots.get(name).expect("every name was given a slot");
+                body.push(op::ILOAD);
+                body.push(slot);
+            }
             Op::Return => body.push(op::RETURN),
         }
     }
@@ -212,9 +297,14 @@ pub fn encode(program: &StackProgram) -> Result<(ClassFile, Pool), String> {
                 // ONE DEEPER THAN THE FORM. `PrintLine` puts the stream on
                 // top of the string it is about to print, so the encoding
                 // holds one more value than the program does.
-                max_stack: (depth + 1) as u16,
-                // One slot, for `args`. Nothing here uses a local.
-                max_locals: 1,
+                // ONE DEEPER THAN THE FORM for `PrintLine`, and at least
+                // three when the program reads: `new` leaves a reference,
+                // `dup` a second, and `getstatic` the stream on top of both.
+                max_stack: std::cmp::max(depth + 1, if reads { 3 } else { 0 }) as u16,
+                // `args`, the Scanner if the program reads, and one per
+                // named local. Too small is a verifier error rather than a
+                // wrong answer, which is the kind of mistake to prefer.
+                max_locals: next_slot as u16,
                 bytecode: body,
             }),
         }],
