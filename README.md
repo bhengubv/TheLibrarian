@@ -960,6 +960,7 @@ relicensing when it is ready.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
+- [Gaps](docs/GAPS.md) — what stops this being a better compiler, every line marked measured, read or unmeasured. Seven of the ten front ends refuse a character on line 1 of any real file; `-O2` is accepted and ignored; principle 9 fails by 5.2x
 
 ## Experiments
 
