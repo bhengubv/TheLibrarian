@@ -478,7 +478,71 @@ pub const HARNESSES: &[Harness] = &[
         //                      other language in this tree has, and a stray
         //                      indent is refused rather than absorbed into a
         //                      block it does not belong to.
-        cases: 857,
+        //
+        // 862 SINCE THE GAPS GOT A REGISTER, AND 863 SINCE THE AUDIT OF
+        // 2026-11-29. Six, in crate::gaps. Five of them are one question
+        // asked four ways - are the three copies of the gap list the same
+        // list? - and the sixth is about the register's own honesty:
+        //
+        //   crate::gaps        every gap in the register is cited by
+        //                      docs/GAPS.md AND every id that page cites is
+        //                      in the register - both directions, because a
+        //                      gap on the page with nothing asking about it
+        //                      is the defect the page's own last section
+        //                      forbids. RED first: the page was prose with no
+        //                      ids in it at all.
+        //   crate::gaps        every gap has a `probe_G_nn` in tools/gaps.sh
+        //                      and every probe there has a gap. The suite
+        //                      reports a gap it cannot ask about and does not
+        //                      count it, so the runner already fails the run
+        //                      - with a sentence about arithmetic. This fails
+        //                      with the id.
+        //   crate::gaps        the suite keeps no list of its own: it asks
+        //                      `librarian gaps --tsv`, for the reason
+        //                      tools/all.sh asks `harnesses --tsv`.
+        //   crate::gaps        the ids are `G-nn`, each once, in order - a
+        //                      duplicate is two gaps sharing one probe.
+        //   crate::gaps        the `gaps` row above declares one question per
+        //                      gap, so adding a gap without a probe fails
+        //                      here as well as there.
+        //   crate::gaps        no row is marked `unmeasured`, because every
+        //                      row is asked every run and nobody-has-asked
+        //                      cannot be true of a question a command puts.
+        //                      RED when written: two rows said unmeasured and
+        //                      thirteen said read while their probes had been
+        //                      running a command all along. The suite read
+        //                      that column off the register and never printed
+        //                      it, so the drift had nothing looking at it.
+        //
+        // AND BOTH NEEDLES ARE BUILT FROM PIECES, because a test that
+        // searches a file for a literal it also contains matches itself.
+        // Fourth time in this tree; the two reverse-direction searches here
+        // are spelled `format!("{}-", 'G')` for that reason alone.
+        cases: 863,
+    },
+    // EVERY GAP THIS COMPILER HAS, AS ONE QUESTION EACH.
+    //
+    // docs/GAPS.md was prose, and prose about a gap goes stale in both
+    // directions - a gap that was fixed merely looks pessimistic, while a
+    // gap that came back is not on the page at all. So the gaps are a
+    // register in src/gaps.rs, this suite asks every row of it, and three
+    // tests there hold the register, the page and the suite to each other.
+    //
+    // IT IS RED BY THE NUMBER OF OPEN GAPS, from its first run, the same way
+    // `calculator` was red by ten and `emitter` by seven. A gate written
+    // before the work is supposed to say so, and a green run of this one
+    // means the list is empty.
+    //
+    // POSIX-TOOLCHAIN, because half of these probes ask our compiler about
+    // somebody else's headers - libuv's, libstdc++'s - and the other half
+    // RUN what they built, in five languages that end in an ELF and four
+    // that end in a virtual machine.
+    Harness {
+        name: "gaps",
+        runs: "tools/gaps.sh",
+        asks: "every gap in docs/GAPS.md, asked as a command, so that a gap closing is an answer changing",
+        needs: Needs::PosixToolchain,
+        cases: crate::gaps::GAPS.len(),
     },
     Harness {
         name: "collection",

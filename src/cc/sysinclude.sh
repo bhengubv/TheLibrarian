@@ -12,10 +12,20 @@
 # then takes it as declared facts on its command line - never from the
 # environment - which is identity.rs's rule: a toolchain path that affects the
 # result is a fact in the key, not ambient state.
+#
+# THE LANGUAGE IS A PARAMETER, because the two paths are not the same list and
+# asking the wrong one reads as a compiler gap. Handed `-xc` for a C++ file,
+# this returns C's path - and our C++ front end then stops inside
+# libstdc++'s own headers for the ONE reason that is not its fault. MEASURED,
+# gcc 13 on Ubuntu 24.04: the C path is four directories, the C++ path is
+# those four and three more - /usr/include/c++/13,
+# /usr/include/x86_64-linux-gnu/c++/13 and /usr/include/c++/13/backward -
+# which is where every standard header actually lives.
 set -u
 CC=${CC:-cc}
+X=${X:--xc}
 command -v "$CC" >/dev/null 2>&1 || { echo "no $CC" >&2; exit 1; }
-"$CC" -E -Wp,-v -xc /dev/null 2>&1 \
+"$CC" -E -Wp,-v "$X" /dev/null 2>&1 \
   | sed -n '/#include <...> search starts here/,/End of search list/p' \
   | grep '^ ' \
   | sed 's/^ *//' \

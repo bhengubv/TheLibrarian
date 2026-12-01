@@ -52,6 +52,7 @@ mod cs;
 mod cxx;
 mod declared;
 mod citations;
+mod gaps;
 mod gpu;
 mod harnesses;
 mod identity;
@@ -383,6 +384,18 @@ librarian harnesses [--tsv]
   tools/all.sh runs the list and compares its own count against this table.
   It takes the list from here rather than keeping one, so the two cannot
   disagree. --tsv is what it reads.
+
+librarian gaps [--tsv]
+
+  Every gap this compiler still has: what it cannot do, how we know, and the
+  question that decides whether it still cannot. docs/GAPS.md is the same
+  list for a reader; tools/gaps.sh asks every row of it and is RED by the
+  number still open, which is the state of the work and not a defect in the
+  suite.
+
+  A gap leaves the list when a command on this machine shows it closed, and
+  the command goes in the line that replaces it. A gap is never removed for
+  being somebody else's to fix: that is what the line says instead.
 
 librarian header-surface <header>... [--root <dir>] [--explain]
                          -- <cc> [flags...]
@@ -834,6 +847,13 @@ fn main() {
         }
         "harnesses" => {
             if let Err(e) = harnesses::harnesses_cmd(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "gaps" => {
+            if let Err(e) = gaps::gaps_cmd(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

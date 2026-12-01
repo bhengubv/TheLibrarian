@@ -960,7 +960,7 @@ relicensing when it is ready.
 - [Toolchains](docs/TOOLCHAINS.md) — where all ten live on this machine
 - [Decisions](docs/DECISIONS.md) — what has been decided, and when
 - [Open questions](docs/OPEN-QUESTIONS.md) — what has not
-- [Gaps](docs/GAPS.md) — what stops this being a better compiler, every line marked measured, read or unmeasured. Seven of the ten front ends refuse a character on line 1 of any real file; `-O2` is accepted and ignored; principle 9 fails by 5.2x
+- [Gaps](docs/GAPS.md) — what stops this being a better compiler: **61 of them**, every line marked measured or read. Seven of the ten front ends refuse a character on line 1 of any real file and six of the ten have no assignment statement; every `-O`, `-g`, `-W` and `-fsanitize` flag is accepted and ignored; there is one target, no assembler of our own, and no program can be built from more than one translation unit. **Six rows are not refusals** — a C++ default member initialiser is ignored, destructors run in declaration order, a reference member is never bound, a global constructor never runs, the C comma operator does not yield a variable, and two C# programs compile and throw — which is principle 7's asymmetry one layer down, since a refusal costs a workaround and a wrong answer ships. Every line is a question a command puts: `librarian gaps` is the register, `bash tools/gaps.sh` is the answers, and that suite is red by the number still open. **The suite is audited too:** on 2026-11-29 eleven probes were closing on something a wrong answer satisfies — one of them on *parsing* where the row is about generating code — and tightening them is what found both new defects
 
 ## Experiments
 
