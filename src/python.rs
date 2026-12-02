@@ -423,11 +423,43 @@ indented block, and found {}",
         Ok(())
     }
 
-    /// One statement: an assignment, an `if`, or a `print`.
+    /// `while COND:` and its body, indented or on the same line.
+    ///
+    /// THE BODY READER IS THE BRANCH'S, UNCHANGED, which is the one thing
+    /// worth saying about a loop in this language: a loop's body is a SUITE,
+    /// the same thing an `if` arm is, and Python's indentation rules do not
+    /// change between them. So this reads `while n == 0: n = 3 + 4` and the
+    /// indented form without a second way of counting columns.
+    ///
+    /// THE CONDITION IS TAKEN BACK OUT BEFORE THE BODY IS READ, and the order
+    /// matters: `body` marks the operation list where it starts, so the
+    /// condition has to be out of the way first or the body would come back
+    /// with the comparison in front of it - and the comparison would then be
+    /// computed once per round AND once before the loop.
+    ///
+    /// NO `else` ON THE LOOP. Python has one and it means "the loop ended
+    /// without `break`"; with no `break` in this subset it would be dead
+    /// syntax, and it is refused by name rather than read as an arm.
+    fn while_statement(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        self.word("while")?;
+        let mark = self.ops.len();
+        self.condition()?;
+        let cond = self.ops.split_off(mark);
+        self.punct(':')?;
+        let body = self.body()?;
+        self.ops.push(Op::While { cond, body });
+        Ok(())
+    }
+
+    /// One statement: an assignment, an `if`, a `while`, or a `print`.
     fn statement(&mut self) -> Result<(), String> {
         use crate::lowering::Op;
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement("if");
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
         }
         // AN ASSIGNMENT OR A PRINT, decided by what follows the name. Two
         // tokens of lookahead and no more: `a = ...` is an assignment and

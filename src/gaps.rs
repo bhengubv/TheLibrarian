@@ -261,10 +261,28 @@ that produced wrong code",
     Gap {
         id: "G-18",
         section: "the code the compiler generates",
-        says: "no loops: both lowered forms carry forward branches only, `RegisterProgram::check` \
-refuses a backwards jump by name, and no front end has loop syntax either",
-        probe: "one program per language that counts to seven in a `while`, with the plain program \
-of that language compiled too so the answer names whose cause the refusal is",
+        says: "CLOSED, measured 2026-12-02: all ten languages compile AND RUN a loop - \
+`while (n == 0) { n = 3 + 4; }` in each one's own spelling, Go's `for` and ArkTS's `===` \
+included - and print `librarian 7`. What it took, in the order the work had to happen. The stack \
+form gained `Op::While`, which HOLDS ITS CONDITION as well as its body: a condition computed once \
+outside the loop is a test of the value the variable had before it, and every such program spins \
+on a machine while looking right on the page. The register form gained no operation - it has had \
+labels and jumps all along - and what changed is `RegisterProgram::check`, which refused a \
+backwards jump BY NAME. It no longer does, and the forward reasoning it already had survives \
+intact: a backwards jump cannot step over a write, which would need `k < j < t <= k`; it can only \
+run a stretch AGAIN, and running an instruction twice cannot unwrite a register. That argument \
+holds only for a loop entered at its top, so the check now REFUSES a jump landing inside a loop \
+past its top rather than assuming no front end writes one. The three bytecode encoders each \
+needed their own way back: CPython has a separate opcode carrying a POSITIVE distance \
+(`JUMP_BACKWARD`, 140, read out of 3.12.3 beside a disassembly of the interpreter's own loop), \
+while the JVM and Ark both take a signed offset and needed no new instruction. The class file \
+stays at version 49, where the old inference verifier works a loop's frames out by iterating \
+rather than wanting the StackMapTable at every branch target that G-45 records as missing. G-61 \
+sat underneath this row and had to close first, for the reason this program shows: a loop body \
+assigns to the variable its condition reads",
+        probe: "one program per language whose loop runs until a variable changes, each compiled \
+AND RUN for `librarian 7`, with the plain program of that language compiled too so the answer \
+names whose cause a refusal is",
         mark: Mark::Measured,
     },
     Gap {
@@ -748,13 +766,23 @@ compared byte for byte",
     Gap {
         id: "G-61",
         section: "the front ends",
-        says: "no assignment statement: `n = 3 + 4` as a statement of its own is refused by six of \
-the ten. Go and Java reach it and refuse it (`expected print, found n`, `expected System, found \
-n`); Rust, Swift and Kotlin refuse the mutable binding it needs before reaching it; ArkTS refuses \
-the binding outright. C, C++, C# and Python take it. This page said these front ends had \
-assignment - the sentence was never asked as a command until 2026-11-29 - and it is underneath \
-G-18 as well, because a loop needs an assignment",
-        probe: "one program per language that binds a name, assigns to it, and prints it",
+        says: "CLOSED, measured 2026-12-02: all ten front ends take `n = 3 + 4` as a statement \
+of its own, and the seven that refused it on 2026-11-29 compile AND RUN the program for \
+`librarian 7`. What it took, which is why this row keeps its length: an assignment WRITES STORAGE \
+THAT ALREADY EXISTS, so the register form gained `RegOp::Move` rather than letting a front end \
+point the name at the expression's own register - that shortcut emits nothing, works in \
+straight-line code, and is refused by `RegisterProgram::check` as written only on a path a jump \
+can skip the moment the assignment sits inside a branch. Rust, Swift, Kotlin and ArkTS gained the \
+mutable keyword they had never read - `let mut`, `var`, `var`, `let` - and assigning to the \
+immutable one is refused BY NAME in each, which is what those four languages themselves do. The \
+row used to read: refused by six of the ten, Go and Java reaching it and refusing it, Rust, Swift \
+and Kotlin refusing the mutable binding before reaching it, ArkTS refusing the binding outright. \
+It is underneath G-18, which closed the same day on the strength of it: a loop body assigns to \
+the variable its condition reads, so there was no loop to have until there was an assignment",
+        probe: "one program per language that binds a name, assigns to it, and prints it, each \
+compiled AND RUN for `librarian 7` - and in cargo, src/missing asks for the Move and for two \
+stores to one slot, because a front end that rebound the name would satisfy every other \
+criterion",
         mark: Mark::Measured,
     },
 ];

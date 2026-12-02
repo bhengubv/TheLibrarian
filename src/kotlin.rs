@@ -63,12 +63,23 @@ enum Ty {
     Str,
 }
 
+/// What a type is called in a message.
+fn name_of(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "number",
+        Ty::Str => "string",
+    }
+}
+
 struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<Op>,
     /// What each `val` holds.
     vars: std::collections::BTreeMap<String, Ty>,
+    /// Which of them a `var` made, so a `val` can be refused by name when
+    /// something assigns to it.
+    mutable: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -307,12 +318,44 @@ subset compares text and nothing else"
         Ok(())
     }
 
-    /// One statement: a `val`, an `if`, or a `println`.
+    /// `while (COND) { ... }`.
+    ///
+    /// PARENTHESES, UNLIKE RUST AND SWIFT NEXT DOOR: Kotlin's `while` keeps
+    /// them, which is one of the places this language follows Java rather
+    /// than the languages it is usually compared to.
+    ///
+    /// The condition is taken back out of the operation list because
+    /// [`Op::While`] holds it - it is computed again on every round, and left
+    /// outside the loop it would be computed once and the body could not
+    /// change the answer.
+    fn while_statement(&mut self) -> Result<(), String> {
+        self.word("while")?;
+        self.punct('(')?;
+        let mark = self.ops.len();
+        self.condition()?;
+        let cond = self.ops.split_off(mark);
+        self.punct(')')?;
+        let body = self.block()?;
+        self.ops.push(Op::While { cond, body });
+        Ok(())
+    }
+
+    /// One statement: a `val`, a `var`, an `if`, a `while`, an assignment or
+    /// a `println`.
     fn statement(&mut self) -> Result<(), String> {
-        // `val NAME = EXPR`, which is how a Kotlin local comes into being.
-        // `var` would be the mutable one and nothing here reassigns, so the
-        // immutable keyword is the honest one to read.
-        if matches!(self.peek(), Some(Token::Word(w)) if w == "val") {
+        // `val NAME = EXPR` and `var NAME = EXPR`, which is how a Kotlin
+        // local comes into being. BOTH KEYWORDS, AND THE DIFFERENCE IS KEPT:
+        // a `val` is immutable and assigning to one is an error Kotlin gives
+        // by name, so the assignment below refuses it rather than writing the
+        // slot. Reading `var` as a spelling of `val` would be reading a
+        // language that is not Kotlin.
+        let binding = match self.peek() {
+            Some(Token::Word(w)) if w == "val" => Some(false),
+            Some(Token::Word(w)) if w == "var" => Some(true),
+            _ => None,
+        };
+        if let Some(is_var) = binding {
+            let keyword = if is_var { "var" } else { "val" };
             self.at += 1;
             let name = match self.peek().cloned() {
                 Some(Token::Word(n)) => {
@@ -321,7 +364,7 @@ subset compares text and nothing else"
                 }
                 other => {
                     return Err(format!(
-                        "`val` wants a name, found {}",
+                        "`{keyword}` wants a name, found {}",
                         describe(other.as_ref())
                     ))
                 }
@@ -331,12 +374,47 @@ subset compares text and nothing else"
             if matches!(self.peek(), Some(Token::Punct(';'))) {
                 self.at += 1;
             }
+            if is_var {
+                self.mutable.insert(name.clone());
+            }
             self.vars.insert(name.clone(), ty);
             self.ops.push(Op::Store(name));
             return Ok(());
         }
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
+        }
+        // `NAME = EXPR` - AN ASSIGNMENT, which writes the local's slot again.
+        // The semicolon is optional here as it is everywhere else in Kotlin.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.vars.contains_key(&w)
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                if !self.mutable.contains(&w) {
+                    return Err(format!(
+                        "`{w}` is a `val` and cannot be reassigned. Kotlin refuses that by name too - `val cannot be reassigned`"
+                    ));
+                }
+                self.at += 2;
+                let want = self.vars[&w];
+                let ty = self.expr()?;
+                if ty != want {
+                    return Err(format!(
+                        "`{w}` holds a {} and is assigned a {}. Kotlin refuses that too",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                }
+                self.ops.push(Op::Store(w));
+                return Ok(());
+            }
         }
         self.word("println")?;
         self.punct('(')?;
@@ -372,6 +450,7 @@ pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
         at: 0,
         ops: Vec::new(),
         vars: std::collections::BTreeMap::new(),
+        mutable: std::collections::BTreeSet::new(),
     };
 
     // fun main() {
@@ -538,5 +617,25 @@ println(\"yes\") }\n}",
     fn an_empty_main_is_refused_because_the_row_asks_what_it_printed() {
         let e = compile("fun main() { }", "T").expect_err("nothing to print");
         assert!(e.contains("prints nothing"), "{e}");
+    }
+
+    /// `var` AND `val`, AND THE DIFFERENCE KEPT. Kotlin reports an assignment
+    /// to a `val` by name, so reading the two keywords as one would be
+    /// reading a language that is not Kotlin.
+    #[test]
+    fn an_assignment_stores_again_and_a_val_refuses_one() {
+        let p = compile("fun main() {\n    var n = 0\n    n = 3 + 4\n    println(\"librarian \" + n)\n}\n", "T")
+            .expect("a `var` and an assignment");
+        p.depth().expect("it balances");
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, Op::Store(name) if name == "n")).count(),
+            2,
+            "the binding and the assignment both store to the one slot: {:?}",
+            p.ops
+        );
+
+        let e = compile("fun main() {\n    val n = 0\n    n = 3 + 4\n    println(\"librarian \" + n)\n}\n", "T")
+            .expect_err("a `val` cannot be reassigned");
+        assert!(e.contains("cannot be reassigned"), "{e}");
     }
 }

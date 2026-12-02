@@ -46,8 +46,9 @@ use crate::tokens::{describe, Token};
 
 /// The punctuation a Go program in this subset uses.
 ///
-/// `=` arrived with `==`, and only as half of it: this subset has no
-/// assignment, so a single `=` is refused where the comparison wants two.
+/// `=` arrived as half of `==` and is now both: a single `=` after the name of
+/// a `var` is an assignment, and two are the comparison. Nothing else in this
+/// subset reads a bare `=`.
 pub const PUNCT: &str = "{}()+-*/,.&=";
 
 /// Turn Go source into tokens.
@@ -312,10 +313,42 @@ nothing else",
         Ok(())
     }
 
-    /// One statement: a `var`, a `fmt.Scan`, an `if`, or a `print`.
+    /// `for COND { ... }`.
+    ///
+    /// GO HAS NO `while`, AND THAT IS NOT A GAP IN THIS SUBSET. `for` with
+    /// one condition and no semicolons IS the while loop in the language -
+    /// `gofmt` writes it exactly this way - so a front end that read `while`
+    /// here would be reading a language Go is not, and one that read `for` as
+    /// three clauses would refuse the spelling Go programs actually use.
+    ///
+    /// THE CONDITION IS EMITTED AFTER THE LABEL, which is the whole of what
+    /// makes this a loop rather than a branch: `condition` writes its
+    /// operations into the program where it is called, so calling it below
+    /// the label puts the comparison inside the round and it reads the
+    /// variable again every time. Called above the label it would compile to
+    /// a test of the value the variable had before the loop, which never
+    /// changes - and every such program spins.
+    fn for_statement(&mut self) -> Result<(), String> {
+        self.word("for")?;
+        let top = self.label();
+        let end = self.label();
+        self.out.push(RegOp::Label(top));
+        let cond = self.condition()?;
+        self.out.push(RegOp::JumpIfZero { cond, to: end });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: top });
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
+    /// One statement: a `var`, a `fmt.Scan`, an `if`, a `for`, an assignment
+    /// or a `print`.
     fn statement(&mut self) -> Result<(), String> {
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "for") {
+            return self.for_statement();
         }
         // `var NAME int` or `var NAME string`, which is where a Go variable
         // comes from. No initialiser: GO'S ZERO VALUE is 0 for a number and
@@ -381,6 +414,43 @@ and so does this"
                 Ty::Str => RegOp::ReadStr { dst },
             });
             return Ok(());
+        }
+        // `NAME = EXPR` - AN ASSIGNMENT, and the one statement in this subset
+        // that writes storage rather than making it. The register the `var`
+        // was given is written again; the name keeps it. See
+        // [`crate::lowering::RegOp::Move`] for why that is not the same thing
+        // as pointing the name at the expression's own register.
+        //
+        // `=` AND NOT `==`: a single `=` is an assignment in Go and the
+        // comparison is two characters, so the token after it decides which
+        // of the two this is before anything is consumed.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.vars.contains_key(&w)
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                self.at += 2;
+                let (dst, want) = self.vars[&w];
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                // THE SAME RULE AS EVERY OPERATOR HERE, for the same reason:
+                // Go converts nothing, so a number into a string variable is
+                // a compile error there and here.
+                if ty != want {
+                    return Err(format!(
+                        "`{w}` holds a {} and is assigned a {}. Go has no \
+implicit conversion between them",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                }
+                return Ok(());
+            }
         }
         self.word("print")?;
         self.punct('(')?;

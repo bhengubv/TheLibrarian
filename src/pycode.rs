@@ -76,6 +76,16 @@ pub mod op {
     pub const POP_JUMP_IF_FALSE: u8 = 114;
     /// Jump forward.
     pub const JUMP_FORWARD: u8 = 110;
+    /// Jump backwards, and check for interrupts on the way.
+    ///
+    /// READ OUT OF THE INTERPRETER LIKE THE REST - `opcode.opmap` on CPython
+    /// 3.12.3 gives 140, and `opcode._inline_cache_entries` gives it none.
+    /// There is a 134 next to it called `JUMP_BACKWARD_NO_INTERRUPT`, which
+    /// is NOT this one: it is what the interpreter uses where a signal must
+    /// not be delivered, and a loop written with it cannot be interrupted
+    /// with a keystroke. A program that spins would then be unkillable, so
+    /// the one with the check is the one a loop gets.
+    pub const JUMP_BACKWARD: u8 = 140;
 
     /// What `COMPARE_OP` carries for `==`.
     ///
@@ -246,6 +256,49 @@ somewhere else in the body"
         Ok(())
     }
 
+    /// Jump backwards, to an instruction that has already been written.
+    ///
+    /// THE ARGUMENT IS POSITIVE AND THE DIRECTION IS IN THE OPCODE, which is
+    /// the one thing to know here: `JUMP_BACKWARD` does `JUMPBY(-oparg)`, so
+    /// the number it carries is how far BACK to go and never negative. An
+    /// encoder that wrote a two's-complement offset here - which is what the
+    /// JVM next door wants - would write a large positive number and jump
+    /// forward out of the body.
+    ///
+    /// Measured against the interpreter's own compiler rather than reasoned
+    /// about: asked to compile `while n == 0: n = 3 + 4`, CPython 3.12.3
+    /// writes `JUMP_BACKWARD 8` at byte 30 to land on byte 16, and 30 + 2 -
+    /// 2*8 is 16. So the count is in instruction units from the END of the
+    /// jump, the same place [`Builder::land`] measures from, in the other
+    /// direction.
+    fn jump_back(&mut self, to: usize) -> Result<(), String> {
+        self.emit(op::JUMP_BACKWARD, 0, 0, 0, 0);
+        let arg_at = self.code.len() - 1;
+        let after = arg_at + 1;
+        if to > after {
+            return Err(format!(
+                "a backwards jump at {arg_at} was asked to land at {to}, \
+which is ahead of it. `JUMP_BACKWARD` subtracts its argument"
+            ));
+        }
+        let delta = after - to;
+        if delta % 2 != 0 {
+            return Err(format!(
+                "a backwards jump would move {delta} bytes, which is not a \
+whole number of instructions"
+            ));
+        }
+        let units = delta / 2;
+        if units > 0xff {
+            return Err("a backwards jump further than 255 instructions, \
+which needs EXTENDED_ARG and this encoder does not write one. A truncated \
+offset lands somewhere else in the body"
+                .into());
+        }
+        self.code[arg_at] = units as u8;
+        Ok(())
+    }
+
     fn call_on_top(&mut self, callee: &str) -> Result<(), String> {
         let tmp = self.name(TEMP)?;
         let f = self.name(callee)?;
@@ -390,6 +443,24 @@ fn emit(ops: &[Op], b: &mut Builder) -> Result<(), String> {
                 b.land(over_then)?;
                 emit(otherwise, b)?;
                 b.land(over_else)?;
+            }
+            // THE TEST AT THE TOP AND ONE JUMP BACK AT THE BOTTOM.
+            //
+            // CPython ITSELF WRITES SOMETHING ELSE, and the difference is
+            // worth stating because the control was run before this was
+            // written: asked for `while n == 0: n = 3 + 4`, 3.12.3 emits the
+            // condition TWICE - once before the body and once after it - so
+            // that the usual round takes one jump instead of two. That is
+            // loop inversion, an optimisation, and it doubles the condition's
+            // code. This emits the condition once; the program computes the
+            // same thing and the bytecode is a shape a reader can follow.
+            Op::While { cond, body } => {
+                let top = b.code.len();
+                emit(cond, b)?;
+                let over = b.jump(op::POP_JUMP_IF_FALSE, 1);
+                emit(body, b)?;
+                b.jump_back(top)?;
+                b.land(over)?;
             }
             Op::Store(var) => {
                 let n = b.name(var)?;

@@ -287,6 +287,36 @@ pub enum Op {
         /// Run when it is. Empty for an `if` with no `else`.
         otherwise: Vec<Op>,
     },
+    /// Run `cond`; if what it leaves is not zero, run `body` and go round
+    /// again. Leave the loop the first time it leaves zero.
+    ///
+    /// THE CONDITION LIVES INSIDE THE LOOP, AND THAT IS THE WHOLE DIFFERENCE
+    /// FROM [`Op::If`]. A branch's condition is computed by the operations
+    /// BEFORE it and tested once. A loop's has to be computed again every
+    /// round, so the operations that compute it are held here rather than
+    /// left outside - a form that kept them outside would encode
+    /// `while n == 0` as a test of the value `n` held before the loop, which
+    /// never changes, and every such program would spin forever on a machine
+    /// while looking right on the page.
+    ///
+    /// `cond` LEAVES EXACTLY ONE VALUE AND `body` LEAVES NONE, which
+    /// [`StackProgram::depth`] insists on for the reason the branch above
+    /// gives: one `max_stack` is written for the whole method, and a round
+    /// that grew the stack would overflow a frame that verified - after some
+    /// number of rounds nobody can read off the page.
+    ///
+    /// NOTHING HERE SAYS WHICH WAY A JUMP GOES. The three encoders turn this
+    /// back into a test and two jumps, one of them backwards, and their
+    /// offset rules genuinely differ - the JVM counts from the branch's own
+    /// address, CPython in instruction units from the end of the jump, Ark
+    /// from the jump's own address. That is three encoders' work, and a form
+    /// that named an offset here would be deciding it for one of them.
+    While {
+        /// Worked out before every round; leaves one value to test.
+        cond: Vec<Op>,
+        /// Run while that value is not zero. Leaves the stack as it found it.
+        body: Vec<Op>,
+    },
     /// Leave the entry point.
     Return,
 }
@@ -318,12 +348,15 @@ impl Kind {
 ///
 /// No labels and no jumps, which is the difference from [`RegisterForm`]
 /// rather than an omission: control flow in this shape is STRUCTURED, and
-/// [`Op::If`] is what that means - a branch is an operation holding its two
-/// arms, so the arms' boundaries are in the form rather than worked out from
+/// [`Op::If`] and [`Op::While`] are what that means - a branch is an
+/// operation holding its two arms and a loop one holding its condition and
+/// its body, so their boundaries are in the form rather than worked out from
 /// where the jumps land.
 ///
 /// This paragraph used to say "no blocks and no jumps", and that was true
-/// until the ten calculators had to be told WHICH operator to apply.
+/// until the ten calculators had to be told WHICH operator to apply. The loop
+/// arrived the same way, with G-18: a shape with no way round is a shape that
+/// compiles arithmetic and no program.
 #[derive(Clone, Debug)]
 pub struct StackProgram {
     /// What the entry point is called. The JVM wants this to match the file.
@@ -388,9 +421,20 @@ frame that outlives the method"
         fn walk<'a>(ops: &'a [Op], out: &mut Vec<&'a Op>) {
             for o in ops {
                 out.push(o);
-                if let Op::If { then, otherwise } = o {
-                    walk(then, out);
-                    walk(otherwise, out);
+                match o {
+                    Op::If { then, otherwise } => {
+                        walk(then, out);
+                        walk(otherwise, out);
+                    }
+                    // A LOOP HOLDS ITS CONDITION AS WELL AS ITS BODY, and the
+                    // condition is where a counting loop's `Load` is. A walk
+                    // that missed it would leave the JVM a local it never
+                    // numbered.
+                    Op::While { cond, body } => {
+                        walk(cond, out);
+                        walk(body, out);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -473,6 +517,33 @@ stack depth for the whole method"
             most = most.max(then_most).max(else_most);
             continue;
         }
+        if let Op::While { cond, body } = op {
+            // THE CONDITION IS MEASURED FROM THE DEPTH THE LOOP STARTS AT,
+            // because that is what it finds on every round: the stack it is
+            // given the first time is the stack the body gives it back.
+            let (cond_at, cond_most) = measure(cond, at)?;
+            if cond_at != at + 1 {
+                return Err(format!(
+                    "operation {i} is a loop whose condition leaves the stack \
+{cond_at} deep where it was {at} before it. A condition has to leave exactly \
+one value for the test to take, and this one leaves {}",
+                    cond_at - at
+                ));
+            }
+            // The test takes the condition's value, which puts the stack back
+            // where the loop found it before the body runs.
+            let (body_at, body_most) = measure(body, at)?;
+            if body_at != at {
+                return Err(format!(
+                    "a loop's body leaves the stack {body_at} deep, where it \
+was {at} when the round began. A body that does not leave it as it found it \
+grows the stack by that much every round, and the container is given one \
+stack depth for the whole method"
+                ));
+            }
+            most = most.max(cond_most).max(body_most);
+            continue;
+        }
         let (pops, pushes) = match op {
             Op::Int(_) | Op::Str(_) => (0, 1),
             Op::AddInt
@@ -487,7 +558,7 @@ stack depth for the whole method"
             Op::PrintLine => (1, 0),
             Op::ReadInt | Op::ReadStr | Op::Load(_) => (0, 1),
             Op::Store(_) => (1, 0),
-            Op::If { .. } => unreachable!("handled above"),
+            Op::If { .. } | Op::While { .. } => unreachable!("handled above"),
             Op::Return => (0, 0),
         };
         at -= pops;
@@ -592,6 +663,37 @@ nothing says what it holds"
                 let mut b = stack.clone();
                 kinds(otherwise, &mut b, known, order)?;
             }
+            Op::While { cond, body } => {
+                // THE CONDITION IS WALKED FIRST AND ITS VALUE IS TAKEN HERE,
+                // rather than popped off the stack the loop was given: the
+                // condition's own operations are what push it, and they are
+                // inside the loop.
+                let mut c = stack.clone();
+                kinds(cond, &mut c, known, order)?;
+                match c.pop() {
+                    Some(Kind::Int) => {}
+                    Some(k) => {
+                        return Err(format!(
+                            "a loop's condition leaves {} and the test wants \
+{}. None of the three machines branches on text: the JVM's `ifeq` reads an \
+int, CPython's jump an object's truth, Ark's `jeqz` the accumulator",
+                            k.word(),
+                            Kind::Int.word()
+                        ))
+                    }
+                    None => {
+                        return Err("a loop's condition leaves nothing for \
+the test to take"
+                            .into())
+                    }
+                }
+                // THE BODY SEES THE STACK THE LOOP BEGAN WITH, which is the
+                // same rule the two arms above follow, and the depth check
+                // next door has already refused a body that does not hand it
+                // back that way.
+                let mut b = stack.clone();
+                kinds(body, &mut b, known, order)?;
+            }
             Op::Return => {}
         }
     }
@@ -680,6 +782,25 @@ pub enum RegOp {
     /// and not what Rust's `.unwrap()` does - Rust would panic. Said rather
     /// than hidden: this form has no way to raise anything.
     StrToInt { dst: Reg, src: Reg },
+    /// `dst` holds what `src` holds.
+    ///
+    /// WHY AN ASSIGNMENT NEEDS AN OPERATION OF ITS OWN, and why rebinding the
+    /// name would have been the wrong fix. Everything above produces its value
+    /// in a register the front end has just allocated, so a front end that
+    /// read `n = 3 + 4` could simply point `n` at the addition's register and
+    /// emit nothing. That works for straight-line code and is wrong the moment
+    /// there is a branch: after `if c { n = 1 } else { n = 2 }` the name would
+    /// point at one arm's register, which [`RegisterProgram::check`] refuses
+    /// by name as written only on a path a jump can skip - correctly, because
+    /// on the other path it holds whatever the frame did.
+    ///
+    /// An assignment writes STORAGE THAT ALREADY EXISTS. That is what the name
+    /// means in the language, it is what a loop needs - a loop body assigns to
+    /// a variable the condition then reads again - and G-61 in
+    /// [`crate::gaps`] sits underneath G-18 for exactly that reason. So the
+    /// write is explicit, the checker counts it as a write to `dst`, and the
+    /// register a variable lives in never changes.
+    Move { dst: Reg, src: Reg },
     /// `dst` is 1 if `a` and `b` hold the same number, 0 if not.
     ///
     /// NO CALL, UNLIKE THE STRING COMPARISON BELOW. `cmpq` and `sete` are two
@@ -775,7 +896,7 @@ impl RegisterProgram {
                     seen(*a);
                     seen(*b);
                 }
-                RegOp::StrToInt { dst, src } => {
+                RegOp::StrToInt { dst, src } | RegOp::Move { dst, src } => {
                     seen(*dst);
                     seen(*src);
                 }
@@ -814,8 +935,12 @@ destinations and the encoder would pick one"
         }
         // EVERY JUMP, AS A STRETCH IT CAN SKIP. A jump at `k` to a label at
         // `t` means the instructions between them may not run, so a write in
-        // there cannot be relied on by a read after `t`.
+        // there cannot be relied on by a read after `t`. A jump that goes the
+        // other way skips nothing and repeats a stretch instead, so it is
+        // collected apart - `rounds` holds those as (top, jump).
         let mut skips: Vec<(usize, usize)> = Vec::new();
+        let mut rounds: Vec<(usize, usize)> = Vec::new();
+        let mut jumps: Vec<(usize, usize)> = Vec::new();
         for (i, o) in self.ops.iter().enumerate() {
             let to = match o {
                 RegOp::Jump { to } | RegOp::JumpIfZero { to, .. } => *to,
@@ -824,24 +949,53 @@ destinations and the encoder would pick one"
             let t = *label_at.get(&to).ok_or_else(|| {
                 format!("a jump names label {to}, which the program does not have")
             })?;
-            // BACKWARDS JUMPS ARE REFUSED RATHER THAN MIS-CHECKED. A loop
-            // makes "written before read" a question about every path round
-            // it, and this check reasons about forward jumps only. Nothing
-            // lowers a loop into this form yet; when something does, this is
-            // the sentence that has to change rather than the one that
-            // quietly lets a wrong answer through.
+            jumps.push((i, t));
+            // A BACKWARDS JUMP IS A LOOP, and it is sorted here rather than
+            // refused. This sentence used to refuse one, on the grounds that
+            // "written before read" over a loop is a question about every path
+            // round it; the argument below is why the forward reasoning
+            // survives a loop, and G-18 is why it had to.
             if t <= i {
-                return Err(format!(
-                    "a jump at operation {i} goes backwards to label {to}. \
-This form carries no loops yet, and the check that every register is written \
-before it is read reasons about forward jumps only"
-                ));
+                rounds.push((t, i));
+            } else {
+                skips.push((i, t));
             }
-            skips.push((i, t));
+        }
+        // A LOOP IS ONLY ENTERED AT ITS TOP, AND THIS IS WHAT CHECKS THAT
+        // RATHER THAN ASSUMING IT. The argument underneath `reaches` holds
+        // because every round of a loop runs the whole stretch from the label
+        // it jumps back to; a jump that landed PAST that label from outside
+        // would start a round in the middle, skipping writes the reads after
+        // it count on. Nothing in this tree emits such a jump - every front
+        // end here lowers structured syntax - so this refuses a program no
+        // front end writes, which is the point: the soundness of the check
+        // below is then a property of the form and not of its callers.
+        for &(top, back) in &rounds {
+            for &(from, to) in &jumps {
+                if to > top && to <= back && !(top <= from && from <= back) {
+                    return Err(format!(
+                        "a jump at operation {from} lands at operation {to}, \
+inside the stretch operations {top} to {back} go round, past the top of it. A \
+round that starts in the middle skips the writes the rest of it reads, and \
+this check reasons about a loop entered at its top"
+                    ));
+                }
+            }
         }
         // A write at `j` is reachable from a read at `i` only if no jump can
         // step over it: that is, no jump at `k < j` lands at `t` with
         // `j < t <= i`.
+        //
+        // BACKWARDS JUMPS ARE NOT IN THAT LIST AND DO NOT BELONG IN IT, which
+        // is the whole of what a loop changes here. A backwards jump cannot
+        // step over a write: it would have to satisfy `k < j` and `j < t` with
+        // `t <= k`, which reads `k < j < t <= k`. What it can do is run a
+        // stretch AGAIN, and running an instruction a second time cannot
+        // unwrite a register. The read below still insists on a write EARLIER
+        // IN THE TEXT, so a body that reads what a later instruction in the
+        // same body writes is refused - correctly, because the first round
+        // through reads whatever the frame held. The guard above is what makes
+        // that an argument rather than a hope.
         let reaches = |j: usize, i: usize| -> bool {
             !skips.iter().any(|&(k, t)| k < j && j < t && t <= i)
         };
@@ -898,6 +1052,10 @@ so the program runs and prints something"
                 }
                 RegOp::StrToInt { dst, src } => {
                     read(*src, i, &writes, "a conversion to a number")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::Move { dst, src } => {
+                    read(*src, i, &writes, "an assignment")?;
                     writes[*dst as usize].push(i);
                 }
                 RegOp::JumpIfZero { cond, .. } => {
@@ -1133,27 +1291,187 @@ constant would pass the row"
         ok.check().expect("written before the jump");
     }
 
-    /// A jump to a label that is not there, and a jump backwards, are both
-    /// refused by name rather than encoded.
+    /// A jump to a label that is not there is refused by name rather than
+    /// encoded.
+    ///
+    /// THIS TEST USED TO ASSERT THAT A BACKWARDS JUMP IS REFUSED TOO, and
+    /// that half is gone with G-18 rather than kept: a suite that asserts a
+    /// limit after the limit has been lifted is asserting that finished work
+    /// is absent. What replaced it is the loop below, which is checked rather
+    /// than refused.
     #[test]
-    fn a_missing_label_and_a_backwards_jump_are_both_refused() {
+    fn a_jump_to_a_label_that_is_not_there_is_refused() {
         let p = RegisterProgram {
             name: "main".into(),
             ops: vec![RegOp::Jump { to: 9 }, RegOp::Return { status: 0 }],
         };
         let e = p.check().expect_err("no label 9");
         assert!(e.contains("does not have"), "{e}");
+    }
 
+    /// A LOOP THAT GOES ROUND IS CHECKED AND PASSES. This is the shape every
+    /// front end on the machine side lowers `while n == 0 { n = 3 + 4 }` to,
+    /// written out here so that the form's own gate holds it rather than only
+    /// the seven front ends above it.
+    #[test]
+    fn a_loop_that_assigns_what_its_condition_reads_is_checked_and_passes() {
         let p = RegisterProgram {
             name: "main".into(),
             ops: vec![
+                RegOp::Int { dst: 0, value: 0 },
+                RegOp::Label(0),
+                RegOp::Int { dst: 1, value: 0 },
+                RegOp::EqInt { dst: 2, a: 0, b: 1 },
+                RegOp::JumpIfZero { cond: 2, to: 1 },
+                RegOp::Int { dst: 3, value: 3 },
+                RegOp::Int { dst: 4, value: 4 },
+                RegOp::Add { dst: 5, a: 3, b: 4 },
+                RegOp::Move { dst: 0, src: 5 },
+                RegOp::Jump { to: 0 },
                 RegOp::Label(1),
-                RegOp::Jump { to: 1 },
+                RegOp::Str { dst: 6, text: "librarian %d\n".into() },
+                RegOp::Call { name: "printf".into(), args: vec![6, 0] },
                 RegOp::Return { status: 0 },
             ],
         };
-        let e = p.check().expect_err("backwards");
-        assert!(e.contains("goes backwards"), "{e}");
+        p.check()
+            .expect("the variable is written before the loop and again inside it");
+    }
+
+    /// THE FIRST ROUND IS STILL A ROUND. A body that reads what a LATER
+    /// instruction in the same body writes is right from the second round on
+    /// and reads whatever the frame held on the first, so it is refused - the
+    /// one thing allowing backwards jumps must not have cost.
+    #[test]
+    fn a_loop_body_that_reads_what_it_writes_later_is_refused() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 0, value: 1 },
+                RegOp::Label(0),
+                RegOp::JumpIfZero { cond: 0, to: 1 },
+                // v1 is read here and written next, which is backwards.
+                RegOp::Move { dst: 2, src: 1 },
+                RegOp::Int { dst: 1, value: 7 },
+                RegOp::Jump { to: 0 },
+                RegOp::Label(1),
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let e = p.check().expect_err("v1 is read before anything writes it");
+        assert!(e.contains("nothing has written"), "{e}");
+    }
+
+    /// A LOOP WHOSE BODY MAY NOT RUN AT ALL is the other half of the same
+    /// question: `while` tests before it runs anything, so a register written
+    /// only inside the body is unwritten after a loop that went round zero
+    /// times. The forward exit jump is what says so, and it still does.
+    #[test]
+    fn a_register_written_only_inside_a_loop_is_refused_after_it() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 0, value: 0 },
+                RegOp::Label(0),
+                RegOp::JumpIfZero { cond: 0, to: 1 },
+                RegOp::Int { dst: 1, value: 7 },
+                RegOp::Jump { to: 0 },
+                RegOp::Label(1),
+                RegOp::Call { name: "printf".into(), args: vec![1] },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let e = p.check().expect_err("the body can run zero times");
+        assert!(e.contains("a jump can skip"), "{e}");
+    }
+
+    /// A ROUND THAT STARTS IN THE MIDDLE IS REFUSED, which is what makes the
+    /// argument above an argument: every write before a read inside a loop
+    /// runs on every round only because the loop is entered at its top.
+    #[test]
+    fn a_jump_into_the_middle_of_a_loop_is_refused() {
+        let p = RegisterProgram {
+            name: "main".into(),
+            ops: vec![
+                RegOp::Int { dst: 0, value: 1 },
+                // Into the loop, past its top.
+                RegOp::Jump { to: 2 },
+                RegOp::Label(0),
+                RegOp::Int { dst: 1, value: 7 },
+                RegOp::Label(2),
+                RegOp::Call { name: "printf".into(), args: vec![1] },
+                RegOp::Jump { to: 0 },
+                RegOp::Return { status: 0 },
+            ],
+        };
+        let e = p.check().expect_err("the round can start in the middle");
+        assert!(e.contains("past the top"), "{e}");
+    }
+
+    /// A LOOP IN THE STACK FORM IS MEASURED THROUGH ITS CONDITION AND ITS
+    /// BODY, and the two rules that make one `max_stack` right for every
+    /// round are both refused when broken.
+    #[test]
+    fn a_loop_is_measured_and_its_two_depth_rules_are_enforced() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(0),
+                Op::Store("n".into()),
+                Op::While {
+                    cond: vec![Op::Load("n".into()), Op::Int(0), Op::EqInt],
+                    body: vec![Op::Int(3), Op::Int(4), Op::AddInt, Op::Store("n".into())],
+                },
+                Op::Str("librarian ".into()),
+                Op::Load("n".into()),
+                Op::IntToStr,
+                Op::Concat,
+                Op::PrintLine,
+                Op::Return,
+            ],
+        };
+        // Two for the condition's operands, two for the body's, two for the
+        // concatenation: the deepest is two.
+        assert_eq!(p.depth().expect("a balanced loop"), 2);
+        assert_eq!(
+            p.locals().expect("the kinds work out"),
+            vec![("n".to_string(), Kind::Int)]
+        );
+        // THE LOCAL THE CONDITION READS IS FOUND BY THE WALK, which is what
+        // the JVM numbers its frame from.
+        assert!(p
+            .every()
+            .iter()
+            .filter(|o| matches!(o, Op::Load(n) if n == "n"))
+            .count()
+            >= 2);
+
+        let no_value = StackProgram {
+            name: "T".into(),
+            ops: vec![Op::While { cond: vec![], body: vec![] }],
+        };
+        let e = no_value.depth().expect_err("nothing to test");
+        assert!(e.contains("exactly one value"), "{e}");
+
+        let grows = StackProgram {
+            name: "T".into(),
+            ops: vec![Op::While {
+                cond: vec![Op::Int(1)],
+                body: vec![Op::Int(2)],
+            }],
+        };
+        let e = grows.depth().expect_err("a round that grows the stack");
+        assert!(e.contains("when the round began"), "{e}");
+
+        let text = StackProgram {
+            name: "T".into(),
+            ops: vec![Op::While {
+                cond: vec![Op::Str("x".into())],
+                body: vec![],
+            }],
+        };
+        let e = text.locals().expect_err("none of the machines branches on text");
+        assert!(e.contains("the test wants"), "{e}");
     }
 
     #[test]

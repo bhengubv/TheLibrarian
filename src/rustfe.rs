@@ -56,6 +56,14 @@ enum Ty {
     Str,
 }
 
+/// What a type is called in a message.
+fn name_of(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "number",
+        Ty::Str => "string",
+    }
+}
+
 struct Reader<'a> {
     t: &'a [Token],
     at: usize,
@@ -63,6 +71,16 @@ struct Reader<'a> {
     next: Reg,
     /// Which register holds each binding, and what it holds.
     vars: std::collections::BTreeMap<String, (Reg, Ty)>,
+    /// Which of them were bound with `mut`. RUST REFUSES AN ASSIGNMENT TO A
+    /// BINDING WITHOUT IT, by name, and a front end that let both through
+    /// would be reading a language that is not Rust.
+    mutable: std::collections::BTreeSet<String>,
+    /// `let mut n;` - DECLARED AND NOT YET WRITTEN, which is the form the
+    /// assignment row's own program uses. The register exists from here so
+    /// the assignment has somewhere to write; the TYPE is not known until
+    /// something is assigned, which is also Rust's rule - it infers the type
+    /// of such a binding from the first assignment.
+    declared: std::collections::BTreeMap<String, Reg>,
     /// For each `String` buffer, the register holding the text read into it.
     /// Rust's read is three statements - make a buffer, read into it, parse
     /// it - and this is what carries the text from the second to the third.
@@ -312,16 +330,84 @@ This subset compares text and nothing else"
         Ok(())
     }
 
+    /// `while COND { ... }`.
+    ///
+    /// NO PARENTHESES, the same as the `if` above and for the same reason:
+    /// that is what the language does, and `rustfmt` takes them out.
+    ///
+    /// THE CONDITION IS EMITTED BELOW THE LABEL. `condition` writes its
+    /// comparison into the program where it is called, so putting the label
+    /// first is what makes the comparison part of the round - it reads the
+    /// variable again every time. Above the label it would test the value the
+    /// variable held before the loop, which the body cannot change, and the
+    /// program would spin.
+    ///
+    /// RUST'S OWN `while` NEEDS NOTHING ELSE: `loop` and `for` are separate
+    /// keywords in the language rather than spellings of this one, and a
+    /// subset that read `while` as all three would be claiming an iterator
+    /// protocol it has no way to lower.
+    fn while_statement(&mut self) -> Result<(), String> {
+        self.word("while")?;
+        let top = self.label();
+        let end = self.label();
+        self.out.push(RegOp::Label(top));
+        let cond = self.condition()?;
+        self.out.push(RegOp::JumpIfZero { cond, to: end });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: top });
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
     /// One statement.
     fn statement(&mut self) -> Result<(), String> {
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
         }
         // `let mut NAME = String::new();` - a buffer to read into. Nothing is
         // emitted: what the buffer is FOR is the read on the next line.
         if matches!(self.peek(), Some(Token::Word(w)) if w == "let")
             && matches!(self.t.get(self.at + 1), Some(Token::Word(m)) if m == "mut")
         {
+            // WHICH `let mut` THIS IS, DECIDED BEFORE ANYTHING IS CONSUMED.
+            // Three forms share the keyword: a buffer to read into, a variable
+            // with no value yet, and a variable bound to an expression. The
+            // first is `= String::new()` and the token after the `=` says so.
+            let is_buffer = matches!(self.t.get(self.at + 3), Some(Token::Punct('=')))
+                && matches!(self.t.get(self.at + 4), Some(Token::Word(w)) if w == "String");
+            if !is_buffer {
+                self.at += 2;
+                let name = self.binding("`let mut`")?;
+                // `let mut NAME;` - declared, unwritten, and its type decided
+                // by the first assignment, which is what Rust does with it.
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                    let dst = self.fresh()?;
+                    self.mutable.insert(name.clone());
+                    self.declared.insert(name, dst);
+                    return Ok(());
+                }
+                // `let mut NAME = EXPR;`
+                self.punct('=')?;
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                self.punct(';')?;
+                // A REGISTER OF THE VARIABLE'S OWN, written from the
+                // expression's. The expression's register belongs to the
+                // expression; an assignment later has to write the
+                // VARIABLE's, and a variable that shared a register with the
+                // expression that first filled it would have nowhere of its
+                // own to be written to.
+                let dst = self.fresh()?;
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                self.mutable.insert(name.clone());
+                self.vars.insert(name, (dst, ty));
+                return Ok(());
+            }
             self.at += 2;
             let name = self.binding("`let mut`")?;
             self.punct('=')?;
@@ -385,6 +471,38 @@ This subset compares text and nothing else"
         // the `&str` that `.trim()` returns, and reading an operator is
         // exactly that.
         if matches!(self.peek(), Some(Token::Word(w)) if w == "let") {
+            // `let NAME = EXPR;` - AN IMMUTABLE BINDING, which is the same
+            // statement as the `let mut` above without the keyword. Added
+            // with the assignment rather than after it: `let mut n = 0` and
+            // `let n = 0` differing in whether they compile at all would be
+            // an asymmetry in this front end and not in Rust.
+            //
+            // WHICH `let` THIS IS, decided before anything is consumed: the
+            // read pipeline below is `= BUFFER.trim()`, so a `=` followed by
+            // the name of a buffer this program declared and then a `.` is
+            // that, and anything else is an expression.
+            let pipeline = {
+                let mut i = self.at + 2;
+                if matches!(self.t.get(i), Some(Token::Punct(':'))) {
+                    i += 2;
+                }
+                matches!(self.t.get(i), Some(Token::Punct('=')))
+                    && matches!(self.t.get(i + 1), Some(Token::Word(b)) if self.buffers.contains_key(b))
+                    && matches!(self.t.get(i + 2), Some(Token::Punct('.')))
+            };
+            if !pipeline {
+                self.at += 1;
+                let name = self.binding("`let`")?;
+                self.punct('=')?;
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                self.punct(';')?;
+                let dst = self.fresh()?;
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                self.vars.insert(name, (dst, ty));
+                return Ok(());
+            }
             self.at += 1;
             let name = self.binding("`let`")?;
             let number = if matches!(self.peek(), Some(Token::Punct(':'))) {
@@ -440,6 +558,48 @@ This subset compares text and nothing else"
             return Ok(());
         }
 
+        // `NAME = EXPR;` - AN ASSIGNMENT, to a binding that was declared
+        // `mut`. The variable's own register is written again and the name
+        // keeps it; see [`crate::lowering::RegOp::Move`].
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            let known = self.vars.contains_key(&w) || self.declared.contains_key(&w);
+            if known
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                if !self.mutable.contains(&w) {
+                    return Err(format!(
+                        "`{w}` is not declared `mut` and cannot be assigned to. Rust refuses that by name too - `cannot assign twice to immutable variable`"
+                    ));
+                }
+                self.at += 2;
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                self.punct(';')?;
+                // A BINDING WITH NO VALUE YET TAKES ITS TYPE FROM HERE, which
+                // is Rust's own rule for `let mut n;`. One that already has a
+                // type keeps it, and a second assignment of the other type is
+                // refused.
+                let dst = match self.declared.remove(&w) {
+                    Some(dst) => dst,
+                    None => {
+                        let (dst, want) = self.vars[&w];
+                        if ty != want {
+                            return Err(format!(
+                                "`{w}` holds a {} and is assigned a {}. Rust has no implicit conversion between them",
+                                name_of(want),
+                                name_of(ty)
+                            ));
+                        }
+                        dst
+                    }
+                };
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                self.vars.insert(w, (dst, ty));
+                return Ok(());
+            }
+        }
         self.println()
     }
 
@@ -543,6 +703,8 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         ops: Vec::new(),
         next: 1,
         vars: std::collections::BTreeMap::new(),
+        mutable: std::collections::BTreeSet::new(),
+        declared: std::collections::BTreeMap::new(),
         buffers: std::collections::BTreeMap::new(),
         out: Vec::new(),
         labels: 0,
@@ -731,5 +893,33 @@ println!(\"b\");\n } else {\n println!(\"c\");\n }\n}\n",
         assert!(e.contains("expected `)`"), "{e}");
         let e = compile("fn main() { println!(1); }").expect_err("no format literal");
         assert!(e.contains("format literal first"), "{e}");
+    }
+
+    /// AN ASSIGNMENT WRITES THE VARIABLE'S OWN REGISTER, and a binding
+    /// without `mut` refuses one by name - which is Rust's rule and not this
+    /// subset's convenience.
+    #[test]
+    fn an_assignment_writes_the_binding_and_an_immutable_one_refuses() {
+        let p = compile("fn main() {\n    let mut n;\n    n = 3 + 4;\n    println!(\"librarian {}\", n);\n}\n")
+            .expect("`let mut n;` then an assignment");
+        p.check().expect("every operand is written before it is read");
+        assert!(
+            p.ops.iter().any(|o| matches!(o, RegOp::Move { .. })),
+            "the assignment emitted no write: {:?}",
+            p.ops
+        );
+        assert!(
+            !p.ops.iter().any(|o| matches!(o, RegOp::Int { value: 7, .. })),
+            "the answer is in the program rather than computed by it"
+        );
+
+        // `let mut n = 0;` as well, which is the form this row's own sentence
+        // quoted as the refusal.
+        compile("fn main() {\n    let mut n = 0;\n    n = 3 + 4;\n    println!(\"librarian {}\", n);\n}\n")
+            .expect("a mutable binding with an initialiser");
+
+        let e = compile("fn main() {\n    let n = 0;\n    n = 3 + 4;\n    println!(\"librarian {}\", n);\n}\n")
+            .expect_err("no `mut`");
+        assert!(e.contains("not declared `mut`"), "{e}");
     }
 }

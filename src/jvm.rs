@@ -390,6 +390,41 @@ fn emit(
                 let end_at = body.len();
                 patch(body, goto_at, end_at)?;
             }
+            // THE CONDITION IS EMITTED AGAIN AT THE TOP OF EVERY ROUND, which
+            // is why the form holds it inside the loop: `ifeq` tests what the
+            // condition's own instructions just pushed, and the `goto` at the
+            // end lands back on the first of them rather than on the test.
+            //
+            // THE BACKWARDS OFFSET IS THE SAME ARITHMETIC AS THE FORWARD ONE
+            // and `patch` already does it: the JVM measures from the branch's
+            // own address and the offset is SIGNED, so a `goto` to a lower
+            // address is a negative number and nothing special. What is
+            // special is what would happen if it were computed from the byte
+            // AFTER the instruction - three bytes out, into the middle of
+            // whatever is there, and the verifier would name an offset.
+            //
+            // NO StackMapTable, AND A LOOP IS THE FIRST THING THAT MAKES THAT
+            // A CHOICE RATHER THAN AN OMISSION. From class version 50 the
+            // verifier wants a stack map at every branch target; this encoder
+            // writes version 49, where the older inference verifier works the
+            // frames out itself - and it does so for a backwards branch by
+            // iterating to a fixed point, which is exactly the case a stack
+            // map was introduced to avoid having to do. G-45 in
+            // [`crate::gaps`] is the row that holds the version down.
+            Op::While { cond, body: round } => {
+                let top = body.len();
+                emit(cond, body, pool, slots)?;
+                let if_at = body.len();
+                body.push(op::IFEQ);
+                body.extend([0u8, 0u8]);
+                emit(round, body, pool, slots)?;
+                let goto_at = body.len();
+                body.push(op::GOTO);
+                body.extend([0u8, 0u8]);
+                patch(body, goto_at, top)?;
+                let end_at = body.len();
+                patch(body, if_at, end_at)?;
+            }
             // THE INSTRUCTION FOLLOWS THE LOCAL'S KIND, which the form
             // worked out: `istore` on a reference is a class the verifier
             // refuses to load, and `astore` on an int is the same refusal the

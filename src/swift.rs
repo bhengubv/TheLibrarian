@@ -57,15 +57,31 @@ enum Ty {
     Str,
 }
 
+/// What a type is called in a message. Two of them, which is what this subset
+/// has.
+fn name_of(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "number",
+        Ty::Str => "string",
+    }
+}
+
 struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<RegOp>,
     next: Reg,
-    /// Which register holds each `let`, and what it holds. The register form
+    /// Which register holds each binding, and what it holds. The register form
     /// has no named locals because its registers ARE the locals, so a front
     /// end over it only has to remember which is which.
     vars: std::collections::BTreeMap<String, (Reg, Ty)>,
+    /// Which of them a `var` made. SWIFT'S `let` IS A CONSTANT, and assigning
+    /// to one is an error the language gives by name - so this front end has
+    /// to know which keyword bound a name rather than treating both as
+    /// storage. Without this the mutable keyword would just be a spelling of
+    /// the immutable one, which is the kind of quiet difference this tree
+    /// refuses.
+    mutable: std::collections::BTreeSet<String>,
     /// The program, which statements append to.
     out: Vec<RegOp>,
     /// The next unused label number.
@@ -332,10 +348,36 @@ refuses to mix a string with a number as Go does"
         Ok(())
     }
 
-    /// One statement: a binding, an `if`, or a `print`.
+    /// `while COND { ... }`.
+    ///
+    /// NO PARENTHESES, as with the `if` above: Swift's own compiler warns
+    /// about them.
+    ///
+    /// THE CONDITION IS EMITTED BELOW THE LABEL, which is what makes it part
+    /// of every round rather than a test of what the variable held before the
+    /// loop. `repeat { } while` is the other way round and a different
+    /// keyword; this is not it.
+    fn while_statement(&mut self) -> Result<(), String> {
+        self.word("while")?;
+        let top = self.label();
+        let end = self.label();
+        self.out.push(RegOp::Label(top));
+        let cond = self.condition()?;
+        self.out.push(RegOp::JumpIfZero { cond, to: end });
+        self.block()?;
+        self.out.push(RegOp::Jump { to: top });
+        self.out.push(RegOp::Label(end));
+        Ok(())
+    }
+
+    /// One statement: a binding, an `if`, a `while`, an assignment or a
+    /// `print`.
     fn statement(&mut self) -> Result<(), String> {
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
         }
         // A BINDING OR A PRINT. `let NAME = EXPR` binds; anything else has to
         // be a `print`, and says so if it is not.
@@ -344,7 +386,13 @@ refuses to mix a string with a number as Go does"
         // statement buffer: a binding's value has to still be in its register
         // when a later statement reads it, so a binding is part of the
         // program's sequence rather than part of one line's call.
-        if matches!(self.peek(), Some(Token::Word(w)) if w == "let") {
+        let binding = match self.peek() {
+            Some(Token::Word(w)) if w == "let" => Some(false),
+            Some(Token::Word(w)) if w == "var" => Some(true),
+            _ => None,
+        };
+        if let Some(is_var) = binding {
+            let keyword = if is_var { "var" } else { "let" };
             self.at += 1;
             let name = match self.peek().cloned() {
                 Some(Token::Word(n)) => {
@@ -353,7 +401,7 @@ refuses to mix a string with a number as Go does"
                 }
                 other => {
                     return Err(format!(
-                        "`let` wants a name, found {}",
+                        "`{keyword}` wants a name, found {}",
                         describe(other.as_ref())
                     ))
                 }
@@ -362,8 +410,47 @@ refuses to mix a string with a number as Go does"
             self.ops.clear();
             let value = self.expr()?;
             self.flush();
+            if is_var {
+                self.mutable.insert(name.clone());
+            }
             self.vars.insert(name, value);
             return Ok(());
+        }
+        // `NAME = EXPR` - AN ASSIGNMENT. The register the binding was given is
+        // written again and the name keeps it, which is what the statement
+        // means in the language; see [`crate::lowering::RegOp::Move`] for why
+        // pointing the name at a new register instead is wrong as soon as
+        // there is a branch.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.vars.contains_key(&w)
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                // A `let` IS A CONSTANT AND SWIFT SAYS SO BY NAME. Refusing
+                // here rather than writing the register is the difference
+                // between reading Swift and reading something that looks like
+                // it: `swiftc` answers `cannot assign to value: 'n' is a 'let'
+                // constant`.
+                if !self.mutable.contains(&w) {
+                    return Err(format!(
+                        "`{w}` is a `let` constant and cannot be assigned to. Swift refuses that too - `var` is the mutable binding"
+                    ));
+                }
+                self.at += 2;
+                let (dst, want) = self.vars[&w];
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                if ty != want {
+                    return Err(format!(
+                        "`{w}` holds a {} and is assigned a {}. Swift has no implicit conversion between them",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                return Ok(());
+            }
         }
         self.word("print")?;
         self.punct('(')?;
@@ -418,6 +505,7 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         ops: Vec::new(),
         next: 1,
         vars: std::collections::BTreeMap::new(),
+        mutable: std::collections::BTreeSet::new(),
         out: Vec::new(),
         labels: 0,
     };
@@ -559,5 +647,23 @@ op == \"-\" {\n print(\"b\")\n} else {\n print(\"c\")\n}\n",
         assert!(e.contains("expected `print`"), "{e}");
         let e = compile("print(\"a\" + \"b\")").expect_err("string addition");
         assert!(e.contains("two integers"), "{e}");
+    }
+
+    /// `var` IS THE MUTABLE BINDING AND `let` IS A CONSTANT, which is the
+    /// difference `swiftc` reports by name and this one does too.
+    #[test]
+    fn an_assignment_writes_the_binding_and_a_let_constant_refuses() {
+        let p = compile("var n = 0\nn = 3 + 4\nprint(\"librarian\", n)\n")
+            .expect("a `var` and an assignment");
+        p.check().expect("every operand is written before it is read");
+        assert!(
+            p.ops.iter().any(|o| matches!(o, RegOp::Move { .. })),
+            "the assignment emitted no write: {:?}",
+            p.ops
+        );
+
+        let e = compile("let n = 0\nn = 3 + 4\nprint(\"librarian\", n)\n")
+            .expect_err("a `let` is a constant");
+        assert!(e.contains("constant"), "{e}");
     }
 }

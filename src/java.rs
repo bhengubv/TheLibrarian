@@ -371,6 +371,30 @@ This subset compares text and nothing else"
         Ok(())
     }
 
+    /// `while (COND) { ... }`.
+    ///
+    /// THE CONDITION IS TAKEN BACK OUT OF THE LIST, exactly as an arm is:
+    /// [`Op::While`] holds it, because a loop has to work it out again on
+    /// every round. `condition` writes into `self.ops` wherever it is called,
+    /// so `split_off` is what moves it inside the loop - left where it
+    /// landed, it would be computed once before the loop and the body could
+    /// never change the answer.
+    ///
+    /// NO `do`, NO `for`, AND THEY ARE NOT THE SAME STATEMENT. `do { } while`
+    /// runs its body before the first test and `for` has three clauses; both
+    /// are refused by name rather than read as this.
+    fn while_statement(&mut self) -> Result<(), String> {
+        self.word("while")?;
+        self.punct('(')?;
+        let mark = self.ops.len();
+        self.condition()?;
+        let cond = self.ops.split_off(mark);
+        self.punct(')')?;
+        let body = self.block()?;
+        self.ops.push(Op::While { cond, body });
+        Ok(())
+    }
+
     /// One statement.
     ///
     /// A METHOD RATHER THAN A LOOP BODY, because a block is a list of
@@ -433,6 +457,38 @@ refuses that too"
         }
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
+        }
+        // `NAME = EXPR;` - AN ASSIGNMENT. A Java local is storage and this
+        // writes it: the stack form already has [`Op::Store`], which is what
+        // a declaration lowers to, so an assignment is the same operation
+        // without the type in front of it. A local's slot is decided by name
+        // in `locals()`, so storing to it twice writes the same slot - which
+        // is what the statement means and what a loop will need.
+        //
+        // `=` AND NOT `==`: the comparison is two characters, so the token
+        // after decides which of the two this is before anything is consumed.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.vars.contains_key(&w)
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                self.at += 2;
+                let want = self.vars[&w];
+                let ty = self.expr()?;
+                if ty != want {
+                    return Err(format!(
+                        "`{w}` is a {} and is assigned a {}. Java refuses that too",
+                        if want == Ty::Int { "int" } else { "String" },
+                        if ty == Ty::Int { "number" } else { "string" }
+                    ));
+                }
+                self.punct(';')?;
+                self.ops.push(Op::Store(w));
+                return Ok(());
+            }
         }
         // System.out.println(EXPR);
         self.word("System")?;

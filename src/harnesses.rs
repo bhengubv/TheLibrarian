@@ -518,7 +518,56 @@ pub const HARNESSES: &[Harness] = &[
         // searches a file for a literal it also contains matches itself.
         // Fourth time in this tree; the two reverse-direction searches here
         // are spelled `format!("{}-", 'G')` for that reason alone.
-        cases: 863,
+        //
+        // 925 SINCE EVERY GAP BECAME A FAILING TEST, 2026-12-01, which is the
+        // 62 of crate::missing: one per row of the register, plus the join
+        // that holds the two lists together.
+        //
+        // WHY THAT NUMBER IS A SUITE THAT CANNOT GO GREEN YET, and why it is
+        // the point rather than a defect. Every test in this tree until now
+        // was written BESIDE the code it covers, after that code worked - so
+        // this suite's reach was the implementation's reach, and it had no way
+        // to be red for a thing nobody had built. It read 858 passed over a
+        // compiler that prints the wrong number for a C comma operator, cannot
+        // build a program from two files, and whose six front ends refuse an
+        // assignment statement. All of that was in the gap register and in
+        // tools/gaps.sh, both of which live outside `cargo test`.
+        //
+        // So the gaps are asked here too, as tests that FAIL, and the failures
+        // are the work list. 58 of the 62 are red today. Four are not: the
+        // join above, G-61 and G-18 - the assignment and the loop, both
+        // closed on 2026-12-02, each by the test that had been reporting it -
+        // and G-60 - the one row that was closed on the day it was
+        // written. A row that closes turns one of them green, which is what
+        // this number is for.
+        //
+        // 929 SINCE G-61 CLOSED, 2026-12-02. Four more, one in each front end
+        // that gained a mutable binding - crate::rustfe, crate::swift,
+        // crate::kotlin, crate::arkts - because `let`, `var` and `const` are
+        // immutable in those four languages and each reports an assignment to
+        // one BY NAME. A front end that quietly accepted it would be reading a
+        // language nobody wrote, and the register's own line about G-61 claims
+        // that refusal, so something has to hold it.
+        //
+        // 934 SINCE G-18 CLOSED, THE SAME DAY. Five more, all in
+        // crate::lowering, and every one of them about the loop rather than
+        // about a front end: a loop that goes round passes the register
+        // form's check, a body that reads what it writes later is still
+        // refused, a register written only inside a loop is still refused
+        // after it, a jump into the middle of a loop is refused, and the
+        // stack form's loop is measured through its condition and its body.
+        // The backwards-jump refusal that used to be asserted is gone with
+        // the limit it described - a suite that keeps asserting a lifted
+        // limit is asserting that finished work is absent.
+        //
+        // AND A TEST THAT CANNOT BE ASKED ON THIS HOST FAILS SAYING SO.
+        // Thirteen rows are comparisons against gcc, g++ or a real assembler,
+        // and Windows has none: they fail with `UNASKED`, naming the tool and
+        // pointing at tools/gaps.sh, which asks them beside the toolchain in
+        // the distro. Not skipped and not passed - `Needs` above exists
+        // because a silently skipped suite reads as a pass, and the same
+        // argument holds one test at a time.
+        cases: 934,
     },
     // EVERY GAP THIS COMPILER HAS, AS ONE QUESTION EACH.
     //

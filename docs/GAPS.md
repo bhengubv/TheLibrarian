@@ -30,7 +30,7 @@ colour cost. A green run means this page is empty.
 
 ## Where it stands, 2026-11-29
 
-**61 gaps. 3 closed.** Fifty-five of them were here when this page was asked a
+**61 gaps. 5 closed.** Fifty-five of them were here when this page was asked a
 different question — whether the *tests* had missed anything. They had, in five
 ways; fixing them changed twelve probes, corrected fifteen marks and added six
 rows. Each new row and each tightened criterion was run on 2026-11-29 before it
@@ -59,8 +59,9 @@ can act on.
 
 **And one claim on this page turned out never to have been asked.** It said
 these front ends have "no statements beyond print, assign and branch". Put as a
-command, `n = 3 + 4` as a statement of its own is refused by **six of the ten**
-— G-61.
+command, `n = 3 + 4` as a statement of its own was refused by **six of the ten**
+— G-61, which was then closed on 2026-12-02 and is the only row on this page
+that has been both found and fixed since the page was written.
 
 **And two things turned out better than the page said.** tinyxml2.cpp does not
 merely parse — it **compiles to assembly**, 3029 lines of somebody else's C++.
@@ -170,13 +171,19 @@ The refused character is the symptom. Behind it:
    **Measured again on 2026-11-29, and the blanket version of that claim was
    wrong.** The plain program — the calculator shape — compiles and runs in
    **all ten** languages, and a local bound to a literal compiles in **seven**:
-   it is refused only by Rust (``this `let` wants a name, found `7` ``), Go
+   it was refused only by Rust (``this `let` wants a name, found `7` ``), Go
    (`` `var n` wants `int` or `string`, found `=` ``) and ArkTS
    (`` expected `print`, found `let` ``). So the page used to say that the
    probes for G-18, G-19, G-21 and G-22 all stop before reaching their own
-   subject, and that is true for three languages of seven and not for the rest:
-   Swift, Java, Kotlin and Python reach the loop and refuse *it*
-   (`` expected `print`, found `var` ``, `` expected `System`, found `while` ``).
+   subject, and that was true for three languages of seven and not for the
+   rest. **Since G-61 closed on 2026-12-02 it is true for one.** Rust and
+   ArkTS gained the binding along with the assignment, so a local bound to a
+   literal now compiles in **nine of the ten**, and Go is the one left: its
+   form is `n := 0`, and `:` is not a character its lexer reads at all — G-03.
+   The rows above it moved up with it, which is in each of their lines
+   below — and **G-18, the first of those four, closed on the same day**, so
+   of that list only G-19, G-21 and G-22 are still rows about a subject some
+   of their programs do not reach.
    Each of those rows now compiles both baselines and names the cause in its
    own answer — `[the lexer, G-09]`, `[a local bound to a literal, G-10]`, or
    nothing, meaning the construct itself. **G-46** — what an Ark record can
@@ -185,20 +192,35 @@ The refused character is the symptom. Behind it:
 3. **G-11. No type system.** Two types, `Int` and `Str`. No arrays, no structs,
    no generics, no nullability beyond Kotlin's and Swift's unwrap syntax being
    recognised and ignored. **Read.**
-4. **G-61. No assignment statement either**, which this entry used to claim
-   they had: it said "no statements beyond print, assign and branch" and
-   nothing had ever put that to a command. **Measured 2026-11-29:**
-   `n = 3 + 4` as a statement of its own is refused by six of the ten. Go and
-   Java reach it and refuse it (`` expected `print`, found `n` ``,
-   `` expected `System`, found `n` ``); Rust, Swift and Kotlin refuse the
-   **mutable binding** it needs before they get that far (`` expected `=`,
-   found `;` ``, `` expected `print`, found `var` ``,
-   `` expected `println`, found `var` ``); ArkTS refuses the binding outright.
-   C, C++, C# and Python take it. This is underneath G-18 as well — a loop
-   needs an assignment — and it is why the Java arm of **G-20** stops where it
-   does: `int n = 0;` is fine and `n = n + 1;` inside the branch is not.
-5. **No loops at all** — G-18 in §3, because the gap is in the lowered forms as
-   much as in the front ends.
+4. **G-61. CLOSED, measured 2026-12-02.** All ten front ends take
+   `n = 3 + 4` as a statement of its own, and the seven that refused it two
+   days earlier now compile **and run** the program for `librarian 7`. It had
+   been refused by six of the ten: Go and Java reached it and refused it
+   (`` expected `print`, found `n` ``, `` expected `System`, found `n` ``);
+   Rust, Swift and Kotlin refused the **mutable binding** it needs before
+   getting that far; ArkTS refused the binding outright. This entry used to
+   claim they all had assignment — "no statements beyond print, assign and
+   branch" — and nothing had ever put that sentence to a command.
+
+   **What closing it took, because the shortcut here is instructive.** An
+   assignment writes storage that already exists. A front end over the
+   register form could instead point the name at the expression's own
+   register and emit nothing at all: that passes in straight-line code, and
+   `RegisterProgram::check` refuses it by name the moment the assignment is
+   inside a branch — *written only on a path a jump can skip* — because on
+   the other path the name holds whatever the frame did. So the form gained
+   `RegOp::Move`, the variable's register never changes, and `src/missing`'s
+   G-61 test asks for that operation rather than for the program compiling.
+   Rust, Swift, Kotlin and ArkTS gained the mutable keyword they had never
+   read — `let mut`, `var`, `var`, `let` — and **assigning to the immutable
+   one is refused by name** in each, which is what those four languages do:
+   `` `n` is a `let` constant and cannot be assigned to ``. The row stays on
+   this page and is asked every run, by the same rule G-12, G-27 and G-60 are:
+   a closed row deleted the day it goes green is a regression nobody will
+   see.
+5. **No loops at all** — G-18 in §3, because the gap was in the lowered forms
+   as much as in the front ends. **Closed 2026-12-02**, the day after the
+   assignment underneath it, and §3 says what it took.
 
 **G-08. And the test set does not cover the claim.** **Measured** — the corpus
 at `repos/reference` holds a real tree for five of the ten languages (C in
@@ -373,31 +395,69 @@ character.
   independent undeclared names reports one of them and stops, so an author
   fixes errors one compile at a time. The one it reports carries the source
   line and a caret, which is more than many compilers give.
-- **G-18. No loops.** **Measured** — ten programs run every time the suite
-  does, and the lowered forms say the same thing: both carry forward branches
-  only, and `RegisterProgram::check` refuses a backwards jump by name, because
-  "written before read" over a loop is a question this check does not answer.
-  No front end has loop syntax either. **Measured 2026-11-29, and the answer
-  now names the lowest rung that is missing** rather than blaming the loop:
-  Java and Python reach the loop keyword and refuse it
-  (`` expected `System`, found `while` ``), Swift and Kotlin stop at the
-  mutable binding a counter needs (`` expected `print`, found `var` ``), and
-  Rust, Go and ArkTS stop lower still, at a local bound to a literal. Every one
-  of those languages is also missing the assignment the loop body needs
-  (G-61), which is what the probe prints where it applies. (Our C compiler is a
-  different path and loops there compile and run — see G-30.)
+- **G-18. No loops: CLOSED, measured 2026-12-02.** All ten languages compile
+  **and run** a loop — `while (n == 0) { n = 3 + 4; }` in each one's own
+  spelling, Go's `for` and ArkTS's `===` included — and print `librarian 7`.
+  The row stays on this page and is asked every run, by the same rule G-12,
+  G-27, G-60 and G-61 are.
+
+  **What it took, in the order the work had to happen.** The stack form gained
+  `Op::While`, and the thing to know about it is that it **holds its
+  condition** as well as its body: a condition computed once outside the loop
+  is a test of the value the variable had *before* it, which the body cannot
+  change, so every such program spins while looking right on the page. The
+  register form gained **no operation at all** — it has had labels and jumps
+  since it was written — and what changed is `RegisterProgram::check`, which
+  refused a backwards jump *by name*. It no longer does, and the forward
+  reasoning it already had survives intact: a backwards jump cannot step over
+  a write, which would need `k < j < t <= k`; all it can do is run a stretch
+  **again**, and running an instruction twice cannot unwrite a register. That
+  argument holds only for a loop entered at its top, so the check now
+  **refuses** a jump that lands inside a loop past its top rather than
+  assuming no front end writes one. The three bytecode encoders each needed
+  their own way back: CPython has a separate opcode carrying a **positive**
+  distance (`JUMP_BACKWARD`, 140, read out of 3.12.3 beside a disassembly of
+  the interpreter's own loop, which it writes with the condition twice to save
+  a jump — this encoder writes it once), while the JVM and Ark both take a
+  signed offset and needed no new instruction. The class file **stays at
+  version 49**, where the old inference verifier works a loop's frames out by
+  iterating instead of wanting the StackMapTable at every branch target that
+  G-45 records as missing.
+
+  **The history, because the rungs are the point.** On 2026-11-29 Java and
+  Python reached the loop keyword and refused it, Swift and Kotlin stopped at
+  the mutable binding a counter needs, and Rust, Go and ArkTS stopped lower
+  still, at a local bound to a literal — and all seven were also missing the
+  assignment a loop body needs, which was G-61. With G-61 closed, six of the
+  seven reached the loop keyword itself and refused that, Go alone still
+  carrying `[a local bound to a literal, G-10]`. G-61 had to close first for
+  the reason the program shows: **a loop body assigns to the variable its
+  condition reads**, so there was no loop to have until there was an
+  assignment. (Our C compiler is a different path and loops there compiled and
+  ran all along — see G-30.)
 - **G-19. No floating point.** **Measured** the same way. The two lowered forms
   carry `Int` and `Str`; nothing in the range can compile an expression over
-  doubles. (Again: the C path does, including `long double`.)
+  doubles. (Again: the C path does, including `long double`.) **Re-measured
+  2026-12-02, and this row moved up a rung with G-61 as the loop did:** six of
+  the seven now name the **decimal point itself** — `` expected `;`, found `.`
+  ``, `` expected `print`, found `.`` — where they used to stop at the binding
+  in front of it. Go is the exception and names its type list, `` `var d` wants
+  `int` or `string`, found `float64` ``, which is still the rung below.
 - **G-20. Branch range.** **Measured for CPython, 2026-11-28:** a branch with
   200 statements in one arm is `a jump further than 255 instructions, which
-  needs EXTENDED_ARG and this encoder does not write one`. The JVM and Ark arms
-  of the same probe never reach their own limit, and **this page named the wrong
-  cause for that until 2026-11-29**: it said they stop at `int n = 0;`, which
-  is G-10. They do not. Java takes the declaration and stops at the
-  **assignment** in the branch arm — `` expected `System`, found `n` ``, which
-  is G-61 — and ArkTS stops at the binding, which is G-10. The probe prints
-  that attribution itself now. What is read rather than measured for those two
+  needs EXTENDED_ARG and this encoder does not write one`. **This page named
+  the wrong cause for the other two machines until 2026-11-29**: it said they
+  stop at `int n = 0;`, which is G-10. They did not — Java took the declaration
+  and stopped at the **assignment** in the branch arm, which was G-61, and
+  ArkTS stopped at the binding.
+
+  **Re-measured 2026-12-02, with G-61 closed, and the Ark limit is now a
+  measurement rather than a blocked arm.** Java's long branch COMPILES: the
+  arm is within the signed two-byte offset the JVM has, so that machine's own
+  limit is still read rather than measured. ArkTS reaches a different limit
+  altogether and names it — at 5,000 statements, `more than 256 inline-cache
+  sites, which needs the wide form of these instructions`, which nothing had
+  ever seen because the arm had never got that far. What is read rather than measured for those two
   machines: JVM offsets are a signed two bytes with no `goto_w`, Ark the same
   with no four-byte form, CPython's jump argument is one byte with no
   `EXTENDED_ARG`. Each is refused by name rather than truncated, so a long
@@ -405,6 +465,11 @@ character.
 - **G-21. Nothing raises.** **Measured.** The forms have no exception, no try,
   no unwind. A zero divisor is caught by the *programs* comparing before they
   divide; the machine itself faults, and on the JVM `idiv` throws past us.
+  **Re-measured 2026-12-02:** three of the four virtual-machine languages now
+  reach the `try` keyword itself and refuse that — `` expected `System`, found
+  `try` ``, `` expected `print`, found `try` `` — where Java's answer used to
+  carry `[an assignment, G-61]`. Kotlin's still carries `[the lexer, G-09]`,
+  and correctly: its `catch (e: Exception)` needs a `:`.
 - **G-22. Six arithmetic operations and two comparisons.** **Measured.**
   `+ - * / %`, string concatenation, equality on numbers and on text. No
   ordering comparison, no bitwise operation, no shift, no logical and/or.
@@ -666,3 +731,66 @@ sentences so the difference is readable — but *narrow enough that a wrong
 answer satisfies it* is a false green waiting for a date, and eleven of them
 were waiting. What the suite cannot audit about itself is still true and still
 on this page: G-54. Every question here is one we thought of.
+
+**And every row of this page is now a failing `cargo test` as well**, which is
+the other direction entirely. Until 2026-12-01 the only suite that asked these
+questions was `tools/gaps.sh`: a shell script, needing a POSIX toolchain, run
+by hand. `cargo test` — the suite everybody actually runs — read **858 passed**
+over a compiler that prints the wrong number for a C comma operator, cannot
+build a program from two files, and six of whose ten front ends refuse an
+assignment statement. It was green because every test in this tree had been
+written *beside* the code it covers, after that code worked: the suite's reach
+was the implementation's reach, so it had no way to go red for something nobody
+had built. That is not what a test is for.
+
+`src/missing/` is one test per row of the register, each asking for the thing
+the compiler cannot do and each failing by name until it can — **58 red of 62**
+today. The four that are not are the join holding the two lists together,
+**G-60**, the row that was closed on the day it was written, and **G-61** and
+**G-18**, the first two rows to go green BECAUSE THE WORK WAS DONE: both were
+red on 2026-12-01, the front ends gained an assignment statement and then a
+loop on 2026-12-02, and the tests they had been failing are now the tests that
+hold them closed. That is what the number is for. A row added to the register
+with no test there fails the join, so the next gap anybody finds arrives as a
+failing test rather than as a sentence on a page.
+
+The whole suite now reads **934 asked, 871 passed, 63 failed**: five more cases
+than before the loop, all five in `crate::lowering` and all five about the loop
+rather than about a front end — a loop that goes round passes the register
+form's check, a body that reads what it writes later is still refused, a
+register written only inside a loop is still refused after it, a jump into the
+middle of a loop is refused, and the stack form's loop is measured through its
+condition and its body. **And the count of failures is 58 gaps plus five that
+are not gaps at all:** the register-side rows of `crate::emitter` assemble what
+they emit, and Windows has no `as`, so they fail with *could not run `as`* here
+and pass in the distro. The backwards-jump refusal this suite used to assert is
+gone with the limit it described — a suite that keeps asserting a lifted limit
+is asserting that finished work is absent.
+
+Thirteen of those rows are comparisons against gcc, g++ or a real assembler and
+Windows has none, so they fail saying `UNASKED`, naming the tool and pointing
+at `tools/gaps.sh`, which asks them beside the toolchain in the distro. Not
+skipped and not passed: a silently skipped question reads as a pass, which is
+the argument `crate::harnesses` makes about whole suites, one test at a time.
+
+**Writing them found three of my own defects before they found any of the
+compiler's**, which is worth recording because all three are the failure this
+page is about, pointing the other way: a test that fails for the wrong reason
+tells you nothing while wearing a row's name. G-39's first version called three
+undeclared functions and our C front end compiled that file without a word, so
+the test reported "0 of the three errors named" about a run that had no errors
+in it at all. G-47's invented a flag name, and `emit` took the flag for the
+output path, so the failure quoted a file error about a path. G-53's ran an
+emitted .NET assembly with no `runtimeconfig.json` beside it — the host's file,
+not the compiler's — and both programs came back `the library 'hostpolicy.dll'
+required to...`. With that file written, they come back
+`System.ArgumentOutOfRangeException` and `System.NullReferenceException`, which
+is this page's own measurement reproduced on the Windows host.
+
+**One answer does not match this page and is left as a question rather than an
+edit.** G-30 says four C constructs are refused; asked through
+`cc -fsyntax-only` from cargo, three refuse — the bit-field, `_Alignas` and
+`_Complex` — and `_Generic(n, int: 0, default: 1)` compiles. The suite's probe
+runs its own four programs and compiles **and runs** each one, which is a wider
+question than a syntax check, so the two are not the same measurement and
+neither is wrong yet. It belongs to whoever closes G-30.

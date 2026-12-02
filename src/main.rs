@@ -53,6 +53,9 @@ mod cxx;
 mod declared;
 mod citations;
 mod gaps;
+/// A failing test per gap. Test-only: see src/missing/mod.rs.
+#[cfg(test)]
+mod missing;
 mod gpu;
 mod harnesses;
 mod identity;

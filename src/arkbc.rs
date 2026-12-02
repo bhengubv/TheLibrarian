@@ -228,8 +228,19 @@ instructions carry"
     /// bytes this fills in. Little-endian and signed, like every other
     /// operand here.
     fn land(&mut self, at: usize) -> Result<(), String> {
+        self.land_at(at, self.code.len())
+    }
+
+    /// Point a jump at an instruction that has already been written.
+    ///
+    /// THE SAME ARITHMETIC AS [`Builder::land`] AND THAT IS THE POINT: the
+    /// offset is signed, so a jump to a lower address is a negative number
+    /// and needs no second opcode. CPython next door does need one -
+    /// `JUMP_BACKWARD` carries how far back as a POSITIVE number - and the
+    /// two encoders differ here because the two machines do.
+    fn land_at(&mut self, at: usize, target: usize) -> Result<(), String> {
         let from = at as i64 - 1;
-        let delta = self.code.len() as i64 - from;
+        let delta = target as i64 - from;
         let narrow = i16::try_from(delta).map_err(|_| {
             format!(
                 "a jump would move {delta} bytes, and the offset is a signed \
@@ -448,6 +459,39 @@ fn emit(
                 b.depth = start;
                 emit(otherwise, b, locals)?;
                 b.land(over_else)?;
+                b.depth = start;
+            }
+            // `jeqz` OUT OF THE LOOP AND `jmp` BACK TO THE TOP OF THE
+            // CONDITION, which is the whole of a loop on this machine: the
+            // offset is signed, so the way back needs no opcode of its own.
+            //
+            // THE CONDITION IS EMITTED INSIDE THE LOOP, and on this machine
+            // that has a second consequence beyond re-reading the variable:
+            // the condition's instructions take inline-cache SLOTS, and a
+            // slot is one byte. A loop does not multiply them - the body is
+            // written once however many times it runs - but it does mean a
+            // loop's condition costs slots that an `if`'s condition would
+            // have spent outside it. G-20 is the row that measures where
+            // those run out.
+            Op::While { cond, body } => {
+                let start = b.depth;
+                let top = b.code.len();
+                emit(cond, b, locals)?;
+                if b.depth < 1 {
+                    return Err("a loop whose condition leaves nothing to \
+test"
+                        .into());
+                }
+                let at = b.depth - 1;
+                let cr = b.reg(at)?;
+                b.code.push(op::LDA);
+                b.code.push(cr);
+                b.depth = at;
+                let out = b.jump(op::JEQZ_IMM16);
+                emit(body, b, locals)?;
+                let back = b.jump(op::JMP_IMM16);
+                b.land_at(back, top)?;
+                b.land(out)?;
                 b.depth = start;
             }
             // THE TOP OF THE STACK MOVES INTO THE LOCAL'S REGISTER. Two

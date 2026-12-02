@@ -47,12 +47,23 @@ enum Ty {
     Str,
 }
 
+/// What a type is called in a message.
+fn name_of(t: Ty) -> &'static str {
+    match t {
+        Ty::Int => "number",
+        Ty::Str => "string",
+    }
+}
+
 struct Reader<'a> {
     t: &'a [Token],
     at: usize,
     ops: Vec<crate::lowering::Op>,
-    /// What each `const` holds.
+    /// What each binding holds.
     vars: std::collections::BTreeMap<String, Ty>,
+    /// Which of them a `let` made, so a `const` can be refused by name when
+    /// something assigns to it.
+    mutable: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -303,12 +314,50 @@ subset compares text and nothing else"
         Ok(())
     }
 
-    /// One statement: a `const`, an `if`, or a `print`.
+    /// `while (COND) { ... }`.
+    ///
+    /// The condition is taken back out of the operation list because
+    /// [`crate::lowering::Op::While`] holds it: a loop works it out again on
+    /// every round, and a condition left outside would be computed once with
+    /// the body unable to change the answer.
+    ///
+    /// `===` AND NOT `==`, WHICH IS THIS LANGUAGE'S OWN RULE and `condition`
+    /// is where it is enforced. ArkTS inherits JavaScript's two equality
+    /// operators and forbids the loose one; a loop written with `==` is
+    /// refused there, so it is refused here.
+    fn while_statement(&mut self) -> Result<(), String> {
+        use crate::lowering::Op;
+        self.word("while")?;
+        self.punct('(')?;
+        let mark = self.ops.len();
+        self.condition()?;
+        let cond = self.ops.split_off(mark);
+        self.punct(')')?;
+        let body = self.block()?;
+        self.ops.push(Op::While { cond, body });
+        Ok(())
+    }
+
+    /// One statement: a `const`, a `let`, an `if`, a `while`, an assignment
+    /// or a `print`.
     fn statement(&mut self) -> Result<(), String> {
         use crate::lowering::Op;
-        // `const NAME = EXPR;` - ArkTS insists on `const` or `let`, and
-        // nothing here reassigns, so `const` is the honest one to read.
-        if matches!(self.peek(), Some(Token::Word(w)) if w == "const") {
+        // `const NAME = EXPR;` and `let NAME = EXPR;` - ArkTS insists on one
+        // of the two, and BOTH ARE READ NOW WITH THE DIFFERENCE KEPT: a
+        // `const` cannot be assigned to, which TypeScript reports by name, so
+        // the assignment below refuses it rather than writing the slot.
+        //
+        // NO TYPE ANNOTATION HERE. `let n: number = 0` is G-07 and G-09 in
+        // the gap register - the front end does not read `:` at all yet - and
+        // this reads the inferred form, which is what ArkTS does with a local
+        // bound to a literal.
+        let binding = match self.peek() {
+            Some(Token::Word(w)) if w == "const" => Some(false),
+            Some(Token::Word(w)) if w == "let" => Some(true),
+            _ => None,
+        };
+        if let Some(is_let) = binding {
+            let keyword = if is_let { "let" } else { "const" };
             self.at += 1;
             let name = match self.peek().cloned() {
                 Some(Token::Word(n)) => {
@@ -317,7 +366,7 @@ subset compares text and nothing else"
                 }
                 other => {
                     return Err(format!(
-                        "`const` wants a name, found {}",
+                        "`{keyword}` wants a name, found {}",
                         crate::tokens::describe(other.as_ref())
                     ))
                 }
@@ -327,12 +376,52 @@ subset compares text and nothing else"
             if matches!(self.peek(), Some(Token::Punct(';'))) {
                 self.at += 1;
             }
+            if is_let {
+                self.mutable.insert(name.clone());
+            }
             self.vars.insert(name.clone(), ty);
             self.ops.push(Op::Store(name));
             return Ok(());
         }
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
+            return self.while_statement();
+        }
+        // `NAME = EXPR;` - AN ASSIGNMENT, which writes the local's slot again.
+        //
+        // AND IT DOES NOT COERCE. ArkTS's `+` converts - that is what tells
+        // this row from Python's - but an assignment is not an operator: `n`
+        // bound to a number and assigned a string changes the variable's type
+        // in TypeScript, which this subset's two types cannot express, so it
+        // is refused by name rather than silently storing the other kind.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.vars.contains_key(&w)
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')))
+                && !matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                if !self.mutable.contains(&w) {
+                    return Err(format!(
+                        "`{w}` is a `const` and cannot be assigned to. ArkTS refuses that too - `let` is the binding that can be"
+                    ));
+                }
+                self.at += 2;
+                let want = self.vars[&w];
+                let ty = self.expr()?;
+                if ty != want {
+                    return Err(format!(
+                        "`{w}` holds a {} and is assigned a {}. This subset has two types and a variable keeps the one it was bound with",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                }
+                self.ops.push(Op::Store(w));
+                return Ok(());
+            }
         }
         self.word("print")?;
         self.punct('(')?;
@@ -365,6 +454,7 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         at: 0,
         ops: Vec::new(),
         vars: std::collections::BTreeMap::new(),
+        mutable: std::collections::BTreeSet::new(),
     };
 
     // TOP LEVEL, like Swift's and unlike the other eight - and ONE STATEMENT
@@ -521,5 +611,27 @@ if (op === \"-\") { print(\"b\"); } else { print(\"c\"); }\n",
         lex("print(\"a\" + 1);").expect("all of it is ArkTS");
         let e = lex("a!").expect_err("`!` is Rust's");
         assert!(e.contains("not a character this reads"), "{e}");
+    }
+
+    /// `let` AND `const`, AND THE DIFFERENCE KEPT. TypeScript refuses an
+    /// assignment to a `const` by name.
+    #[test]
+    fn an_assignment_stores_again_and_a_const_refuses_one() {
+        let p = compile("let n = 0;\nn = 3 + 4;\nprint(\"librarian \" + n);\n")
+            .expect("a `let` and an assignment");
+        p.depth().expect("it balances");
+        assert_eq!(
+            p.ops
+                .iter()
+                .filter(|o| matches!(o, crate::lowering::Op::Store(name) if name == "n"))
+                .count(),
+            2,
+            "the binding and the assignment both store to the one slot: {:?}",
+            p.ops
+        );
+
+        let e = compile("const n = 0;\nn = 3 + 4;\nprint(\"librarian \" + n);\n")
+            .expect_err("a `const` cannot be assigned to");
+        assert!(e.contains("`const`"), "{e}");
     }
 }

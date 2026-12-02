@@ -266,6 +266,13 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
             // holds sixty-four, so `movslq` sign-extends it. Without that the
             // top half is whatever the call left there, and a negative number
             // reads as a large positive one.
+            // AN ASSIGNMENT, THROUGH A REGISTER AND NOT MEMORY TO MEMORY. The
+            // processor has no `mov` between two memory operands, so a slot
+            // reaches a slot in two instructions with %rax between them.
+            RegOp::Move { dst, src } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax\n", slot(*src)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)\n", slot(*dst)));
+            }
             RegOp::StrToInt { dst, src } => {
                 text.push_str(&format!("  movq {}(%rbp), %rdi\n", slot(*src)));
                 text.push_str("  call atoi\n");
