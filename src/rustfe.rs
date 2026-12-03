@@ -29,6 +29,7 @@
 //! ## What it accepts
 //!
 //! ```text
+//! #![allow(...)]           as many as follow, the lint family only
 //! fn main() {
 //!     println!("TEXT {} TEXT", EXPR, ...);
 //!     ... as many as you like
@@ -43,7 +44,13 @@ use crate::tokens::{describe, Token};
 
 /// The punctuation a Rust program in this subset uses. `!` is the one no
 /// other front end here declares.
-pub const PUNCT: &str = "{}();!+-*/%,.:=&";
+///
+/// `#`, `[` AND `]` ARE THE ATTRIBUTE, and `#` is the character G-01 of the
+/// gap register named: it is on line 1 of nearly every real `.rs`, and the
+/// lexer stopped on it before the parser saw anything. The brackets come with
+/// it - an attribute is `#[...]` and there is nothing else in this subset that
+/// indexes.
+pub const PUNCT: &str = "{}();!+-*/%,.:=&#[]<|";
 
 /// Turn Rust source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -162,8 +169,15 @@ impl<'a> Reader<'a> {
                 self.punct(')')?;
                 Ok(v)
             }
+            // `if` IS AN EXPRESSION IN RUST, and this is the only one of the
+            // seven languages where that is true. `let n = if c { 1 } else {
+            // 0 };` is the ordinary way to write it - there is no ternary
+            // operator in the language, because this is it - so a front end
+            // that only knew `if` as a statement could not read the program
+            // G-22 asks for.
+            Some(Token::Word(w)) if w == "if" => self.if_expression(),
             other => Err(format!(
-                "expected a literal or `(`, found {}",
+                "expected a literal, `(` or `if`, found {}",
                 describe(other.as_ref())
             )),
         }
@@ -220,7 +234,14 @@ subset cannot make"
         Ok(())
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `+` and `-`, the loosest arithmetic and no longer the top.
+    ///
+    /// FIVE RUNGS SIT ABOVE THIS SINCE G-22, in Rust's order: `&&`, then the
+    /// comparisons, then `|`, then `&`, then `<<`. Rust puts the bit
+    /// operators BETWEEN the arithmetic and the comparisons, where Go puts
+    /// them inside the arithmetic and Swift puts `<<` above `*` - three
+    /// languages that share one encoder and disagree about this.
+    fn additive(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.term()?;
         loop {
             let op = match self.peek() {
@@ -243,6 +264,273 @@ subset cannot make"
         Ok((a, ta))
     }
 
+    /// `<<`, tighter than `&` and looser than `+`.
+    ///
+    /// TWO CHARACTERS HANDED OVER SEPARATELY, so both are looked at before
+    /// either is taken - a lone `<` is the comparison three rungs up.
+    fn shift(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.additive()?;
+        while matches!(self.peek(), Some(Token::Punct('<')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('<')))
+        {
+            self.at += 2;
+            let (b, tb) = self.additive()?;
+            self.ints(ta, tb, '<')?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Shl { dst, a, b });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `&`, the bitwise one, which in Rust is TIGHTER than `==`.
+    ///
+    /// AND IT LOOKS AT THE SECOND CHARACTER FIRST, because `&&` is two of
+    /// these - and because a single `&` in this language is also the
+    /// reference operator, which `primary` reads where an operand is
+    /// expected rather than where an operator is.
+    fn bitand(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.shift()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && !matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 1;
+            let (b, tb) = self.shift()?;
+            self.ints(ta, tb, '&')?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::And { dst, a, b });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `|`, looser than `&` and tighter than a comparison.
+    fn bitor(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.bitand()?;
+        loop {
+            if !matches!(self.peek(), Some(Token::Punct('|'))) {
+                return Ok((a, ta));
+            }
+            if matches!(self.t.get(self.at + 1), Some(Token::Punct('|'))) {
+                return Err("`||` is not read here. `&&` is, and so is the \
+bitwise `|` - the short-circuiting or is named rather than mis-parsed as two \
+bitwise ones"
+                    .into());
+            }
+            self.at += 1;
+            let (b, tb) = self.bitand()?;
+            self.ints(ta, tb, '|')?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Or { dst, a, b });
+            a = dst;
+            ta = Ty::Int;
+        }
+    }
+
+    /// `==` or `<`, and AT MOST ONE OF THEM - which is Rust's own rule.
+    ///
+    /// THE COMPARISON OPERATORS ARE NON-ASSOCIATIVE IN RUST: `a < b < c` is
+    /// a syntax error there, with a message suggesting brackets. So refusing
+    /// a second one is reading the language rather than declining to.
+    fn comparison(&mut self) -> Result<(Reg, Ty), String> {
+        let (a, ta) = self.bitor()?;
+        // `!=` IS `!` AND ONE `=`, against two for `==`, which is the only
+        // thing about it that needs care in this reader.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')));
+        let equals = match self.peek() {
+            Some(Token::Punct('=')) => true,
+            Some(Token::Punct('!')) if negated => true,
+            Some(Token::Punct('<')) => false,
+            _ => return Ok((a, ta)),
+        };
+        if negated {
+            self.at += 1;
+        }
+        self.at += 1;
+        if equals && !negated {
+            self.punct('=').map_err(|e| {
+                format!("a single `=` is an assignment and not a comparison, and {e}")
+            })?;
+        }
+        let (b, tb) = self.bitor()?;
+        if !equals {
+            self.ints(ta, tb, '<')?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Lt { dst, a, b });
+            if matches!(self.peek(), Some(Token::Punct('<'))) {
+                return Err("two `<` in a row round three operands. Rust's \
+comparison operators are non-associative, so this is a syntax error there \
+too - refused rather than read left to right"
+                    .into());
+            }
+            return Ok((dst, Ty::Int));
+        }
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::EqInt { dst, a, b });
+            return self.negate(dst, negated);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err("`==` is given something that is not a string slice. \
+This subset compares text and nothing else"
+                .into());
+        }
+        let dst = self.fresh()?;
+        self.ops.push(RegOp::EqStr { dst, a, b });
+        self.negate(dst, negated)
+    }
+
+    /// Turn the comparison in `dst` into its opposite, for `!=`.
+    ///
+    /// THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and the register form
+    /// grew no operation for it. The comparison leaves 1 or 0, and `x == 0`
+    /// over that is exactly `!x` - exact rather than close, because there are
+    /// no other values for it to get wrong. The alternative was a `Ne` in
+    /// both shapes plus four more opcode numbers to confirm against four
+    /// machines; instructions that are already encoded and already run cost
+    /// less and can be checked on the page.
+    ///
+    /// THREE INSTRUCTIONS HERE AND TWO ON THE STACK SIDE, because the zero
+    /// needs a register to live in - which is the same difference between the
+    /// two shapes that every other operation shows.
+    fn negate(&mut self, dst: Reg, yes: bool) -> Result<(Reg, Ty), String> {
+        if !yes {
+            return Ok((dst, Ty::Int));
+        }
+        let zero = self.fresh()?;
+        self.ops.push(RegOp::Int { dst: zero, value: 0 });
+        let flipped = self.fresh()?;
+        self.ops.push(RegOp::EqInt { dst: flipped, a: dst, b: zero });
+        Ok((flipped, Ty::Int))
+    }
+
+    /// `&&`, the top of the ladder - AND ON THIS SIDE IT IS JUMPS.
+    ///
+    /// THE REGISTER FORM CARRIES NO SHORT-CIRCUIT OPERATION, deliberately:
+    /// that shape's control flow is labels and jumps, so a front end writing
+    /// one writes them, where the stack form has
+    /// [`crate::lowering::Op::AndAlso`] because its control flow is
+    /// structured.
+    ///
+    /// THE DESTINATION IS WRITTEN BEFORE THE FIRST JUMP.
+    /// [`RegisterProgram::check`] refuses a register written only on a path a
+    /// jump can skip, and the short-circuiting path skips everything after
+    /// the test - so the zero goes down first and the one overwrites it when
+    /// both operands held.
+    ///
+    /// AND THE RIGHT OPERAND'S OPERATIONS GO AFTER THE JUMP, which is the
+    /// whole point of the operator: `n != 0 && 7 / n == 1` divides only when
+    /// the divisor is not zero, and on this side a wrong order is a processor
+    /// fault rather than a wrong answer.
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.comparison()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 2;
+            if ta != Ty::Int {
+                return Err("the left side of `&&` is not a `bool`. Rust has \
+no conversion to one, so this does not compile there either"
+                    .into());
+            }
+            let dst = self.fresh()?;
+            let end = self.label();
+            self.flush();
+            self.out.push(RegOp::Int { dst, value: 0 });
+            self.out.push(RegOp::JumpIfZero { cond: a, to: end });
+            let (b, tb) = self.comparison()?;
+            if tb != Ty::Int {
+                return Err("the right side of `&&` is not a `bool`".into());
+            }
+            self.flush();
+            self.out.push(RegOp::JumpIfZero { cond: b, to: end });
+            self.out.push(RegOp::Int { dst, value: 1 });
+            self.out.push(RegOp::Label(end));
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `if COND { EXPR } else { EXPR }` - the language's conditional
+    /// expression, and the reason it has no ternary operator.
+    ///
+    /// BOTH ARMS ARE REQUIRED AND BOTH LEAVE THE SAME TYPE, which is Rust's
+    /// rule: an `if` with no `else` has type `()` and cannot be the value of
+    /// a `let`, and two arms of different types is the error `rustc` reports
+    /// as `if and else have incompatible types`.
+    ///
+    /// AN ARM IS `{ EXPR }` AND NOT A BLOCK OF STATEMENTS. Rust's arms are
+    /// blocks whose tail expression is the value; reading statements before
+    /// that tail is a thing this subset does not do, and an arm that starts
+    /// with one gets the expression reader's own refusal naming what it
+    /// found.
+    ///
+    /// THE DESTINATION IS ZEROED BEFORE THE BRANCH, AND THAT STORE IS DEAD.
+    /// Exactly one arm runs, so the zero is overwritten on every path - and
+    /// it is here because [`RegisterProgram::check`] reasons about one write
+    /// at a time: both of the arms' writes sit on a path a jump can skip, so
+    /// neither of them alone satisfies a read after the branch, and the check
+    /// refuses the program. The alternative was teaching that check to reason
+    /// over paths, which would have meant loosening the guard that catches
+    /// reading a register nothing wrote - a real failure this shape can have
+    /// and the stack form cannot. One dead instruction is the cheaper of the
+    /// two, and what makes the program right is this function's own shape
+    /// rather than the check.
+    fn if_expression(&mut self) -> Result<(Reg, Ty), String> {
+        self.word("if")?;
+        // ANYTHING ALREADY STAGED BELONGS BEFORE THE BRANCH. An `if` can sit
+        // inside a larger expression, and its operands' operations are in
+        // `ops` waiting to be flushed - so they go out first, in the order
+        // they were written.
+        self.flush();
+        let dst = self.fresh()?;
+        let other = self.label();
+        let end = self.label();
+        let cond = self.condition()?;
+        self.out.push(RegOp::Int { dst, value: 0 });
+        self.out.push(RegOp::JumpIfZero { cond, to: other });
+        let (a, ta) = self.arm("the `if`")?;
+        self.out.push(RegOp::Move { dst, src: a });
+        self.out.push(RegOp::Jump { to: end });
+        self.out.push(RegOp::Label(other));
+        self.word("else").map_err(|e| {
+            format!(
+                "an `if` used as a value needs an `else`: without one its \
+type is `()` in Rust and there is nothing to bind. {e}"
+            )
+        })?;
+        let (b, tb) = self.arm("the `else`")?;
+        if ta != tb {
+            return Err(format!(
+                "the `if` leaves a {} and the `else` leaves a {}. Rust \
+refuses that too - `if and else have incompatible types`",
+                name_of(ta),
+                name_of(tb)
+            ));
+        }
+        self.out.push(RegOp::Move { dst, src: b });
+        self.out.push(RegOp::Label(end));
+        Ok((dst, ta))
+    }
+
+    /// One arm of an `if` expression: `{ EXPR }`.
+    fn arm(&mut self, which: &str) -> Result<(Reg, Ty), String> {
+        self.punct('{')
+            .map_err(|e| format!("{which} arm of a conditional wants `{{`, and {e}"))?;
+        let v = self.expr()?;
+        self.flush();
+        self.punct('}')
+            .map_err(|e| format!("{which} arm holds one expression, and {e}"))?;
+        Ok(v)
+    }
+
     /// Move the statement's expression operations into the program.
     ///
     /// `std::mem::take` RATHER THAN A DRAIN, because draining one field into
@@ -252,38 +540,21 @@ subset cannot make"
         self.out.extend(taken);
     }
 
-    /// `A == B` on two string slices, leaving 1 or 0 in a register.
+    /// What an `if` or a `while` tests, left in a register.
     ///
-    /// `==` ON `&str` COMPARES TEXT IN RUST, as it does in Kotlin and Python
-    /// and does NOT in Java - where it compares references and
-    /// [`crate::java`] refuses it by name. One operator, four languages,
-    /// three different answers about what it means.
+    /// ANY EXPRESSION THAT LEAVES A `bool`, which is Rust's rule and wider
+    /// than what this read before G-22: one `==` and nothing else.
     fn condition(&mut self) -> Result<Reg, String> {
         self.ops.clear();
         let (a, ta) = self.expr()?;
-        for _ in 0..2 {
-            self.punct('=')
-                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
-        }
-        let (b, tb) = self.expr()?;
-        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
-        // comparing numbers is `cmpq` and comparing text is a call to
-        // `strcmp`.
-        if ta == Ty::Int && tb == Ty::Int {
-            let dst = self.fresh()?;
-            self.flush();
-            self.out.push(RegOp::EqInt { dst, a, b });
-            return Ok(dst);
-        }
-        if ta != Ty::Str || tb != Ty::Str {
-            return Err("`==` is given something that is not a string slice. \
-This subset compares text and nothing else"
+        if ta != Ty::Int {
+            return Err("a condition leaves a string slice and the test wants \
+a `bool`. Rust has no conversion between them, so this does not compile there \
+either"
                 .into());
         }
-        let dst = self.fresh()?;
         self.flush();
-        self.out.push(RegOp::EqStr { dst, a, b });
-        Ok(dst)
+        Ok(a)
     }
 
     /// `{ ... }` - statements until the brace closes.
@@ -361,6 +632,10 @@ This subset compares text and nothing else"
 
     /// One statement.
     fn statement(&mut self) -> Result<(), String> {
+        // AN ATTRIBUTE CAN SIT ON A STATEMENT TOO - `#[allow(unused)] let x =
+        // 1;` is legal Rust - so the same reader runs here and at the top of
+        // the file. One call, both positions.
+        self.attributes()?;
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
         }
@@ -603,6 +878,82 @@ This subset compares text and nothing else"
         self.println()
     }
 
+    /// `#[NAME]`, `#[NAME(...)]` and the inner `#![...]`, as many as follow.
+    ///
+    /// ONLY THE LINT FAMILY IS READ, AND EVERY OTHER ATTRIBUTE IS REFUSED BY
+    /// NAME. An attribute is not decoration: `#[cfg(unix)]` DELETES the item it
+    /// is on when the predicate is false, `#[derive(Clone)]` WRITES an impl
+    /// that was not in the file, `#[no_mangle]` changes the symbol the linker
+    /// sees, and `#[inline]` asks an optimiser this tree has not got (G-16).
+    /// Reading any of those as nothing would compile a different program from
+    /// the one on the page - which is the one thing this chain of front ends
+    /// will not do.
+    ///
+    /// WHY THE LINT FAMILY IS DIFFERENT, AND IT IS NOT A LOOPHOLE.
+    /// `#[allow(unused)]` adjusts which DIAGNOSTICS a compiler emits; it
+    /// changes no code, no symbol and no item. This compiler emits no
+    /// diagnostics at all - G-37 of the register is exactly that - so there is
+    /// nothing for the attribute to adjust and its honest effect here is
+    /// nothing. That is a different statement from `-Wall` being accepted and
+    /// ignored, which G-38 is about: that flag PROMISES warnings and gives
+    /// none, where this one asks for fewer and there are none to begin with.
+    fn attributes(&mut self) -> Result<(), String> {
+        while matches!(self.peek(), Some(Token::Punct('#'))) {
+            self.at += 1;
+            // `#![...]` IS THE INNER FORM, which applies to the enclosing item
+            // rather than the next one - the crate, at the top of a file, which
+            // is where most of them are. The `!` is the same character
+            // `println!` ends with and there is no ambiguity: this one follows
+            // a `#`.
+            if matches!(self.peek(), Some(Token::Punct('!'))) {
+                self.at += 1;
+            }
+            self.punct('[')
+                .map_err(|e| format!("`#` opens an attribute, and {e}"))?;
+            let name = self.binding("an attribute")?;
+            if !matches!(
+                name.as_str(),
+                "allow" | "deny" | "warn" | "forbid" | "expect"
+            ) {
+                return Err(format!(
+                    "`#[{name}]` is not an attribute this front end reads. \
+The lint family - `allow`, `deny`, `warn`, `forbid`, `expect` - changes which \
+diagnostics a compiler emits and this one emits none, so reading those as \
+nothing is honest. Every other attribute changes the program: `cfg` removes \
+the item, `derive` writes an impl the file does not contain, `no_mangle` \
+renames the symbol, `inline` asks for an optimiser. Skipping one would \
+compile something other than what is written"
+                ));
+            }
+            // THE ARGUMENT LIST, WHATEVER IS IN IT, read as balanced
+            // parentheses. A lint name can be a path - `allow(clippy::all)` -
+            // and what is inside has no meaning here beyond being matched, so
+            // counting the brackets is the whole of the job.
+            if matches!(self.peek(), Some(Token::Punct('('))) {
+                let mut depth = 0i32;
+                loop {
+                    match self.peek() {
+                        Some(Token::Punct('(')) => depth += 1,
+                        Some(Token::Punct(')')) => depth -= 1,
+                        None => {
+                            return Err("an attribute's argument list is \
+opened and never closed"
+                                .into())
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            self.punct(']')
+                .map_err(|e| format!("an attribute is `#[...]`, and {e}"))?;
+        }
+        Ok(())
+    }
+
     /// A name, or an error naming what wanted one.
     fn binding(&mut self, what: &str) -> Result<String, String> {
         match self.peek().cloned() {
@@ -710,6 +1061,11 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         labels: 0,
     };
 
+    // THE ATTRIBUTES AT THE TOP OF THE FILE, before anything else is read:
+    // `#![allow(...)]` applies to the crate and `#[allow(...)]` to the `fn`
+    // below, and both are written here. This is the position G-01 of the
+    // register is about - line 1 of nearly every real `.rs`.
+    r.attributes()?;
     r.word("fn")?;
     r.word("main")?;
     r.punct('(')?;
@@ -760,6 +1116,66 @@ pub const DEMO: &str = "fn main() {\n    println!(\"librarian {}\", 3 + 4);\n}\n
 mod tests {
     use super::*;
 
+    /// THE EVERYDAY OPERATORS, AND `if` AS AN EXPRESSION - which is why this
+    /// row's Rust program looks different from the other six: the language
+    /// has no ternary operator because this IS it.
+    ///
+    /// AND THE SHORT-CIRCUIT IS JUMPS HERE RATHER THAN AN OPERATION. The
+    /// register form carries no `AndAlso`, so what this asserts is that the
+    /// program `check` accepts came out - which is the thing that would be
+    /// wrong if the destination were written after the first jump.
+    #[test]
+    fn the_everyday_operators_and_an_if_that_is_an_expression() {
+        let p = compile(r#"fn main() {
+    let n = if 3 < 4 && (3 & 1) == 1 { (3 | 4) + ((1 << 3) - 8) } else { 0 };
+    println!("librarian {}", n);
+}
+"#)
+            .expect("the operators row's own program");
+        p.check().expect("every operand is written before it is read");
+        for want in ["Lt", "And", "Or", "Shl"] {
+            assert!(
+                p.ops.iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+        // THREE MOVES: one per arm of the `if`, and one more for the `let`
+        // that binds its value. The two arms are what make the `if` an
+        // expression rather than a statement, and they write the SAME
+        // register - which is what makes the two paths one value as far as
+        // everything after the branch is concerned.
+        assert_eq!(
+            p.ops.iter().filter(|o| matches!(o, RegOp::Move { .. })).count(),
+            3,
+            "{:?}",
+            p.ops
+        );
+        // AND THE ANSWER IS NOT IN THE PROGRAM.
+        assert!(!p.ops.iter().any(|o| matches!(o, RegOp::Int { value, .. } if *value == 7)));
+
+        // AN `if` USED AS A VALUE NEEDS ITS `else`, which is Rust's rule: a
+        // one-armed `if` has type `()` and there is nothing to bind.
+        let e = compile("fn main() {
+ let n = if 3 < 4 { 7 };
+ println!(\"{}\", n);
+}
+")
+            .expect_err("no else");
+        assert!(e.contains("needs an `else`"), "{e}");
+
+        // AND BOTH ARMS LEAVE THE SAME TYPE.
+        let e = compile(
+            "fn main() {
+ let n = if 3 < 4 { 7 } else { \"a\" };
+ println!(\"{}\", n);
+}
+",
+        )
+        .expect_err("two types");
+        assert!(e.contains("incompatible types"), "{e}");
+    }
+
     #[test]
     fn the_demo_compiles_and_the_format_comes_from_the_programmer() {
         let p = compile(DEMO).expect("the demo is in the subset");
@@ -797,10 +1213,22 @@ mod tests {
 
     /// `!` is Rust's and no other front end here declares it.
     #[test]
-    fn the_bang_belongs_to_this_language_alone() {
+    fn the_attribute_sigil_belongs_to_this_language_alone() {
+        // THIS TEST USED TO BE ABOUT `!` AND IS NOT ANY MORE. The bang was
+        // Rust's alone while `println!` was the only thing using one; G-22
+        // gave four of the other six `!=`, so four more lexers read the
+        // character now and the old claim is simply false. What is still
+        // Rust's alone here is `#`, the attribute sigil: Python's `#` opens
+        // a comment and never reaches a parser, and no other front end
+        // declares it.
+        lex("#[allow(unused)]").expect("Rust has it");
+        crate::go::lex("#[allow(unused)]").expect_err("Go does not");
+        crate::java::lex("#[allow(unused)]").expect_err("Java does not");
+        crate::arkts::lex("#[allow(unused)]").expect_err("ArkTS does not");
+        // And the bang is four languages' now, which is what changed.
         lex("a!").expect("Rust has it");
-        crate::go::lex("a!").expect_err("Go does not");
-        crate::java::lex("a!").expect_err("Java does not");
+        crate::go::lex("a != b").expect("Go's inequality");
+        crate::java::lex("a != b").expect("Java's inequality");
     }
 
     #[test]
@@ -893,6 +1321,59 @@ println!(\"b\");\n } else {\n println!(\"c\");\n }\n}\n",
         assert!(e.contains("expected `)`"), "{e}");
         let e = compile("fn main() { println!(1); }").expect_err("no format literal");
         assert!(e.contains("format literal first"), "{e}");
+    }
+
+    /// `#` IS THE CHARACTER G-01 OF THE REGISTER NAMED, and the lexer stopped
+    /// on it - so a file whose first line was an attribute got no further than
+    /// its first line.
+    ///
+    /// WHAT IS ASSERTED IS THE SPLIT, not that attributes are swallowed: the
+    /// lint family is read because it changes diagnostics this compiler does
+    /// not emit, and every other attribute is refused BY NAME because it
+    /// changes the program.
+    #[test]
+    fn the_lint_attributes_are_read_and_every_other_one_is_refused_by_name() {
+        let p = compile(
+            "#[allow(unused)]\nfn main() {\n    println!(\"librarian {}\", 3 + 4);\n}\n",
+        )
+        .expect("an attribute on the function");
+        p.check().expect("balanced");
+        assert!(
+            p.ops.iter().any(|o| matches!(o, RegOp::Add { .. })),
+            "the attribute swallowed the program: {:?}",
+            p.ops
+        );
+
+        // THE INNER FORM, at the top of the file, which is where most of them
+        // are - and several of them, which is also ordinary.
+        compile(
+            "#![allow(dead_code)]\n#![deny(clippy::all)]\n#[warn(unused)]\nfn main() {\n    println!(\"a\");\n}\n",
+        )
+        .expect("inner and outer, and a path inside the parentheses");
+
+        // ON A STATEMENT, which Rust allows too.
+        compile("fn main() {\n    #[allow(unused)]\n    let n = 1;\n    println!(\"{}\", n);\n}\n")
+            .expect("an attribute on a statement");
+
+        // AND THE ONES THAT CHANGE THE PROGRAM ARE NAMED. Each of these would
+        // be silent if it were skipped, and each would compile something other
+        // than the file.
+        for attribute in ["cfg(unix)", "derive(Clone)", "no_mangle", "inline"] {
+            let e = compile(&format!(
+                "#[{attribute}]\nfn main() {{\n    println!(\"a\");\n}}\n"
+            ))
+            .expect_err("that one changes the program");
+            assert!(
+                e.contains("is not an attribute this front end reads"),
+                "{attribute}: {e}"
+            );
+        }
+
+        // AN UNCLOSED ATTRIBUTE IS REFUSED rather than read to the end of the
+        // file.
+        let e = compile("#[allow(unused]\nfn main() { println!(\"a\"); }\n")
+            .expect_err("the bracket never closes");
+        assert!(e.contains("never closed") || e.contains("`#[...]`"), "{e}");
     }
 
     /// AN ASSIGNMENT WRITES THE VARIABLE'S OWN REGISTER, and a binding

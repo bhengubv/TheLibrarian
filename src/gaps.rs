@@ -85,49 +85,86 @@ pub const GAPS: &[Gap] = &[
     Gap {
         id: "G-01",
         section: "the front ends",
-        says: "the Rust front end stops on `#`, the attribute sigil, on line 1 of any real file",
+        says: "the Rust front end READS ITS ATTRIBUTE SIGIL as of 2026-12-03 and still cannot \
+read a real file. It used to stop on `#` on line 1; a median-sized .rs from the corpus - \
+craft-libs' geometry.rs, 5,400 bytes - now stops on `>`, the generic bracket. What went in is a \
+SPLIT rather than an attribute reader: the lint family `allow`, `deny`, `warn`, `forbid`, \
+`expect` is read, because all it changes is which diagnostics a compiler emits and this one \
+emits none (G-37), and every other attribute is refused BY NAME because it changes the program - \
+`cfg` deletes the item, `derive` writes an impl the file does not contain, `no_mangle` renames \
+the symbol, `inline` asks for an optimiser (G-16)",
         probe: "`emit rust` over a median-sized .rs from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-02",
         section: "the front ends",
-        says: "the Swift front end stops on `@`, the attribute sigil",
+        says: "the Swift front end stops on `@`, the attribute sigil, and after 2026-12-03 it is \
+the one of the seven still stopping on its own. Swift's `@` goes on a DECLARATION - \
+`@discardableResult` on a func, `@main` on a type - and this subset's Swift program is \
+top-level statements with nothing for one to attach to, so this row sits on top of G-10 rather \
+than beside the other six. Declaring the character and refusing the attribute would move the \
+refusal and close nothing",
         probe: "`emit swift` over a median-sized .swift from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-03",
         section: "the front ends",
-        says: "the Go front end stops on `:`, which is `:=` on nearly every line of real Go",
+        says: "the Go front end READS `:=` as of 2026-12-03 - a short variable declaration, \
+declared and written in one statement with the type inferred from the expression, and storage of \
+its own so a later assignment can write it. A second `:=` on the same name is refused BY NAME, \
+which is what Go does: `no new variables on left side of :=`. The row stays open and CANNOT BE \
+ASKED on this corpus - there is no real Go tree in it at all, which is G-08",
         probe: "`emit go` over a median-sized .go from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-04",
         section: "the front ends",
-        says: "the Java front end stops on `@`, the annotation sigil",
+        says: "the Java front end READS `@` as of 2026-12-03, on the type and on the method, and \
+the line it draws is RETENTION: `@SuppressWarnings` is read because it is RetentionPolicy.SOURCE \
+- it asks for fewer diagnostics and this compiler emits none (G-37) - and every other annotation \
+is refused BY NAME, because the rest are in the class file and read at run time while nothing \
+here writes an annotation at all (G-45), and `@Override` is a check with no supertype in this \
+subset to check against. The row stays open and CANNOT BE ASKED on this corpus - there is no \
+real Java tree in it, which is G-08",
         probe: "`emit java` over a median-sized .java from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-05",
         section: "the front ends",
-        says: "the Kotlin front end stops on `:`, the type annotation",
+        says: "the Kotlin front end READS `: Int` and `: String` as of 2026-12-03, and the \
+annotation is CHECKED against the initialiser rather than believed - `val n: String = 4` does \
+not compile in Kotlin, and a front end that recorded the annotation and ignored the expression \
+would print a number through a String slot. It stays optional here because Kotlin infers a \
+local's type and a program may leave it out. The row stays open and CANNOT BE ASKED on this \
+corpus - there is no real Kotlin tree in it, which is G-08",
         probe: "`emit kotlin` over a median-sized .kt from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-06",
         section: "the front ends",
-        says: "the Python front end stops on `\\`, the line continuation",
+        says: "the Python front end READS A TRAILING BACKSLASH as a line continuation as of \
+2026-12-03 and still cannot read a real file. A median-sized .py from the corpus - stubgen.py, \
+7,246 bytes - now stops on `\\u`, a unicode escape inside a string literal, where it used to \
+stop on the continuation. The splice is in the shared lexer and keyed on the layout, so it is \
+read for Python and refused for the other six: a line break carries nothing where a statement \
+ends at `;` or `}`, and `rustc` and `javac` both refuse a backslash there",
         probe: "`emit python` over a median-sized .py from the reference corpus",
         mark: Mark::Measured,
     },
     Gap {
         id: "G-07",
         section: "the front ends",
-        says: "the ArkTS front end stops on `:`, the type annotation",
+        says: "the ArkTS front end READS `: number` and `: string` as of 2026-12-03, checked \
+against the initialiser the same way Kotlin's is. It matters more in this language than in \
+Kotlin: ArkTS took TypeScript's dynamic typing out and requires an annotation where TypeScript \
+infers, so this is not optional style but how a declaration is written - and `number` is only \
+half honoured, because ArkTS's is a double and ours is an integer, which is G-19. The row stays \
+open and CANNOT BE ASKED on this corpus - there is no real ArkTS tree in it, which is G-08",
         probe: "`emit arkts` over a median-sized .ets from the reference corpus",
         mark: Mark::Measured,
     },
@@ -147,8 +184,13 @@ C#, Java, Kotlin, Go or ArkTS, so five of the ten can only be asked about code w
     Gap {
         id: "G-09",
         section: "the front ends",
-        says: "each front end declares only the punctuation its own subset uses, and the subsets \
-leave out the sigil that is on nearly every real line of that language",
+        says: "SIX OF THE SEVEN read their own language's everyday sigil as of 2026-12-03, where \
+on 2026-11-29 none of them did, and the row is open on one: Swift. Rust's `#[allow(...)]`, \
+Java's `@SuppressWarnings`, Go's `:=`, Kotlin's `: Int`, ArkTS's `: number` and Python's \
+trailing backslash all compile and run for `librarian 7`, and so do C's `#define`, C++'s \
+`[[maybe_unused]]` and C#'s `[System.Obsolete]`. Swift's `@` is the one left and it is not a \
+lexer question: the attribute sits on a declaration this subset has not got, so this row waits \
+on G-10 and not on a character",
         probe: "one program per language whose only novelty is that sigil, run for its answer",
         mark: Mark::Measured,
     },
@@ -156,11 +198,12 @@ leave out the sigil that is on nearly every real line of that language",
         id: "G-10",
         section: "the front ends",
         says: "no declarations: one `main` and nothing else - no second function, no class, \
-struct or enum, no imports, no modules, no visibility - and no local initialised from a \
-literal either, which is what the probes turned up: `let mut n = 0` is `expected String, \
-found 0`, and `let n = 0;` in ArkTS is `expected print, found let`. Every front end here \
-reads the shape its own calculator uses - a name bound to the result of a read - and \
-nothing else",
+struct or enum, no imports, no modules, no visibility. The row used to carry a second clause - \
+no local initialised from a literal either, `let mut n = 0` being `expected String, found 0` and \
+`let n = 0;` in ArkTS `expected print, found let` - and THAT HALF CLOSED WITH G-61 on 2026-12-02: \
+all ten take a literal-initialised local now, and six of the seven take a type annotation on it \
+as well. What is left is the declarations proper, and G-02 sits on top of this row because \
+Swift's attribute sigil has no declaration to attach to until it does",
         probe: "one program per language with a second function of its own, called from main",
         mark: Mark::Measured,
     },
@@ -314,10 +357,40 @@ plain program of that language compiled too",
     Gap {
         id: "G-22",
         section: "the code the compiler generates",
-        says: "six arithmetic operations and two comparisons: no ordering comparison, no \
-bitwise operation, no shift and no logical and/or",
-        probe: "one program per language using `<`, `&&`, `&`, `|` and `<<` to reach seven, with \
-the plain program of that language compiled too",
+        says: "CLOSED, measured 2026-12-03: all ten languages compile AND RUN a program \
+built from the everyday operators - `<`, `&&`, `&`, `|`, `<<` and `!=` - and print \
+`librarian 7`. What it took. Both lowered forms gained FOUR operations each and no more: \
+`LtInt`, `AndInt`, `OrInt`, `ShlInt` on the stack side and `Lt`, `And`, `Or`, `Shl` on the \
+register side. `!=` is not a fifth: a comparison leaves 1 or 0 and `x == 0` over that is \
+exactly its opposite, so the inequality is the equality plus a zero test - two instructions \
+that were already encoded, against four more opcode numbers to confirm against four machines. \
+THE LOGICAL AND IS WHERE THE TWO SHAPES PART, and it is the clearest case the split has \
+produced: `a && b` does not evaluate `b` when `a` is false, which is control flow, so the \
+stack form gained `Op::AndAlso` holding its right side - structured, like `Op::If` and \
+`Op::While` - and the register form gained NOTHING, because its control flow is labels and \
+jumps and the three front ends on that side write them. What those three had to get right is \
+that the destination is written BEFORE the first jump, or `check` refuses it as written only \
+on a path a jump can skip - correctly, since the short-circuiting path writes nothing else. \
+EVERY FRONT END NEEDED A PRECEDENCE LADDER AND NO TWO LADDERS ARE THE SAME. Go has five \
+binary levels where Java has ten and puts `|` with `+` and `&` with `*`, so `3 | 4 + 1` is 8 \
+there and 7 in Java. Swift puts `<<` ABOVE `*`, alone among the ten. Kotlin has no bitwise \
+operators at all - `and`, `or` and `shl` are infix FUNCTIONS, binding tighter than a \
+comparison, where Java's `&` binds looser than `==`. Rust needed `if` AS AN EXPRESSION, which \
+is why that row's program has no ternary operator in it: the language has none because this \
+is it. A chain of comparisons is REFUSED BY NAME in all seven, each citing its own language: \
+Python chains them and means `a < b and b < c`, JavaScript reads them left to right and \
+coerces, and Rust, Swift, Go, Java and Kotlin refuse them outright. The row used to read: six \
+arithmetic operations and two comparisons, no ordering comparison, no bitwise operation, no \
+shift and no logical and. `||` is still not read, by name rather than by silence, and the \
+four Ark opcodes were confirmed off `ark_disasm` rather than by the run, because `3 | 4` and \
+`3 ^ 4` are both 7 and a run cannot tell an `or` from an `xor`",
+        probe: "one program per language, all TEN, reaching seven through `<`, `&&`, `&`, \
+`|`, `<<` and `!=`, each compiled AND RUN for `librarian 7`, with the plain program of that \
+language compiled too so the answer names whose cause a refusal is. It writes `!= 0` where \
+`== 1` would have done, because the inequality is lowered as the equality with a zero test \
+over it and a program that never writes one would not ask whether that is right; and it asks \
+the C family although the work was in the other seven, because the row claims ten and a probe \
+over seven cannot say so",
         mark: Mark::Measured,
     },
     // ------------------------------------------------- §4 correctness
@@ -584,9 +657,12 @@ will load it",
         section: "the four containers",
         says: "an Ark record holds methods and nothing else: no fields, literal arrays, \
 annotations, debug information or line number programs, and a code item carries no try blocks",
-        probe: "`emit arkts` over a record with one field - and the front end refuses before \
-the container is reached, which is G-09 standing in front of this row. The answer SAYS SO now, \
-measured the same way `over` measures it rather than left in this sentence for a reader to find",
+        probe: "`emit arkts` over a record with one field - and the front end refuses before the \
+container is reached, with the cause named in the answer rather than left in this sentence. It \
+used to be G-09 standing in front of this row, because a field is written `v: number` and the \
+ArkTS lexer did not read `:`; measured again on 2026-12-03 the colon is read and the refusal is \
+`expected print, found class`, so what stands in front of this row now is a class declaration, \
+which is G-10",
         mark: Mark::Measured,
     },
     Gap {

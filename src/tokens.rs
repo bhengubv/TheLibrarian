@@ -263,6 +263,47 @@ the page"
             out.push(Token::Word(w));
             continue;
         }
+        // A TRAILING BACKSLASH JOINS THIS LINE TO THE NEXT ONE, and it is read
+        // only where a line break is a token - which here means Python.
+        //
+        // WHY IT IS NOT READ FOR THE OTHER SIX. A statement ends at `;` or `}`
+        // in all of them, so a line break carries nothing and a backslash
+        // outside a string is not a continuation but an error - `rustc` and
+        // `javac` both refuse one. Splicing it there would accept a program
+        // those compilers reject, which is the same fault as skipping a
+        // character: the file would compile here and nowhere else.
+        //
+        // C SPLICES TOO and is not this lexer's business: `cc::lex` has its own
+        // reader, trigraphs and all.
+        if c == '\\' && layout == Layout::Indentation {
+            let mut j = i + 1;
+            while j < b.len() && (b[j] == ' ' || b[j] == '\t' || b[j] == '\r') {
+                j += 1;
+            }
+            // THE BACKSLASH HAS TO BE THE LAST THING ON THE LINE, which is
+            // Python's own rule and worth enforcing rather than reading past:
+            // `n = 3 + \ 4` on one line is a syntax error there, and a lexer
+            // that dropped the backslash would compile it.
+            if j >= b.len() {
+                return Err("a backslash at the end of the file continues a \
+line that is not there"
+                    .into());
+            }
+            if b[j] != '\n' {
+                return Err(format!(
+                    "`\\` continues a line and has to be the last character \
+on it; `{}` follows it. Python refuses that too",
+                    b[j]
+                ));
+            }
+            // AND `at_line_start` IS LEFT ALONE, which is the whole of what
+            // makes this a continuation: the next line's indentation is then
+            // ordinary whitespace inside a statement rather than a column to
+            // compare against the block stack. Setting it would open or close
+            // a block in the middle of an expression.
+            i = j + 1;
+            continue;
+        }
         if punct.contains(c) {
             if c == '(' || c == '[' {
                 brackets += 1;
@@ -356,6 +397,45 @@ mod tests {
         // And `#` is not a comment for the others, where it is Rust's
         // attribute sigil and must be refused rather than skipped.
         let e = lex_with("# a", "", Comments::Slashes).expect_err("not declared");
+        assert!(e.contains("not a character this reads"), "{e}");
+    }
+
+    /// A TRAILING BACKSLASH CONTINUES A LINE WHERE THE LINE BREAK IS A TOKEN,
+    /// and is an error where it is not. One rule, two answers, and the
+    /// parameter is what tells them apart - the same shape [`Comments`] has.
+    #[test]
+    fn a_backslash_continues_a_line_in_python_and_is_refused_elsewhere() {
+        // `n = 3 + \` then `4` is ONE logical line, so there is one newline at
+        // the end of it and not two.
+        let t = lex_all(
+            "n = 3 + \\\n    4\nprint(n)\n",
+            "()+-*/=,",
+            Comments::Hash,
+            Layout::Indentation,
+        )
+        .expect("the continuation joins the lines");
+        assert_eq!(
+            t.iter().filter(|x| **x == Token::Newline).count(),
+            2,
+            "one newline per logical line, and there are two: {t:?}"
+        );
+        // AND NO INDENT, which is the part that would be silent: the second
+        // line starts in column 4, and a lexer that counted it would open a
+        // block in the middle of an expression.
+        assert!(
+            !t.contains(&Token::Indent) && !t.contains(&Token::Dedent),
+            "the continued line opened a block: {t:?}"
+        );
+
+        // THE BACKSLASH HAS TO END THE LINE.
+        let e = lex_all("n = 3 + \\ 4\n", "()+-*/=", Comments::Hash, Layout::Indentation)
+            .expect_err("something follows it");
+        assert!(e.contains("last character"), "{e}");
+
+        // AND IN A BRACE LANGUAGE IT IS STILL NOT A CHARACTER THIS READS,
+        // because a line break carries nothing there and `rustc` refuses one
+        // too. Accepting it would compile a file no other compiler takes.
+        let e = lex("let n = 3 + \\\n 4;", "=+;").expect_err("not Python");
         assert!(e.contains("not a character this reads"), "{e}");
     }
 

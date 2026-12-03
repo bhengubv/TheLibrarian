@@ -104,6 +104,21 @@ pub mod op {
     pub const GOTO: u8 = 0xa7;
     /// Branch if the two ints on top of the stack are equal.
     pub const IF_ICMPEQ: u8 = 0x9f;
+    /// Branch if the one UNDER the top is less than the top. The JVM's
+    /// comparing branches read their operands in the order they were pushed,
+    /// so this is `left < right` for a form that pushes the left operand
+    /// first - and `if_icmpgt` with the operands the other way round is the
+    /// same test, which is why getting this wrong produces a program that
+    /// works on equal values and nowhere else.
+    pub const IF_ICMPLT: u8 = 0xa1;
+    /// `iand`. The bitwise one; `&&` is a branch and has no opcode.
+    pub const IAND: u8 = 0x7e;
+    /// `ior`.
+    pub const IOR: u8 = 0x80;
+    /// `ishl`. THE COUNT IS MASKED TO FIVE BITS by the machine, which is the
+    /// JVM's own rule and not this encoder's: shifting an int by 32 is a
+    /// shift by zero there.
+    pub const ISHL: u8 = 0x78;
     /// Push the integer 1. `ICONST_0 + 1`, and spelled out because the
     /// comparison below reads better with both names.
     pub const ICONST_1: u8 = 0x04;
@@ -272,6 +287,9 @@ fn emit(
             Op::MulInt => body.push(op::IMUL),
             Op::DivInt => body.push(op::IDIV),
             Op::RemInt => body.push(op::IREM),
+            Op::AndInt => body.push(op::IAND),
+            Op::OrInt => body.push(op::IOR),
+            Op::ShlInt => body.push(op::ISHL),
             Op::IntToStr => {
                 let m = pool.method_ref(
                     "java/lang/String",
@@ -367,6 +385,45 @@ fn emit(
                 body.push(op::GOTO);
                 body.extend(4i16.to_be_bytes());
                 body.push(op::ICONST_1);
+            }
+            // ORDERING IS THE SAME FOUR INSTRUCTIONS AS EQUALITY WITH ONE
+            // OPCODE CHANGED, which is the shape the stack form predicted:
+            // the JVM has no comparison that leaves an answer, only branches
+            // that read two ints. `if_icmplt` tests the value UNDER the top
+            // against the top, and the form pushes the left operand first, so
+            // this is `left < right` with no reordering.
+            Op::LtInt => {
+                body.push(op::IF_ICMPLT);
+                body.extend(7i16.to_be_bytes());
+                body.push(op::ICONST_0);
+                body.push(op::GOTO);
+                body.extend(4i16.to_be_bytes());
+                body.push(op::ICONST_1);
+            }
+            // A SHORT-CIRCUIT IS THE SAME BYTES AS A BRANCH WHOSE SECOND ARM
+            // IS `iconst_0`, and that is not a coincidence: javac compiles
+            // `a && b` this way too. What differs from [`Op::If`] is the
+            // STACK, not the code - each path leaves one value here where an
+            // arm leaves none - and that difference lives in the form's own
+            // measurement rather than in these bytes.
+            //
+            // NO StackMapTable here either, for the reason the loop below
+            // gives: this encoder writes class version 49, where the
+            // inference verifier merges the two paths itself. Both leave one
+            // int, so there is nothing to merge badly.
+            Op::AndAlso { rhs } => {
+                let if_at = body.len();
+                body.push(op::IFEQ);
+                body.extend([0u8, 0u8]);
+                emit(rhs, body, pool, slots)?;
+                let goto_at = body.len();
+                body.push(op::GOTO);
+                body.extend([0u8, 0u8]);
+                let zero_at = body.len();
+                patch(body, if_at, zero_at)?;
+                body.push(op::ICONST_0);
+                let end_at = body.len();
+                patch(body, goto_at, end_at)?;
             }
             // `ifeq` OVER THE FIRST ARM, `goto` OVER THE SECOND, and both
             // offsets are patched once the arms are written because neither

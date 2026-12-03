@@ -13,44 +13,157 @@ use super::*;
 // line of real code in that language. G-01 to G-07 are one language each
 // because "seven front ends cannot read their own language" is seven
 // different refusals, and a single row would go green the day six were fixed.
+//
+// AND THE PROGRAMS ARE `tools/gaps.sh`'S OWN `sigil:` ROW, CHARACTER FOR
+// CHARACTER. That is a correction made on 2026-12-03, and it is the THIRD time
+// this defect has been taken out of tests written in this file: G-01 asked for
+// `#[derive(Clone)]` over a `struct X;` - a declaration, which is G-10, and a
+// derive, which WRITES an impl the file does not contain - and G-03 called
+// `fmt.Println`, which is an import resolved out of a package and not the `:=`
+// the row is about. Each would have failed under its own id with another row's
+// cause, which is exactly what the audit of 2026-11-29 removed from the shell
+// suite.
+//
+// WHAT THESE ROWS ACTUALLY ASK IS LARGER THAN THE SIGIL, and the register is
+// where that is written: `probe_G_01` to `probe_G_07` take a MEDIAN-SIZED REAL
+// FILE out of somebody else's tree and ask the front end to read it whole.
+//
+// SO EACH TEST ASKS BOTH, IN THAT ORDER, and that is the second correction of
+// 2026-12-03. The sigil went in and six of these tests went green while their
+// rows stayed open, because the test was asking less than the row - and a
+// green test in this module means the gap is closed. `crate::missing` says a
+// narrow question is allowed where cargo cannot reach as far as the shell
+// suite, and here it can reach exactly as far: the corpus is a directory on
+// this machine and reading a file needs no toolchain. There was no reason to
+// ask less, and asking less read as finished work.
+//
+// The sigil half stays because it names the RUNG: a row that fails on the
+// whole file after clearing its sigil is a different sentence from one that
+// never got past line 1, and `tools/gaps.sh`'s own `blame` exists to make
+// that distinction every run.
+
+/// A median-sized real file of the language, the way `real_file` in
+/// `tools/gaps.sh` picks one: documentation and test directories left out,
+/// because a snippet in a tutorial is not what a compiler is for, and the
+/// MEDIAN rather than the largest or the first, so the question is neither a
+/// stub nor the hardest file in the tree.
+fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
+    fn walk(dir: &Path, ext: &str, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                if matches!(name.as_str(), ".git" | "test" | "tests" | "testing")
+                    || name.starts_with("doc")
+                {
+                    continue;
+                }
+                walk(&p, ext, depth + 1, out);
+            } else if p.extension().is_some_and(|x| x == ext) {
+                if let Ok(m) = e.metadata() {
+                    out.push((m.len(), p));
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for app in apps {
+        let d = if *app == "." { root.to_path_buf() } else { root.join(app) };
+        if d.is_dir() {
+            walk(&d, ext, 0, &mut found);
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort();
+    Some(found[found.len() / 2].1.clone())
+}
+
+/// The row's own question: a real file of this language, read whole.
+fn reads_a_real_file(gap: &str, language: &str, ext: &str, apps: &[&str]) {
+    let root = match corpus(gap) {
+        Ok(r) => r,
+        Err(e) => panic!("{e}"),
+    };
+    let Some(f) = median_real_file(&root, ext, apps) else {
+        panic!(
+            "{gap} UNASKED: there is no real {language} tree under {}, so this row can \
+only be asked about code written here - which is G-08's own row and the shape of every \
+false green this project has had",
+            root.display()
+        );
+    };
+    let src = match std::fs::read_to_string(&f) {
+        Ok(s) => s,
+        Err(e) => panic!("{gap} UNASKED: {} would not read: {e}", f.display()),
+    };
+    if let Err(e) = front_end(language, &src) {
+        panic!(
+            "{gap}: {} ({} bytes) - {}",
+            f.file_name().unwrap_or_default().to_string_lossy(),
+            src.len(),
+            first_line(&e)
+        );
+    }
+}
 
 #[test]
 fn g_01_the_rust_front_end_reads_an_attribute() {
     let e = front_end(
         "rust",
-        "#[derive(Clone)]\nstruct X;\nfn main() {\n    println!(\"librarian {}\", 3 + 4);\n}\n",
+        "#[allow(unused)]\nfn main() {\n    println!(\"librarian {}\", 3 + 4);\n}\n",
     );
     assert!(
         e.is_ok(),
         "G-01: `#` is the attribute sigil and it is on line 1 of nearly every real .rs: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-01", "rust", "rs", &["craft-libs", "craft-launcher"]);
 }
 
+/// THE ONE SIGIL WITH NOTHING TO ATTACH TO. Swift's `@` goes on a
+/// DECLARATION - `@discardableResult` on a func, `@main` on a type - and this
+/// subset's Swift program is top-level statements with no declaration in it.
+/// So unlike the other six this row cannot be asked without G-10, and the
+/// program below is the shell suite's own rather than something smaller that
+/// would pretend otherwise.
 #[test]
 fn g_02_the_swift_front_end_reads_an_attribute() {
     let e = front_end(
         "swift",
-        "@inline(__always) func f() -> Int { return 3 + 4 }\nprint(\"librarian\", f())\n",
+        "@discardableResult\nfunc seven() -> Int {\n    return 3 + 4\n}\nprint(\"librarian\", seven())\n",
     );
     assert!(
         e.is_ok(),
-        "G-02: `@` is Swift's attribute sigil: {}",
+        "G-02: `@` is Swift's attribute sigil, and it sits on a declaration - so this row \
+is on top of G-10: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-02", "swift", "swift", &["xtool"]);
 }
 
 #[test]
 fn g_03_the_go_front_end_reads_a_short_variable_declaration() {
     let e = front_end(
         "go",
-        "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tn := 3 + 4\n\tfmt.Println(\"librarian\", n)\n}\n",
+        "package main\n\nfunc main() {\n\tn := 3 + 4\n\tprint(\"librarian \", n)\n}\n",
     );
     assert!(
         e.is_ok(),
         "G-03: `:=` is on nearly every line of real Go: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-03", "go", "go", &["."]);
 }
 
 #[test]
@@ -64,6 +177,7 @@ fn g_04_the_java_front_end_reads_an_annotation() {
         "G-04: `@` is Java's annotation sigil: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-04", "java", "java", &["."]);
 }
 
 #[test]
@@ -77,6 +191,7 @@ fn g_05_the_kotlin_front_end_reads_a_type_annotation() {
         "G-05: `:` is Kotlin's type annotation: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-05", "kotlin", "kt", &["."]);
 }
 
 #[test]
@@ -87,6 +202,7 @@ fn g_06_the_python_front_end_reads_a_line_continuation() {
         "G-06: `\\` continues a line, and `\\u` in a string is the same lexer: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-06", "python", "py", &["AnyPS5", "re2"]);
 }
 
 #[test]
@@ -100,6 +216,7 @@ fn g_07_the_arkts_front_end_reads_a_type_annotation() {
         "G-07: `:` is ArkTS's type annotation: {}",
         first_line(&e.unwrap_err())
     );
+    reads_a_real_file("G-07", "arkts", "ets", &["."]);
 }
 
 /// THE TEST SET IS A GAP TOO, and this is the one row whose subject is the
@@ -165,10 +282,10 @@ fn g_09_every_front_end_reads_its_own_languages_everyday_sigil() {
         ("c", "#define SEVEN (3 + 4)\nint main(void) { return SEVEN == 7 ? 0 : 1; }\n"),
         ("c++", "[[maybe_unused]] static int f() { return 3 + 4; }\nint main() { return f() == 7 ? 0 : 1; }\n"),
         ("c#", "[System.Obsolete]\nclass T { static int Main() { return 3 + 4 == 7 ? 0 : 1; } }\n"),
-        ("rust", "#[derive(Clone)]\nstruct X;\nfn main() { println!(\"librarian {}\", 3 + 4); }\n"),
-        ("swift", "@inline(__always) func f() -> Int { return 3 + 4 }\nprint(\"librarian\", f())\n"),
-        ("go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tn := 3 + 4\n\tfmt.Println(\"librarian\", n)\n}\n"),
-        ("java", "public class T {\n    @SuppressWarnings(\"unused\")\n    public static void main(String[] a) { System.out.println(\"librarian \" + (3 + 4)); }\n}\n"),
+        ("rust", "#[allow(unused)]\nfn main() {\n    println!(\"librarian {}\", 3 + 4);\n}\n"),
+        ("swift", "@discardableResult\nfunc seven() -> Int {\n    return 3 + 4\n}\nprint(\"librarian\", seven())\n"),
+        ("go", "package main\n\nfunc main() {\n\tn := 3 + 4\n\tprint(\"librarian \", n)\n}\n"),
+        ("java", "@SuppressWarnings(\"unused\")\npublic class G {\n    public static void main(String[] args) {\n        System.out.println(\"librarian \" + (3 + 4));\n    }\n}\n"),
         ("kotlin", "fun main() {\n    val n: Int = 3 + 4\n    println(\"librarian \" + n)\n}\n"),
         ("arkts", "let n: number = 3 + 4;\nprint(\"librarian \" + n);\n"),
         ("python", "n = 3 + \\\n    4\nprint(\"librarian \" + str(n))\n"),

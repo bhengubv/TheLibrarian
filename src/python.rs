@@ -57,7 +57,7 @@ use crate::tokens::Token;
 /// SAME-LINE body rather than an indented block - see the note on
 /// indentation in the module header, which is the one Python feature this
 /// subset still does not have.
-pub const PUNCT: &str = "()+-*/%,.=:";
+pub const PUNCT: &str = "()+-*/%,.=:<&|!";
 
 /// Turn Python source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -255,7 +255,16 @@ operator between them",
         Ok(left)
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `+` and `-`, which bind tighter than every operator added for G-22
+    /// and looser than `*`.
+    ///
+    /// THIS USED TO BE `expr` AND THE RENAME IS THE WHOLE OF WHAT G-22 DID
+    /// TO THIS FILE'S SHAPE. `expr` is now the top of a ladder - `and`, then
+    /// a comparison, then `|`, then `&`, then `<<`, then this - and Python's
+    /// own precedence table is what the rungs are in that order. A front end
+    /// that had bolted `&` on beside `+` would compile `3 | 4 + 1` as
+    /// `(3 | 4) + 1`, which is 8 where Python says 7.
+    fn additive(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
         let mut left = self.term()?;
         loop {
@@ -305,36 +314,216 @@ difference between the two front ends",
         Ok(left)
     }
 
-    /// `A == B` on two strings, left as 1 or 0 for the branch.
+    /// `<<`, which binds tighter than `&`.
+    ///
+    /// TWO CHARACTERS AND THE LEXER HANDS THEM OVER SEPARATELY, the same way
+    /// `//` arrives - so this has to look at BOTH before it takes either. A
+    /// lone `<` is a comparison four rungs up, and a shift level that
+    /// consumed the first `<` would eat it.
+    fn shift(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.additive()?;
+        while matches!(self.peek(), Some(Token::Punct('<')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('<')))
+        {
+            self.at += 2;
+            let right = self.additive()?;
+            self.ints("<<", left, right)?;
+            self.ops.push(Op::ShlInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `&`, which binds tighter than `|` and looser than `<<`.
+    ///
+    /// THE BITWISE ONE. Python spells the logical one `and`, a word, so these
+    /// two cannot be confused here the way they can in the four languages
+    /// that spell them `&` and `&&` - which is why [`crate::java`] refuses
+    /// a lone `&` between two conditions and this does not have to.
+    fn bitand(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.shift()?;
+        while matches!(self.peek(), Some(Token::Punct('&'))) {
+            self.at += 1;
+            let right = self.shift()?;
+            self.ints("&", left, right)?;
+            self.ops.push(Op::AndInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `|`, the loosest of the bitwise operators and still tighter than a
+    /// comparison.
+    fn bitor(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.bitand()?;
+        while matches!(self.peek(), Some(Token::Punct('|'))) {
+            self.at += 1;
+            let right = self.bitand()?;
+            self.ints("|", left, right)?;
+            self.ops.push(Op::OrInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `==` or `<`, and AT MOST ONE OF THEM.
+    ///
+    /// PYTHON CHAINS COMPARISONS AND THIS REFUSES TO, by name, which is the
+    /// one place in this ladder where reading the obvious thing would be a
+    /// wrong answer rather than a missing feature: `1 < 2 < 3` in Python
+    /// means `1 < 2 and 2 < 3`, and a left-associative read makes it
+    /// `(1 < 2) < 3` - `True < 3` - which is `1 < 3`, which is also True. The
+    /// program compiles, runs, prints the right answer and is a different
+    /// program. So a second comparison operator is refused where it is seen.
     ///
     /// `==` COMPARES TEXT IN PYTHON, and the identity comparison a Java
     /// programmer has to avoid is spelled `is` here - so the two cannot be
     /// confused, which is exactly the confusion [`crate::java`] refuses by
     /// name on the same two characters.
-    fn condition(&mut self) -> Result<(), String> {
+    fn comparison(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
-        let left = self.expr()?;
-        for _ in 0..2 {
-            self.punct('=')
-                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
+        let left = self.bitor()?;
+        let which = match self.peek() {
+            Some(Token::Punct('=')) => '=',
+            Some(Token::Punct('!')) => '!',
+            // A LONE `<`. The shift level below has already taken `<<`, so
+            // one here is the comparison and nothing else.
+            Some(Token::Punct('<')) => '<',
+            _ => return Ok(left),
+        };
+        self.at += 1;
+        let negated = which == '!';
+        if which != '<' {
+            self.punct('=').map_err(|e| {
+                format!(
+                    "`{which}` alone is not a comparison in Python: a single \
+`=` is an assignment and a single `!` is nothing at all, so this wants \
+`{which}=` - and {e}"
+                )
+            })?;
         }
-        let right = self.expr()?;
-        // ONE SPELLING OVER BOTH KINDS, which is Python's - and two
-        // operations underneath, because ONE of the four encoders cannot do
-        // it with one instruction. The front end picks from the operand
-        // types; the interpreter would decide at run time from the values.
-        match (left, right) {
-            (Ty::Int, Ty::Int) => self.ops.push(Op::EqInt),
-            (Ty::Str, Ty::Str) => self.ops.push(Op::EqStr),
-            _ => {
-                return Err(format!(
-                    "`==` is given a {} and a {}. Python answers False \
+        let right = self.bitor()?;
+        if which == '<' {
+            self.ints("<", left, right)?;
+            self.ops.push(Op::LtInt);
+        } else {
+            // ONE SPELLING OVER BOTH KINDS, which is Python's - and two
+            // operations underneath, because ONE of the four encoders cannot
+            // do it with one instruction. The front end picks from the
+            // operand types; the interpreter would decide at run time from
+            // the values.
+            match (left, right) {
+                (Ty::Int, Ty::Int) => self.ops.push(Op::EqInt),
+                (Ty::Str, Ty::Str) => self.ops.push(Op::EqStr),
+                _ => {
+                    return Err(format!(
+                        "`==` is given a {} and a {}. Python answers False \
 rather than refusing, which makes it a test that can never pass - so it is \
 refused here instead of compiled into a branch nothing takes",
-                    name_of(left),
-                    name_of(right)
-                ))
+                        name_of(left),
+                        name_of(right)
+                    ))
+                }
             }
+            if negated {
+                // `!=` IS THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and
+                // neither form grew an operation for it. The comparison
+                // leaves 1 or 0, and `x == 0` over that is exactly `not x` -
+                // exact rather than close, because the form has no other
+                // values for it to get wrong. The alternative was a `NeInt`
+                // in both shapes and four more opcodes to confirm against
+                // four machines; two instructions that are already encoded
+                // and already run cost less and can be checked on the page.
+                self.ops.push(Op::Int(0));
+                self.ops.push(Op::EqInt);
+            }
+        }
+        if matches!(self.peek(), Some(Token::Punct('<')))
+            || (matches!(self.peek(), Some(Token::Punct('!')))
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('='))))
+            || (matches!(self.peek(), Some(Token::Punct('=')))
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('='))))
+        {
+            return Err("two comparisons in a row. Python CHAINS them - \
+`a < b < c` means `a < b and b < c` - and reading them left to right instead \
+would compile a program that prints the right answer for the wrong reason, so \
+the chain is refused rather than guessed at"
+                .into());
+        }
+        Ok(Ty::Int)
+    }
+
+    /// Insist on two numbers for an operator that has no other reading.
+    fn ints(&mut self, what: &str, left: Ty, right: Ty) -> Result<(), String> {
+        if left != Ty::Int || right != Ty::Int {
+            return Err(format!(
+                "`{what}` is given a {} and a {}. Python has no such operator \
+between them",
+                name_of(left),
+                name_of(right)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The top of the ladder: `and`, which short-circuits.
+    ///
+    /// A WORD AND NOT A CHARACTER, which is Python's spelling and the reason
+    /// the lexer needs nothing new for it.
+    ///
+    /// AND IT DOES NOT EVALUATE THE RIGHT SIDE WHEN THE LEFT IS FALSE, which
+    /// is what [`Op::AndAlso`] carries into the form rather than something
+    /// this front end can arrange with an `AndInt`. `n != 0 and 7 // n == 1`
+    /// is a correct Python program and a ZeroDivisionError in a compiler that
+    /// evaluated both sides.
+    fn expr(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.comparison()?;
+        while matches!(self.peek(), Some(Token::Word(w)) if w == "and") {
+            self.at += 1;
+            if left != Ty::Int {
+                return Err(format!(
+                    "the left side of `and` is a {}. Python would answer with \
+the operand itself rather than a truth value, which this form has no room for",
+                    name_of(left)
+                ));
+            }
+            // THE RIGHT SIDE IS TAKEN BACK OUT, the same way a loop's body
+            // is: it has to sit INSIDE the operation, or it runs before the
+            // test that decides whether it should run at all.
+            let mark = self.ops.len();
+            let right = self.comparison()?;
+            if right != Ty::Int {
+                return Err(format!(
+                    "the right side of `and` is a {}, and the test wants a \
+number",
+                    name_of(right)
+                ));
+            }
+            let rhs = self.ops.split_off(mark);
+            self.ops.push(Op::AndAlso { rhs });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// The expression an `if` or a `while` tests.
+    ///
+    /// ANY EXPRESSION THAT LEAVES A NUMBER, which is Python's rule and is
+    /// wider than what this read before G-22: `A == B` and nothing else. A
+    /// condition is now the whole ladder, so `3 < 4 and (3 & 1) == 1` is one
+    /// expression rather than three refusals.
+    fn condition(&mut self) -> Result<(), String> {
+        let ty = self.expr()?;
+        if ty != Ty::Int {
+            return Err(format!(
+                "a condition leaves a {} and the test wants a number. None of \
+the machines underneath branches on text",
+                name_of(ty)
+            ));
         }
         Ok(())
     }
@@ -555,6 +744,54 @@ pub const DEMO: &str = "print(\"librarian \" + str(3 + 4))\n";
 mod tests {
     use super::*;
     use crate::lowering::Op;
+
+    /// THE EVERYDAY OPERATORS, IN PYTHON'S OWN PRECEDENCE ORDER. The program
+    /// is the one `tools/gaps.sh` gives the G-22 row, and the point of
+    /// asserting the operations rather than the output is that the output is
+    /// 7 either way round: `3 | 4` and `3 ^ 4` are both 7, so the suite runs
+    /// it on the real interpreter and this looks at what was emitted.
+    #[test]
+    fn the_everyday_operators_read_in_pythons_precedence_order() {
+        let p = compile(r#"n = 0
+if 3 < 4 and (3 & 1) == 1:
+    n = (3 | 4) + ((1 << 3) - 8)
+print("librarian " + str(n))
+"#)
+            .expect("the operators row's own program");
+        for want in ["LtInt", "AndInt", "OrInt", "ShlInt", "AndAlso"] {
+            assert!(
+                p.every().iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+        p.depth().expect("the short-circuit and the branch both balance");
+
+        // PRECEDENCE, MEASURED RATHER THAN ASSUMED. `3 | 4 + 1` is `3 | 5` in
+        // Python, which is 7; a front end that put `|` beside `+` would read
+        // `(3 | 4) + 1` and get 8. The operation ORDER is what says which:
+        // the addition has to come before the or.
+        let p = compile("print(3 | 4 + 1)\n").expect("one expression");
+        let order: Vec<String> = p.ops.iter().map(|o| format!("{o:?}")).collect();
+        let add = order.iter().position(|o| o == "AddInt").expect("an addition");
+        let or = order.iter().position(|o| o == "OrInt").expect("an or");
+        assert!(add < or, "`|` bound tighter than `+`: {order:?}");
+
+        // A CHAIN IS REFUSED BY NAME, because Python's own reading of it is
+        // not left to right and the wrong reading prints a plausible answer.
+        let e = compile("print(1 < 2 < 3)\n").expect_err("Python chains these");
+        assert!(e.contains("CHAINS"), "{e}");
+
+        // AND `!=` IS THE EQUALITY WITH A TEST AGAINST ZERO, not a fifth
+        // operation in the form.
+        let p = compile("print(str(3 != 4))\n").expect("an inequality");
+        let order: Vec<String> = p.ops.iter().map(|o| format!("{o:?}")).collect();
+        assert_eq!(
+            order.iter().filter(|o| *o == "EqInt").count(),
+            2,
+            "an inequality is an equality and a zero test: {order:?}"
+        );
+    }
 
     #[test]
     fn the_demo_compiles_to_the_program_the_encoder_wants() {

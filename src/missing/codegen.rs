@@ -278,10 +278,10 @@ fn g_22_every_front_end_reaches_seven_through_the_everyday_operators() {
         ("c#", "class T { static int Main() { int n = (1 << 2) | 3; if (n < 8 && (n & 1) != 0) { return n == 7 ? 0 : 1; } return 1; } }\n"),
         ("rust", "fn main() {\n    let n = (1 << 2) | 3;\n    if n < 8 && (n & 1) != 0 { println!(\"librarian {}\", n); }\n}\n"),
         ("swift", "let n = (1 << 2) | 3\nif n < 8 && (n & 1) != 0 { print(\"librarian\", n) }\n"),
-        ("go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tn := (1 << 2) | 3\n\tif n < 8 && (n&1) != 0 {\n\t\tfmt.Println(\"librarian\", n)\n\t}\n}\n"),
+        ("go", "package main\n\nfunc main() {\n\tn := (1 << 2) | 3\n\tif n < 8 && (n&1) != 0 {\n\t\tprint(\"librarian \", n)\n\t}\n}\n"),
         ("java", "public class T { public static void main(String[] a) { int n = (1 << 2) | 3; if (n < 8 && (n & 1) != 0) { System.out.println(\"librarian \" + n); } } }\n"),
         ("kotlin", "fun main() {\n    val n = (1 shl 2) or 3\n    if (n < 8 && (n and 1) != 0) { println(\"librarian \" + n) }\n}\n"),
-        ("arkts", "let n: number = (1 << 2) | 3;\nif (n < 8 && (n & 1) != 0) { print(\"librarian \" + n); }\n"),
+        ("arkts", "let n: number = (1 << 2) | 3;\nif (n < 8 && (n & 1) !== 0) { print(\"librarian \" + n); }\n"),
         ("python", "n = (1 << 2) | 3\nif n < 8 and (n & 1) != 0:\n    print(\"librarian \" + str(n))\n"),
     ]);
     assert!(

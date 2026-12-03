@@ -33,7 +33,13 @@ use crate::tokens::Token;
 ///
 /// `{` and `}` arrived with `if`, which is the first thing here that has a
 /// body rather than an expression.
-pub const PUNCT: &str = "();+-*/%,.={}";
+///
+/// `:` IS THE TYPE ANNOTATION, and it is the character G-07 of the gap
+/// register named. It matters more in this language than in Kotlin next door:
+/// ArkTS removed TypeScript's dynamic typing and requires annotations where
+/// TypeScript would infer, so `let n: number = 0` is not a style a program
+/// may choose - it is how an ArkTS declaration is written.
+pub const PUNCT: &str = "();+-*/%,.={}:<&|!";
 
 /// Turn ArkTS source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -183,7 +189,15 @@ ArkTS would make it NaN, and this form has no NaN to hold"
         Ok(left)
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `+` and `-`, the loosest arithmetic and no longer the top.
+    ///
+    /// SIX RUNGS SIT ABOVE THIS SINCE G-22, in JavaScript's order, which
+    /// ArkTS keeps: `&&`, `|`, `&`, `===`, `<`, `<<`. The one worth naming is
+    /// that `&` binds TIGHTER than `===` here and LOOSER than it in Java - so
+    /// `3 & 1 === 1` means `3 & (1 === 1)` in ArkTS and `3 & (1 == 1)` in
+    /// Java, and the two languages reach the same wrong place by opposite
+    /// routes. The program this row compiles brackets it either way.
+    fn additive(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
         let mut left = self.term()?;
         loop {
@@ -239,7 +253,60 @@ number. ArkTS would make it NaN, and this form has no NaN to hold"
         Ok(left)
     }
 
-    /// `A === B` on two strings, left as 1 or 0 for the branch.
+    /// `<<`, tighter than `<` and looser than `+`.
+    ///
+    /// TWO CHARACTERS HANDED OVER SEPARATELY, so both are looked at before
+    /// either is taken - a lone `<` is the comparison one rung up.
+    ///
+    /// ARKTS SHIFTS AS A 32-BIT INTEGER, which is a real difference from the
+    /// `number` its operands are: `1 << 31` is negative there, and `1 << 32`
+    /// is 1 because the count is masked to five bits. This form's integers
+    /// are 32-bit, so the two agree - and they would stop agreeing the day
+    /// G-19 gives this language the double its `number` actually is.
+    fn shift(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.additive()?;
+        while matches!(self.peek(), Some(Token::Punct('<')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('<')))
+        {
+            self.at += 2;
+            let right = self.additive()?;
+            Self::ints("<<", left, right)?;
+            self.ops.push(Op::ShlInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `a < b`, and only one of them.
+    ///
+    /// A CHAIN IS REFUSED BY NAME. `1 < 2 < 3` is legal JavaScript and means
+    /// `(1 < 2) < 3`, which is `true < 3`, which coerces the boolean to 1 and
+    /// answers true - so the program runs, prints a plausible answer and is
+    /// not the comparison anybody wrote. That is the worst kind of accepted
+    /// program, and it is why this one is named rather than read.
+    fn comparison(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let left = self.shift()?;
+        if !(matches!(self.peek(), Some(Token::Punct('<')))
+            && !matches!(self.t.get(self.at + 1), Some(Token::Punct('<'))))
+        {
+            return Ok(left);
+        }
+        self.at += 1;
+        let right = self.shift()?;
+        Self::ints("<", left, right)?;
+        self.ops.push(Op::LtInt);
+        if matches!(self.peek(), Some(Token::Punct('<'))) {
+            return Err("two `<` in a row round three operands. ArkTS reads \
+that left to right and coerces the first answer to a number, so it compiles \
+and means something nobody wrote - refused rather than guessed at"
+                .into());
+        }
+        Ok(Ty::Int)
+    }
+
+    /// `A === B`, on numbers or on strings.
     ///
     /// THREE CHARACTERS AND NOT TWO, AND ARKTS IS WHY. `==` coerces - `1 ==
     /// "1"` is true in JavaScript and in ArkTS - so `===`, which compares
@@ -247,25 +314,37 @@ number. ArkTS would make it NaN, and this form has no NaN to hold"
     /// two operands are both strings and the two would agree here; reading
     /// the loose one anyway would teach the wrong habit in the one language
     /// of the ten where it matters.
-    fn condition(&mut self) -> Result<(), String> {
+    fn equality(&mut self) -> Result<Ty, String> {
         use crate::lowering::Op;
-        let left = self.expr()?;
-        for _ in 0..3 {
+        let left = self.comparison()?;
+        // `!==` IS THE STRICT INEQUALITY, three characters like its opposite
+        // - and `!=` is the loose one, refused below for the same reason
+        // `==` is: it converts one operand before it compares.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')));
+        if negated {
+            self.at += 1;
+        } else if !matches!(self.peek(), Some(Token::Punct('='))) {
+            return Ok(left);
+        }
+        for _ in 0..(if negated { 2 } else { 3 }) {
             self.punct('=').map_err(|e| {
                 format!(
-                    "a condition here is `A === B`. ArkTS has `==` too and \
-it coerces, so this reads the strict one only - and {e}"
+                    "a comparison here is `A === B` or `A !== B`. ArkTS has \
+`==` and `!=` too and each of them coerces, so this reads the strict ones \
+only - and \
+{e}"
                 )
             })?;
         }
-        let right = self.expr()?;
+        let right = self.comparison()?;
         // `===` OVER BOTH KINDS, and the strict operator is what makes the
         // two-kind rule mean anything: `==` would have accepted a number
         // against a string by converting one of them, which is the whole
         // reason this front end refuses the loose spelling.
         if left == Ty::Int && right == Ty::Int {
             self.ops.push(Op::EqInt);
-            return Ok(());
+            self.negate(negated);
+            return Ok(Ty::Int);
         }
         if left != Ty::Str || right != Ty::Str {
             return Err("`===` is given something that is not a string. This \
@@ -273,6 +352,110 @@ subset compares text and nothing else"
                 .into());
         }
         self.ops.push(Op::EqStr);
+        self.negate(negated);
+        Ok(Ty::Int)
+    }
+
+    /// Turn the comparison just pushed into its opposite, for `!==`.
+    ///
+    /// THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and neither form grew an
+    /// operation for it: the comparison leaves 1 or 0, and `x === 0` over
+    /// that is exactly `!x`.
+    fn negate(&mut self, yes: bool) {
+        if yes {
+            self.ops.push(crate::lowering::Op::Int(0));
+            self.ops.push(crate::lowering::Op::EqInt);
+        }
+    }
+
+    /// `&`, the bitwise one, tighter than `===` in this language.
+    fn bitand(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.equality()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && !matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 1;
+            let right = self.equality()?;
+            Self::ints("&", left, right)?;
+            self.ops.push(Op::AndInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `|`, looser than `&` and tighter than `&&`.
+    ///
+    /// `||` IS REFUSED BY NAME rather than read as two of these - it is the
+    /// one operator of this family G-22 did not ask for.
+    fn bitor(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.bitand()?;
+        loop {
+            if !matches!(self.peek(), Some(Token::Punct('|'))) {
+                return Ok(left);
+            }
+            if matches!(self.t.get(self.at + 1), Some(Token::Punct('|'))) {
+                return Err("`||` is not read here. `&&` is, and so is the \
+bitwise `|` - the short-circuiting or is named rather than mis-parsed as two \
+bitwise ones"
+                    .into());
+            }
+            self.at += 1;
+            let right = self.bitand()?;
+            Self::ints("|", left, right)?;
+            self.ops.push(Op::OrInt);
+            left = Ty::Int;
+        }
+    }
+
+    /// `&&`, the top of the ladder and the only rung that is control flow.
+    ///
+    /// ARKTS'S `&&` RETURNS AN OPERAND, not a boolean - `0 && x` is `0` - and
+    /// that is exactly what [`Op::AndAlso`] does with two numbers, because an
+    /// ArkTS number is falsey when it is zero. The same reasoning makes
+    /// [`crate::python`]'s `and` the same operation.
+    fn expr(&mut self) -> Result<Ty, String> {
+        use crate::lowering::Op;
+        let mut left = self.bitor()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 2;
+            let mark = self.ops.len();
+            let right = self.bitor()?;
+            Self::ints("&&", left, right)?;
+            let rhs = self.ops.split_off(mark);
+            self.ops.push(Op::AndAlso { rhs });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// Insist on two numbers for an operator that has no other reading.
+    fn ints(what: &str, left: Ty, right: Ty) -> Result<(), String> {
+        if left != Ty::Int || right != Ty::Int {
+            return Err(format!(
+                "`{what}` is given a {} and a {}. ArkTS converts both to \
+numbers and would answer NaN or 0, which this form has no room for",
+                name_of(left),
+                name_of(right)
+            ));
+        }
+        Ok(())
+    }
+
+    /// What an `if` or a `while` tests.
+    fn condition(&mut self) -> Result<(), String> {
+        let ty = self.expr()?;
+        if ty != Ty::Int {
+            return Err(format!(
+                "a condition leaves a {} and the test wants a number. ArkTS \
+would take a string's truthiness - every non-empty one is true - which is a \
+test that cannot fail, so it is refused rather than compiled",
+                name_of(ty)
+            ));
+        }
         Ok(())
     }
 
@@ -347,10 +530,9 @@ subset compares text and nothing else"
         // `const` cannot be assigned to, which TypeScript reports by name, so
         // the assignment below refuses it rather than writing the slot.
         //
-        // NO TYPE ANNOTATION HERE. `let n: number = 0` is G-07 and G-09 in
-        // the gap register - the front end does not read `:` at all yet - and
-        // this reads the inferred form, which is what ArkTS does with a local
-        // bound to a literal.
+        // AND THE TYPE ANNOTATION IS READ NOW, which this comment used to say
+        // was G-07 and G-09 waiting: `let n: number = 0` is the form an ArkTS
+        // declaration takes, and the front end stopped on the colon.
         let binding = match self.peek() {
             Some(Token::Word(w)) if w == "const" => Some(false),
             Some(Token::Word(w)) if w == "let" => Some(true),
@@ -371,8 +553,52 @@ subset compares text and nothing else"
                     ))
                 }
             };
+            // `: number` AND `: string` - THE ANNOTATION, AND IT IS CHECKED
+            // AGAINST THE INITIALISER rather than believed. `let n: string =
+            // 4` is an error in ArkTS, and a front end that recorded the
+            // annotation and ignored the expression would accept it and then
+            // print a number through a string slot.
+            //
+            // IT IS OPTIONAL HERE AND NOT IN THE LANGUAGE. ArkTS requires an
+            // annotation in places TypeScript infers, and accepting the
+            // inferred form is what lets the rest of the register's ArkTS
+            // programs - written before this - keep compiling. The stricter
+            // rule belongs with the declarations G-10 is about.
+            let declared = if matches!(self.peek(), Some(Token::Punct(':'))) {
+                self.at += 1;
+                match self.peek().cloned() {
+                    Some(Token::Word(t)) if t == "number" => {
+                        self.at += 1;
+                        Some(Ty::Int)
+                    }
+                    Some(Token::Word(t)) if t == "string" => {
+                        self.at += 1;
+                        Some(Ty::Str)
+                    }
+                    other => {
+                        return Err(format!(
+                            "`{keyword} {name}:` wants `number` or `string`, \
+found {}. Those are the two types this subset has, and `number` is an \
+integer here - ArkTS's is a double, which is G-19 of the register",
+                            crate::tokens::describe(other.as_ref())
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
             self.punct('=')?;
             let ty = self.expr()?;
+            if let Some(want) = declared {
+                if ty != want {
+                    return Err(format!(
+                        "`{name}` is declared {} and given a {}. ArkTS \
+refuses that too - the annotation and the initialiser have to agree",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+            }
             if matches!(self.peek(), Some(Token::Punct(';'))) {
                 self.at += 1;
             }
@@ -486,6 +712,40 @@ pub const DEMO: &str = "print(\"librarian \" + (3 + 4));\n";
 mod tests {
     use super::*;
     use crate::lowering::Op;
+
+    /// THE EVERYDAY OPERATORS, IN JAVASCRIPT'S PRECEDENCE ORDER, which ArkTS
+    /// keeps - and where `&` binds TIGHTER than `===`, the opposite way
+    /// round from Java's.
+    #[test]
+    fn the_everyday_operators_read_in_javascripts_precedence_order() {
+        let p = compile(r#"let n: number = 0;
+if (3 < 4 && (3 & 1) === 1) {
+    n = (3 | 4) + ((1 << 3) - 8);
+}
+print("librarian " + n);
+"#)
+            .expect("the operators row's own program");
+        for want in ["LtInt", "AndInt", "OrInt", "ShlInt", "AndAlso"] {
+            assert!(
+                p.every().iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+        p.depth().expect("the short-circuit and the branch both balance");
+
+        // THE STRICT INEQUALITY IS `!==` AND THE LOOSE ONE IS REFUSED, the
+        // same decision this front end already made about `==`.
+        let p = compile("print(\"\" + (3 !== 4));\n").expect("the strict one");
+        let order: Vec<String> = p.ops.iter().map(|o| format!("{o:?}")).collect();
+        assert_eq!(
+            order.iter().filter(|o| *o == "EqInt").count(),
+            2,
+            "an inequality is an equality and a zero test: {order:?}"
+        );
+        let e = compile("print(\"\" + (3 != 4));\n").expect_err("the loose one coerces");
+        assert!(e.contains("coerces"), "{e}");
+    }
 
     #[test]
     fn the_demo_compiles_to_the_program_the_encoder_wants() {
@@ -609,8 +869,43 @@ if (op === \"-\") { print(\"b\"); } else { print(\"c\"); }\n",
     #[test]
     fn arkts_declares_its_own_punctuation() {
         lex("print(\"a\" + 1);").expect("all of it is ArkTS");
-        let e = lex("a!").expect_err("`!` is Rust's");
+        // `!` IS ARKTS'S NOW, and this test used to assert the lexer
+        // stopped on it. `!==` is the strict inequality and arrived with
+        // G-22, so a test of that limit has to go with the limit - or the
+        // suite asserts that finished work is absent.
+        lex("a !== b").expect("`!==` is the strict inequality");
+        let e = lex("#[allow(unused)]").expect_err("`#` is Rust's");
         assert!(e.contains("not a character this reads"), "{e}");
+    }
+
+    /// THE TYPE ANNOTATION IS READ AND CHECKED, which is the character G-07
+    /// of the register named - the lexer stopped on it, and in this language
+    /// the annotation is not optional style but how a declaration is written.
+    #[test]
+    fn a_declaration_may_state_its_type_and_the_two_have_to_agree() {
+        let p = compile("let n: number = 3 + 4;\nprint(\"librarian \" + n);\n")
+            .expect("the annotated form is how ArkTS declares");
+        p.depth().expect("it balances");
+        assert_eq!(
+            p.locals().expect("the kinds work out"),
+            vec![("n".to_string(), crate::lowering::Kind::Int)]
+        );
+
+        compile("const s: string = \"librarian \";\nprint(s + 7);\n")
+            .expect("`string` is the other one");
+
+        // AND THE TWO HAVE TO AGREE.
+        let e = compile("let n: string = 4;\nprint(n);\n")
+            .expect_err("the annotation disagrees with the initialiser");
+        assert!(e.contains("have to agree"), "{e}");
+
+        // A TYPE THIS SUBSET HAS NOT GOT IS NAMED, and the message says where
+        // `number` is only half true: ArkTS's is a double and this one is an
+        // integer, which is G-19 and not this row.
+        let e = compile("let n: boolean = 4;\nprint(\"\" + n);\n")
+            .expect_err("two types");
+        assert!(e.contains("`number` or `string`"), "{e}");
+        assert!(e.contains("G-19"), "the half-truth has to be named: {e}");
     }
 
     /// `let` AND `const`, AND THE DIFFERENCE KEPT. TypeScript refuses an

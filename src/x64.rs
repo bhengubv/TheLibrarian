@@ -243,6 +243,63 @@ pub fn encode(program: &RegisterProgram) -> Result<String, String> {
                 text.push_str(&format!("  movq %rax, {}(%rbp)
 ", slot(*dst)));
             }
+            // THE SAME `cmpq` AND A DIFFERENT CONDITION BYTE, which is
+            // exactly why ordering is a second operation in the form and not
+            // a flag on the first: the compare is shared and `setl` is not
+            // `sete`. SIGNED - `setl` and not `setb` - because every integer
+            // in this form is, and the unsigned one would read -1 as the
+            // largest number there is.
+            RegOp::Lt { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax
+", slot(*a)));
+                text.push_str(&format!("  cmpq {}(%rbp), %rax
+", slot(*b)));
+                text.push_str("  setl %al
+");
+                text.push_str("  movzbl %al, %eax
+");
+                text.push_str(&format!("  movq %rax, {}(%rbp)
+", slot(*dst)));
+            }
+            // THE BITWISE PAIR, WHICH ARE THE SAME SHAPE AS THE ADDITION.
+            // One instruction each, no flags to read afterwards, and nothing
+            // about them is conditional - which is the distance between these
+            // and the `&&` the front ends lower into jumps.
+            RegOp::And { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax
+", slot(*a)));
+                text.push_str(&format!("  andq {}(%rbp), %rax
+", slot(*b)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)
+", slot(*dst)));
+            }
+            RegOp::Or { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax
+", slot(*a)));
+                text.push_str(&format!("  orq {}(%rbp), %rax
+", slot(*b)));
+                text.push_str(&format!("  movq %rax, {}(%rbp)
+", slot(*dst)));
+            }
+            // THE SHIFT IS THE ONE THAT CANNOT TAKE ITS SECOND OPERAND FROM
+            // THE FRAME. A variable shift count goes in `%cl` and nowhere
+            // else - `salq slot(%rbp), %rax` is not an instruction the
+            // processor has - so the count is loaded into `%rcx` first.
+            // `%rcx` is an argument register under System V and this is safe
+            // only because nothing here keeps a value in a machine register
+            // across an operation: every virtual register lives in the frame,
+            // which is the simplification this module's header owns up to and
+            // the one place it pays off.
+            RegOp::Shl { dst, a, b } => {
+                text.push_str(&format!("  movq {}(%rbp), %rax
+", slot(*a)));
+                text.push_str(&format!("  movq {}(%rbp), %rcx
+", slot(*b)));
+                text.push_str("  salq %cl, %rax
+");
+                text.push_str(&format!("  movq %rax, {}(%rbp)
+", slot(*dst)));
+            }
             // `strcmp(a, b) == 0`, WHICH IS A CALL AND NOT AN INSTRUCTION.
             // The three virtual machines on the other side of this layer each
             // have one operation for this; the processor has none, so the

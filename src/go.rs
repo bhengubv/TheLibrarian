@@ -49,7 +49,14 @@ use crate::tokens::{describe, Token};
 /// `=` arrived as half of `==` and is now both: a single `=` after the name of
 /// a `var` is an assignment, and two are the comparison. Nothing else in this
 /// subset reads a bare `=`.
-pub const PUNCT: &str = "{}()+-*/,.&=";
+///
+/// `:` IS HERE FOR `:=` AND NOTHING ELSE. It is the character G-03 of the gap
+/// register named: Go's short variable declaration is on nearly every line of
+/// real Go, and a lexer that stopped on the colon stopped on the first line of
+/// most files. The language's other colons - a label, a map literal, a slice
+/// bound, a struct tag - have no production here, so a bare `:` reaches the
+/// parser and is refused there rather than read as half of something.
+pub const PUNCT: &str = "{}()+-*/,.&=:<|!";
 
 /// Turn Go source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -155,22 +162,48 @@ impl<'a> Reader<'a> {
     /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
     /// single loop over all four reads `7 + 5 * 2` as `(7 + 5) * 2` and gets
     /// 24 where Go gets 17 - and both numbers look like answers.
+    /// `*`, `/`, `<<` and `&` - AND GO IS THE REASON THOSE LAST TWO ARE
+    /// HERE RATHER THAN ON RUNGS OF THEIR OWN.
+    ///
+    /// Go has five binary precedence levels where C and Java have ten, and it
+    /// put the bit operators in with the arithmetic they resemble: `<<`, `>>`
+    /// and `&` bind like `*`, and `|` and `^` bind like `+`. So
+    /// `3 | 4 + 1` is `(3 | 4) + 1` in Go - the two are the same level, read
+    /// left to right - and `3 | (4 + 1)` in Java, where `|` is looser than
+    /// everything. 8 and 7, two answers that both look like answers, from one
+    /// line of characters. That is why this front end's ladder is shaped
+    /// differently from [`crate::java`]'s rather than copied from it.
     fn term(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
         loop {
-            let star = match self.peek() {
-                Some(Token::Punct('*')) => true,
-                Some(Token::Punct('/')) => false,
+            // `<<` IS TWO TOKENS AND `&&` IS TOO, so each of these looks at
+            // the character after the operator before it takes it: a lone `<`
+            // is the comparison two rungs up, and `&&` is the top of the
+            // ladder.
+            let which = match self.peek() {
+                Some(Token::Punct('*')) => '*',
+                Some(Token::Punct('/')) => '/',
+                Some(Token::Punct('<'))
+                    if matches!(self.t.get(self.at + 1), Some(Token::Punct('<'))) =>
+                {
+                    '<'
+                }
+                Some(Token::Punct('&'))
+                    if !matches!(self.t.get(self.at + 1), Some(Token::Punct('&'))) =>
+                {
+                    '&'
+                }
                 _ => break,
             };
-            self.at += 1;
+            self.at += if which == '<' { 2 } else { 1 };
             let (b, tb) = self.primary()?;
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(if star {
-                RegOp::Mul { dst, a, b }
-            } else {
-                RegOp::Div { dst, a, b }
+            self.ops.push(match which {
+                '*' => RegOp::Mul { dst, a, b },
+                '/' => RegOp::Div { dst, a, b },
+                '<' => RegOp::Shl { dst, a, b },
+                _ => RegOp::And { dst, a, b },
             });
             a = dst;
             ta = Ty::Int;
@@ -202,23 +235,177 @@ library, which this subset does not make. Integers only"
         Ok(())
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `+`, `-` and `|`, which are one precedence level in Go.
+    ///
+    /// SEE THE NOTE ON [`Reader::term`] for why `|` is here and not above
+    /// the comparisons where every other language in this tree puts it.
+    fn additive(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.term()?;
         loop {
-            let plus = match self.peek() {
-                Some(Token::Punct('+')) => true,
-                Some(Token::Punct('-')) => false,
+            let which = match self.peek() {
+                Some(Token::Punct('+')) => '+',
+                Some(Token::Punct('-')) => '-',
+                Some(Token::Punct('|')) => {
+                    if matches!(self.t.get(self.at + 1), Some(Token::Punct('|'))) {
+                        return Err("`||` is not read here. `&&` is, and so is \
+the bitwise `|` - the short-circuiting or is named rather than mis-parsed as \
+two bitwise ones"
+                            .into());
+                    }
+                    '|'
+                }
                 _ => break,
             };
             self.at += 1;
             let (b, tb) = self.term()?;
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(if plus {
-                RegOp::Add { dst, a, b }
-            } else {
-                RegOp::Sub { dst, a, b }
+            self.ops.push(match which {
+                '+' => RegOp::Add { dst, a, b },
+                '-' => RegOp::Sub { dst, a, b },
+                _ => RegOp::Or { dst, a, b },
             });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `==` or `<`, and at most one of them.
+    ///
+    /// GO REFUSES A CHAIN ITSELF - `a < b < c` is `bool < int`, which the
+    /// compiler rejects - so a second comparison is named here rather than
+    /// read left to right.
+    fn comparison(&mut self) -> Result<(Reg, Ty), String> {
+        let (a, ta) = self.additive()?;
+        // `!=` IS `!` AND ONE `=`, against two for `==`, which is the only
+        // thing about it that needs care in this reader.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')));
+        let equals = match self.peek() {
+            Some(Token::Punct('=')) => true,
+            Some(Token::Punct('!')) if negated => true,
+            Some(Token::Punct('<')) => false,
+            _ => return Ok((a, ta)),
+        };
+        if negated {
+            self.at += 1;
+        }
+        self.at += 1;
+        if equals && !negated {
+            self.punct('=').map_err(|e| {
+                format!("a single `=` is an assignment in Go and not a \
+comparison, and {e}")
+            })?;
+        }
+        let (b, tb) = self.additive()?;
+        if !equals {
+            self.ints(ta, tb)?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Lt { dst, a, b });
+            if matches!(self.peek(), Some(Token::Punct('<'))) {
+                return Err("two `<` in a row round three operands. The first \
+leaves a bool and Go has no `<` between a bool and an int, so this is refused \
+rather than read left to right"
+                    .into());
+            }
+            return Ok((dst, Ty::Int));
+        }
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::EqInt { dst, a, b });
+            return self.negate(dst, negated);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err(format!(
+                "`==` is given a {} and a {}. This subset compares text and \
+nothing else",
+                name_of(ta),
+                name_of(tb)
+            ));
+        }
+        let dst = self.fresh()?;
+        self.ops.push(RegOp::EqStr { dst, a, b });
+        self.negate(dst, negated)
+    }
+
+    /// Turn the comparison in `dst` into its opposite, for `!=`.
+    ///
+    /// THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and the register form
+    /// grew no operation for it. The comparison leaves 1 or 0, and `x == 0`
+    /// over that is exactly `!x` - exact rather than close, because there are
+    /// no other values for it to get wrong. The alternative was a `Ne` in
+    /// both shapes plus four more opcode numbers to confirm against four
+    /// machines; instructions that are already encoded and already run cost
+    /// less and can be checked on the page.
+    ///
+    /// THREE INSTRUCTIONS HERE AND TWO ON THE STACK SIDE, because the zero
+    /// needs a register to live in - which is the same difference between the
+    /// two shapes that every other operation shows.
+    fn negate(&mut self, dst: Reg, yes: bool) -> Result<(Reg, Ty), String> {
+        if !yes {
+            return Ok((dst, Ty::Int));
+        }
+        let zero = self.fresh()?;
+        self.ops.push(RegOp::Int { dst: zero, value: 0 });
+        let flipped = self.fresh()?;
+        self.ops.push(RegOp::EqInt { dst: flipped, a: dst, b: zero });
+        Ok((flipped, Ty::Int))
+    }
+
+    /// `&&`, the top of the ladder - AND ON THIS SIDE IT IS JUMPS.
+    ///
+    /// THE REGISTER FORM CARRIES NO SHORT-CIRCUIT OPERATION, deliberately:
+    /// that shape's control flow is labels and jumps, so a front end writing
+    /// one writes them. The stack form has [`crate::lowering::Op::AndAlso`]
+    /// because its control flow is structured. Same operator, two shapes, and
+    /// this is where the difference is paid for.
+    ///
+    /// THE DESTINATION IS WRITTEN BEFORE THE FIRST JUMP, which is the one
+    /// thing that has to be right. [`RegisterProgram::check`] refuses a
+    /// register written only on a path a jump can skip - and the
+    /// short-circuiting path skips everything after the test - so the zero
+    /// goes down first and the one overwrites it when both operands held.
+    /// Writing it the other way round produces a program that passes every
+    /// test whose left operand is true.
+    ///
+    /// AND THE RIGHT OPERAND'S OPERATIONS GO AFTER THE JUMP, which is the
+    /// whole point of the operator: `n != 0 && 7 / n == 1` divides only when
+    /// the divisor is not zero, and on this side a wrong order is not a wrong
+    /// answer but a processor fault.
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.comparison()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 2;
+            if ta != Ty::Int {
+                return Err(format!(
+                    "the left side of `&&` is a {}. Go has no conversion to \
+a bool, so this does not compile there either",
+                    name_of(ta)
+                ));
+            }
+            let dst = self.fresh()?;
+            let end = self.label();
+            self.flush();
+            self.out.push(RegOp::Int { dst, value: 0 });
+            self.out.push(RegOp::JumpIfZero { cond: a, to: end });
+            let (b, tb) = self.comparison()?;
+            if tb != Ty::Int {
+                return Err(format!(
+                    "the right side of `&&` is a {}, and the test wants a \
+bool",
+                    name_of(tb)
+                ));
+            }
+            self.flush();
+            self.out.push(RegOp::JumpIfZero { cond: b, to: end });
+            self.out.push(RegOp::Int { dst, value: 1 });
+            self.out.push(RegOp::Label(end));
             a = dst;
             ta = Ty::Int;
         }
@@ -238,7 +425,10 @@ library, which this subset does not make. Integers only"
         n
     }
 
-    /// `A == B` on two strings, leaving 1 or 0 in a register.
+    /// What an `if` or a `for` tests, left in a register.
+    ///
+    /// ANY EXPRESSION THAT LEAVES A BOOL, which is Go's rule and wider than
+    /// what this read before G-22: one `==` and nothing else.
     ///
     /// `==` COMPARES TEXT IN GO, and that is worth saying beside this
     /// language in particular: Go refuses `+` between a string and a number,
@@ -247,32 +437,15 @@ library, which this subset does not make. Integers only"
     fn condition(&mut self) -> Result<Reg, String> {
         self.ops.clear();
         let (a, ta) = self.expr()?;
-        for _ in 0..2 {
-            self.punct('=')
-                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
-        }
-        let (b, tb) = self.expr()?;
-        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
-        // comparing numbers is `cmpq` and comparing text is a call to
-        // `strcmp`.
-        if ta == Ty::Int && tb == Ty::Int {
-            let dst = self.fresh()?;
-            self.flush();
-            self.out.push(RegOp::EqInt { dst, a, b });
-            return Ok(dst);
-        }
-        if ta != Ty::Str || tb != Ty::Str {
+        if ta != Ty::Int {
             return Err(format!(
-                "`==` is given a {} and a {}. This subset compares text and \
-nothing else",
-                name_of(ta),
-                name_of(tb)
+                "a condition leaves a {} and the test wants a bool. Go has no \
+conversion to one, so this does not compile there either",
+                name_of(ta)
             ));
         }
-        let dst = self.fresh()?;
         self.flush();
-        self.out.push(RegOp::EqStr { dst, a, b });
-        Ok(dst)
+        Ok(a)
     }
 
     /// `{ ... }` - statements until the brace closes.
@@ -341,8 +514,8 @@ nothing else",
         Ok(())
     }
 
-    /// One statement: a `var`, a `fmt.Scan`, an `if`, a `for`, an assignment
-    /// or a `print`.
+    /// One statement: a `var`, a `:=`, a `fmt.Scan`, an `if`, a `for`, an
+    /// assignment or a `print`.
     fn statement(&mut self) -> Result<(), String> {
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
@@ -414,6 +587,45 @@ and so does this"
                 Ty::Str => RegOp::ReadStr { dst },
             });
             return Ok(());
+        }
+        // `NAME := EXPR` - A SHORT VARIABLE DECLARATION, which is how a Go
+        // local is actually written: `var n int` is the spelling a program uses
+        // when it wants the zero value and the type stated, and `:=` is the one
+        // on nearly every other line. G-03 of the register is this character.
+        //
+        // IT DECLARES AND WRITES IN ONE STATEMENT, and the type comes from the
+        // expression - Go infers it the same way. A REGISTER OF THE VARIABLE'S
+        // OWN is still allocated and written from the expression's, for the
+        // reason `RegOp::Move` exists at all: the variable has to have storage
+        // an assignment can write later, and a name pointed at the expression's
+        // own register has none.
+        //
+        // REDECLARATION IS REFUSED BY NAME, because Go refuses it by name:
+        // `no new variables on left side of :=`. Reading a second `:=` as an
+        // assignment would accept a program `go build` rejects.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if matches!(self.t.get(self.at + 1), Some(Token::Punct(':')))
+                && matches!(self.t.get(self.at + 2), Some(Token::Punct('=')))
+            {
+                if self.vars.contains_key(&w) {
+                    return Err(format!(
+                        "`{w} :=` declares `{w}` a second time. Go refuses \
+that by name - `no new variables on left side of :=` - and `{w} = ...` is the \
+assignment that writes it"
+                    ));
+                }
+                self.at += 3;
+                self.ops.clear();
+                let (src, ty) = self.expr()?;
+                let dst = self.fresh()?;
+                self.flush();
+                self.out.push(RegOp::Move { dst, src });
+                self.vars.insert(w, (dst, ty));
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                }
+                return Ok(());
+            }
         }
         // `NAME = EXPR` - AN ASSIGNMENT, and the one statement in this subset
         // that writes storage rather than making it. The register the `var`
@@ -602,6 +814,51 @@ pub const DEMO: &str =
 mod tests {
     use super::*;
 
+    /// THE EVERYDAY OPERATORS, IN GO'S FIVE PRECEDENCE LEVELS - where `|`
+    /// binds like `+` and `&` and `<<` bind like `*`. Go has five levels
+    /// where C and Java have ten, and that is not a simplification with the
+    /// same answers: `3 | 4 + 1` is `(3 | 4) + 1` here and `3 | (4 + 1)`
+    /// there.
+    #[test]
+    fn the_everyday_operators_read_in_gos_five_precedence_levels() {
+        let p = compile(r#"package main
+
+func main() {
+	n := 0
+	if 3 < 4 && (3 & 1) == 1 {
+		n = (3 | 4) + ((1 << 3) - 8)
+	}
+	print("librarian ", n)
+}
+"#)
+            .expect("the operators row's own program");
+        p.check().expect("every operand is written before it is read");
+        for want in ["Lt", "And", "Or", "Shl"] {
+            assert!(
+                p.ops.iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+
+        // `|` IS THE SAME LEVEL AS `+` AND READ LEFT TO RIGHT, so the or
+        // comes FIRST - the opposite of every other language in this tree.
+        let p = compile(
+            "package main
+
+func main() {
+	n := 3 | 4 + 1
+	print(\"librarian \", n)
+}
+",
+        )
+        .expect("an or beside an addition");
+        let order: Vec<String> = p.ops.iter().map(|o| format!("{o:?}")).collect();
+        let or = order.iter().position(|o| o.starts_with("Or")).expect("an or");
+        let add = order.iter().position(|o| o.starts_with("Add")).expect("an addition");
+        assert!(or < add, "`|` was read looser than `+`: {order:?}");
+    }
+
     #[test]
     fn the_demo_compiles_and_every_operand_is_written_before_it_is_read() {
         let p = compile(DEMO).expect("the demo is in the subset");
@@ -723,6 +980,63 @@ print(\"b\")\n } else {\n print(\"c\")\n }\n}\n",
         let e = compile("package main\nfunc main() { print(\"a\" + 1) }")
             .expect_err("still no implicit conversion");
         assert!(e.contains("no implicit"), "{e}");
+    }
+
+    /// `:=` IS THE DECLARATION REAL GO USES, and the character it is spelled
+    /// with is the one G-03 of the register named: the lexer stopped on it, so
+    /// most real files stopped on their first statement.
+    #[test]
+    fn a_short_variable_declaration_declares_and_writes() {
+        let p = compile(
+            "package main\n\nfunc main() {\n\tn := 3 + 4\n\tprint(\"librarian \", n)\n}\n",
+        )
+        .expect("`:=` is how a Go local is written");
+        p.check().expect("every operand is written before it is read");
+        // STORAGE OF ITS OWN, written from the expression's register - the same
+        // thing `var n int` plus an assignment produces, which is what makes a
+        // later assignment to `n` possible.
+        assert!(
+            p.ops.iter().any(|o| matches!(o, RegOp::Move { .. })),
+            "the declaration bound the name to the expression's own register: {:?}",
+            p.ops
+        );
+        assert!(
+            !p.ops.iter().any(|o| matches!(o, RegOp::Int { value: 7, .. })),
+            "the answer is in the program rather than computed by it"
+        );
+
+        // THE TYPE COMES FROM THE EXPRESSION, as Go's inference does, and the
+        // format `print` builds is what says which it decided.
+        let s = compile(
+            "package main\n\nfunc main() {\n\ts := \"librarian \"\n\tprint(s, 7)\n}\n",
+        )
+        .expect("a string by inference");
+        assert!(
+            s.ops.iter().any(|o| matches!(o, RegOp::Str { dst: 0, text } if text == "%s%d\n")),
+            "{:?}",
+            s.ops
+        );
+
+        // AND THEN AN ASSIGNMENT TO IT, which is the pair G-18's loop needs.
+        let both = compile(
+            "package main\n\nfunc main() {\n\tn := 0\n\tfor n == 0 {\n\t\tn = 3 + 4\n\t}\n\tprint(\"librarian \", n)\n}\n",
+        )
+        .expect("a `:=` and a loop that writes it");
+        both.check().expect("the loop holds together");
+
+        // A SECOND `:=` IS REFUSED BY NAME, because Go refuses it by name.
+        let e = compile(
+            "package main\n\nfunc main() {\n\tn := 0\n\tn := 4\n\tprint(\"librarian \", n)\n}\n",
+        )
+        .expect_err("no new variables on the left");
+        assert!(e.contains("a second time"), "{e}");
+
+        // A COLON THAT IS NOT `:=` REACHES THE PARSER rather than the lexer,
+        // which is the difference between declaring the character and reading
+        // every construct Go spells with it. A label is not in this subset.
+        let e = compile("package main\n\nfunc main() {\n\tloop:\n\tprint(\"x\")\n}\n")
+            .expect_err("a label is not read here");
+        assert!(!e.contains("not a character this reads"), "{e}");
     }
 
     #[test]

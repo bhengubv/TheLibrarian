@@ -97,8 +97,10 @@ than read as something else",
     ],
     done: crate::linker::Done::Ours,
     varies_but_not_the_handoff: "Python counts indentation and emits INDENT and \
-DEDENT where the others emit nothing; C splices lines on a trailing backslash \
-and still has trigraphs; Swift lets a program declare its own operators, so \
+DEDENT where the others emit nothing, and SPLICES a line on a trailing \
+backslash because a line break is a token there and nowhere else in the seven; \
+C splices too and still has trigraphs; Swift lets a program declare its own \
+operators, so \
 what is one token is not fixed before the parse; Go inserts semicolons the \
 author did not write. Four different sets of rules and one shape of output, \
 which is why the class count here is one and not ten",

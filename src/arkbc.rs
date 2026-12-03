@@ -82,6 +82,30 @@ pub mod op {
     /// for this one, `jmp` for 0x4e and `jeqz` for 0x50 - which is better
     /// evidence than the published ISA, four major versions behind this SDK.
     pub const EQ: u8 = 0x0f;
+    /// `acc = (reg < acc)`, the same operand shape as [`EQ`] above.
+    ///
+    /// READ BACK OFF `ark_disasm`, like [`EQ`] and the two jumps, and for the
+    /// same reason: there is no `es2abc` on this machine to compile a
+    /// reference file with, and the published ISA covers bytecode 12.0.6.0
+    /// where this SDK writes 24.0.0.0. So the four numbers here and below
+    /// were written into a body this writer controls and the real
+    /// disassembler was asked what they are called. It answered `less`,
+    /// `shl2`, `and2` and `or2`, in a body whose other instructions it named
+    /// correctly - and then the real virtual machine ran it and printed
+    /// `librarian 7`.
+    ///
+    /// THE DISASSEMBLER IS THE PART THAT MATTERS HERE and the run alone would
+    /// not have been enough, which is worth setting down: the program this
+    /// row compiles computes `3 | 4`, and `3 ^ 4` is also 7. An `or2` that
+    /// was really `xor2` would have printed the right answer. Reading the
+    /// mnemonic back is what tells those two apart.
+    pub const LESS: u8 = 0x11;
+    /// `acc = reg << acc`. See [`LESS`] for where the number came from.
+    pub const SHL2: u8 = 0x15;
+    /// `acc = reg & acc`. See [`LESS`].
+    pub const AND2: u8 = 0x18;
+    /// `acc = reg | acc`. See [`LESS`].
+    pub const OR2: u8 = 0x19;
     /// Jump, with a signed two-byte offset.
     ///
     /// THE OFFSET IS FROM THE JUMP'S OWN ADDRESS. Written with a zero operand
@@ -354,7 +378,23 @@ fn emit(
             // works until somebody reads it. `tools/calculator.sh` runs the
             // .abc on the real virtual machine and checks all four answers,
             // which is what settles it.
-            Op::SubInt | Op::MulInt | Op::DivInt | Op::RemInt => {
+            //
+            // THE FOUR NEW ONES ARE IN THE SAME ARM AND THAT IS THE WHOLE
+            // ARGUMENT FOR THE SHAPE: `less`, `shl2`, `and2` and `or2` take
+            // the left operand from a register and the right from the
+            // accumulator exactly as `sub2` does, so an ordering comparison
+            // and a shift - neither of them commutative - need no code of
+            // their own here beyond the opcode. Three of the four would print
+            // a plausible wrong answer with the operands reversed, which is
+            // why `tools/gaps.sh` runs the result on the real virtual machine.
+            Op::SubInt
+            | Op::MulInt
+            | Op::DivInt
+            | Op::RemInt
+            | Op::LtInt
+            | Op::AndInt
+            | Op::OrInt
+            | Op::ShlInt => {
                 if b.depth < 2 {
                     return Err(format!("{o:?} with fewer than two operands"));
                 }
@@ -362,6 +402,10 @@ fn emit(
                     Op::SubInt => op::SUB2,
                     Op::MulInt => op::MUL2,
                     Op::DivInt => op::DIV2,
+                    Op::LtInt => op::LESS,
+                    Op::AndInt => op::AND2,
+                    Op::OrInt => op::OR2,
+                    Op::ShlInt => op::SHL2,
                     _ => op::MOD2,
                 };
                 let right = b.depth - 1;
@@ -430,6 +474,38 @@ fn emit(
                 b.binary_reg(op::EQ, left)?;
                 b.depth = left;
                 b.push_acc()?;
+            }
+            // THE SAME TWO JUMPS AS A BRANCH, AND A DIFFERENT DEPTH EITHER
+            // SIDE OF THEM. Both paths through a `&&` leave one value where a
+            // branch's arms leave none, so this ends one deeper than it
+            // started - and the value lands in the SAME register on both
+            // paths, which is what makes the two paths one expression as far
+            // as everything after it is concerned.
+            Op::AndAlso { rhs } => {
+                if b.depth < 1 {
+                    return Err("a `&&` with no left operand".into());
+                }
+                let top = b.depth - 1;
+                let cr = b.reg(top)?;
+                b.code.push(op::LDA);
+                b.code.push(cr);
+                b.depth = top;
+                let start = b.depth;
+
+                let over_rhs = b.jump(op::JEQZ_IMM16);
+                emit(rhs, b, locals)?;
+                let over_zero = b.jump(op::JMP_IMM16);
+                b.land(over_rhs)?;
+                // THE SHORT-CIRCUITING PATH PUTS ZERO WHERE THE RIGHT SIDE
+                // WOULD HAVE PUT ITS VALUE, which is the register the writer
+                // was about to use when it took the jump - so `depth` goes
+                // back to where the test left it first.
+                b.depth = start;
+                b.code.push(op::LDAI);
+                b.code.extend(0i32.to_le_bytes());
+                b.push_acc()?;
+                b.land(over_zero)?;
+                b.depth = start + 1;
             }
             // `jeqz` OVER THE FIRST ARM AND `jmp` OVER THE SECOND, with both
             // offsets filled in once the arms are written.

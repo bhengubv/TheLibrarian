@@ -560,6 +560,16 @@ pub const HARNESSES: &[Harness] = &[
         // the limit it described - a suite that keeps asserting a lifted
         // limit is asserting that finished work is absent.
         //
+        // 940 SINCE THE SEVEN FRONT ENDS READ THEIR OWN SIGIL, 2026-12-03. Six
+        // more, one per place the work landed: the shared lexer's line
+        // continuation, Go's `:=`, Kotlin's and ArkTS's type annotation, Rust's
+        // attribute and Java's annotation. The two attribute tests assert a
+        // SPLIT rather than acceptance - the lint family is read because it
+        // changes diagnostics this compiler does not emit, and every other
+        // attribute is refused by name because it changes the program - and
+        // Java's old assertion that `@` was not a character it read is gone
+        // with the limit it described.
+        //
         // AND A TEST THAT CANNOT BE ASKED ON THIS HOST FAILS SAYING SO.
         // Thirteen rows are comparisons against gcc, g++ or a real assembler,
         // and Windows has none: they fail with `UNASKED`, naming the tool and
@@ -567,7 +577,33 @@ pub const HARNESSES: &[Harness] = &[
         // the distro. Not skipped and not passed - `Needs` above exists
         // because a silently skipped suite reads as a pass, and the same
         // argument holds one test at a time.
-        cases: 934,
+        // 952 SINCE THE SEVEN READ THE EVERYDAY OPERATORS, 2026-12-03.
+        // Twelve more. Seven are one per front end, each asserting the
+        // precedence of THAT language rather than a shared ladder, because no
+        // two of the seven agree: Go's `|` groups with `+` and its `&` with
+        // `*`, Swift puts `<<` above multiplication, Kotlin has no bitwise
+        // operators at all and reads `and`, `or` and `shl` as infix functions
+        // that bind tighter than a comparison, Java's `&` is looser than `==`
+        // while Rust's and ArkTS's are tighter, and Python's `and` sits below
+        // the comparisons. A single ladder would have been seven wrong
+        // answers with one right one hidden among them.
+        //
+        // THE OTHER FIVE HOLD THE TWO LOWERED FORMS, which is where this
+        // row's work actually was: four new operations each, and a short
+        // circuit that only one of the two forms carries as an operation.
+        // `Op::AndAlso` is structured, like `If` and `While`, because
+        // short-circuiting IS control flow; the register form has no
+        // equivalent and the three front ends that use it emit jumps, with
+        // the destination written BEFORE the first jump so that
+        // `RegisterProgram::check` - which refuses a register written only on
+        // a path a jump can skip - accepts it. Two of the five assert the
+        // same program with and without that leading write, so the guard is
+        // shown refusing as well as accepting.
+        //
+        // AND SIX OF THE SEVEN FRONT ENDS' OLD LIMIT TESTS MOVED rather than
+        // went: `!` is now read by Java, ArkTS, Kotlin and Python, so the
+        // tests that named it foreign name a character that still is.
+        cases: 952,
     },
     // EVERY GAP THIS COMPILER HAS, AS ONE QUESTION EACH.
     //

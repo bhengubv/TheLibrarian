@@ -266,6 +266,61 @@ pub enum Op {
     /// is a hardware fault rather than a wrong answer. Text comparison could
     /// not ask whether a number is zero. This can.
     EqInt,
+    /// Pop two integers, push 1 if the second is less than the first, 0 if
+    /// not.
+    ///
+    /// THE SECOND IS THE LEFT OPERAND, the same way round as [`Op::SubInt`]
+    /// and for the same reason: the left operand is pushed first, so it is
+    /// the deeper of the two. `EqInt` could be written either way round and
+    /// nobody would notice; this cannot, and a compiler that printed `4 < 3`
+    /// for `3 < 4` would answer every one of these programs with the other
+    /// arm of the branch.
+    ///
+    /// SIGNED, because every integer in both of these forms is.
+    LtInt,
+    /// Pop two integers, push their bitwise and.
+    ///
+    /// NOT THE LOGICAL ONE, and the distance between them is the reason
+    /// [`Op::AndAlso`] exists below rather than this operation standing in
+    /// for both. This is one instruction on all three machines and it reads
+    /// both its operands; `&&` reads the second one only sometimes.
+    AndInt,
+    /// Pop two integers, push their bitwise or.
+    OrInt,
+    /// Pop two integers, push the second shifted left by the first.
+    ///
+    /// Order again, and this one is not symmetric either.
+    ShlInt,
+    /// Pop an integer - the left operand of a `&&`. If it is zero, push zero
+    /// and run nothing else. Otherwise run `rhs`, whose one value becomes the
+    /// value of the whole operation.
+    ///
+    /// SHORT-CIRCUITING IS CONTROL FLOW, NOT ARITHMETIC, and that is the
+    /// whole argument for an operation here instead of an [`Op::AndInt`] over
+    /// two zero-or-one values. `a && b` in all five of this side's languages
+    /// is defined not to evaluate `b` when `a` is false, and the difference is
+    /// observable the moment `b` divides, reads, calls or throws:
+    /// `n != 0 && 7 / n == 1` is a correct program in Java and a division by
+    /// zero in a compiler that evaluated both sides. A probe whose operands
+    /// are constants cannot tell the two apart - which is exactly why the
+    /// wrong one must not be what passes it.
+    ///
+    /// AND IT IS STRUCTURED, which is what [`StackForm`] says this shape's
+    /// control flow is. The register form carries no equivalent on purpose:
+    /// that shape is labels and jumps, so a front end writing one emits the
+    /// jumps itself, and the only subtlety there - writing the destination
+    /// before the first jump, so no path leaves it unwritten - belongs to the
+    /// front end rather than to the form.
+    ///
+    /// `rhs` LEAVES EXACTLY ONE VALUE, and it is an expression rather than a
+    /// statement list for that reason: the two arms of [`Op::If`] have to
+    /// leave the stack as they found it, and the two sides of this have to
+    /// leave one value each. They are different rules, so they are different
+    /// operations.
+    AndAlso {
+        /// The right operand, run only when the left one is not zero.
+        rhs: Vec<Op>,
+    },
     /// Pop an integer; run `then` if it is not zero and `otherwise` if it is.
     ///
     /// STRUCTURED, WHICH IS WHAT THIS SHAPE SAYS IT IS. [`StackForm`] has
@@ -434,6 +489,10 @@ frame that outlives the method"
                         walk(cond, out);
                         walk(body, out);
                     }
+                    // AND A SHORT-CIRCUIT HOLDS ITS RIGHT SIDE, which is
+                    // where a `Load` can live too: `n != 0 && n < 4` reads
+                    // the local twice and the second read is in here.
+                    Op::AndAlso { rhs } => walk(rhs, out),
                     _ => {}
                 }
             }
@@ -544,6 +603,35 @@ stack depth for the whole method"
             most = most.max(cond_most).max(body_most);
             continue;
         }
+        if let Op::AndAlso { rhs } = op {
+            at -= 1;
+            if at < 0 {
+                return Err(format!(
+                    "operation {i} ({op:?}) takes 1 operand and the stack \
+holds {} at that point. A program that pops an empty stack is not a program \
+the encoders can be asked about",
+                    at + 1
+                ));
+            }
+            // THE RIGHT SIDE LEAVES ONE VALUE, not the stack as it found it.
+            // That is the difference from a branch's arms and it is not a
+            // relaxation: the value of `a && b` is either that one value or
+            // the zero the left side short-circuits to, so both paths through
+            // this operation leave exactly one - which is what the `at + 1`
+            // below records.
+            let (rhs_at, rhs_most) = measure(rhs, at)?;
+            if rhs_at != at + 1 {
+                return Err(format!(
+                    "operation {i} is a short-circuit `&&` whose right side \
+leaves the stack {rhs_at} deep where it was {at} before it. The right side is \
+an expression and has to leave exactly one value, because that value is the \
+value of the whole operation on the path that evaluates it"
+                ));
+            }
+            at += 1;
+            most = most.max(rhs_most).max(at);
+            continue;
+        }
         let (pops, pushes) = match op {
             Op::Int(_) | Op::Str(_) => (0, 1),
             Op::AddInt
@@ -553,12 +641,18 @@ stack depth for the whole method"
             | Op::RemInt
             | Op::Concat
             | Op::EqStr
-            | Op::EqInt => (2, 1),
+            | Op::EqInt
+            | Op::LtInt
+            | Op::AndInt
+            | Op::OrInt
+            | Op::ShlInt => (2, 1),
             Op::IntToStr => (1, 1),
             Op::PrintLine => (1, 0),
             Op::ReadInt | Op::ReadStr | Op::Load(_) => (0, 1),
             Op::Store(_) => (1, 0),
-            Op::If { .. } | Op::While { .. } => unreachable!("handled above"),
+            Op::If { .. } | Op::While { .. } | Op::AndAlso { .. } => {
+                unreachable!("handled above")
+            }
             Op::Return => (0, 0),
         };
         at -= pops;
@@ -603,8 +697,33 @@ fn kinds(
                 two(op, stack, Kind::Str)?;
                 stack.push(Kind::Str);
             }
-            Op::EqInt => {
+            Op::EqInt | Op::LtInt | Op::AndInt | Op::OrInt | Op::ShlInt => {
                 two(op, stack, Kind::Int)?;
+                stack.push(Kind::Int);
+            }
+            Op::AndAlso { rhs } => {
+                one(op, stack, Kind::Int)?;
+                // THE RIGHT SIDE SEES THE STACK WITH THE LEFT VALUE ALREADY
+                // TAKEN, because the test takes it before the jump - the same
+                // rule a loop's condition follows next door.
+                let mut r = stack.clone();
+                kinds(rhs, &mut r, known, order)?;
+                match r.pop() {
+                    Some(Kind::Int) => {}
+                    Some(k) => {
+                        return Err(format!(
+                            "the right side of a `&&` leaves {} and the test \
+wants {}. None of the three machines branches on text",
+                            k.word(),
+                            Kind::Int.word()
+                        ))
+                    }
+                    None => {
+                        return Err("the right side of a `&&` leaves nothing \
+for the test to take"
+                            .into())
+                    }
+                }
                 stack.push(Kind::Int);
             }
             Op::EqStr => {
@@ -815,6 +934,36 @@ pub enum RegOp {
     /// instruction for it and the processor does not. `strcmp` is in the same
     /// library as the `printf` and `scanf` these programs already call.
     EqStr { dst: Reg, a: Reg, b: Reg },
+    /// `dst` is 1 if `a` is less than `b`, 0 if not.
+    ///
+    /// ORDERING AND NOT EQUALITY, which on this side is a second instruction
+    /// after the same compare rather than a second comparison: `cmpq` sets
+    /// the flags once and `sete` and `setl` read different ones of them.
+    /// Signed, because every integer in both forms is.
+    Lt { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a & b`, bit by bit.
+    ///
+    /// THE BITWISE ONE, AND THIS FORM HAS NO LOGICAL ONE. `a && b` is control
+    /// flow - it does not evaluate `b` when `a` is false - and this shape's
+    /// control flow is [`RegOp::Label`] and [`RegOp::JumpIfZero`], so a front
+    /// end writing a `&&` writes those. What it has to get right is that the
+    /// destination is written BEFORE the first jump, or
+    /// [`RegisterProgram::check`] refuses it as written only on a path a jump
+    /// can skip - correctly, because on the short-circuiting path nothing
+    /// else would have written it. The stack form carries an operation for
+    /// this instead, because that shape's control flow is structured; the
+    /// asymmetry is the two shapes, not an omission in one of them.
+    And { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a | b`, bit by bit.
+    Or { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a << b`.
+    ///
+    /// THE ONE OPERATION HERE WHOSE OPERANDS ARE NOT INTERCHANGEABLE SLOTS:
+    /// the processor takes a variable shift count in `cl` and nowhere else,
+    /// so the encoder has to move `b` there whatever register the allocator
+    /// gave it. Named here because a form that looked symmetric would hide a
+    /// constraint the encoder cannot avoid.
+    Shl { dst: Reg, a: Reg, b: Reg },
     /// A place a jump can name.
     ///
     /// BLOCKS AND JUMPS, WHICH IS WHAT [`RegisterForm`] HAS ALWAYS SAID THIS
@@ -891,7 +1040,11 @@ impl RegisterProgram {
                 | RegOp::Mul { dst, a, b }
                 | RegOp::Div { dst, a, b }
                 | RegOp::EqStr { dst, a, b }
-                | RegOp::EqInt { dst, a, b } => {
+                | RegOp::EqInt { dst, a, b }
+                | RegOp::Lt { dst, a, b }
+                | RegOp::And { dst, a, b }
+                | RegOp::Or { dst, a, b }
+                | RegOp::Shl { dst, a, b } => {
                     seen(*dst);
                     seen(*a);
                     seen(*b);
@@ -1045,9 +1198,16 @@ so the program runs and prints something"
                     read(*b, i, &writes, "a string comparison")?;
                     writes[*dst as usize].push(i);
                 }
-                RegOp::EqInt { dst, a, b } => {
+                RegOp::EqInt { dst, a, b } | RegOp::Lt { dst, a, b } => {
                     read(*a, i, &writes, "a comparison")?;
                     read(*b, i, &writes, "a comparison")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::And { dst, a, b }
+                | RegOp::Or { dst, a, b }
+                | RegOp::Shl { dst, a, b } => {
+                    read(*a, i, &writes, "a bitwise operation")?;
+                    read(*b, i, &writes, "a bitwise operation")?;
                     writes[*dst as usize].push(i);
                 }
                 RegOp::StrToInt { dst, src } => {
@@ -1472,6 +1632,201 @@ constant would pass the row"
         };
         let e = text.locals().expect_err("none of the machines branches on text");
         assert!(e.contains("the test wants"), "{e}");
+    }
+
+    /// THE FOUR OPERATORS G-22 ADDED ARE THE SAME SHAPE AS THE ARITHMETIC,
+    /// which is the whole reason they are four operations and not four
+    /// special cases: two integers in, one integer out, and the order of the
+    /// two is the one every stack machine uses.
+    #[test]
+    fn the_four_new_operations_measure_and_type_like_the_arithmetic() {
+        for op in [Op::LtInt, Op::AndInt, Op::OrInt, Op::ShlInt] {
+            let p = StackProgram {
+                name: "T".into(),
+                ops: vec![Op::Int(6), Op::Int(3), op.clone(), Op::Store("x".into())],
+            };
+            assert_eq!(p.depth().expect("balances"), 2, "{op:?}");
+            assert_eq!(
+                p.locals().expect("the kinds work out"),
+                vec![("x".to_string(), Kind::Int)],
+                "{op:?}"
+            );
+
+            // AND NONE OF THEM TAKES TEXT. None of the three machines has a
+            // bitwise operation on a string, and the JVM's verifier is the
+            // one that would refuse the class rather than answer oddly.
+            let wrong = StackProgram {
+                name: "T".into(),
+                ops: vec![Op::Str("a".into()), Op::Str("b".into()), op.clone()],
+            };
+            let e = wrong.locals().expect_err("text is not a number");
+            assert!(e.contains("wants a number"), "{op:?}: {e}");
+        }
+    }
+
+    /// A SHORT-CIRCUIT LEAVES ONE VALUE ON BOTH PATHS, which is a different
+    /// rule from a branch's arms and the reason it is a different operation.
+    #[test]
+    fn a_short_circuit_leaves_one_value_and_both_of_its_rules_are_enforced() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(3),
+                Op::Int(4),
+                Op::LtInt,
+                Op::AndAlso {
+                    rhs: vec![Op::Int(3), Op::Int(1), Op::AndInt, Op::Int(1), Op::EqInt],
+                },
+                Op::If {
+                    then: vec![Op::Str("yes".into()), Op::PrintLine],
+                    otherwise: vec![],
+                },
+                Op::Return,
+            ],
+        };
+        // Two for the comparison's operands, and the right side gets no
+        // deeper than the two its own `and` needs.
+        assert_eq!(p.depth().expect("a balanced short-circuit"), 2);
+        p.locals().expect("the kinds work out");
+
+        // A RIGHT SIDE THAT LEAVES NOTHING is the arms' rule applied to an
+        // expression, and it is refused with its own sentence rather than
+        // the branch's.
+        let empty = StackProgram {
+            name: "T".into(),
+            ops: vec![Op::Int(1), Op::AndAlso { rhs: vec![] }, Op::Store("x".into())],
+        };
+        let e = empty.depth().expect_err("nothing for the value to be");
+        assert!(e.contains("exactly one value"), "{e}");
+
+        // AND A RIGHT SIDE THAT LEAVES TWO is the same refusal: the value of
+        // the whole operation is one value, on either path.
+        let two = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::AndAlso { rhs: vec![Op::Int(1), Op::Int(2)] },
+                Op::Store("x".into()),
+            ],
+        };
+        let e = two.depth().expect_err("two values where one was wanted");
+        assert!(e.contains("exactly one value"), "{e}");
+
+        // AND IT DOES NOT BRANCH ON TEXT, which is the same answer the loop
+        // next door gives.
+        let text = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(1),
+                Op::AndAlso { rhs: vec![Op::Str("a".into())] },
+                Op::Store("x".into()),
+            ],
+        };
+        let e = text.locals().expect_err("none of the machines branches on text");
+        assert!(e.contains("the test wants"), "{e}");
+    }
+
+    /// A LOCAL READ ONLY INSIDE A SHORT-CIRCUIT'S RIGHT SIDE IS STILL FOUND.
+    /// Two of the three encoders number their locals before they emit a byte,
+    /// and `n != 0 && n < 4` reads the local twice - the second read inside
+    /// the operation.
+    #[test]
+    fn every_walks_into_a_short_circuits_right_side() {
+        let p = StackProgram {
+            name: "T".into(),
+            ops: vec![
+                Op::Int(2),
+                Op::Store("n".into()),
+                Op::Load("n".into()),
+                Op::Int(0),
+                Op::EqInt,
+                Op::AndAlso {
+                    rhs: vec![Op::Load("n".into()), Op::Int(4), Op::LtInt],
+                },
+                Op::If { then: vec![], otherwise: vec![] },
+                Op::Return,
+            ],
+        };
+        p.depth().expect("balances");
+        assert_eq!(
+            p.every()
+                .iter()
+                .filter(|o| matches!(o, Op::Load(n) if n == "n"))
+                .count(),
+            2,
+            "the read inside the right side was not walked"
+        );
+    }
+
+    /// THE REGISTER SIDE HAS NO SHORT-CIRCUIT OPERATION AND WRITES THE JUMPS,
+    /// and this is the shape all three front ends on that side produce -
+    /// written out here so the form's own gate holds it.
+    ///
+    /// THE ZERO BEFORE THE FIRST JUMP IS WHAT MAKES IT PASS, and the second
+    /// half of this test is the same program without it.
+    #[test]
+    fn a_short_circuit_written_as_jumps_is_checked_and_passes() {
+        let ops = |zero_first: bool| {
+            let mut v = vec![
+                RegOp::Int { dst: 1, value: 3 },
+                RegOp::Int { dst: 2, value: 4 },
+                RegOp::Lt { dst: 3, a: 1, b: 2 },
+            ];
+            if zero_first {
+                v.push(RegOp::Int { dst: 0, value: 0 });
+            }
+            v.extend([
+                RegOp::JumpIfZero { cond: 3, to: 0 },
+                RegOp::Int { dst: 4, value: 3 },
+                RegOp::Int { dst: 5, value: 1 },
+                RegOp::And { dst: 6, a: 4, b: 5 },
+                RegOp::EqInt { dst: 7, a: 6, b: 5 },
+                RegOp::JumpIfZero { cond: 7, to: 0 },
+                RegOp::Int { dst: 0, value: 1 },
+                RegOp::Label(0),
+                RegOp::Call { name: "printf".into(), args: vec![0] },
+                RegOp::Return { status: 0 },
+            ]);
+            RegisterProgram { name: "main".into(), ops: v }
+        };
+        ops(true)
+            .check()
+            .expect("the destination is written before the first jump");
+        let e = ops(false)
+            .check()
+            .expect_err("every write to v0 is on a path a jump can skip");
+        assert!(e.contains("a jump can skip"), "{e}");
+    }
+
+    /// The four new register operations read both their operands, which is
+    /// what `check` is for on this side.
+    #[test]
+    fn the_four_new_register_operations_read_what_they_are_given() {
+        for (what, make) in [
+            ("a comparison", 0usize),
+            ("a bitwise operation", 1),
+            ("a bitwise operation", 2),
+            ("a bitwise operation", 3),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (w, _))| {
+            (
+                *w,
+                match i {
+                    0 => RegOp::Lt { dst: 0, a: 1, b: 2 },
+                    1 => RegOp::And { dst: 0, a: 1, b: 2 },
+                    2 => RegOp::Or { dst: 0, a: 1, b: 2 },
+                    _ => RegOp::Shl { dst: 0, a: 1, b: 2 },
+                },
+            )
+        }) {
+            let p = RegisterProgram { name: "main".into(), ops: vec![make.clone()] };
+            let e = p.check().expect_err("v1 was never written");
+            assert!(e.contains("nothing has written"), "{make:?}: {e}");
+            assert!(e.contains(what), "{make:?} should be named {what}: {e}");
+            assert_eq!(p.registers(), 3, "{make:?}");
+        }
     }
 
     #[test]

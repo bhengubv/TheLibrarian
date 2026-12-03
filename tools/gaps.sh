@@ -436,7 +436,7 @@ probe_G_20() {
 }
 
 probe_G_21() { over raise java kotlin python arkts; }
-probe_G_22() { over operators $SEVEN; }
+probe_G_22() { over operators $TEN; }
 
 # NO ASSIGNMENT STATEMENT, which this page claimed these front ends had. It
 # said "no statements beyond print, assign and branch", and the audit of
@@ -1556,14 +1556,24 @@ src_for() {
   raise:kotlin) printf 'fun main() {\n    var n = 0\n    try {\n        n = 7 / 0\n    } catch (e: ArithmeticException) {\n        n = 3 + 4\n    }\n    println("librarian " + n)\n}\n' ;;
   raise:python) printf 'try:\n    n = 7 // 0\nexcept ZeroDivisionError:\n    n = 3 + 4\nprint("librarian " + str(n))\n' ;;
   raise:arkts)  printf 'let n = 0;\ntry {\n    throw new Error("x");\n} catch (e) {\n    n = 3 + 4;\n}\nprint("librarian " + n);\n' ;;
-  # --- ordering, bitwise, shift and logical, none of which either form has
-  operators:rust)   printf 'fn main() {\n    let n = if 3 < 4 && (3 & 1) == 1 { (3 | 4) + ((1 << 3) - 8) } else { 0 };\n    println!("librarian {}", n);\n}\n' ;;
-  operators:swift)  printf 'var n = 0\nif 3 < 4 && (3 & 1) == 1 {\n    n = (3 | 4) + ((1 << 3) - 8)\n}\nprint("librarian", n)\n' ;;
-  operators:go)     printf 'package main\n\nfunc main() {\n\tn := 0\n\tif 3 < 4 && (3 & 1) == 1 {\n\t\tn = (3 | 4) + ((1 << 3) - 8)\n\t}\n\tprint("librarian ", n)\n}\n' ;;
-  operators:java)   printf 'public class G {\n    public static void main(String[] args) {\n        int n = 0;\n        if (3 < 4 && (3 & 1) == 1) {\n            n = (3 | 4) + ((1 << 3) - 8);\n        }\n        System.out.println("librarian " + n);\n    }\n}\n' ;;
-  operators:kotlin) printf 'fun main() {\n    var n = 0\n    if (3 < 4 && (3 and 1) == 1) {\n        n = (3 or 4) + ((1 shl 3) - 8)\n    }\n    println("librarian " + n)\n}\n' ;;
-  operators:python) printf 'n = 0\nif 3 < 4 and (3 & 1) == 1:\n    n = (3 | 4) + ((1 << 3) - 8)\nprint("librarian " + str(n))\n' ;;
-  operators:arkts)  printf 'let n: number = 0;\nif (3 < 4 && (3 & 1) === 1) {\n    n = (3 | 4) + ((1 << 3) - 8);\n}\nprint("librarian " + n);\n' ;;
+  # --- ordering, bitwise, shift, logical and inequality, none of which
+  # either lowered form had. `!= 0` RATHER THAN `== 1` on purpose: a
+  # comparison leaves 1 or 0, so `!=` is lowered as the equality with a
+  # zero test over it, and a program that never writes `!=` would not ask
+  # whether that lowering is right. THE C FAMILY IS ASKED TOO, because the
+  # row claims all ten and a probe over seven cannot say so - their front
+  # ends had these operators before this row was opened, which is a thing
+  # measured here rather than assumed.
+  operators:c) printf 'int printf(const char *, ...);\nint main(void) {\n    int n = 0;\n    if (3 < 4 && (3 & 1) != 0) { n = (3 | 4) + ((1 << 3) - 8); }\n    printf("librarian %%d\\n", n);\n    return 0;\n}\n' ;;
+  operators:c++) printf 'extern "C" int printf(const char *, ...);\nint main() {\n    int n = 0;\n    if (3 < 4 && (3 & 1) != 0) { n = (3 | 4) + ((1 << 3) - 8); }\n    printf("librarian %%d\\n", n);\n    return 0;\n}\n' ;;
+  operators:'c#') printf 'using System;\nclass G {\n    static void Main() {\n        int n = 0;\n        if (3 < 4 && (3 & 1) != 0) { n = (3 | 4) + ((1 << 3) - 8); }\n        Console.WriteLine("librarian " + n);\n    }\n}\n' ;;
+  operators:rust) printf 'fn main() {\n    let n = if 3 < 4 && (3 & 1) != 0 { (3 | 4) + ((1 << 3) - 8) } else { 0 };\n    println!("librarian {}", n);\n}\n' ;;
+  operators:swift) printf 'var n = 0\nif 3 < 4 && (3 & 1) != 0 {\n    n = (3 | 4) + ((1 << 3) - 8)\n}\nprint("librarian", n)\n' ;;
+  operators:go) printf 'package main\n\nfunc main() {\n\tn := 0\n\tif 3 < 4 && (3 & 1) != 0 {\n\t\tn = (3 | 4) + ((1 << 3) - 8)\n\t}\n\tprint("librarian ", n)\n}\n' ;;
+  operators:java) printf 'public class G {\n    public static void main(String[] args) {\n        int n = 0;\n        if (3 < 4 && (3 & 1) != 0) {\n            n = (3 | 4) + ((1 << 3) - 8);\n        }\n        System.out.println("librarian " + n);\n    }\n}\n' ;;
+  operators:kotlin) printf 'fun main() {\n    var n = 0\n    if (3 < 4 && (3 and 1) != 0) {\n        n = (3 or 4) + ((1 shl 3) - 8)\n    }\n    println("librarian " + n)\n}\n' ;;
+  operators:python) printf 'n = 0\nif 3 < 4 and (3 & 1) != 0:\n    n = (3 | 4) + ((1 << 3) - 8)\nprint("librarian " + str(n))\n' ;;
+  operators:arkts) printf 'let n: number = 0;\nif (3 < 4 && (3 & 1) !== 0) {\n    n = (3 | 4) + ((1 << 3) - 8);\n}\nprint("librarian " + n);\n' ;;
   *) return 1 ;;
   esac
 }

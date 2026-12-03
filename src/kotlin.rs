@@ -48,7 +48,13 @@ use crate::tokens::{describe, Token};
 /// The punctuation a Kotlin program in this subset uses. No `[`, `]` or `;`
 /// in the grammar above, and a semicolon is accepted where Java requires
 /// one - which is the difference the parser leans on.
-pub const PUNCT: &str = "{}();.+-*/,=!";
+///
+/// `:` IS THE TYPE ANNOTATION, and it is the character G-05 of the gap
+/// register named. Kotlin infers a local's type from its initialiser, so a
+/// program CAN leave it out - and real Kotlin writes it anyway, on the
+/// declarations where it matters and on plenty where it does not, which is
+/// why the lexer stopping on it stopped most files.
+pub const PUNCT: &str = "{}();.+-*/,=!:<&";
 
 /// Turn Kotlin source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -192,7 +198,16 @@ integer. Kotlin overloads `+` for strings and neither of these"
         Ok(left)
     }
 
-    fn expr(&mut self) -> Result<Ty, String> {
+    /// `+` and `-`, the loosest arithmetic and no longer the top.
+    ///
+    /// FOUR RUNGS SIT ABOVE THIS SINCE G-22, in Kotlin's own order: `&&`,
+    /// then `==`, then `<`, then the INFIX FUNCTIONS `and`, `or` and `shl`.
+    /// That last rung is the one worth knowing about - a named infix function
+    /// binds TIGHTER than a comparison in Kotlin and looser than `+`, so
+    /// `3 and 1 == 1` means `(3 and 1) == 1` where the same characters in
+    /// Java mean `3 & (1 == 1)` and do not compile. Two languages, one
+    /// encoder, opposite answers.
+    fn additive(&mut self) -> Result<Ty, String> {
         let mut left = self.term()?;
         loop {
             let plus = match self.peek() {
@@ -244,7 +259,56 @@ integer. Kotlin does not subtract strings"
         Ok(left)
     }
 
-    /// `A == B` on two strings, left as 1 or 0 for the branch.
+    /// `and`, `or` and `shl` - WORDS, not characters.
+    ///
+    /// KOTLIN HAS NO BITWISE OPERATORS. `Int.and`, `Int.or` and `Int.shl`
+    /// are ordinary functions marked `infix`, which is why the program this
+    /// row compiles reads `3 and 1` where the Java one reads `3 & 1`. The
+    /// lexer needs nothing for them: they arrive as words, the same as `val`.
+    ///
+    /// THEY BIND TIGHTER THAN A COMPARISON, which is where the surprise is -
+    /// see the note on [`Reader::additive`].
+    fn infix(&mut self) -> Result<Ty, String> {
+        let mut left = self.additive()?;
+        loop {
+            let which = match self.peek() {
+                Some(Token::Word(w)) if w == "and" => "and",
+                Some(Token::Word(w)) if w == "or" => "or",
+                Some(Token::Word(w)) if w == "shl" => "shl",
+                _ => return Ok(left),
+            };
+            self.at += 1;
+            let right = self.additive()?;
+            Self::ints(which, left, right)?;
+            self.ops.push(match which {
+                "and" => Op::AndInt,
+                "or" => Op::OrInt,
+                _ => Op::ShlInt,
+            });
+            left = Ty::Int;
+        }
+    }
+
+    /// `a < b`, and only one of them.
+    fn comparison(&mut self) -> Result<Ty, String> {
+        let left = self.infix()?;
+        if !matches!(self.peek(), Some(Token::Punct('<'))) {
+            return Ok(left);
+        }
+        self.at += 1;
+        let right = self.infix()?;
+        Self::ints("<", left, right)?;
+        self.ops.push(Op::LtInt);
+        if matches!(self.peek(), Some(Token::Punct('<'))) {
+            return Err("two `<` in a row round three operands. The first one \
+leaves a Boolean and Kotlin has no `<` between a Boolean and an Int, so this \
+is refused rather than read left to right"
+                .into());
+        }
+        Ok(Ty::Int)
+    }
+
+    /// `A == B`, on numbers or on strings.
     ///
     /// `==` IS THE RIGHT SPELLING HERE AND THE WRONG ONE IN JAVA, on the same
     /// two characters, and the two languages share the encoder underneath. In
@@ -252,21 +316,41 @@ integer. Kotlin does not subtract strings"
     /// [`crate::java`] refuses it by name and reads `a.equals(b)` instead.
     /// That is the sharpest difference the pair has, and it is one operator
     /// wide.
-    fn condition(&mut self) -> Result<(), String> {
-        let left = self.expr()?;
-        self.punct('=').map_err(|e| {
-            format!("a condition here is `A == B`, and {e}")
-        })?;
-        self.punct('=').map_err(|e| {
-            format!("a single `=` is an assignment and not a comparison, and {e}")
-        })?;
-        let right = self.expr()?;
+    fn equality(&mut self) -> Result<Ty, String> {
+        let left = self.comparison()?;
+        // `.equals(...)` IS JAVA'S SPELLING AND IT IS REFUSED BY NAME.
+        // Kotlin has the method too - it is where `==` goes - so a reader
+        // that just stopped would leave a condition whose refusal said
+        // `a condition leaves a string`, which is true and points nowhere.
+        if left == Ty::Str && matches!(self.peek(), Some(Token::Punct('.'))) {
+            return Err("`.equals(...)` is Java's spelling. Kotlin's `==` \
+already compares text - it calls `equals` for you - so `a == b` is what \
+this reads, and `a.equals(b)` is refused rather than read as the same thing"
+                .into());
+        }
+        // `!=` IS `!` AND ONE `=`, against two for `==`. Kotlin negates the
+        // `equals` call for strings as well, so both kinds take it.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')));
+        if !negated && !matches!(self.peek(), Some(Token::Punct('='))) {
+            return Ok(left);
+        }
+        if negated {
+            self.at += 2;
+        } else {
+            self.at += 1;
+            self.punct('=').map_err(|e| {
+                format!("a single `=` is an assignment and not a comparison, and {e}")
+            })?;
+        }
+        let right = self.comparison()?;
         // KOTLIN'S `==` IS ONE OPERATOR OVER BOTH KINDS, and the form keeps
         // them apart because the JVM underneath cannot: `if_icmpeq` reads two
         // ints off the stack and `String.equals` is a call on a reference.
         if left == Ty::Int && right == Ty::Int {
             self.ops.push(Op::EqInt);
-            return Ok(());
+            self.negate(negated);
+            return Ok(Ty::Int);
         }
         if left != Ty::Str || right != Ty::Str {
             return Err("`==` is given something that is not a string. This \
@@ -274,6 +358,78 @@ subset compares text and nothing else"
                 .into());
         }
         self.ops.push(Op::EqStr);
+        self.negate(negated);
+        Ok(Ty::Int)
+    }
+
+    /// Turn the comparison just pushed into its opposite, for `!=`.
+    ///
+    /// THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and neither form grew an
+    /// operation for it: the comparison leaves 1 or 0, and `x == 0` over that
+    /// is exactly `!x`. The alternative was a `NeInt` in both shapes plus
+    /// four more opcode numbers to confirm against four machines; two
+    /// instructions that are already encoded and already run cost less.
+    fn negate(&mut self, yes: bool) {
+        if yes {
+            self.ops.push(Op::Int(0));
+            self.ops.push(Op::EqInt);
+        }
+    }
+
+    /// `&&`, the top of the ladder and the only rung that is control flow.
+    ///
+    /// A LONE `&` IS REFUSED BY NAME, and that refusal is Kotlin's own:
+    /// there is no `&` operator in the language at all - the bitwise and is
+    /// the infix function two rungs down. A front end that read one would be
+    /// accepting a program `kotlinc` does not.
+    fn expr(&mut self) -> Result<Ty, String> {
+        let mut left = self.equality()?;
+        loop {
+            if !matches!(self.peek(), Some(Token::Punct('&'))) {
+                return Ok(left);
+            }
+            if !matches!(self.t.get(self.at + 1), Some(Token::Punct('&'))) {
+                return Err("a single `&` is not an operator in Kotlin at \
+all. The bitwise and is the infix function `and`, and `&&` is the \
+short-circuiting one"
+                    .into());
+            }
+            self.at += 2;
+            // THE RIGHT SIDE GOES INSIDE THE OPERATION, because `&&` does not
+            // evaluate it when the left side is false - Kotlin's definition,
+            // and observable the moment the right side divides or throws.
+            let mark = self.ops.len();
+            let right = self.equality()?;
+            Self::ints("&&", left, right)?;
+            let rhs = self.ops.split_off(mark);
+            self.ops.push(Op::AndAlso { rhs });
+            left = Ty::Int;
+        }
+    }
+
+    /// Insist on two numbers for an operator that has no other reading.
+    fn ints(what: &str, left: Ty, right: Ty) -> Result<(), String> {
+        if left != Ty::Int || right != Ty::Int {
+            return Err(format!(
+                "`{what}` is given a {} and a {}. Kotlin overloads `+` for \
+strings and nothing else here",
+                name_of(left),
+                name_of(right)
+            ));
+        }
+        Ok(())
+    }
+
+    /// What an `if` or a `while` tests.
+    fn condition(&mut self) -> Result<(), String> {
+        let ty = self.expr()?;
+        if ty != Ty::Int {
+            return Err(format!(
+                "a condition leaves a {} and the test wants a Boolean. \
+Kotlin refuses this too - there is no conversion from a String to one",
+                name_of(ty)
+            ));
+        }
         Ok(())
     }
 
@@ -369,8 +525,55 @@ subset compares text and nothing else"
                     ))
                 }
             };
+            // `: Int` AND `: String` - THE TYPE ANNOTATION, OPTIONAL HERE
+            // BECAUSE IT IS OPTIONAL IN KOTLIN. The language infers a local's
+            // type from its initialiser, and a declaration that states it is
+            // stating the same thing twice - so what this has to do is CHECK
+            // the two agree rather than take the annotation's word for it.
+            //
+            // AND THAT IS WHY IT IS A CHECK AND NOT A CAST. `val n: String =
+            // 4` does not compile in Kotlin; a front end that recorded the
+            // annotation and ignored the expression would accept it and then
+            // print a number through a `String` slot.
+            let declared = if matches!(self.peek(), Some(Token::Punct(':'))) {
+                self.at += 1;
+                match self.peek().cloned() {
+                    Some(Token::Word(t)) if t == "Int" => {
+                        self.at += 1;
+                        Some(Ty::Int)
+                    }
+                    Some(Token::Word(t)) if t == "String" => {
+                        self.at += 1;
+                        Some(Ty::Str)
+                    }
+                    other => {
+                        return Err(format!(
+                            "`{keyword} {name}:` wants `Int` or `String`, \
+found {}. Those are the two types this subset has",
+                            describe(other.as_ref())
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+            // A DECLARATION WITH NO INITIALISER IS STILL REFUSED. Kotlin
+            // allows `var n: Int` for a property and requires a local to be
+            // assigned before it is read; a slot nothing wrote is whatever the
+            // frame held, so the value comes from the program rather than from
+            // luck.
             self.punct('=')?;
             let ty = self.expr()?;
+            if let Some(want) = declared {
+                if ty != want {
+                    return Err(format!(
+                        "`{name}` is declared {} and given a {}. Kotlin \
+refuses that too - the annotation and the initialiser have to agree",
+                        name_of(want),
+                        name_of(ty)
+                    ));
+                }
+            }
             if matches!(self.peek(), Some(Token::Punct(';'))) {
                 self.at += 1;
             }
@@ -499,6 +702,48 @@ pub const DEMO: &str = "fun main() {\n    println(\"librarian \" + (3 + 4))\n}\n
 mod tests {
     use super::*;
 
+    /// THE EVERYDAY OPERATORS, AND IN KOTLIN THREE OF THEM ARE WORDS.
+    /// `and`, `or` and `shl` are infix functions on `Int`, not operators, and
+    /// they bind TIGHTER than a comparison - the opposite way round from
+    /// Java's `&`, which is looser than `==`. Two languages, one encoder.
+    #[test]
+    fn the_everyday_operators_are_infix_words_and_bind_tighter_than_a_comparison() {
+        let p = compile(r#"fun main() {
+    var n = 0
+    if (3 < 4 && (3 and 1) == 1) {
+        n = (3 or 4) + ((1 shl 3) - 8)
+    }
+    println("librarian " + n)
+}
+"#, "G")
+            .expect("the operators row's own program");
+        for want in ["LtInt", "AndInt", "OrInt", "ShlInt", "AndAlso"] {
+            assert!(
+                p.every().iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+        p.depth().expect("the short-circuit and the branch both balance");
+
+        // THE INFIX FUNCTION BINDS TIGHTER: `3 and 1 == 1` is
+        // `(3 and 1) == 1` in Kotlin, so the `and` is emitted first.
+        let p = compile(
+            "fun main() { val b = 3 and 1 == 1\n println(\"x\") }",
+            "G",
+        )
+        .expect("an infix function inside a comparison");
+        let order: Vec<String> = p.every().iter().map(|o| format!("{o:?}")).collect();
+        let and = order.iter().position(|o| o == "AndInt").expect("an and");
+        let eq = order.iter().position(|o| o == "EqInt").expect("an equality");
+        assert!(and < eq, "the comparison bound tighter: {order:?}");
+
+        // AND A SINGLE `&` IS NOT AN OPERATOR IN KOTLIN AT ALL.
+        let e = compile("fun main() { val b = 3 & 1\n println(\"x\") }", "G")
+            .expect_err("`&` is not Kotlin");
+        assert!(e.contains("not an operator in Kotlin"), "{e}");
+    }
+
     #[test]
     fn the_demo_compiles_to_the_program_the_encoder_wants() {
         let p = compile(DEMO, "DemoKt").expect("the demo is in the subset");
@@ -584,7 +829,7 @@ println(\"yes\") }\n}",
             "T",
         )
         .expect_err("`.equals` is not read here");
-        assert!(e.contains("`A == B`"), "{e}");
+        assert!(e.contains("Kotlin's `==`"), "{e}");
     }
 
     #[test]
@@ -617,6 +862,55 @@ println(\"yes\") }\n}",
     fn an_empty_main_is_refused_because_the_row_asks_what_it_printed() {
         let e = compile("fun main() { }", "T").expect_err("nothing to print");
         assert!(e.contains("prints nothing"), "{e}");
+    }
+
+    /// THE TYPE ANNOTATION IS READ AND CHECKED, which is the character G-05
+    /// of the register named - the lexer stopped on it.
+    #[test]
+    fn a_declaration_may_state_its_type_and_the_two_have_to_agree() {
+        let p = compile(
+            "fun main() {\n    val n: Int = 3 + 4\n    println(\"librarian \" + n)\n}\n",
+            "T",
+        )
+        .expect("the annotation is ordinary Kotlin");
+        p.depth().expect("it balances");
+        assert_eq!(
+            p.locals().expect("the kinds work out"),
+            vec![("n".to_string(), crate::lowering::Kind::Int)]
+        );
+
+        // THE SAME PROGRAM WITHOUT IT, because Kotlin infers the type and the
+        // annotation is optional - both have to be read or this front end
+        // would be requiring what the language leaves to the author.
+        compile(
+            "fun main() {\n    val n = 3 + 4\n    println(\"librarian \" + n)\n}\n",
+            "T",
+        )
+        .expect("inference is Kotlin too");
+
+        // A STRING ANNOTATION, AND A MUTABLE ONE.
+        compile(
+            "fun main() {\n    var s: String = \"librarian \"\n    println(s + 7)\n}\n",
+            "T",
+        )
+        .expect("`String` is the other one");
+
+        // AND THE TWO HAVE TO AGREE, which is a check rather than a cast:
+        // `val n: String = 4` does not compile in Kotlin.
+        let e = compile(
+            "fun main() {\n    val n: String = 4\n    println(n)\n}\n",
+            "T",
+        )
+        .expect_err("the annotation disagrees with the initialiser");
+        assert!(e.contains("have to agree"), "{e}");
+
+        // A TYPE THIS SUBSET HAS NOT GOT IS NAMED rather than skipped.
+        let e = compile(
+            "fun main() {\n    val n: Long = 4\n    println(\"\" + n)\n}\n",
+            "T",
+        )
+        .expect_err("two types");
+        assert!(e.contains("`Int` or `String`"), "{e}");
     }
 
     /// `var` AND `val`, AND THE DIFFERENCE KEPT. Kotlin reports an assignment

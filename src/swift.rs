@@ -38,7 +38,7 @@ use crate::tokens::{describe, Token};
 /// The punctuation a Swift program in this subset uses.
 ///
 /// `{` and `}` arrived with `if`, which is the first thing here with a body.
-pub const PUNCT: &str = "()+-*/,.!={}";
+pub const PUNCT: &str = "()+-*/,.!={}<&|";
 
 /// Turn Swift source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -206,22 +206,54 @@ found {}. Converting anything else needs the rest of Swift's initialisers",
     /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
     /// single loop over all four reads `7 + 5 * 2` as `(7 + 5) * 2` and gets
     /// 24 where Swift gets 17 - and both numbers look like answers.
-    fn term(&mut self) -> Result<(Reg, Ty), String> {
+    /// `<<`, which in Swift binds TIGHTER THAN `*`.
+    ///
+    /// AND THAT IS SWIFT'S OWN ARRANGEMENT RATHER THAN A CHOICE HERE. The
+    /// operators in this language are library declarations with a named
+    /// precedence group each, and `<<` is in `BitwiseShiftPrecedence`, which
+    /// sits above `MultiplicationPrecedence`. Nothing else in these ten
+    /// languages puts it there: C, Java, Python and ArkTS put `<<` between
+    /// `+` and the comparisons, and Go puts it with `*`. Three different
+    /// answers for `a << b * c`, and Swift's is `(a << b) * c`.
+    fn shift(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
-        loop {
-            let star = match self.peek() {
-                Some(Token::Punct('*')) => true,
-                Some(Token::Punct('/')) => false,
-                _ => break,
-            };
-            self.at += 1;
+        while matches!(self.peek(), Some(Token::Punct('<')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('<')))
+        {
+            self.at += 2;
             let (b, tb) = self.primary()?;
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(if star {
-                RegOp::Mul { dst, a, b }
-            } else {
-                RegOp::Div { dst, a, b }
+            self.ops.push(RegOp::Shl { dst, a, b });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `*`, `/` and `&` - Swift's `MultiplicationPrecedence` group, which
+    /// the bitwise and belongs to here as it does in Go.
+    fn term(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.shift()?;
+        loop {
+            let which = match self.peek() {
+                Some(Token::Punct('*')) => '*',
+                Some(Token::Punct('/')) => '/',
+                Some(Token::Punct('&'))
+                    if !matches!(self.t.get(self.at + 1), Some(Token::Punct('&'))) =>
+                {
+                    '&'
+                }
+                _ => break,
+            };
+            self.at += 1;
+            let (b, tb) = self.shift()?;
+            self.ints(ta, tb)?;
+            let dst = self.fresh()?;
+            self.ops.push(match which {
+                '*' => RegOp::Mul { dst, a, b },
+                '/' => RegOp::Div { dst, a, b },
+                _ => RegOp::And { dst, a, b },
             });
             a = dst;
             ta = Ty::Int;
@@ -241,23 +273,151 @@ refuses to mix a string with a number as Go does"
         Ok(())
     }
 
-    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+    /// `+`, `-` and `|` - Swift's `AdditionPrecedence` group.
+    fn additive(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.term()?;
         loop {
-            let plus = match self.peek() {
-                Some(Token::Punct('+')) => true,
-                Some(Token::Punct('-')) => false,
+            let which = match self.peek() {
+                Some(Token::Punct('+')) => '+',
+                Some(Token::Punct('-')) => '-',
+                Some(Token::Punct('|')) => {
+                    if matches!(self.t.get(self.at + 1), Some(Token::Punct('|'))) {
+                        return Err("`||` is not read here. `&&` is, and so is \
+the bitwise `|` - the short-circuiting or is named rather than mis-parsed as \
+two bitwise ones"
+                            .into());
+                    }
+                    '|'
+                }
                 _ => break,
             };
             self.at += 1;
             let (b, tb) = self.term()?;
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
-            self.ops.push(if plus {
-                RegOp::Add { dst, a, b }
-            } else {
-                RegOp::Sub { dst, a, b }
+            self.ops.push(match which {
+                '+' => RegOp::Add { dst, a, b },
+                '-' => RegOp::Sub { dst, a, b },
+                _ => RegOp::Or { dst, a, b },
             });
+            a = dst;
+            ta = Ty::Int;
+        }
+        Ok((a, ta))
+    }
+
+    /// `==` or `<` - Swift's `ComparisonPrecedence` group, and at most one.
+    ///
+    /// SWIFT REFUSES A CHAIN ITSELF: the group is declared `associativity:
+    /// none`, so `a < b < c` does not compile there at all - which is the
+    /// cleanest of the seven answers to that question and the one this copies.
+    fn comparison(&mut self) -> Result<(Reg, Ty), String> {
+        let (a, ta) = self.additive()?;
+        // `!=` IS `!` AND ONE `=`, against two for `==`, which is the only
+        // thing about it that needs care in this reader.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')));
+        let equals = match self.peek() {
+            Some(Token::Punct('=')) => true,
+            Some(Token::Punct('!')) if negated => true,
+            Some(Token::Punct('<')) => false,
+            _ => return Ok((a, ta)),
+        };
+        if negated {
+            self.at += 1;
+        }
+        self.at += 1;
+        if equals && !negated {
+            self.punct('=').map_err(|e| {
+                format!("a comparison here is `A == B`, and {e}")
+            })?;
+        }
+        let (b, tb) = self.additive()?;
+        if !equals {
+            self.ints(ta, tb)?;
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::Lt { dst, a, b });
+            if matches!(self.peek(), Some(Token::Punct('<'))) {
+                return Err("two `<` in a row round three operands. Swift's \
+comparison operators are declared with no associativity, so this does not \
+compile there either - it is refused rather than read left to right"
+                    .into());
+            }
+            return Ok((dst, Ty::Int));
+        }
+        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
+        // comparing numbers is `cmpq` and comparing text is a call to
+        // `strcmp`.
+        if ta == Ty::Int && tb == Ty::Int {
+            let dst = self.fresh()?;
+            self.ops.push(RegOp::EqInt { dst, a, b });
+            return self.negate(dst, negated);
+        }
+        if ta != Ty::Str || tb != Ty::Str {
+            return Err("`==` is given something that is not a string. This subset compares text and nothing else"
+                .into());
+        }
+        let dst = self.fresh()?;
+        self.ops.push(RegOp::EqStr { dst, a, b });
+        self.negate(dst, negated)
+    }
+
+    /// Turn the comparison in `dst` into its opposite, for `!=`.
+    ///
+    /// THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and the register form
+    /// grew no operation for it. The comparison leaves 1 or 0, and `x == 0`
+    /// over that is exactly `!x` - exact rather than close, because there are
+    /// no other values for it to get wrong. The alternative was a `Ne` in
+    /// both shapes plus four more opcode numbers to confirm against four
+    /// machines; instructions that are already encoded and already run cost
+    /// less and can be checked on the page.
+    ///
+    /// THREE INSTRUCTIONS HERE AND TWO ON THE STACK SIDE, because the zero
+    /// needs a register to live in - which is the same difference between the
+    /// two shapes that every other operation shows.
+    fn negate(&mut self, dst: Reg, yes: bool) -> Result<(Reg, Ty), String> {
+        if !yes {
+            return Ok((dst, Ty::Int));
+        }
+        let zero = self.fresh()?;
+        self.ops.push(RegOp::Int { dst: zero, value: 0 });
+        let flipped = self.fresh()?;
+        self.ops.push(RegOp::EqInt { dst: flipped, a: dst, b: zero });
+        Ok((flipped, Ty::Int))
+    }
+
+    /// `&&`, the top of the ladder - AND ON THIS SIDE IT IS JUMPS.
+    ///
+    /// The register form carries no short-circuit operation because its
+    /// control flow IS labels and jumps; the stack form has one because its
+    /// control flow is structured. The destination is written before the
+    /// first jump, or [`RegisterProgram::check`] refuses it as written only
+    /// on a path a jump can skip - see [`crate::go::Reader::expr`], where the
+    /// same three paragraphs are set down at length.
+    fn expr(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.comparison()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 2;
+            if ta != Ty::Int {
+                return Err("the left side of `&&` is not a truth value. \
+Swift has no conversion to `Bool`, so this does not compile there either"
+                    .into());
+            }
+            let dst = self.fresh()?;
+            let end = self.label();
+            self.flush();
+            self.out.push(RegOp::Int { dst, value: 0 });
+            self.out.push(RegOp::JumpIfZero { cond: a, to: end });
+            let (b, tb) = self.comparison()?;
+            if tb != Ty::Int {
+                return Err("the right side of `&&` is not a truth value".into());
+            }
+            self.flush();
+            self.out.push(RegOp::JumpIfZero { cond: b, to: end });
+            self.out.push(RegOp::Int { dst, value: 1 });
+            self.out.push(RegOp::Label(end));
             a = dst;
             ta = Ty::Int;
         }
@@ -277,7 +437,10 @@ refuses to mix a string with a number as Go does"
         n
     }
 
-    /// `A == B` on two strings, leaving 1 or 0 in a register.
+    /// What an `if` or a `while` tests, left in a register.
+    ///
+    /// ANY EXPRESSION THAT LEAVES A TRUTH VALUE, which is Swift's rule and
+    /// wider than what this read before G-22: one `==` and nothing else.
     ///
     /// `==` COMPARES TEXT IN SWIFT, which it does in Rust, Kotlin and Python
     /// and does NOT in Java - where it compares references and
@@ -286,28 +449,14 @@ refuses to mix a string with a number as Go does"
     fn condition(&mut self) -> Result<Reg, String> {
         self.ops.clear();
         let (a, ta) = self.expr()?;
-        for _ in 0..2 {
-            self.punct('=')
-                .map_err(|e| format!("a condition here is `A == B`, and {e}"))?;
-        }
-        let (b, tb) = self.expr()?;
-        // TWO OPERATIONS FOR ONE OPERATOR, because the processor has two:
-        // comparing numbers is `cmpq` and comparing text is a call to
-        // `strcmp`.
-        if ta == Ty::Int && tb == Ty::Int {
-            let dst = self.fresh()?;
-            self.flush();
-            self.out.push(RegOp::EqInt { dst, a, b });
-            return Ok(dst);
-        }
-        if ta != Ty::Str || tb != Ty::Str {
-            return Err("`==` is given something that is not a string. This subset compares text and nothing else"
+        if ta != Ty::Int {
+            return Err("a condition leaves a string and the test wants a \
+`Bool`. Swift has no conversion from one to the other, so this does not \
+compile there either"
                 .into());
         }
-        let dst = self.fresh()?;
         self.flush();
-        self.out.push(RegOp::EqStr { dst, a, b });
-        Ok(dst)
+        Ok(a)
     }
 
     /// `{ ... }` - statements until the brace closes.
@@ -544,6 +693,40 @@ pub const DEMO: &str = "print(\"librarian\", 3 + 4)\n";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE EVERYDAY OPERATORS, IN SWIFT'S PRECEDENCE GROUPS - and `<<` is in
+    /// `BitwiseShiftPrecedence`, which binds TIGHTER THAN `*`. Nothing else
+    /// in these ten languages puts it there.
+    #[test]
+    fn the_everyday_operators_read_in_swifts_precedence_groups() {
+        let p = compile(r#"var n = 0
+if 3 < 4 && (3 & 1) == 1 {
+    n = (3 | 4) + ((1 << 3) - 8)
+}
+print("librarian", n)
+"#)
+            .expect("the operators row's own program");
+        p.check().expect("every operand is written before it is read");
+        for want in ["Lt", "And", "Or", "Shl"] {
+            assert!(
+                p.ops.iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+
+        // `1 << 2 * 3` IS `(1 << 2) * 3` IN SWIFT, which is 12, where every
+        // other language here reads `1 << (2 * 3)` and gets 64. The operation
+        // order is what says which was read.
+        let p = compile("let n = 1 << 2 * 3
+print(\"librarian\", n)
+")
+            .expect("a shift beside a multiplication");
+        let order: Vec<String> = p.ops.iter().map(|o| format!("{o:?}")).collect();
+        let shl = order.iter().position(|o| o.starts_with("Shl")).expect("a shift");
+        let mul = order.iter().position(|o| o.starts_with("Mul")).expect("a product");
+        assert!(shl < mul, "the multiplication bound tighter: {order:?}");
+    }
 
     #[test]
     fn the_demo_compiles_and_the_separator_is_the_languages() {

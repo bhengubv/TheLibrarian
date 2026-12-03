@@ -30,7 +30,7 @@ colour cost. A green run means this page is empty.
 
 ## Where it stands, 2026-11-29
 
-**61 gaps. 5 closed.** Fifty-five of them were here when this page was asked a
+**61 gaps. 6 closed.** Fifty-five of them were here when this page was asked a
 different question — whether the *tests* had missed anything. They had, in five
 ways; fixing them changed twelve probes, corrected fifteen marks and added six
 rows. Each new row and each tightened criterion was run on 2026-11-29 before it
@@ -131,42 +131,77 @@ know. This is the engineering list — what we know and have not built.
 file of each language from this disk, median-sized, from
 [reference-apps](../docs/LANGUAGES.md) and the sibling repositories:
 
-| Gap | Language | Real file | What it said |
-| --- | --- | --- | --- |
-| G-12 | C | libuv `src/unix/*.c` | **closed 2026-11-28: all 33 units gcc compiles here, we compile** |
-| G-13 | C++ | tinyxml2 `tinyxml2.cpp` | **compiles to assembly**; libstdc++'s `<string>` does not — `template<typename>` |
-| G-14 | C# | aether-protocol `CallControlsTests.cs` | reads 37 lines, stops at line 38: `expected a name, found keyword "event"` |
-| G-01 | Rust | craft-libs `geometry.rs` | `` `#` is not a character this reads `` |
-| G-02 | Swift | xtool `AnisetteDataProvider.swift` | `` `:` is not a character this reads `` |
-| G-03 | Go | aether-protocol `pov_token.go` | `` `:` is not a character this reads `` |
-| G-04 | Java | CircleOS `AudioPlaybackProgressBar.java` | `` `@` is not a character this reads `` |
-| G-05 | Kotlin | `SpeechSelector.kt` | `` `:` is not a character this reads `` |
-| G-06 | Python | AnyPS5 `stubgen.py` | `` `\u` is not an escape this reads `` |
-| G-07 | ArkTS | `index.ets` | `` `:` is not a character this reads `` |
+| Gap | Language | Real file | What it said | And on 2026-12-03 |
+| --- | --- | --- | --- | --- |
+| G-12 | C | libuv `src/unix/*.c` | **closed 2026-11-28: all 33 units gcc compiles here, we compile** | unchanged |
+| G-13 | C++ | tinyxml2 `tinyxml2.cpp` | **compiles to assembly**; libstdc++'s `<string>` does not — `template<typename>` | unchanged |
+| G-14 | C# | aether-protocol `CallControlsTests.cs` | reads 37 lines, stops at line 38: `expected a name, found keyword "event"` | unchanged |
+| G-01 | Rust | craft-libs `geometry.rs` | `` `#` is not a character this reads `` | `` `>` is not a character this reads `` — the sigil is read, the generic bracket is not |
+| G-02 | Swift | xtool `AnisetteDataProvider.swift` | `` `:` is not a character this reads `` | `@` is still refused, and it is the one of the seven that is: the attribute sits on a declaration (G-10) |
+| G-03 | Go | aether-protocol `pov_token.go` | `` `:` is not a character this reads `` | `:=` is read; **no real Go tree in the corpus**, so the row cannot be asked (G-08) |
+| G-04 | Java | CircleOS `AudioPlaybackProgressBar.java` | `` `@` is not a character this reads `` | `@SuppressWarnings` is read; **no real Java tree** (G-08) |
+| G-05 | Kotlin | `SpeechSelector.kt` | `` `:` is not a character this reads `` | `: Int` is read and checked; **no real Kotlin tree** (G-08) |
+| G-06 | Python | AnyPS5 `stubgen.py` | `` `\u` is not an escape this reads `` | the continuation is read; the same file now stops on `` `\u` ``, which is the escape and not the splice |
+| G-07 | ArkTS | `index.ets` | `` `:` is not a character this reads `` | `: number` is read and checked; **no real ArkTS tree** (G-08) |
 
 **The file column moves and the refusal column moves with it**, because the
 probe takes the median-sized file of that language in the corpus rather than a
 file named here — so the Swift row read `App.swift` and `@` on one run and
 `AnisetteDataProvider.swift` and `:` on the next. The names above are what the
-run of 2026-11-28 read; what does not move is that line 1 is as far as any of
-the seven gets. The five languages with no tree in the corpus (G-08) report
-that instead of a character.
+run of 2026-11-28 read.
+
+**What changed on 2026-12-03 is that line 1 is no longer as far as six of the
+seven get, and not one of these rows closed.** That is the honest shape of it:
+each row asks for a real file read **whole**, the sigil was only the first
+thing in the way, and clearing it moves the refusal rather than removing it.
+Rust gets past `#[allow(...)]` and stops on `>`; Python gets past the
+continuation and stops on `\u` in a string literal. Four of them —  Go, Java,
+Kotlin and ArkTS — have no tree in the corpus to be asked about at all, which
+is G-08 and not a statement about those front ends. Swift is the one that still
+stops on its own sigil, for a reason that is not the lexer's: `@` goes on a
+declaration.
 
 The refused character is the symptom. Behind it:
 
-1. **G-09. The lexer refuses punctuation that is on nearly every real line.**
+1. **G-09. The lexer refuses punctuation that is on nearly every real line —
+   six of seven fixed, measured 2026-12-03, and the row is open on one.**
    `#` is Rust's attribute sigil, `@` is Swift's and Java's annotation sigil,
    `:` is Go's `:=` and Kotlin's and ArkTS's type annotation, `\` is Python's
    continuation. Each front end declares only the punctuation its own subset
-   uses, which is correct — and the subsets are tiny. **Measured.**
+   uses, which is correct — and the subsets were missing the one character
+   their own language writes everywhere. Nine of the ten now compile **and
+   run** their own sigil program for `librarian 7`: Rust's `#[allow(unused)]`,
+   Java's `@SuppressWarnings`, Go's `n := 3 + 4`, Kotlin's `val n: Int`,
+   ArkTS's `let n: number`, Python's trailing backslash, and C's `#define`,
+   C++'s `[[maybe_unused]]` and C#'s `[System.Obsolete]`, which already did.
+   **Swift is the one left and no character would fix it**: its `@` sits on a
+   declaration, so this row waits on G-10.
+
+   **Two of the five are a split and not an acceptance.** A Rust attribute
+   that is read is read because reading it as nothing is true: `allow`, `deny`,
+   `warn`, `forbid` and `expect` change which diagnostics a compiler emits, and
+   this one emits none (G-37). Every other attribute is refused **by name**,
+   because every other attribute changes the program — `cfg` deletes the item,
+   `derive` writes an impl the file does not contain, `no_mangle` renames the
+   symbol, `inline` asks for an optimiser (G-16). Java draws the same line by
+   **retention**: `@SuppressWarnings` is `RetentionPolicy.SOURCE` and never
+   reaches the class file, while `@Deprecated` and every framework's annotation
+   are read at run time and we write none at all (G-45) — and `@Override` is a
+   check with no supertype here to check against. The type annotations are
+   **checked against the initialiser** rather than believed, because
+   `val n: String = 4` does not compile in Kotlin either.
 2. **G-10. No declarations.** One `main` and nothing else: no second function,
    no class, struct or enum, no imports, no modules, no visibility. Adding the
-   characters above moves the error from line 1 to line 8. **Measured** — and
-   the probes turned up that it is narrower still: **there is no local
-   initialised from a literal.** `let mut n = 0` is `expected String, found 0`;
-   `let n = 0;` in ArkTS is `expected print, found let`; `int n = 0;` in Java is
-   `expected System, found int`. Every front end reads the shape its own
-   calculator uses — a name bound to the result of a read — and little else.
+   characters above moved the error from line 1 to line 8, which is now
+   measured rather than predicted: `>` for Rust, `\u` for Python. **Measured**
+   — and the probes turned up that it was narrower still: **there was no local
+   initialised from a literal.** `let mut n = 0` was `expected String, found 0`;
+   `let n = 0;` in ArkTS was `expected print, found let`; `int n = 0;` in Java
+   was `expected System, found int`. **That half closed with G-61 on
+   2026-12-02**, and six of the seven now take a type annotation on such a
+   local as well. What is left is the declarations proper — and **G-02 sits on
+   top of this row**, because Swift's attribute sigil has nothing to attach to
+   until there is a declaration to put it on.
 
    **Measured again on 2026-11-29, and the blanket version of that claim was
    wrong.** The plain program — the calculator shape — compiles and runs in
@@ -176,19 +211,20 @@ The refused character is the symptom. Behind it:
    (`` expected `print`, found `let` ``). So the page used to say that the
    probes for G-18, G-19, G-21 and G-22 all stop before reaching their own
    subject, and that was true for three languages of seven and not for the
-   rest. **Since G-61 closed on 2026-12-02 it is true for one.** Rust and
-   ArkTS gained the binding along with the assignment, so a local bound to a
-   literal now compiles in **nine of the ten**, and Go is the one left: its
-   form is `n := 0`, and `:` is not a character its lexer reads at all — G-03.
-   The rows above it moved up with it, which is in each of their lines
-   below — and **G-18, the first of those four, closed on the same day**, so
-   of that list only G-19, G-21 and G-22 are still rows about a subject some
-   of their programs do not reach.
-   Each of those rows now compiles both baselines and names the cause in its
-   own answer — `[the lexer, G-09]`, `[a local bound to a literal, G-10]`, or
+   rest. **Since G-61 closed on 2026-12-02 it was true for one**, Go, whose
+   form is `n := 0` — and **since 2026-12-03 it is true for none**: Go reads
+   `:=`, so a local bound to a literal compiles in **all ten**. The rows above
+   it moved up with it, which is in each of their lines below — and **G-18, the
+   first of those four, closed on 2026-12-02 and G-22 on 2026-12-03**, so of
+   that list only G-19 and G-21 are still rows about a subject some of their
+   programs do not reach.
+   Each of those rows compiles both baselines and names the cause in its own
+   answer — `[the lexer, G-09]`, `[a local bound to a literal, G-10]`, or
    nothing, meaning the construct itself. **G-46** — what an Ark record can
-   hold — really is unreachable through our own front end: a field is written
-   `v: number`, `:` is G-09, and that row prints the attribution every run.
+   hold — used to be unreachable through our own front end for the same reason:
+   a field is written `v: number` and `:` was not a character the ArkTS lexer
+   read. It is now, so that row's refusal is about records rather than about a
+   colon, and what it says next has to be measured rather than carried over.
 3. **G-11. No type system.** Two types, `Int` and `Str`. No arrays, no structs,
    no generics, no nullability beyond Kotlin's and Swift's unwrap syntax being
    recognised and ignored. **Read.**
@@ -468,11 +504,73 @@ character.
   **Re-measured 2026-12-02:** three of the four virtual-machine languages now
   reach the `try` keyword itself and refuse that — `` expected `System`, found
   `try` ``, `` expected `print`, found `try` `` — where Java's answer used to
-  carry `[an assignment, G-61]`. Kotlin's still carries `[the lexer, G-09]`,
-  and correctly: its `catch (e: Exception)` needs a `:`.
-- **G-22. Six arithmetic operations and two comparisons.** **Measured.**
-  `+ - * / %`, string concatenation, equality on numbers and on text. No
-  ordering comparison, no bitwise operation, no shift, no logical and/or.
+  carry `[an assignment, G-61]`. Kotlin's carried `[the lexer, G-09]`, and
+  correctly: its `catch (e: Exception)` needs a `:`. **Re-measured 2026-12-03,
+  after the Kotlin lexer gained `:`: all four now name the keyword** —
+  `` expected `println`, found `try` `` — so this row is about raising rather
+  than about a colon, which is what the ladder was for.
+- **G-22. Only six arithmetic operations and two comparisons: CLOSED,
+  measured 2026-12-03.** All ten languages compile **and run** a program built
+  from the everyday operators — `<`, `&&`, `&`, `|`, `<<` and `!=` — and print
+  `librarian 7`. The row stays on this page and is asked every run, by the same
+  rule G-12, G-27, G-60, G-61 and G-18 are. **`||` is still not read**, by
+  name, in all seven of the front ends written here.
+
+  **Four new operations per lowered form and no more.** `LtInt`, `AndInt`,
+  `OrInt`, `ShlInt` on the stack side; `Lt`, `And`, `Or`, `Shl` on the
+  register side. **`!=` is not a fifth**: a comparison leaves 1 or 0, so
+  `x == 0` over its result is exactly its opposite, and both forms lower `!=`
+  that way. The alternative was four more opcode numbers to be verified
+  against four machines, for an operation that is already expressible.
+
+  **The two forms part company on `&&`, and that is the finding.**
+  Short-circuiting is control flow, not arithmetic — `n != 0 && 7 / n == 1` is
+  correct Java and a division by zero in a compiler that evaluates both sides.
+  So the stack form gained `Op::AndAlso { rhs }`, structured like `If` and
+  `While`, holding the right side as its own list of operations; and the
+  register form gained **nothing**, because it already has jumps. The three
+  front ends that use it write the destination to 0, jump out on a false left
+  side, jump out on a false right side, and write 1 on the fall-through — the
+  zero going in **before** the first jump, because `RegisterProgram::check`
+  refuses a register written only on a path a jump can skip. Two tests in
+  `crate::lowering` assert the same program with and without that leading
+  write, so the guard is shown refusing as well as accepting.
+
+  **No two of the seven precedence ladders are the same.** Java's `&` is
+  looser than `==`; Rust's and ArkTS's are tighter. Go has five binary levels
+  and puts `|` with `+` and `&` and `<<` with `*`. Swift puts `<<` **above**
+  multiplication, in its own `BitwiseShiftPrecedence` group. Kotlin has no
+  bitwise operators at all: `and`, `or` and `shl` are infix **functions** that
+  bind tighter than a comparison. Python's `and` sits below the comparisons
+  and above nothing else in this set. And Rust's `if` is an **expression**, so
+  closing this row there meant reading `let n = if c { a } else { b }` —
+  which emits one dead store, a zero before the branch, because both arms
+  write on paths a jump can skip and loosening that guard is the more
+  expensive of the two.
+
+  **A chain is refused by name in all seven**, each citing its own language's
+  rule: Python chains (`a < b < c` means `a < b and b < c`), JavaScript and
+  ArkTS read left to right and coerce, Rust and Swift are non-associative,
+  and Java and Go reject `bool < int`. Refusing with the language's own reason
+  is the difference between a limit and a bug.
+
+  **And the four Ark opcodes were read back off `ark_disasm`, not inferred
+  from the run.** `3 | 4` and `3 ^ 4` are both 7, so a program that prints
+  `librarian 7` cannot tell `or2` from `xor2`. The disassembler answered
+  `less`, `shl2`, `and2` and `or2`. CPython's three came out of
+  `dis._nb_ops` in the target 3.12.3 for the same reason — there is no formula
+  to guess them with, since `==` is 40 where arithmetic on `cmp_op` would give
+  32 — and a control a wrong answer cannot satisfy,
+  `(6 | 3) + (6 & 3) - 2 + ((1 << 3) - 8)`, was run in all seven to separate
+  `|` from `^`, `&` from `^` and `<<` from `>>`.
+
+  **One thing this front end does that Java does not**, set down rather than
+  left to be found: `3 & 1 == 1` is accepted here and refused by javac. The
+  precedence is read correctly — the equality is emitted first — but `int &
+  boolean` is a type rule, and neither lowered form has a boolean to refuse it
+  with. A truth value **is** an integer in both of them, which `Op::EqStr`
+  says in as many words. That belongs to G-11, which is the row about the type
+  system.
 - **G-29. No vectorisation decisions.** **Measured:** 100 lines of scalar
   assembly for the loop every vectoriser is measured on, with not one SSE
   register in it. Follows from having no cost model and no floating point. The
@@ -541,11 +639,14 @@ written here to the depth one program needs.
 - **G-46. An Ark record holds methods and nothing else.** **Measured** — the
   command runs and the answer is a refusal, which is the honest mark for it:
   no fields, literal arrays, annotations, debug information or line number
-  programs, and a code item carries no try blocks. The probe cannot reach this
-  through our own front end — a field is `v: number` and `:` is G-09 — so it
-  compiles the plain ArkTS program too and **prints the attribution**
-  (`[the lexer, G-09]`) rather than leaving it in a sentence here for a reader
-  to find.
+  programs, and a code item carries no try blocks. The probe could not reach
+  this through our own front end — a field is `v: number` and `:` was not a
+  character the ArkTS lexer read — so it compiles the plain ArkTS program too
+  and **prints the attribution** rather than leaving it in a sentence here for
+  a reader to find. **Re-measured 2026-12-03, after the ArkTS lexer gained
+  `:`: the attribution is gone and the refusal is about records** —
+  `` a record with a field: expected `print`, found `class` `` — so what stands
+  between this row and an answer is a class declaration, which is G-10.
 - **G-47. The `.pyc` covers one range of layouts.** **Measured** — the probe
   asks for another version and is refused; the layout detail is read from the
   tree. The 3.11 to 3.13 code-object layout and marshal 4 only; 3.8 to 3.10
@@ -744,28 +845,50 @@ was the implementation's reach, so it had no way to go red for something nobody
 had built. That is not what a test is for.
 
 `src/missing/` is one test per row of the register, each asking for the thing
-the compiler cannot do and each failing by name until it can — **58 red of 62**
-today. The four that are not are the join holding the two lists together,
-**G-60**, the row that was closed on the day it was written, and **G-61** and
-**G-18**, the first two rows to go green BECAUSE THE WORK WAS DONE: both were
-red on 2026-12-01, the front ends gained an assignment statement and then a
-loop on 2026-12-02, and the tests they had been failing are now the tests that
-hold them closed. That is what the number is for. A row added to the register
+the compiler cannot do and each failing by name until it can — **57 red of 62**
+today. The five that are not are the join holding the two lists together,
+**G-60**, the row that was closed on the day it was written, and **G-61**,
+**G-18** and **G-22**, the rows that went green BECAUSE THE WORK WAS DONE:
+all three were red on 2026-12-01, the front ends gained an assignment
+statement, then a loop on 2026-12-02, then the everyday operators on
+2026-12-03, and the tests they had been failing are now the tests that hold
+them closed. That is what the number is for. A row added to the register
 with no test there fails the join, so the next gap anybody finds arrives as a
 failing test rather than as a sentence on a page.
 
-The whole suite now reads **934 asked, 871 passed, 63 failed**: five more cases
-than before the loop, all five in `crate::lowering` and all five about the loop
-rather than about a front end — a loop that goes round passes the register
-form's check, a body that reads what it writes later is still refused, a
-register written only inside a loop is still refused after it, a jump into the
-middle of a loop is refused, and the stack form's loop is measured through its
-condition and its body. **And the count of failures is 58 gaps plus five that
-are not gaps at all:** the register-side rows of `crate::emitter` assemble what
-they emit, and Windows has no `as`, so they fail with *could not run `as`* here
-and pass in the distro. The backwards-jump refusal this suite used to assert is
-gone with the limit it described — a suite that keeps asserting a lifted limit
-is asserting that finished work is absent.
+The whole suite now reads **952 asked, 890 passed, 62 failed**. Eleven more
+cases than before the loop: five in `crate::lowering` about the loop itself — a
+loop that goes round passes the register form's check, a body that reads what
+it writes later is still refused, a register written only inside a loop is
+still refused after it, a jump into the middle of a loop is refused, and the
+stack form's loop is measured through its condition and its body — and six more
+on 2026-12-03, one per place the sigil work landed; and twelve more with the
+everyday operators, seven of them one per front end because no two of the
+seven precedence ladders agree, and five in `crate::lowering` about the four
+new operations and the short circuit that only one of the two forms carries as
+an operation at all. **And the count of failures
+is 57 gaps plus five that are not gaps at all:** the register-side rows of
+`crate::emitter` assemble what they emit, and Windows has no `as`, so they fail
+with *could not run `as`* here and pass in the distro. The backwards-jump
+refusal this suite used to assert is gone with the limit it described, and so is
+the one saying `@` was not a character Java read — a suite that keeps asserting
+a lifted limit is asserting that finished work is absent.
+
+**The sigil work moved no count on 2026-12-03, and that is the honest
+result.** Six front ends gained the character their own language writes
+everywhere, and six tests went green for a day — because they were asking the
+sigil where their rows ask for a real file read whole. They ask both now, in
+that order, so they are red again and they name the rung they cleared. Cargo
+could reach exactly as far as the shell suite here: the corpus is a directory
+on this machine and reading a file needs no toolchain. There was no reason to
+ask less, and asking less read as finished work.
+
+**The operators, the same day, moved it by one** — G-22, from 58 red to 57 —
+and the difference between the two is the difference between clearing a rung
+and closing a row. Nothing about the sigil was ever G-18's or G-22's subject;
+it was in the way of reading a file, which is G-01 through G-07's subject, and
+those rows ask for the whole file. The operators ARE what G-22 is about, so
+the twelve cases written for them are the cases that hold it closed.
 
 Thirteen of those rows are comparisons against gcc, g++ or a real assembler and
 Windows has none, so they fail saying `UNASKED`, naming the tool and pointing

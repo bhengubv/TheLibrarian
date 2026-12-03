@@ -23,7 +23,9 @@
 //! ## What it accepts, stated rather than discovered
 //!
 //! ```text
+//! @SuppressWarnings(...)          as many as follow, and this one only
 //! public class NAME {
+//!     @SuppressWarnings(...)
 //!     public static void main(String[] args) {
 //!         System.out.println(EXPR);
 //!     }
@@ -46,9 +48,14 @@ pub use crate::tokens::{describe, Token};
 /// The punctuation a Java program in this subset uses.
 ///
 /// Declared rather than shared with the other front ends: `!` is Rust's and
-/// `:` is Swift's, and a lexer that accepted every language's punctuation
-/// would read a program none of them could have written.
-pub const PUNCT: &str = "{}();[].+-*/,=";
+/// `@` is Swift's too but means something else there, and a lexer that
+/// accepted every language's punctuation would read a program none of them
+/// could have written.
+///
+/// `@` IS THE ANNOTATION SIGIL, and it is the character G-04 of the gap
+/// register named: the lexer stopped on it, so a class with
+/// `@SuppressWarnings` over it stopped before `public`.
+pub const PUNCT: &str = "{}();[].+-*/,=@<&|!";
 
 /// Turn Java source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
@@ -121,6 +128,64 @@ impl<'a> Reader<'a> {
             }
             other => Err(format!("expected a name, found {}", describe(other))),
         }
+    }
+
+    /// `@NAME` and `@NAME(...)`, as many as follow.
+    ///
+    /// ONE ANNOTATION IS READ AND THE REST ARE REFUSED BY NAME, and the line
+    /// between them is RETENTION. `@SuppressWarnings` is `RetentionPolicy
+    /// .SOURCE`: it exists for the compiler, never reaches the class file, and
+    /// what it asks for is fewer diagnostics. This compiler emits none at all -
+    /// G-37 of the register - so there is nothing to suppress and its honest
+    /// effect here is nothing.
+    ///
+    /// EVERY OTHER ANNOTATION WOULD LOSE SOMETHING. `@Deprecated` and the
+    /// whole of Spring, JUnit and Jackson are kept in the class file and read
+    /// at RUN time by code that reflects over them, and G-45 records that
+    /// nothing here writes an annotation at all - so accepting one would drop
+    /// what a reflecting program can see. `@Override` is a CHECK, and in this
+    /// subset there is no supertype for anything to override, which is a
+    /// `javac` error rather than a thing to wave through.
+    fn annotations(&mut self) -> Result<(), String> {
+        while matches!(self.peek(), Some(Token::Punct('@'))) {
+            self.at += 1;
+            let name = self
+                .name()
+                .map_err(|e| format!("`@` opens an annotation, and {e}"))?;
+            if name != "SuppressWarnings" {
+                return Err(format!(
+                    "`@{name}` is not an annotation this front end reads. \
+`@SuppressWarnings` is kept because it is RetentionPolicy.SOURCE - it asks for \
+fewer diagnostics and this compiler emits none. Every other one is in the \
+class file and read at run time, and nothing here writes annotations at all, \
+so accepting one would drop what a reflecting program can see. `@Override` is \
+a check, and this subset has no supertype for anything to override"
+                ));
+            }
+            // THE ARGUMENTS, WHATEVER THEY ARE, as balanced parentheses: a
+            // suppression is `("unused")` or `({"a", "b"})` and what is inside
+            // has no meaning here beyond being matched.
+            if matches!(self.peek(), Some(Token::Punct('('))) {
+                let mut depth = 0i32;
+                loop {
+                    match self.peek() {
+                        Some(Token::Punct('(')) => depth += 1,
+                        Some(Token::Punct(')')) => depth -= 1,
+                        None => {
+                            return Err("an annotation's argument list is \
+opened and never closed"
+                                .into())
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A primary: a literal, or a parenthesised expression.
@@ -215,7 +280,16 @@ integer. `+` is the only operator Java overloads for strings"
     }
 
     /// `a + b + c`, left to right, with the binder deciding what each `+` is.
-    fn expr(&mut self) -> Result<Ty, String> {
+    ///
+    /// THE LOOSEST ARITHMETIC AND NOT THE TOP OF THE GRAMMAR ANY MORE. Six
+    /// rungs sit above this since G-22 - `&&`, `|`, `&`, `==`, `<`, `<<` -
+    /// in the order Java's own precedence table puts them, which is not the
+    /// order a reader would guess: `&` is LOOSER than `==` in Java, so
+    /// `3 & 1 == 1` means `3 & (1 == 1)` and does not compile there at all.
+    /// That is why the program this row compiles writes `(3 & 1) == 1` with
+    /// the brackets, and why a front end that put `&` beside `+` would accept
+    /// a program `javac` refuses.
+    fn additive(&mut self) -> Result<Ty, String> {
         let mut left = self.term()?;
         loop {
             let plus = match self.peek() {
@@ -278,7 +352,50 @@ integer. Java does not subtract strings"
         Ok(left)
     }
 
-    /// `X.equals(Y)` on two strings, left as 1 or 0 for the branch.
+    /// `<<`, which in Java binds TIGHTER than `<` and looser than `+`.
+    ///
+    /// TWO CHARACTERS, HANDED OVER SEPARATELY, so this looks at both before
+    /// it takes either - a lone `<` is the comparison one rung up.
+    fn shift(&mut self) -> Result<Ty, String> {
+        let mut left = self.additive()?;
+        while matches!(self.peek(), Some(Token::Punct('<')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('<')))
+        {
+            self.at += 2;
+            let right = self.additive()?;
+            Self::ints("<<", left, right)?;
+            self.ops.push(Op::ShlInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `a < b`, and only one of them.
+    ///
+    /// JAVA'S OWN TYPES REFUSE A CHAIN - `a < b < c` is `boolean < int`, which
+    /// `javac` will not compile - so a second one is refused here by name
+    /// rather than read left to right into a program Java does not have.
+    fn relational(&mut self) -> Result<Ty, String> {
+        let left = self.shift()?;
+        if !(matches!(self.peek(), Some(Token::Punct('<')))
+            && !matches!(self.t.get(self.at + 1), Some(Token::Punct('<'))))
+        {
+            return Ok(left);
+        }
+        self.at += 1;
+        let right = self.shift()?;
+        Self::ints("<", left, right)?;
+        self.ops.push(Op::LtInt);
+        if matches!(self.peek(), Some(Token::Punct('<'))) {
+            return Err("two `<` in a row round three operands. In Java the \
+first one leaves a boolean and `boolean < int` does not compile, so this is \
+refused rather than read left to right"
+                .into());
+        }
+        Ok(Ty::Int)
+    }
+
+    /// `A == B` on two numbers, or `X.equals(Y)` on two strings.
     ///
     /// `equals` AND NOT `==`, AND THAT IS JAVA RATHER THAN THIS SUBSET. `==`
     /// on two strings compares REFERENCES there: `in.next() == "+"` is false
@@ -286,42 +403,166 @@ integer. Java does not subtract strings"
     /// literals is true because the compiler pools them. So the one spelling
     /// that works is the one this reads, and `==` between strings is refused
     /// by name rather than compiled into a comparison Java does not make.
-    fn condition(&mut self) -> Result<(), String> {
-        let left = self.expr()?;
+    ///
+    /// THIS USED TO BE `condition` AND IS NOW A RUNG, which is what let a
+    /// condition become an expression: `3 < 4 && (3 & 1) == 1` has an
+    /// equality inside a `&&` inside a condition, and a reader that only knew
+    /// how to read a whole condition could not see it.
+    fn equality(&mut self) -> Result<Ty, String> {
+        let left = self.relational()?;
+        // `!=` IS ONE TOKEN FEWER THAN `==`, which is the only thing about it
+        // that needs care here: `!` then one `=`, against two.
+        let negated = matches!(self.peek(), Some(Token::Punct('!')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('=')));
         // `A == B` ON TWO INTS IS RIGHT IN JAVA and on two strings is the bug
         // below, so the operand's type decides which of the two this is
         // rather than the operator deciding on its own.
-        if left == Ty::Int {
-            for _ in 0..2 {
-                self.punct('=').map_err(|e| {
-                    format!("a condition on numbers here is `A == B`, and {e}")
-                })?;
+        if negated || matches!(self.peek(), Some(Token::Punct('='))) {
+            if left == Ty::Str {
+                return Err("`==` between two strings compares references \
+in Java and not text, and `!=` compares them too, so the answer is the same \
+however the input is spelled. Write `a.equals(b)`"
+                    .into());
             }
-            let right = self.expr()?;
+            if negated {
+                self.at += 2;
+            } else {
+                for _ in 0..2 {
+                    self.punct('=').map_err(|e| {
+                        format!("a comparison on numbers here is `A == B`, and {e}")
+                    })?;
+                }
+            }
+            let right = self.relational()?;
             if right != Ty::Int {
                 return Err(MIXED.into());
             }
             self.ops.push(Op::EqInt);
-            return Ok(());
+            if negated {
+                // `!=` IS THE EQUALITY FOLLOWED BY A TEST AGAINST ZERO, and
+                // neither form grew an operation for it. The comparison
+                // leaves 1 or 0, and `x == 0` over that is exactly `!x` -
+                // exact rather than close, because there are no other values
+                // for it to get wrong. The alternative was a `NeInt` in both
+                // shapes plus four more opcode numbers to confirm against
+                // four machines; two instructions that are already encoded
+                // and already run cost less and can be checked on the page.
+                self.ops.push(Op::Int(0));
+                self.ops.push(Op::EqInt);
+            }
+            return Ok(Ty::Int);
         }
-        if matches!(self.peek(), Some(Token::Punct('='))) {
-            return Err("`==` between two strings compares references in \
-Java, not text, so it is false however the input is spelled. Write \
-`a.equals(b)`"
+        if left == Ty::Str && matches!(self.peek(), Some(Token::Punct('.'))) {
+            self.at += 1;
+            self.word("equals")?;
+            self.punct('(')?;
+            let right = self.expr()?;
+            self.punct(')')?;
+            if right != Ty::Str {
+                return Err("`equals` is given something that is not a \
+string. This subset compares text and nothing else"
+                    .into());
+            }
+            self.ops.push(Op::EqStr);
+            return Ok(Ty::Int);
+        }
+        Ok(left)
+    }
+
+    /// `&`, the bitwise one, which in Java is LOOSER than `==`.
+    ///
+    /// AND IT HAS TO LOOK AT THE SECOND CHARACTER FIRST, because `&&` is two
+    /// of these: a level that took the first one would read
+    /// `3 < 4 && (3 & 1) == 1` as a bitwise and of a boolean and whatever
+    /// `& 1` parsed to, which is a refusal pointing at the wrong place.
+    fn bitand(&mut self) -> Result<Ty, String> {
+        let mut left = self.equality()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && !matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 1;
+            let right = self.equality()?;
+            Self::ints("&", left, right)?;
+            self.ops.push(Op::AndInt);
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// `|`, looser than `&` and tighter than `&&`.
+    ///
+    /// `||` IS REFUSED BY NAME rather than read as two of these. It is the
+    /// one everyday operator of this family G-22 did not ask for, and a
+    /// front end that silently read `a || b` as `a | (|b)` would report a
+    /// missing operand where the truth is a missing operator.
+    fn bitor(&mut self) -> Result<Ty, String> {
+        let mut left = self.bitand()?;
+        loop {
+            if !matches!(self.peek(), Some(Token::Punct('|'))) {
+                return Ok(left);
+            }
+            if matches!(self.t.get(self.at + 1), Some(Token::Punct('|'))) {
+                return Err("`||` is not read here. `&&` is, and so is the \
+bitwise `|`, but the short-circuiting or is not - it is named rather than \
+mis-parsed as two bitwise ones"
+                    .into());
+            }
+            self.at += 1;
+            let right = self.bitand()?;
+            Self::ints("|", left, right)?;
+            self.ops.push(Op::OrInt);
+            left = Ty::Int;
+        }
+    }
+
+    /// `&&`, the top of the ladder, and the only rung that is control flow.
+    ///
+    /// IT DOES NOT EVALUATE THE RIGHT SIDE WHEN THE LEFT IS FALSE, which is
+    /// Java's definition and not an optimisation: `n != 0 && 7 / n == 1` is
+    /// a correct Java program and an ArithmeticException in a compiler that
+    /// evaluated both sides. [`Op::AndAlso`] is what carries that into the
+    /// form, which is why the right side is taken back out of the operation
+    /// list and put inside it.
+    fn expr(&mut self) -> Result<Ty, String> {
+        let mut left = self.bitor()?;
+        while matches!(self.peek(), Some(Token::Punct('&')))
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('&')))
+        {
+            self.at += 2;
+            let mark = self.ops.len();
+            let right = self.bitor()?;
+            Self::ints("&&", left, right)?;
+            let rhs = self.ops.split_off(mark);
+            self.ops.push(Op::AndAlso { rhs });
+            left = Ty::Int;
+        }
+        Ok(left)
+    }
+
+    /// Insist on two numbers for an operator that has no other reading.
+    fn ints(what: &str, left: Ty, right: Ty) -> Result<(), String> {
+        if left != Ty::Int || right != Ty::Int {
+            return Err(format!(
+                "`{what}` is given something that is not an integer. `+` is \
+the only operator Java overloads for strings"
+            ));
+        }
+        Ok(())
+    }
+
+    /// What an `if` or a `while` tests.
+    ///
+    /// ANY EXPRESSION THAT LEAVES A TRUTH VALUE, which is Java's rule - and
+    /// wider than what this read before G-22, which was one comparison and
+    /// nothing else.
+    fn condition(&mut self) -> Result<(), String> {
+        let ty = self.expr()?;
+        if ty != Ty::Int {
+            return Err("a condition leaves a string and the test wants a \
+truth value. Java refuses this too: an `if` takes a boolean and nothing it \
+can be converted from"
                 .into());
         }
-        self.punct('.')
-            .map_err(|e| format!("a condition here is `X.equals(Y)`, and {e}"))?;
-        self.word("equals")?;
-        self.punct('(')?;
-        let right = self.expr()?;
-        self.punct(')')?;
-        if left != Ty::Str || right != Ty::Str {
-            return Err("`equals` is given something that is not a string. \
-This subset compares text and nothing else"
-                .into());
-        }
-        self.ops.push(Op::EqStr);
         Ok(())
     }
 
@@ -538,11 +779,21 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
         r.punct(';')?;
     }
 
+    // THE ANNOTATIONS ON THE TYPE, which is where a real file carries one -
+    // above `public class`, often on line 1. This is the position G-04 of the
+    // register is about.
+    r.annotations()?;
+
     // public class NAME {
     r.word("public")?;
     r.word("class")?;
     let name = r.name()?;
     r.punct('{')?;
+
+    // AND THE ONES ON THE METHOD, which is the other position: an annotation
+    // is written above the member it is on, and `main` is the only member
+    // here.
+    r.annotations()?;
 
     // public static void main(String[] args) {
     r.word("public")?;
@@ -607,6 +858,61 @@ pub fn demo(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE EVERYDAY OPERATORS, IN JAVA'S OWN PRECEDENCE ORDER - which is not
+    /// the same order as Kotlin's, the language that shares this encoder.
+    #[test]
+    fn the_everyday_operators_read_in_javas_precedence_order() {
+        let p = compile(r#"public class G {
+    public static void main(String[] args) {
+        int n = 0;
+        if (3 < 4 && (3 & 1) == 1) {
+            n = (3 | 4) + ((1 << 3) - 8);
+        }
+        System.out.println("librarian " + n);
+    }
+}
+"#)
+            .expect("the operators row's own program");
+        for want in ["LtInt", "AndInt", "OrInt", "ShlInt", "AndAlso"] {
+            assert!(
+                p.every().iter().any(|o| format!("{o:?}").starts_with(want)),
+                "no {want} in {:?}",
+                p.ops
+            );
+        }
+        p.depth().expect("the short-circuit and the branch both balance");
+
+        // `||` IS NAMED RATHER THAN MIS-PARSED as two bitwise ones, which is
+        // the difference between a missing operator and a missing operand.
+        let e = compile(
+            "public class G { public static void main(String[] a) { int n = 0; \
+if (3 < 4 || 1 == 1) { n = 7; } System.out.println(\"\" + n); } }",
+        )
+        .expect_err("`||` is not read");
+        assert!(e.contains("`||` is not read here"), "{e}");
+
+        // AND `&` IS LOOSER THAN `==` IN JAVA, so `3 & 1 == 1` is
+        // `3 & (1 == 1)` - which is what the operation order shows: the
+        // equality is emitted before the and.
+        //
+        // JAVA ITSELF THEN REFUSES THAT PROGRAM and this front end does
+        // not, which is worth setting down rather than leaving to be
+        // found: `int & boolean` does not compile there, and the two
+        // lowered forms have no boolean to refuse it with - a truth value
+        // IS an integer in both of them, which `Op::EqStr` says in as many
+        // words. So what is asserted here is the precedence, which is this
+        // reader's job, and not the type rule, which is not.
+        let p = compile(
+            "public class G { public static void main(String[] a) { int n = 3 & 1 == 1; \
+System.out.println(\"\" + n); } }",
+        )
+        .expect("the precedence is read; the type rule is Java's own");
+        let order: Vec<String> = p.every().iter().map(|o| format!("{o:?}")).collect();
+        let eq = order.iter().position(|o| o == "EqInt").expect("an equality");
+        let and = order.iter().position(|o| o == "AndInt").expect("an and");
+        assert!(eq < and, "`&` bound tighter than `==`: {order:?}");
+    }
 
     #[test]
     fn the_demo_compiles_to_the_program_the_encoder_wants() {
@@ -806,9 +1112,60 @@ System.out.println(\"c\"); } } }",
     #[test]
     fn java_accepts_its_own_punctuation_and_no_other_languages() {
         lex("a[0].b(1);").expect("all of it is Java's");
-        let e = lex("a!").expect_err("`!` is Rust's");
+        // `!` IS JAVA'S NOW, for the same reason `@` is below: `!=` arrived
+        // with G-22, so the test of that limit goes with the limit.
+        lex("a != b").expect("`!=` is the inequality");
+        let e = lex("#[allow(unused)]").expect_err("`#` is Rust's");
         assert!(e.contains("not a character this reads"), "{e}");
-        let e = lex("a @ b").expect_err("`@` is nobody's here");
-        assert!(e.contains("not a character this reads"), "{e}");
+        // `@` IS JAVA'S NOW, and this test used to assert the lexer stopped on
+        // it. A test of a limit has to go when the limit does, or the suite
+        // asserts that finished work is absent - and what the character means
+        // is asserted below rather than here.
+        lex("@SuppressWarnings(\"unused\")").expect("`@` is the annotation sigil");
+    }
+
+    /// `@` IS THE CHARACTER G-04 OF THE REGISTER NAMED, and the line between
+    /// the annotation that is read and the ones that are refused is RETENTION:
+    /// `@SuppressWarnings` never reaches the class file, and everything else
+    /// either does or is a check this subset cannot make.
+    #[test]
+    fn the_source_retained_annotation_is_read_and_the_rest_are_refused_by_name() {
+        // ON THE TYPE, which is where a real file carries one.
+        let p = compile(
+            "@SuppressWarnings(\"unused\")\npublic class T { public static void \
+main(String[] a) { System.out.println(\"librarian \" + (3 + 4)); } }",
+        )
+        .expect("an annotation above the class");
+        assert_eq!(p.name, "T");
+        assert!(p.ops.contains(&Op::AddInt), "the annotation swallowed the program");
+
+        // AND ON THE METHOD, which is the other position.
+        compile(
+            "public class T {\n    @SuppressWarnings(\"unused\")\n    public \
+static void main(String[] a) { System.out.println(\"x\"); }\n}",
+        )
+        .expect("an annotation above the method");
+
+        // SEVERAL, AND AN ARGUMENT LIST WITH BRACES IN IT.
+        compile(
+            "@SuppressWarnings({\"unused\", \"rawtypes\"})\n@SuppressWarnings(\"all\")\n\
+public class T { public static void main(String[] a) { System.out.println(\"x\"); } }",
+        )
+        .expect("two of them, and a brace-wrapped list");
+
+        // THE ONES THAT WOULD LOSE SOMETHING ARE NAMED. `@Deprecated` is in
+        // the class file at run time; `@Override` is a check with no supertype
+        // here; a framework's annotation is read by the framework.
+        for annotation in ["Deprecated", "Override", "Entity", "Test"] {
+            let e = compile(&format!(
+                "@{annotation}\npublic class T {{ public static void \
+main(String[] a) {{ System.out.println(\"x\"); }} }}"
+            ))
+            .expect_err("that one is not source-retained");
+            assert!(
+                e.contains("is not an annotation this front end reads"),
+                "{annotation}: {e}"
+            );
+        }
     }
 }

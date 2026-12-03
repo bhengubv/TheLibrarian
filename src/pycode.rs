@@ -96,6 +96,20 @@ pub mod op {
     /// either way, and arithmetic on the table is right only by accident.
     pub const CMP_EQUAL: u8 = 40;
 
+    /// What `COMPARE_OP` carries for `<`.
+    ///
+    /// READ OFF THE SAME INTERPRETER AND NOT DERIVED FROM THE ONE ABOVE.
+    /// `<` is FIRST in `cmp_op`, so the arithmetic that got 32 for `==`
+    /// gets 0 for this - and 3.12.3 emits **2**. The low four bits are the
+    /// specialising hint and they are not the same hint for every
+    /// comparison, which is why there is no formula here and two measured
+    /// numbers instead. Both came from
+    /// `dis.get_instructions` over `c = (b == b) + (b < b)` on the
+    /// interpreter the probe runs - with `b` a NAME rather than a literal,
+    /// because 3.12 folds a comparison of two constants and prints no
+    /// instruction to read the operand off.
+    pub const CMP_LESS: u8 = 2;
+
     /// How many inline cache entries follow each instruction, in ENTRIES.
     /// Each entry is two bytes.
     pub const CACHES_CALL: usize = 3;
@@ -120,6 +134,15 @@ pub mod op {
     pub const NB_REMAINDER: u8 = 6;
     /// See [`NB_FLOOR_DIVIDE`].
     pub const NB_SUBTRACT: u8 = 10;
+    /// See [`NB_SUBTRACT`]. `&`, and the table's SECOND entry - the order is
+    /// alphabetical by symbol name rather than anything a reader would guess,
+    /// which is the whole reason these are read out of `dis._nb_ops` instead
+    /// of counted.
+    pub const NB_AND: u8 = 1;
+    /// See [`NB_SUBTRACT`]. `|`.
+    pub const NB_OR: u8 = 7;
+    /// See [`NB_SUBTRACT`]. `<<`.
+    pub const NB_LSHIFT: u8 = 3;
 }
 
 /// The name the encoder parks a value under when it has to reorder.
@@ -400,6 +423,21 @@ fn emit(ops: &[Op], b: &mut Builder) -> Result<(), String> {
             Op::RemInt => {
                 b.emit(op::BINARY_OP, op::NB_REMAINDER, op::CACHES_BINARY_OP, 2, 1)
             }
+            // THE THREE BITWISE OPERATORS ARE THE SAME INSTRUCTION AGAIN,
+            // with the entry from `_nb_ops` that names them. CPython FOLDS
+            // all three when both operands are constants - asked for
+            // `3 & 1` it emits `LOAD_CONST 1` - which is the same thing it
+            // does to the addition and the same reason this encoder does not:
+            // a container holding the answer proves nothing about an encoder.
+            Op::AndInt => {
+                b.emit(op::BINARY_OP, op::NB_AND, op::CACHES_BINARY_OP, 2, 1)
+            }
+            Op::OrInt => {
+                b.emit(op::BINARY_OP, op::NB_OR, op::CACHES_BINARY_OP, 2, 1)
+            }
+            Op::ShlInt => {
+                b.emit(op::BINARY_OP, op::NB_LSHIFT, op::CACHES_BINARY_OP, 2, 1)
+            }
             // `int(input())`, WHICH IS WHAT A PYTHON PROGRAMMER WRITES.
             // Two calls: one with no arguments to read the line, and one on
             // the result to make it a number. Nothing here is a primitive -
@@ -431,6 +469,38 @@ fn emit(ops: &[Op], b: &mut Builder) -> Result<(), String> {
                     2,
                     1,
                 );
+            }
+            // AN ORDERING COMPARISON IS THE SAME INSTRUCTION AS EQUALITY
+            // WITH THE OTHER MEASURED OPERAND, and Python's `<` on two ints
+            // is the signed one every other target here uses.
+            Op::LtInt => {
+                b.emit(op::COMPARE_OP, op::CMP_LESS, op::CACHES_COMPARE_OP, 2, 1);
+            }
+            // THE SAME TWO JUMPS AS A BRANCH, AND CPYTHON ITSELF WRITES
+            // SOMETHING ELSE - which is worth setting down, because the
+            // difference is about what `and` MEANS in Python rather than
+            // about code size. Asked for `b and (b + b)`, 3.12.3 emits
+            // `COPY 1` then `POP_JUMP_IF_FALSE` then `POP_TOP`: it keeps the
+            // LEFT VALUE as the result of the whole expression, because
+            // Python's `and` returns an operand and not a boolean - `'' and
+            // x` is `''`.
+            //
+            // THIS FORM'S `&&` IS TYPED, and that is what makes the literal
+            // zero below identical rather than merely close: both operands
+            // are integers, an integer is falsey exactly when it is zero, so
+            // the operand Python would have returned on the short-circuiting
+            // path IS zero. Pushing it costs one instruction where keeping it
+            // costs three. For a language whose `&&` is a boolean - Java,
+            // Kotlin, ArkTS - zero is what it returns anyway, and the form
+            // represents every truth value as 0 or 1 already.
+            Op::AndAlso { rhs } => {
+                let over_rhs = b.jump(op::POP_JUMP_IF_FALSE, 1);
+                emit(rhs, b)?;
+                let over_zero = b.jump(op::JUMP_FORWARD, 0);
+                b.land(over_rhs)?;
+                let zero = b.constant(Const::Int(0))?;
+                b.emit(op::LOAD_CONST, zero, 0, 0, 1);
+                b.land(over_zero)?;
             }
             // `POP_JUMP_IF_FALSE` over the first arm, `JUMP_FORWARD` over the
             // second. Python's jump reads the value's TRUTH rather than a
