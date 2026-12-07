@@ -60,11 +60,53 @@ failed**, so that row's run was `0 green, 1 red` - an `ONLY=check-aarch64`
 run, which is the one measurement quoted here and not a whole-tree verdict. A
 green total over a red part would have been the more comfortable number and
 the less true one.
-**One finding from that run has nothing to do with aarch64 and should not wait
-for a row**: `tools/all-work/.lock` is dated **26 November** and `tools/all.sh`
-has no age check on it, so every `bash tools/all.sh` run in the default work
-directory since that date has refused in one line - this run only measured
-anything because it was pointed at `tools/all-work-a64`. **The cargo failures were ENUMERATED on
+**One finding from that run had nothing to do with aarch64 and was fixed the
+same day rather than written down as a row.** `tools/all-work/.lock` was dated
+**26 November**: `tools/all.sh` took its lock with one line - `$$` under
+`noclobber`, removed from an EXIT trap - and a trap does not run when the shell
+is killed outright. One killed run left the number `72` on disk, and from that
+day until **2026-12-07** every `bash tools/all.sh` in the default work
+directory refused in one line and exited 1. **Ten days in which the runner
+this register exists to drive could not be started**, and no suite anywhere
+asked whether it could; the aarch64 measurement only measured anything because
+it had been pointed at `tools/all-work-a64` for an unrelated reason.
+
+**The defect was not the leftover file, it was that a bare process id cannot be
+checked** - there is no way to ask whether `72` is the shell that took the lock,
+a different shell given the number afterwards, or nothing at all. `tools/lock.sh`
+now writes an **owner** (process id, environment, boot time, and the process's
+own start time) and clears a lock only on one of **three proofs**: this machine
+booted after the lock was written; nothing has that process id; or something has
+it and its start time is not the one recorded, which is the reused-number case a
+bare pid cannot tell from a live owner. **It is conservative in one direction on
+purpose.** Refusing a run that could have gone ahead costs a line of output and
+a `WORK=<dir>`; clearing a live run's lock costs two runs writing over one work
+directory, which is a failure nobody would read as one. So a lock from the
+**other side of the WSL boundary** - or any lock in the old bare-number form -
+is never judged here at all: the distro and the host number their processes
+separately and the distro reboots when it goes idle while the Windows session
+does not, so neither the process id nor the boot time is ours to reason about.
+Those refuse, and the refusal now names the holder, its age, and the one command
+that clears it instead of the dead end it used to print.
+
+**And it is a row in the register rather than a fix on trust.** `lock-check` is
+**14 cases**, declared first because nothing else runs when the lock is wrong,
+and **half of them are about NOT clearing** - a version that cleared every lock
+it saw would pass a gate that only asked whether dead locks clear. Both
+directions were proved by **control before the row was declared**: the
+environment gate removed, and the boot proof removed, each control turning red
+on exactly the cases about the thing it broke and green everywhere else. The
+row was **run through the runner that declares it** and not only by hand,
+which is the lesson `check-aarch64` had just paid for: `ONLY=lock-check bash
+tools/all.sh` reads `lock-check ok 14 14` and `1 green, 0 red, 0 unasked; 14 of
+14 questions asked`. And with the dead file removed, `tools/all.sh` starts in
+the default work directory again, exits 0 and leaves no lock behind; a dead
+**owner** lock of the kind the fix writes clears itself with a line naming the
+proof. The declaration **overstates what the gate needs** and the row says so - it wants a
+POSIX shell with `/proc` and no toolchain at all, while `PosixToolchain` is what
+sends a row into the distro on this host and also demands an assembler and a
+control compiler, so on a machine with a POSIX shell and no `cc` this row is
+unasked when it could have run. **The cargo failures were ENUMERATED on
 2026-12-06 rather than estimated**, and the estimate written here the same
 morning was wrong in both halves - it said 25 `missing::` of 30, and 12 of
 those open. **The enumeration moved again on 2026-12-06 and its SHAPE changed with

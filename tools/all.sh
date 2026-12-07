@@ -72,8 +72,23 @@ WORK=${WORK:-$SRC/tools/all-work}
 ONLY=${ONLY:-}
 mkdir -p "$WORK" || exit 1
 LOCK=$WORK/.lock
-if ! (set -o noclobber; echo "$$" > "$LOCK") 2>/dev/null; then
-  echo "another run holds $LOCK; WORK=<dir> to run two at once"
+# THE LOCK IS TAKEN BY tools/lock.sh AND NOT BY A LINE HERE, and the eleven
+# days this runner spent refusing to start are the whole reason. It used to
+# write `$$` under `noclobber` and remove it from the trap below; a trap does
+# not run when the shell is killed, so one killed run on 2026-11-26 left the
+# number 72 on disk and every run in this work directory refused from that
+# day until 2026-12-07. The file beside this one writes an OWNER instead and
+# clears a lock only where the owner can be SHOWN to be gone - read it for
+# the three proofs and for why a lock from the other side of the WSL boundary
+# is never one of them.
+. "$HERE/lock.sh"
+if ! lock_acquire "$LOCK"; then
+  printf 'another run holds %s (%s)
+' "$LOCK" "$(lock_held_by "$LOCK")"
+  printf '  to run beside it:   WORK=<dir> bash tools/all.sh
+'
+  printf '  once you are sure nothing is running:   rm %s
+' "$LOCK"
   exit 1
 fi
 trap 'rm -f "$LOCK"' EXIT

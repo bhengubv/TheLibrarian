@@ -139,6 +139,41 @@ pub enum Needs {
 pub const TALLY: &str = "tally %s asked=%d failed=%d";
 
 pub const HARNESSES: &[Harness] = &[
+    // THE RUNNER'S OWN LOCK, AND IT IS FIRST BECAUSE NOTHING ELSE RUNS WHEN
+    // IT IS WRONG. `tools/all.sh` took its lock with one line - `$$` under
+    // `noclobber`, removed from an EXIT trap - and a trap does not run when
+    // the shell is killed. On 2026-11-26 one was, and the number 72 stayed
+    // on disk: from that day until 2026-12-07 every `bash tools/all.sh` in
+    // the default work directory refused in one line and exited 1. TEN
+    // DAYS in which the runner this register exists to drive could not be
+    // started, and no suite anywhere asked whether it could. The measurement
+    // that found it only measured anything because it had been pointed at
+    // another work directory for an unrelated reason.
+    //
+    // SO THE LOCK NOW WRITES AN OWNER AND tools/lock.sh IS ASKED ABOUT IT.
+    // Fourteen cases, and the half that matters is the half about NOT
+    // clearing: a version that cleared every lock it saw would pass a gate
+    // which only asked whether dead locks clear, and two runs writing over
+    // one work directory is a failure nobody would read as one. Both
+    // directions were proved by control before this row was declared - the
+    // environment gate removed, and the boot proof removed - and each
+    // control turned red on exactly the cases about the thing it broke.
+    //
+    // AND THE DECLARATION OVERSTATES WHAT IT NEEDS, which is worth saying
+    // rather than leaving to be discovered. It needs a POSIX shell with
+    // `/proc` and no toolchain at all; `PosixToolchain` is what sends a row
+    // into the distro on this host, and it also demands an assembler and a
+    // control compiler. On a machine with a POSIX shell and no `cc` this row
+    // is therefore UNASKED when it could have run. The honest fix is a
+    // lighter requirement in the runner's vocabulary, which is a change to
+    // the runner and not something to fold into the lock fix.
+    Harness {
+        name: "lock-check",
+        runs: "tools/lock-check.sh",
+        asks: "whether the runner's own lock can tell a dead owner from a live one, in both directions",
+        needs: Needs::PosixToolchain,
+        cases: 14,
+    },
     // THE BOTTOM LAYER AS ONE GATE. Ten rows, one per language, each asking
     // whether OUR last step produces something the real runtime accepts -
     // and nothing else. A suite total over the parts can be green while the
@@ -1031,6 +1066,10 @@ pub struct Helper {
 }
 
 pub const HELPERS: &[Helper] = &[
+    Helper {
+        path: "tools/lock.sh",
+        is_not_a_suite_because: "the run lock - how it is taken, and the three proofs that let a dead owner's lock be cleared without ever clearing a live one. Sourced by tools/all.sh, which takes the lock, and by tools/lock-check.sh, which asks whether each proof holds: one definition, so the gate cannot pass a copy of the reasoning while the runner runs a different one",
+    },
     Helper {
         path: "tools/all.sh",
         is_not_a_suite_because: "it is the runner: it asks this register for the list \
