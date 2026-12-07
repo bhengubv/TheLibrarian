@@ -1977,6 +1977,95 @@ stores to one slot, because a front end that rebound the name would satisfy ever
 criterion",
         mark: Mark::Measured,
     },
+    // ------------------------------------------------- §5 and §1 again, 2026-12-07
+    //
+    // THREE ROWS ADDED BECAUSE OF A FAILURE IN SOMEBODY ELSES TREE. A bug in
+    // ggml made its GPU path about twenty-five times slower, and no command in
+    // this project would have printed a different number for it. That is not
+    // an open row going unfixed - it is a question that was never in the
+    // register, which the page calls the worse of the two. The three below are
+    // the question split into the parts that can each be asked on this
+    // machine: is there a figure that moves, is the dialect even read, and is
+    // there any real source to ask about.
+    Gap {
+        id: "G-62",
+        section: "the gap between a compiler and a better compiler",
+        says: "every cost figure this project prints is about the BUILD and none about what the built \
+code does when it runs. MEASURED 2026-12-07, and the row exists because of somebody \
+elses tree: a bug in ggml made its GPU path about twenty-five times slower and nothing \
+here would have printed a different number for it. Two revisions of one source, ONE \
+CONSTANT APART, giving the identical answer: compiled by our own code generator and \
+run on this machine, the first takes 11 ms and the second 414 to 448 ms, about 38x. \
+librarian cost - the only cost command this project has - reports 161 bytes and 924 us \
+for the fast revision and 163 bytes and 898 us for the slow one, so the one figure \
+that moved went 2.8 percent the WRONG WAY. That is not a defect in the cost model: it \
+predicts COMPILE microseconds from preprocessed bytes and says so in its own first \
+line. The gap is that nothing predicts or measures the other thing at all. AND THE \
+CEILING IS ALREADY HERE, WHICH IS WHAT MAKES THIS A GAP RATHER THAN A WISH: librarian \
+assess measures this machines Iris Xe at 1.41 TFLOP/s FMA, 1.01 TFLOP/s half, 4.75 \
+TOP/s int8 and 45.1 GB/s read, sustained at 94 percent, and the CPU beside it. What is \
+missing is the ACHIEVED side - what a built program reaches against a ceiling this \
+project already knows - and a 25x regression is exactly an achieved rate falling to \
+four percent of it. G-34 counts the lines we emit and G-35 times two loops of our own \
+against gcc, so both are about our output on a CPU and neither reads a third partys \
+hot path",
+        probe: "two revisions of one source whose answers are identical and whose runtimes differ by \
+more than ten times, both built by this compiler and run; the probe asks whether ANY \
+figure this tree prints about the two moves with the slowdown, and refuses to answer \
+at all when the regression is not reproducible on the machine it is standing on",
+        mark: Mark::Measured,
+    },
+    Gap {
+        id: "G-63",
+        section: "the front ends",
+        says: "no accelerator dialect is read, and the half that matters is not the refusal. MEASURED \
+2026-12-07: a .cu holding __global__ and an add<<<16, 256>>> launch is refused as \
+malformed C - expected ;, found void, with the caret under __global__ - naming neither \
+CUDA nor the launch, and a .cl holding __kernel and __global goes the same way. A \
+reader learns nothing from either. AND THE SILENT HALF IS WORSE: build-c routes by \
+EXTENSION and its own rule is that .cpp, .cc, .cxx, .c++, .cp and .ii are C++ and \
+everything else is C, so every .cu, .cl, .metal, .comp and .hip in a tree is handed to \
+the C front end - and a host pass defines the qualifiers away, which is what a real \
+build does. So a .cu whose __global__ is defined empty COMPILES: librarian cc -S \
+emitted 2,023 bytes of x86-64 with the kernel as an ordinary host function and said \
+nothing about the extension at all. Ten front ends and not one of them is CUDA, \
+OpenCL, Metal, HIP, SYCL or a compute shader, which is where the work this project \
+measures on a device is written",
+        probe: "a .cu with a kernel and a launch, and a .cl with a kernel, each handed to cc: both \
+must be refused BY NAME, naming the dialect, and a .cu whose qualifiers are defined \
+away must not compile to host assembly",
+        mark: Mark::Measured,
+    },
+    Gap {
+        id: "G-64",
+        section: "the front ends",
+        says: "the corpus DOES hold accelerator source and not one line of it is read. MEASURED \
+2026-12-07, and the measurement that put this row here was WRONG: it said the corpus \
+held no .cu, .cuh, .cl, .metal, .comp or .hip at all, and the row's own probe found \
+eight compute shaders the first time it ran - CmaskClear, ColorTransfer, \
+MeshArguments, SampleCounter, SampleDumps and TextureDetile under \
+reference/AnyPS5/core/libs/prx/libSceAgcDriver/Graphics/shaders, SampleArray and \
+SampleLod under its tests/shaders. The search was mine and it was wrong, so the row \
+now asks the question that was actually asked for: whether a real accelerator file out \
+of somebody else's tree is read here. ALL EIGHT ARE REFUSED ON LINE 1 WITH `unknown \
+directive #version`, which is the C preprocessor complaining about a token it does not \
+know - a worse answer than a refusal, because it says the file is bad C when the file \
+is not C at all. GLSL is what they are: `#version 450`, `layout(local_size_x = 8)`, \
+`readonly buffer`, `uniform uimage2D`, `uint[](...)`. `.comp` is not in build-c's C++ \
+list - .cpp, .cc, .cxx, .c++, .cp and .ii - so it is routed to the C front end by the \
+rule that everything else is C, exactly as a .cu is. THIS IS THE REAL-TREE HALF OF THE \
+ROW ABOVE and not a copy of it: G-63 asks whether a dialect is named, on files written \
+here to ask it; this one asks it of the corpus, which is where this project's front \
+ends are supposed to be measured. Nothing in the ten languages reads a shader, so \
+closing this is a front end and not a decision about this disk",
+        probe: "every .cu, .cuh, .cl, .metal, .comp and .hip in the reference corpus is handed to \
+`librarian cc -S`; the row closes only when each one is either READ - a clean exit and \
+assembly on disk - or refused by a message that names what it is, GLSL, SPIR-V, a \
+compute shader, CUDA, OpenCL, Metal or HIP. A refusal that calls it bad C counts for \
+neither. The probe refuses to answer, rather than closing, when the corpus holds no \
+such file",
+        mark: Mark::Measured,
+    },
 ];
 
 pub fn gaps_cmd(args: &[String]) -> Result<(), String> {

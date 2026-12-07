@@ -907,3 +907,78 @@ one compile at a time",
         first_line(&said)
     );
 }
+
+/// G-62: NO FIGURE THIS PROJECT COMPUTES MOVES WHEN THE BUILT CODE GETS
+/// SLOWER.
+///
+/// The row was added on 2026-12-07 because of a failure in somebody else's
+/// tree: a bug in ggml made its GPU path about twenty-five times slower, and
+/// no command here would have printed a different number for it. That is not
+/// an open row going unfixed - it is a question the register never asked.
+///
+/// WHAT THIS ONE CAN ASK IS NARROWER THAN THE ROW, and deliberately so. The
+/// runtime difference needs a linker and a run, which `tools/gaps.sh` does
+/// beside the toolchain: it measures these same two revisions at 11 ms and
+/// 414 to 448 ms, about 38x. What cargo can ask with no toolchain at all is
+/// whether either figure this project computes PER UNIT moves with that -
+/// the preprocessed bytes `crate::cost` predicts from, and the lines of
+/// assembly G-34 counts. Both are deterministic, so this test does not time
+/// anything and cannot flake.
+///
+/// AND THE TWO REVISIONS ARE ONE CONSTANT APART, giving the identical answer,
+/// which is the shape of every performance regression that gets through a
+/// review. It is also why the assembly is byte-identical once the constants
+/// are normalised: the regression is in a number, not in the shape, and a
+/// figure about shape cannot see it.
+#[test]
+fn g_62_a_figure_moves_when_the_built_code_gets_slower() {
+    const FAST: &str = "#define N 4000000\n#define R 1\nint main(void) {\n  \
+long long t = 0;\n  for (int i = 0; i < N; i++) {\n    int v = 0;\n    \
+for (int k = 0; k < R; k++) v = (i & 7) + 1;\n    t += v;\n  }\n  \
+return (int)(t % 251);\n}\n";
+
+    let d = scratch("cost62");
+    let mut figures = Vec::new();
+    for (tag, r) in [("fast", "1"), ("slow", "100")] {
+        let src = FAST.replace("#define R 1", &format!("#define R {r}"));
+        let unit = put(&d, &format!("{tag}.c"), &src);
+        let i = d.join(format!("{tag}.i"));
+        let s = d.join(format!("{tag}.s"));
+        crate::cc::driver::run(&[
+            "-E".to_string(),
+            "--no-memory-report".to_string(),
+            unit.clone(),
+            "-o".to_string(),
+            i.display().to_string(),
+        ])
+        .expect("our own preprocessor reads our own unit");
+        crate::cc::driver::run(&[
+            "-S".to_string(),
+            "--no-memory-report".to_string(),
+            unit,
+            "-o".to_string(),
+            s.display().to_string(),
+        ])
+        .expect("our own code generator compiles our own unit");
+        let bytes = std::fs::metadata(&i).map(|m| m.len() as usize).unwrap_or(0);
+        let lines = std::fs::read_to_string(&s).map(|t| t.lines().count()).unwrap_or(0);
+        figures.push((tag, bytes, lines));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    let (_, fb, fl) = figures[0];
+    let (_, sb, sl) = figures[1];
+
+    // TWICE, AND NOT A PERCENT. The runtime is 38 times apart; a figure that
+    // tracked it at all would not be inside a factor of two, and asking for
+    // less than that would be asking for noise.
+    assert!(
+        sb >= fb * 2 || sl >= fl * 2,
+        "G-62: the slow revision runs about 38x longer and every figure this project computes \
+about the two is the same - {fb} preprocessed bytes against {sb}, and {fl} lines of assembly \
+against {sl}. `librarian cost` predicts COMPILE microseconds from those bytes and says so in \
+its own first line, so this is not a defect in the cost model: nothing here predicts or \
+measures what the built code costs when it runs. `librarian assess` already measures the \
+ceiling - this machine's Iris Xe at 1.41 TFLOP/s FMA and 45.1 GB/s read - and what is missing \
+is the achieved side"
+    );
+}

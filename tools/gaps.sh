@@ -2959,6 +2959,206 @@ probe_G_60() {
   return 0
 }
 
+# ------------------------------- §5 what the built code costs, and on what
+#
+# THREE ROWS THAT WERE NOT IN THIS REGISTER UNTIL 2026-12-07, and the reason
+# they are here is a failure in somebody else's tree: a bug in ggml made its
+# GPU path about twenty-five times slower, and nothing in this project would
+# have printed a different number because of it. Every cost figure here is
+# about the BUILD - `librarian cost` predicts what a unit takes to COMPILE,
+# `measure` compares compiling with recognising, `assess` measures what the
+# MACHINE can do - and not one of them is about what the built code does when
+# it runs. A register that is complete over what the compiler does and silent
+# about the thing that cost 25x is the defect this whole page exists to find,
+# so the three questions are rows now rather than a sentence in a report.
+
+# DOES ANY FIGURE THIS TREE PRINTS MOVE WHEN THE BUILT CODE GETS SLOWER.
+#
+# Two revisions of one source, ONE CONSTANT APART, giving the IDENTICAL answer
+# and a very different runtime - which is the shape of every performance
+# regression that gets through a review. Both are compiled by OUR code
+# generator and run, so the slowdown is a measured fact and not a claim; then
+# the only cost command this project has is asked about both, and the row
+# closes only if some figure it prints moves with the slowdown.
+#
+# THE PROBE REFUSES TO ASK WHEN THE REGRESSION IS NOT THERE. If the two
+# revisions do not actually differ by ten times on this machine, there is
+# nothing to detect and a pass would mean nothing, so it reports that instead
+# of answering - a probe that cannot see its own subject must not return 0.
+probe_G_62() {
+  local d=$W/cost-of-the-built-code
+  rm -rf "$d"; mkdir -p "$d" || return 1
+  cat > "$d/fast.c" <<'C'
+#define N 4000000
+#define R 1
+int main(void) {
+  long long t = 0;
+  for (int i = 0; i < N; i++) {
+    int v = 0;
+    for (int k = 0; k < R; k++) v = (i & 7) + 1;
+    t += v;
+  }
+  return (int)(t % 251);
+}
+C
+  sed 's/^#define R 1$/#define R 100/' "$d/fast.c" > "$d/slow.c"
+  # NOT `toolchain_cc` - THAT IS THE CONTROL FOR THE WINDOWS BINARY AND NOT
+  # FOR THIS SHELL. It hands back `$W/shims/cc.cmd` once the wrapper has made
+  # the shims, because `build-c` runs inside a Windows process and needs a
+  # path a Windows process can start. Bash in the distro cannot execute a
+  # `.cmd`, so every link here failed and the row reported `the toolchain
+  # could not link fast.s` - the right COLOUR for a probe that cannot ask,
+  # and the wrong reason: nothing was wrong with the assembly, which links
+  # and runs by hand. The assembly is assembled, linked and RUN in the
+  # distro, so the distro's own cc is the control here, exactly as
+  # `src/cc/check.sh` uses it.
+  local v cc=cc
+  command -v "$cc" >/dev/null 2>&1 \n    || { printf 'no cc in the distro to assemble and run what we emit'; return 1; }
+  for v in fast slow; do
+    "$L" cc -S "$d/$v.c" -o "$d/$v.s" >/dev/null 2>&1 \
+      || { printf 'our cc refused %s.c' "$v"; return 1; }
+    "$cc" -o "$d/$v" "$d/$v.s" >/dev/null 2>&1 \
+      || { printf 'the toolchain could not link %s.s' "$v"; return 1; }
+  done
+  local s e fast_ms slow_ms
+  s=$(date +%s%N); "$d/fast"; e=$(date +%s%N); fast_ms=$(( (e - s) / 1000000 ))
+  s=$(date +%s%N); "$d/slow"; e=$(date +%s%N); slow_ms=$(( (e - s) / 1000000 ))
+  [ "$fast_ms" -gt 0 ] || fast_ms=1
+  local ratio=$(( slow_ms / fast_ms ))
+  [ "$ratio" -ge 10 ] || {
+    printf 'the two revisions ran %d ms and %d ms, which is not a regression this probe can ask about' \
+      "$fast_ms" "$slow_ms"; return 1; }
+  # THE FIGURE IS READ OFF THE ROW WHOSE FIRST FIELD IS THE FILE, and
+  # `(calibration)` is stripped first: it is a word in the middle of the row
+  # and every column after it shifts when it is there.
+  cost_us() {
+    local b; b=$(basename "$1")
+    "$L" cost "$1" 2>&1 | sed 's/(calibration)//' | awk -v b="$b" '$1 == b { print $4; exit }'
+  }
+  local uf us
+  uf=$(cost_us "$d/fast.c"); us=$(cost_us "$d/slow.c")
+  [ -n "$uf" ] && [ -n "$us" ] \
+    || { printf 'librarian cost printed no figure for one of the two revisions'; return 1; }
+  if [ "$us" -ge $(( uf * 2 )) ]; then
+    printf 'the built code is %dx slower and a figure moved with it: %s us against %s us' \
+      "$ratio" "$uf" "$us"
+    return 0
+  fi
+  printf 'the built code is %dx slower (%d ms against %d ms) and the only figure this tree prints about the two is COMPILE cost, %s us for the fast revision against %s us for the slow one' \
+    "$ratio" "$fast_ms" "$slow_ms" "$uf" "$us"
+  return 1
+}
+
+# IS AN ACCELERATOR DIALECT READ, OR REFUSED BY NAME, OR NEITHER.
+#
+# The ten languages include no CUDA, OpenCL, Metal, HIP, SYCL or compute
+# shader, and the interesting half of that is not the refusal. `.cu` is C
+# syntax with qualifiers and a launch on top, and `build-c` routes by
+# EXTENSION - its own rule is that .cpp, .cc, .cxx, .c++, .cp and .ii are C++
+# and everything else is C - so a .cu goes to the C front end. A host pass
+# defines the qualifiers away, and then the file is valid C and there is
+# nothing left to refuse. So this asks for two things: a dialect refused BY
+# NAME, and a .cu never compiled as though it were C.
+probe_G_63() {
+  # NOT CALLED `dialect`: the refusal quotes the file's whole path and the
+  # grep below would match the directory's own name. The in-process twin of
+  # this probe passed for that reason until it was found.
+  local d=$W/g63
+  rm -rf "$d"; mkdir -p "$d" || return 1
+  cat > "$d/k.cu" <<'C'
+__global__ void add(const float *a, float *c, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) c[i] = a[i] + 1.0f;
+}
+int main(void) { float *a = 0, *c = 0; add<<<16, 256>>>(a, c, 4096); return 0; }
+C
+  cat > "$d/k.cl" <<'C'
+__kernel void add(__global const float *a, __global float *c) {
+  int i = get_global_id(0);
+  c[i] = a[i] + 1.0f;
+}
+C
+  cat > "$d/quiet.cu" <<'C'
+#define __global__
+__global__ void scale(float *c, int n) { for (int i = 0; i < n; i++) c[i] = c[i] * 2.0f; }
+int main(void) { float v[4] = {1, 2, 3, 4}; scale(v, 4); return (int)v[3]; }
+C
+  local f out
+  for f in k.cu k.cl; do
+    out=$("$L" cc -S "$d/$f" -o "$d/$f.s" 2>&1)
+    printf '%s' "${out//$d/<dir>}" | grep -qiE 'cuda|opencl|metal|sycl|accelerator' \
+      || { printf '%s is refused without naming the dialect: %s' "$f" \
+             "$(printf '%s' "$out" | head -1 | cut -c1-80)"; return 1; }
+  done
+  rm -f "$d/quiet.s"
+  "$L" cc -S "$d/quiet.cu" -o "$d/quiet.s" >/dev/null 2>&1
+  if [ -s "$d/quiet.s" ]; then
+    printf 'a .cu whose qualifiers are defined away COMPILED to host assembly, with nothing said about the extension'
+    return 1
+  fi
+  printf 'both dialects are refused by name and a .cu is never compiled as C'
+  return 0
+}
+
+# AND IS THERE ANY ACCELERATOR SOURCE TO ASK ABOUT AT ALL.
+#
+# The position G-08 was in for the ten languages, and it is asked the same
+# way: a real tree written by somebody else, or the question cannot be put to
+# real code. A dialect front end with nothing to read would be measured on
+# programs written to pass it.
+probe_G_64() {
+  # THE CORPUS DOES HOLD ACCELERATOR SOURCE, and this row said it did not
+  # until its own probe was run for the first time. Eight GLSL compute
+  # shaders sit in reference/AnyPS5/core/libs/prx/libSceAgcDriver under
+  # Graphics/shaders and tests/shaders. The search that said otherwise was
+  # mine and it was wrong, so the question this row asks is the one the user
+  # asked for and not the one I guessed: is a REAL accelerator file out of
+  # the corpus read by this compiler, or at least refused by what it is.
+  #
+  # Every one of the eight is refused on LINE 1 with `unknown directive
+  # #version`, which is the C preprocessor complaining about a token it does
+  # not know. That is a worse answer than a refusal: it says the file is bad
+  # C, when the file is not C at all. `.comp` is not in `build-c`'s C++ list
+  # - .cpp, .cc, .cxx, .c++, .cp and .ii - so like `.cu` it is routed to the
+  # C front end by the rule that everything else is C.
+  local hits f out rc d read_ok=0 named=0 total=0 first=
+  hits=$(find "$REF" -maxdepth 8 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cl' -o -name '*.metal' -o -name '*.comp' -o -name '*.hip' \) 2>/dev/null)
+  [ -n "$hits" ] || {
+    printf 'there is nothing to ask about: %s holds no .cu, .cuh, .cl, .metal, .comp or .hip' \
+      "$REF"; return 1; }
+  d=$W/g64
+  rm -rf "$d"; mkdir -p "$d" || return 1
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    total=$(( total + 1 ))
+    # `</dev/null` IS NOT TIDINESS, IT IS THE WHOLE COUNT. `$L` is the
+    # wrapper round a WINDOWS process and the process inherits this
+    # loop's stdin, which is the heredoc below - so the first compile
+    # DRAINED the list and the row reported `the corpus holds 1
+    # accelerator sources` where the same find prints eight. A probe that
+    # silently asks one eighth of its question and still prints a figure
+    # is the shape of defect this register exists for.
+    out=$("$L" cc -S "$f" -o "$d/out.s" 2>&1 </dev/null); rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$d/out.s" ]; then
+      read_ok=$(( read_ok + 1 ))
+    elif printf '%s' "$out" | grep -qiE 'glsl|spir-v|spirv|compute shader|cuda|opencl|metal|hip|accelerator'; then
+      named=$(( named + 1 ))
+    fi
+    [ -n "$first" ] || first=$(printf '%s' "$out" | sed -n '1p')
+    rm -f "$d/out.s"
+  done <<EOF
+$hits
+EOF
+  if [ $(( read_ok + named )) -eq "$total" ]; then
+    printf 'all %d accelerator sources in the corpus are read (%d) or refused by what they are (%d)' \
+      "$total" "$read_ok" "$named"
+    return 0
+  fi
+  printf 'the corpus holds %d accelerator sources and %d of them are neither read nor refused by what they are - the first says: %s' \
+    "$total" "$(( total - read_ok - named ))" "$first"
+  return 1
+}
+
 # ------------------------------------------------------------------ the programs
 #
 # One program per gap per language, every one printing `librarian 7` from

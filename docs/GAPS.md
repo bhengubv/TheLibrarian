@@ -37,14 +37,21 @@ colour cost. A green run means this page is empty.
 
 ## Where it stands, 2026-12-06
 
-**61 gaps. 52 closed.** Fifty-five of them were here when this page was asked a
+**64 gaps. 52 closed.** Fifty-five of them were here when this page was asked a
 different question — whether the *tests* had missed anything. They had, in five
 ways; fixing them changed twelve probes, corrected fifteen marks and added six
 rows. Each new row and each tightened criterion was run on 2026-11-29 before it
 was written down. **The suite has now been run end to end against the
-sixty-one-row register**, last on 2026-12-06 with nothing else on the machine:
-`tools/gaps.sh` reads **52 closed, 9 open**, and `cargo test` reads 1061 passed
-of 1088. **Both numbers moved at 17:30 and neither moved for the reason it
+sixty-four-row register**, last on 2026-12-07 with nothing else on the machine:
+`tools/gaps.sh` reads **52 closed, 12 open**, and `cargo test` reads 1061 passed
+of 1091. **Three of those rows were added on 2026-12-07 and none of them was
+open before, because none of them was a row** - G-62, G-63 and G-64 came out of
+a bug in somebody else's tree, `ggml`, whose GPU path got about twenty-five
+times slower while no command here would have printed a different number for
+it. A register complete over what this compiler DOES and silent about the thing
+that cost 25x is this page's own worst case: a gap that was never written down
+cannot come back, because it was never here. All three were measured on the day
+they were written and all three are OPEN. **Both numbers moved at 17:30 and neither moved for the reason it
 looks like**: G-17 closed on a criterion that was REPLACED that evening, G-16
 opened because its own baseline got better, and the midday figures of 49 and
 1055 were read off a compiler built at midday - see the stale-binary note
@@ -547,6 +554,61 @@ false green this project has had.
 Those three have real compilers in this tree (`crate::cs`, `crate::cc`,
 `crate::cxx`) that read real source and stop on a named construct rather than a
 character.
+
+### The eleventh language, added 2026-12-07
+
+**These two rows are here because of a failure in somebody else's tree, and
+that is the honest reason.** A bug in `ggml` made its GPU path about
+twenty-five times slower, and no command in this project would have printed a
+different number for it. Nothing was an open row going unfixed: the register
+had **no row about an accelerator at all**, which is the failure this page's
+own last section calls worse than a stale one — a gap that is not on the page
+cannot come back, because it was never here.
+
+- **G-63. No accelerator dialect is read, and the refusal is not the half that
+  matters.** **Measured 2026-12-07:** a `.cu` holding `__global__` and an
+  `add<<<16, 256>>>` launch is refused as malformed C — `expected ;, found
+  void`, with the caret under `__global__` — naming neither CUDA nor the
+  launch, and a `.cl` holding `__kernel` and `__global` goes the same way. A
+  reader learns nothing from either. **And the silent half is worse.**
+  `build-c` routes by **extension**, and its own rule is that `.cpp`, `.cc`,
+  `.cxx`, `.c++`, `.cp` and `.ii` are C++ and everything else is C — so every
+  `.cu`, `.cl`, `.metal`, `.comp` and `.hip` in a tree is handed to the C front
+  end. A host pass defines the qualifiers away, which is what a real build
+  does, and then there is nothing left to refuse: a `.cu` whose `__global__` is
+  defined empty **compiled**, `librarian cc -S` emitting 2,023 bytes of x86-64
+  with the kernel as an ordinary host function and saying nothing about the
+  extension at all. Ten front ends and not one of them is CUDA, OpenCL, Metal,
+  HIP, SYCL or a compute shader, which is where the work this project measures
+  on a device is written.
+
+- **G-64. The corpus does hold accelerator source, and not one line of it is
+  read.** **This row said the opposite when it was written, and the
+  measurement was mine rather than the corpus's.** It claimed a search found
+  no `.cu`, `.cuh`, `.cl`, `.metal`, `.comp` or `.hip` anywhere; the row's own
+  probe found **eight GLSL compute shaders the first time it ran** —
+  `CmaskClear`, `ColorTransfer`, `MeshArguments`, `SampleCounter`,
+  `SampleDumps` and `TextureDetile` under
+  `reference/AnyPS5/core/libs/prx/libSceAgcDriver/Graphics/shaders`, and
+  `SampleArray` and `SampleLod` under its `tests/shaders`. **The cause is
+  nameable and it is a depth:** the helper the first search used,
+  `has_a_file_with`, stops at **depth 3** on purpose, because the corpus is
+  somebody else's whole source tree and G-08 does not need a deep walk — and
+  the shaders are at **depth 7**. The probe searches to 8. So the row now asks
+  the question that was actually asked for: whether a real accelerator file
+  out of somebody else's tree is **read** here. **Measured 2026-12-07: all
+  eight are refused on line 1 with `unknown directive #version`**, which is
+  the C preprocessor complaining about a token it does not know — a worse
+  answer than a refusal, because it says the file is bad C when the file is
+  not C at all. GLSL is what they are: `#version 450`,
+  `layout(local_size_x = 8)`, `readonly buffer`, `uniform uimage2D`,
+  `uint[](...)`. `.comp` is not in `build-c`'s C++ list — `.cpp`, `.cc`,
+  `.cxx`, `.c++`, `.cp` and `.ii` — so it is routed to the C front end by the
+  rule that everything else is C, exactly as a `.cu` is. **This is the
+  real-tree half of G-63 and not a copy of it:** G-63 asks whether a dialect
+  is named, on files written here to ask it; this one asks it of the corpus,
+  which is where this project's front ends are supposed to be measured.
+  Closing it is a front end, not a decision about this disk.
 
 ## 2. The three real compilers, and what stops each
 
@@ -2695,6 +2757,34 @@ These are the project's own principles, not compiler features.
   kind that is only ever found by asking, which is why it is on this page
   closed rather than absent. One unit through one route is not a whole tree, so
   the row stays in the register and is asked every run.
+
+- **G-62. Every cost figure here is about the BUILD, and none about what the
+  built code does when it runs.** **Measured 2026-12-07**, and this is the row
+  the `ggml` regression actually names. Two revisions of one source, **one
+  constant apart**, giving the **identical answer** — the shape of every
+  performance regression that gets through a review. Compiled by our own code
+  generator and run on this machine, the first takes **11 ms** and the second
+  **414 to 448 ms**, about **38x**. Every figure this project computes about
+  the two is the same or within 1.2%: **161 preprocessed bytes against 163**,
+  **72 lines of assembly against 72** — byte-identical once the constants are
+  normalised, because the regression is in a number and not in the shape — and
+  `librarian cost` reports **924 us against 898 us**, so the one figure that
+  moved went **2.8% the wrong way**.
+
+  **That is not a defect in the cost model.** `crate::cost` predicts **compile**
+  microseconds from preprocessed bytes and says so in its own first line; G-34
+  counts the lines we emit and G-35 times two loops of our own against `gcc`.
+  All three are about our output on a CPU, and none of them reads a third
+  party's hot path. The gap is that nothing here predicts or measures the other
+  thing at all.
+
+  **And the ceiling is already here, which is what makes this a gap rather than
+  a wish.** `librarian assess` measures this machine's Iris Xe at **1.41
+  TFLOP/s** FMA, **1.01 TFLOP/s** half, **4.75 TOP/s** int8 and **45.1 GB/s**
+  read, sustained at **94%**, with the CPU beside it. What is missing is the
+  **achieved** side — what a built program reaches against a ceiling this
+  project already knows — and a 25x regression is exactly an achieved rate
+  falling to four percent of it.
 
 ## How this list is kept
 

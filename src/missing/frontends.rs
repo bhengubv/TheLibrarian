@@ -724,3 +724,157 @@ recursive descent and not one production",
         "G-58: the compiler said nothing at all about 400 nested parentheses, status {status}"
     );
 }
+
+/// G-63 AND G-64: THE ELEVENTH LANGUAGE, WHICH IS WHERE WORK ON A DEVICE IS
+/// WRITTEN.
+///
+/// Both rows were added on 2026-12-07 because of a failure in somebody else's
+/// tree: a bug in ggml made its GPU path about twenty-five times slower, and
+/// no command in this project would have printed a different number for it.
+/// The register had no row about an accelerator at all - not an open row, a
+/// question that was never asked, which the page calls the worse of the two.
+///
+/// WHAT THIS ONE ASKS, AND WHY IT IS NOT ABOUT A PARSE ERROR. `.cu` is C
+/// syntax with qualifiers and a launch on top, and `build-c` routes by
+/// EXTENSION: its own rule is that `.cpp`, `.cc`, `.cxx`, `.c++`, `.cp` and
+/// `.ii` are C++ and everything else is C. So a `.cu` goes to the C front end,
+/// and a refusal that says `expected ;, found void` tells a reader nothing
+/// about why. The silent half is worse and is the second assertion: a host
+/// pass defines the qualifiers away, which is what a real build does, and then
+/// the file is valid C with nothing left to refuse.
+#[test]
+fn g_63_an_accelerator_dialect_is_refused_by_name() {
+    let d = scratch("g63");
+    let kernel = put(
+        &d,
+        "k.cu",
+        "__global__ void add(const float *a, float *c, int n) {\n  \
+int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) c[i] = a[i] + 1.0f;\n}\n\
+int main(void) { float *a = 0, *c = 0; add<<<16, 256>>>(a, c, 4096); return 0; }\n",
+    );
+    let said = crate::cc::driver::run(&["-fsyntax-only".to_string(), kernel])
+        .err()
+        .unwrap_or_default();
+    // THE SCRATCH PATH IS TAKEN OUT OF THE MESSAGE BEFORE IT IS SEARCHED, and
+    // this test passed its first assertion for that exact reason before the
+    // line existed: the directory was called `dialect`, the refusal quotes the
+    // file's whole path, and `dialect` was one of the words being looked for.
+    // A test that matches its own scaffolding is the defect `crate::gaps`
+    // records having made three times, and it made it a fourth time here.
+    let said = said.replace(&d.display().to_string(), "<dir>");
+    let names_it = ["cuda", "opencl", "metal", "sycl", "accelerator"]
+        .iter()
+        .any(|w| said.to_lowercase().contains(w));
+
+    // AND THE ONE THAT IS NOT REFUSED AT ALL.
+    let quiet = put(
+        &d,
+        "quiet.cu",
+        "#define __global__\n__global__ void scale(float *c, int n) { \
+for (int i = 0; i < n; i++) c[i] = c[i] * 2.0f; }\n\
+int main(void) { float v[4] = {1, 2, 3, 4}; scale(v, 4); return (int)v[3]; }\n",
+    );
+    let compiled = crate::cc::driver::run(&["-fsyntax-only".to_string(), quiet]).is_ok();
+    let _ = std::fs::remove_dir_all(&d);
+
+    assert!(
+        names_it,
+        "G-63: a .cu with a kernel and a launch is refused without naming the dialect - `{}`",
+        first_line(&said)
+    );
+    assert!(
+        !compiled,
+        "G-63: a .cu whose qualifiers are defined away is accepted as C, so a CUDA file in a \
+tree is compiled to a host object with nothing said about the extension"
+    );
+}
+/// G-64: A REAL ACCELERATOR FILE OUT OF SOMEBODY ELSE'S TREE.
+///
+/// THE ROW SAID THE CORPUS HELD NONE, AND THAT WAS MY SEARCH AND NOT THE
+/// CORPUS. `has_a_file_with` above stops at depth 3 on purpose - the corpus is
+/// somebody else's whole source tree and G-08 does not need a deep walk - and
+/// the shaders are at depth 7:
+/// AnyPS5/core/libs/prx/libSceAgcDriver/Graphics/shaders. The shell probe
+/// searched to 8 and found all eight the first time it ran, which is the only
+/// reason the register says anything true about them. So the search here has
+/// its own depth, and the question is the one that was asked for: is a REAL
+/// accelerator file read.
+///
+/// WHAT COUNTS AS AN ANSWER. Read - a clean compile with assembly on disk - or
+/// refused by what the file IS. `unknown directive #version` is neither: it is
+/// the C preprocessor calling a GLSL compute shader bad C, which is the
+/// criterion-a-wrong-answer-satisfies shape this module exists to refuse. The
+/// message names every file that got neither, because `an accelerator file is
+/// not read` with no name is a row that goes green when one of eight is fixed.
+#[test]
+fn g_64_a_corpus_accelerator_source_is_read_or_refused_by_name() {
+    let root = corpus("G-64").expect("the corpus");
+    let mut found = Vec::new();
+    accelerator_sources(&root, 0, &mut found);
+    assert!(
+        !found.is_empty(),
+        "G-64 UNASKED: no .cu, .cuh, .cl, .metal, .comp or .hip under {}, so there is no real tree to put the question to and a front end measured only on source written here is the false green G-08 is a row about",
+        root.display()
+    );
+    let d = scratch("g64");
+    let out = d.join("one.s");
+    let mut blind = Vec::new();
+    for src in &found {
+        let _ = std::fs::remove_file(&out);
+        let said = crate::cc::driver::run(&[
+            "-S".to_string(),
+            "--no-memory-report".to_string(),
+            src.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ]);
+        let read = said.is_ok() && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
+        if read {
+            continue;
+        }
+        let why = said.err().unwrap_or_default();
+        let e = why.to_lowercase();
+        let names_it = ["glsl", "spir-v", "spirv", "compute shader", "cuda", "opencl", "metal", "hip"]
+            .iter()
+            .any(|w| e.contains(w));
+        if !names_it {
+            let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            blind.push(format!("{name}: {}", first_line(&why)));
+        }
+    }
+    let total = found.len();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(
+        blind.is_empty(),
+        "G-64: {} of {total} accelerator sources in the corpus are neither read nor refused by what they are - {}. `.comp` is not in build-c's C++ list, so it is routed to the C front end by the rule that everything else is C, exactly as a `.cu` is, and the C preprocessor then complains about the first line of a language it was never given",
+        blind.len(),
+        blind.join("; ")
+    );
+}
+
+/// DEEPER THAN `has_a_file_with`, AND THAT DEPTH IS THE WHOLE POINT - see
+/// G-64. Bounded all the same, because this is somebody else's source tree.
+fn accelerator_sources(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    for e in entries.filter_map(Result::ok) {
+        let p = e.path();
+        if p.is_dir() {
+            dirs.push(p);
+        } else if p
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| matches!(x, "cu" | "cuh" | "cl" | "metal" | "comp" | "hip"))
+        {
+            out.push(p);
+        }
+    }
+    for d in dirs {
+        accelerator_sources(&d, depth + 1, out);
+    }
+}

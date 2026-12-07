@@ -59,18 +59,88 @@ WIN_BIN=${WIN_BIN:-$REPO/target/release/librarian.exe}
 # printed a warning would still print a tally, and the tally is what gets
 # read. Build it on the WINDOWS side - `cargo build --release` in PowerShell
 # - or point WIN_BIN at one that is current.
-newest=$(find "$REPO/src" "$REPO/Cargo.toml" -newer "$WIN_BIN" \
-         \( -name '*.rs' -o -name 'Cargo.toml' \) -print -quit 2>/dev/null)
-if [ -n "$newest" ]; then
+# AND IT ASKS CARGO WHICH SOURCES THE BINARY IS MADE OF, rather than treating
+# every `.rs` in the tree as one. NARROWED 2026-12-07, and it is a correctness
+# fix rather than a relaxation:
+#
+# THE GATE HAD A STATE IT COULD NOT BE SATISFIED IN. `src/missing` is declared
+# `#[cfg(test)] mod missing;`, so the binary does not read a byte of it -
+# cargo's own dependency list names 95 `.rs` files and not one of them is in
+# there. Editing a test under it made this gate refuse while
+# `cargo build --release` correctly reported nothing to do, and deleting the
+# binary did not help: cargo restored it from its cache with the same
+# timestamp. The only way through was to touch the binary, which is the exact
+# hole this gate exists to close. A safeguard whose only escape is forgery
+# teaches people to forge.
+#
+# WHY NARROWING IT IS SOUND, and this is the whole argument. Rust has no
+# implicit module discovery: a source file cannot become part of the binary
+# without a `mod` line in a file that is ALREADY in the dependency list. So a
+# brand-new file cargo has never seen - the one case the list cannot know
+# about - can only reach the binary through an edit to a listed file, and that
+# edit refuses on its own account. Nothing slips in behind the list.
+#
+# AND EVERY WAY OF NOT KNOWING FALLS BACK TO WHAT IT DID BEFORE. No dependency
+# file, one that does not name this binary, or one holding a path with an
+# escaped space in it, and this checks every `.rs` in the tree exactly as it
+# used to. A suffix match that could mean two files counts as a dependency, so
+# ambiguity refuses rather than passes.
+#
+# WHAT IT DOES NOT DO IS ANNOUNCE A SKIP, and that is a deliberate cost. This
+# shim runs once per compiler invocation - hundreds of times in one suite -
+# and `src/cc/check.sh` compares our STDERR with the control's, so a note on
+# the success path would flood every log AND change what a refusal case reads.
+# `WIN_BIN_EXPLAIN=1` prints it for a person who wants to see which files were
+# set aside and why.
+dep_list() {
+  local d=${WIN_BIN%.*}.d line
+  [ -r "$d" ] || return 1
+  line=$(tr -d '\r' < "$d" | head -1)
+  case $line in
+    *".exe: "*) line=${line#*".exe: "} ;;
+    *) return 1 ;;
+  esac
+  # A dependency path with an escaped space cannot be split on spaces, and a
+  # half-parsed list is worse than none, so the whole file is refused instead.
+  case $line in *'\ '*) return 1 ;; esac
+  printf '%s\n' $line | tr '\\' '/'
+}
+
+DEPS=$(dep_list || true)
+STALE=
+SKIPPED=
+while IFS= read -r cand; do
+  [ -n "$cand" ] || continue
+  rel=${cand#"$REPO"/}
+  if [ -z "$DEPS" ] || printf '%s' "$DEPS" | grep -qF "/$rel"; then
+    [ -n "$STALE" ] || STALE=$cand
+  else
+    SKIPPED="$SKIPPED $rel"
+  fi
+done <<EOF
+$(find "$REPO/src" "$REPO/Cargo.toml" -newer "$WIN_BIN" \
+       \( -name '*.rs' -o -name 'Cargo.toml' \) -print 2>/dev/null)
+EOF
+
+if [ -n "$STALE" ]; then
   {
     echo "$WIN_BIN is older than the source it is supposed to be built from."
     echo "  binary: $(date -r "$WIN_BIN" '+%Y-%m-%d %H:%M:%S')"
-    echo "  source: $(date -r "$newest" '+%Y-%m-%d %H:%M:%S')  $newest"
+    echo "  source: $(date -r "$STALE" '+%Y-%m-%d %H:%M:%S')  $STALE"
     echo "Build it on the Windows side (cargo build --release in PowerShell),"
     echo "or set WIN_BIN to a binary that is current. Refusing rather than"
     echo "measuring a compiler that is not the one in the tree."
   } >&2
   exit 126
+fi
+if [ -n "$SKIPPED" ] && [ -n "${WIN_BIN_EXPLAIN:-}" ]; then
+  {
+    echo "note: newer than $WIN_BIN and NOT part of it, per ${WIN_BIN%.*}.d:"
+    echo " $SKIPPED"
+    echo "  a file the binary does not read cannot change what it does, and"
+    echo "  nothing reaches the binary without a mod line in a file that IS in"
+    echo "  that list - which would refuse on its own account."
+  } >&2
 fi
 
 # A copy of the distro's include trees, and of the objects and libraries a
