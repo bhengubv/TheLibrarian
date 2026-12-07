@@ -16,10 +16,12 @@
 //!   toy.
 //! - [`cil`] emits the instruction stream and hands it to [`meta`].
 //!
-//! What it does NOT do is written in each module rather than hidden: no
-//! generics in the binder yet, no iterator or async lowering, no LINQ query
-//! syntax, and the preprocessor is skipped rather than evaluated. Those are
-//! named limits, not silence.
+//! What it does NOT do is written in each module rather than hidden: no LINQ
+//! QUERY syntax (`from x in xs select x`), though the extension methods it
+//! desugars to are emitted; no selector-taking LINQ method, because
+//! inferring a selector's result type means binding a lambda before its
+//! target exists; and the preprocessor is skipped rather than evaluated.
+//! Those are named limits, not silence.
 
 pub mod ast;
 pub mod bind;

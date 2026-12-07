@@ -43,6 +43,36 @@ REPO=$(cd "$HERE/.." && pwd)
 WIN_BIN=${WIN_BIN:-$REPO/target/release/librarian.exe}
 [ -x "$WIN_BIN" ] || { echo "no librarian.exe at $WIN_BIN" >&2; exit 127; }
 
+# AND IT HAS TO BE NEWER THAN THE SOURCE IT WAS BUILT FROM.
+#
+# THIS IS A MEASUREMENT GATE AND IT IS HERE BECAUSE IT WAS MISSED. On
+# 2026-12-06 the whole 61-row gap suite ran against a `librarian.exe` three
+# hours old: `cargo build --release` inside the distro writes an ELF at
+# `target/release/librarian` and leaves the `.exe` beside it untouched, so a
+# regression script that rebuilt "the Windows binary" from in here rebuilt
+# nothing of the kind. The suite then reported G-17 CLOSED and G-34 at 13,983
+# lines - both true of the compiler that existed at midday and neither true
+# of the tree. A stale measurement that looks like a result is worse than no
+# measurement, because it is quoted.
+#
+# SO IT REFUSES RATHER THAN WARNS, and it names both times: a suite that
+# printed a warning would still print a tally, and the tally is what gets
+# read. Build it on the WINDOWS side - `cargo build --release` in PowerShell
+# - or point WIN_BIN at one that is current.
+newest=$(find "$REPO/src" "$REPO/Cargo.toml" -newer "$WIN_BIN" \
+         \( -name '*.rs' -o -name 'Cargo.toml' \) -print -quit 2>/dev/null)
+if [ -n "$newest" ]; then
+  {
+    echo "$WIN_BIN is older than the source it is supposed to be built from."
+    echo "  binary: $(date -r "$WIN_BIN" '+%Y-%m-%d %H:%M:%S')"
+    echo "  source: $(date -r "$newest" '+%Y-%m-%d %H:%M:%S')  $newest"
+    echo "Build it on the Windows side (cargo build --release in PowerShell),"
+    echo "or set WIN_BIN to a binary that is current. Refusing rather than"
+    echo "measuring a compiler that is not the one in the tree."
+  } >&2
+  exit 126
+fi
+
 # A copy of the distro's include trees, and of the objects and libraries a
 # link opens, on a filesystem the Windows binary can read. `make_sysroot` in
 # tools/all.sh is the one place that makes it and the one place that says what

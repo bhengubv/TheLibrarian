@@ -55,6 +55,21 @@ pub enum Ty {
     /// them made `bits/std_abs.h` emit `_ZN3std3absEd` twice, and the
     /// assembler refused the output.
     LongDouble,
+    /// `decltype(nullptr)`, which is `std::nullptr_t` - A TYPE OF ITS OWN and
+    /// not `void *`.
+    ///
+    /// `nullptr` used to be lowered as a `void *` zero, and that is wrong in
+    /// the one direction the keyword exists for: `int *p = nullptr;` was
+    /// refused as "cannot convert void* to int*", because a `void *` does NOT
+    /// implicitly convert to another pointer in C++ - which is the difference
+    /// from C and the reason `(int *)malloc(...)` has a cast in C++ code.
+    ///
+    /// Typing it `int` instead would compile that line and break two others:
+    /// `int n = nullptr;` would be accepted, which C++ forbids, and an
+    /// overload set of `f(int)` and `f(char *)` would pick the `int` where
+    /// every other compiler picks the pointer. So it is its own type, which
+    /// converts to any pointer and to `bool` and to nothing else.
+    NullPtr,
     Ptr(Box<Ty>),
     /// `T&`. A pointer in the object code and not one in the language.
     Ref(Box<Ty>),
@@ -362,6 +377,15 @@ pub struct Class {
     /// another.
     pub parent: Option<usize>,
     pub bases: Vec<usize>,
+    /// THE RECORD FIELD INDEX OF EACH BASE SUBOBJECT, aligned with `bases`
+    /// and filled in by `lower::layout_class`.
+    ///
+    /// It cannot be computed from `bases` alone: a vtable pointer may come
+    /// first, and with several bases the index of the second one depends on
+    /// how many came before it. Walking to a base by a GUESSED index is the
+    /// mistake this field exists to make impossible - the guess was right for
+    /// as long as there was one base.
+    pub base_slots: Vec<usize>,
     pub fields: Vec<MemberVar>,
     /// Every member function, by index into the function table.
     pub methods: Vec<usize>,
@@ -375,21 +399,90 @@ pub struct Class {
     pub tparams: Vec<TParamTy>,
     /// The name of the template it came from, for mangling.
     pub template: Option<String>,
-    /// The functions in this class's vtable, in slot order. Empty when the
-    /// class has no virtual function anywhere in its hierarchy.
+    /// The functions in this class's PRIMARY vtable, in slot order. Empty
+    /// when the class has no virtual function anywhere in its hierarchy.
     pub vslots: Vec<usize>,
+    /// ONE GROUP PER POLYMORPHIC BASE AFTER THE PRIMARY ONE.
+    ///
+    /// A class with two polymorphic bases has two vtable pointers, because a
+    /// caller holding a pointer to the second base has no way to reach the
+    /// first one's: the two subobjects are at different offsets and the second
+    /// pointer is what tells its holder where the object really begins. This
+    /// is what makes multiple inheritance of interfaces work, and it is the
+    /// piece that cannot be faked - a single table would be read through the
+    /// wrong `this` by every call that came in through the second base.
+    pub secondary: Vec<Secondary>,
     /// The record this class lowered to, once it has a layout.
     pub record: Option<crate::cc::ast::TypeId>,
+    /// THE SAME RECORD, SIZED AS A BASE SUBOBJECT: its fields at the same
+    /// offsets and its TAIL PADDING TAKEN OFF.
+    ///
+    /// The ABI lets a derived class put its own members in a non-POD base's
+    /// tail padding, so `struct A { int n; virtual void f(); };` is sixteen
+    /// bytes on its own - eight for the pointer, four for `n`, four of
+    /// padding - and twelve as a base, with the derived class's first `int`
+    /// at offset twelve. Giving the base subobject a type of exactly that
+    /// size makes the ordinary layout rules produce the ordinary answer, AND
+    /// makes a byte copy of the subobject copy twelve bytes rather than
+    /// sixteen - which is the half that would otherwise overwrite the derived
+    /// member every time a base was assigned.
+    ///
+    /// `None` for a POD class, whose tail padding is NOT reusable: C++03
+    /// guaranteed that `memcpy` of a POD was the whole object, so the ABI
+    /// keeps its full size as a base.
+    pub as_base: Option<crate::cc::ast::TypeId>,
+    /// A POD FOR THE PURPOSE OF LAYOUT - C++03's definition, which is what
+    /// the ABI uses whatever the dialect: no base, no virtual function, no
+    /// user-declared constructor, destructor or copy assignment, no private
+    /// or protected non-static data member, and no non-static data member
+    /// that is itself not one.
+    pub pod_layout: bool,
+}
+
+/// A SECONDARY VTABLE GROUP: the table a non-primary base's subobject points
+/// at, inside the derived class's own vtable object.
+#[derive(Clone, Debug)]
+pub struct Secondary {
+    /// The base whose subobject holds the pointer to this group.
+    pub base: usize,
+    /// That subobject's offset in bytes. The group's offset-to-top is its
+    /// negation, which is how `dynamic_cast` and a deleting destructor find
+    /// the top of the object from a pointer into the middle of it.
+    pub offset: u64,
+    /// The function in each of the base's slots, as the derived class
+    /// overrides them - the base's own where it does not.
+    pub slots: Vec<usize>,
+    /// Where this group's function pointers begin, in bytes from the start of
+    /// the vtable object.
+    pub at: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct MemberVar {
     pub name: String,
     pub ty: Ty,
+    /// DECLARED PRIVATE OR PROTECTED, which is not about what this compiler
+    /// accepts - it enforces no access control - but about layout: a class
+    /// with one is not a POD, and a non-POD base's tail padding is reusable.
+    pub hidden: bool,
     /// Filled in by lowering: the field index in the lowered record, which is
     /// not the index here because a vtable pointer and a base subobject come
     /// first.
     pub slot: usize,
+    /// THE DEFAULT MEMBER INITIALISER, `int a = 3;` written in the class body.
+    ///
+    /// It was parsed and thrown away here, which was G-49: the field existed,
+    /// the `= 3` did not reach this struct, and `B b;` printed whatever was in
+    /// the slot - 32764 on one run and 740348502 on another. Six shapes of it
+    /// were measured and every one was silent, because nothing in the
+    /// pipeline was ever asked for a value it did not have.
+    ///
+    /// It is the whole `Init` rather than an expression, so `int a = 3;`,
+    /// `int a{3};` and `T a(x, y);` are one case: `crate::cxx::body` turns it
+    /// into the same `(name, args)` pair a constructor's initialiser list
+    /// produces, and the member is then built by the code that was already
+    /// there.
+    pub default_init: Option<crate::cxx::ast::Init>,
 }
 
 #[derive(Clone, Debug)]
@@ -429,20 +522,85 @@ impl Classes {
         Classes { list: Vec::new(), enums: Vec::new() }
     }
 
-    /// Every class in a hierarchy, the class itself first then its bases.
+    /// EVERY CLASS IN A HIERARCHY, the class itself first and then its bases,
+    /// depth first and in the order they were written, with no repeats.
+    ///
+    /// DERIVED FIRST IS WHAT NAME LOOKUP NEEDS: a member declared in a
+    /// derived class HIDES the base's, and the first hit in this order is the
+    /// one that wins. Depth first, so `C : A, B` searches `A` and everything
+    /// `A` derives from before it reaches `B` - which is the order the
+    /// language specifies for an unqualified name, and the order that makes
+    /// `C::f` hide `A::f` hide nothing of `B`'s.
+    ///
+    /// It used to follow `bases.first()` only, which was right for as long as
+    /// a class could have one base and became silently wrong the day it could
+    /// have two: a member of the SECOND base was not in the chain, so it was
+    /// reported as not existing.
     pub fn chain(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.walk(i, &mut out);
+        out
+    }
+
+    fn walk(&self, i: usize, out: &mut Vec<usize>) {
+        if out.contains(&i) {
+            return;
+        }
+        out.push(i);
+        for b in self.list[i].bases.clone() {
+            self.walk(b, out);
+        }
+    }
+
+    /// THE PRIMARY CHAIN: the class, its first base, its first base's first
+    /// base, and so on.
+    ///
+    /// This is the ONE chain that shares an address with the class itself,
+    /// and so the one the vtable pointer lives in: the ABI puts the primary
+    /// base's subobject at offset zero and every other base after it. A
+    /// second base's vptr is a DIFFERENT pointer at a non-zero offset.
+    pub fn primary_chain(&self, i: usize) -> Vec<usize> {
         let mut out = vec![i];
         let mut at = i;
         while let Some(b) = self.list[at].bases.first().copied() {
+            if out.contains(&b) {
+                break;
+            }
             out.push(b);
             at = b;
         }
         out
     }
 
+    /// THE CLASSES TO STEP THROUGH to reach `to`'s subobject from an object of
+    /// `from`, not counting `from` and ending with `to`.
+    ///
+    /// `None` when `to` is not a base of `from` at all. With one base per
+    /// class this was a loop; with several it is a search, because `C : A, B`
+    /// reaches `B` by a different route than `A` and the FIELD INDEX of each
+    /// step differs even where the offset does not.
+    pub fn base_path(&self, from: usize, to: usize) -> Option<Vec<usize>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        for b in self.list[from].bases.clone() {
+            if let Some(mut rest) = self.base_path(b, to) {
+                let mut out = vec![b];
+                out.append(&mut rest);
+                return Some(out);
+            }
+        }
+        None
+    }
+
     /// Whether `d` is `b` or derives from it.
     pub fn derives(&self, d: usize, b: usize) -> bool {
         self.chain(d).contains(&b)
+    }
+
+    /// Whether a class has a vtable of its own or inherits one.
+    pub fn is_polymorphic(&self, i: usize) -> bool {
+        !self.list[i].vslots.is_empty()
     }
 }
 
@@ -456,6 +614,7 @@ impl Default for Classes {
 pub fn name_of(t: &Ty) -> String {
     match t {
         Ty::Void => "void".into(),
+        Ty::NullPtr => "std::nullptr_t".into(),
         Ty::Bool => "bool".into(),
         Ty::Char => "char".into(),
         Ty::SChar => "signed char".into(),
@@ -531,6 +690,17 @@ pub struct Func {
     pub symbol: String,
     /// Which vtable slot this overrides or occupies.
     pub vslot: Option<usize>,
+    /// THE CLASS WHOSE TABLE `vslot` INDEXES, where it is not this function's
+    /// own owner.
+    ///
+    /// An override of a SECONDARY base's virtual function keeps that base's
+    /// slot number, because a call through a pointer to that base reads that
+    /// base's table - and the derived class's primary table has no entry for
+    /// it, which is what the ABI says and what lets a separately compiled
+    /// caller agree. Without this the override was given a new slot at the
+    /// end of the primary table, so a call through the derived type went to
+    /// one slot and a call through the base to another.
+    pub vbase: Option<usize>,
     /// The template parameters, where this is a template rather than a
     /// function. A template is never emitted; its instantiations are.
     pub tparams: Vec<TParamTy>,

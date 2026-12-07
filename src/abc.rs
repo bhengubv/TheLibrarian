@@ -60,6 +60,18 @@ pub const REGION_HEADER_SIZE: usize = 40;
 /// NOT the version the published format description covers, which is
 /// 12.0.6.0. The two are seven major versions apart and this one is what the
 /// tool on this machine accepts.
+///
+/// AND THERE ARE TWO SDKs ON THIS MACHINE, which is worth the line it takes
+/// because the difference looks exactly like a bug in this writer. The Linux
+/// SDK at `/opt/ohos-sdk/unpacked` - the one `tools/gaps.sh` reaches, and
+/// the one the Ark host at `~/arkhost` is linked against - writes
+/// `18 00 00 00` at offset 12 and its `ark_disasm --version` says "Bytecode
+/// version 24.0.0.0, minimum supported 0.0.0.2". The Windows SDK unpacked
+/// under `C:/Development/toolchains/arkts` is OLDER: its `es2abc` writes
+/// `0d 00 01 00` and its `ark_disasm` refuses ours outright - "Maximum
+/// supported abc file version on the current system image is 13.0.1.0".
+/// Measured on 2026-12-06, both of them, after the newer number was briefly
+/// taken for the wrong one.
 pub const VERSION_24: [u8; 4] = [24, 0, 0, 0];
 
 /// What `es2abc` writes where a count or an offset does not apply.
@@ -407,6 +419,40 @@ impl Record {
     }
 }
 
+/// One entry of the method-string-literal region index.
+///
+/// THE INDEX HOLDS THREE KINDS OF THING AND ITS NAME SAYS SO, which is the
+/// fact this type exists to make unmissable: every 16-bit id embedded in a
+/// method body - a `lda.str`'s string, a `tryldglobalbyname`'s name, a
+/// `definefunc`'s method - is a POSITION IN THIS ONE LIST, and the list holds
+/// offsets to items of whatever kind. It was a `Vec<String>` while the only
+/// bodies this wrote referred to strings, and `definefunc` is what made the
+/// difference visible: a method id resolved through the same index, so a
+/// strings-only list had nowhere for the method to go.
+#[derive(Clone, Debug)]
+pub enum RegionEntry {
+    /// A string a body refers to.
+    Str(String),
+    /// A method of this file, named by its record and its place in it.
+    ///
+    /// NOT AN OFFSET, because the offset is not known until the class items
+    /// are laid out - and a caller computing it would be doing the writer's
+    /// job with the writer's information. Out of range is refused by name.
+    Method { record: usize, method: usize },
+    /// A literal array of this file, by its place in [`AbcFile::literal_arrays`]
+    /// - G-46.
+    ///
+    /// THE THIRD KIND THE INDEX'S NAME ALREADY PROMISED. It was called the
+    /// method-string-literal region index while it held two of the three,
+    /// because that is what the format calls it; `defineclasswithbuffer` is
+    /// the instruction that needed the third, and `createarraywithbuffer`
+    /// takes the same kind of operand. Measured: in a file `es2abc` wrote for
+    /// a class with one field, the class's literal buffer is entry 7 of this
+    /// index and the header's own `num_literalarrays` is **absent** - so this
+    /// index is the only way the instruction reaches it.
+    Literal(usize),
+}
+
 /// A whole `.abc` file, ready to be written.
 #[derive(Clone, Debug)]
 pub struct AbcFile {
@@ -420,14 +466,14 @@ pub struct AbcFile {
     /// `0xffffffff` while there were none - which is what `es2abc` writes for
     /// absent, and not zero. With any here, both become real.
     pub literal_arrays: Vec<LiteralArray>,
-    /// Strings a method body refers to, in the order its operands index them.
+    /// What a method body's 16-bit ids index, in that order.
     ///
-    /// These become string items in the file, and their offsets become the
-    /// **method-string-literal region index** - the array a `lda.str` or a
-    /// `tryldglobalbyname` operand is a position in. An empty list means a
-    /// region index of size zero, which is what this writer emitted while the
-    /// only body it could write was a bare return.
-    pub string_literals: Vec<String>,
+    /// These become items in the file, and their offsets become the
+    /// **method-string-literal region index** - the array a `lda.str`, a
+    /// `tryldglobalbyname` or a `definefunc` operand is a position in. An
+    /// empty list means a region index of size zero, which is what this
+    /// writer emitted while the only body it could write was a bare return.
+    pub region: Vec<RegionEntry>,
 }
 
 impl Default for AbcFile {
@@ -436,7 +482,7 @@ impl Default for AbcFile {
             version: VERSION_24,
             records: Vec::new(),
             literal_arrays: Vec::new(),
-            string_literals: Vec::new(),
+            region: Vec::new(),
         }
     }
 }
@@ -558,8 +604,10 @@ which is a different thing from a file with no classes"
         let mut debug_patches: Vec<(usize, usize)> = Vec::new();
         let mut class_offs: Vec<u32> = Vec::new();
         let mut methods_flat: Vec<&Method> = Vec::new();
+        let mut method_item_offs: std::collections::BTreeMap<(usize, usize), u32> =
+            std::collections::BTreeMap::new();
 
-        for r in &self.records {
+        for (ri, r) in self.records.iter().enumerate() {
             class_offs.push(out.len() as u32);
             // The name is INLINE at the class item's own offset, which is why
             // the class index can point straight at it.
@@ -603,7 +651,10 @@ which is a different thing from a file with no classes"
                 }
                 out.push(field_tag::NOTHING);
             }
-            for m in &r.methods {
+            for (mi, m) in r.methods.iter().enumerate() {
+                // WHERE THE METHOD ITEM BEGINS, which is what a `definefunc`
+                // id resolves to by way of the region index.
+                method_item_offs.insert((ri, mi), out.len() as u32);
                 let class_idx = class_offs.len() as u16 - 1;
                 out.extend(class_idx.to_le_bytes());
                 out.extend(NO_PROTO.to_le_bytes());
@@ -705,7 +756,19 @@ which is a different thing from a file with no classes"
             // A COUNT, THEN TAGGED VALUES. The tag is what lets one array
             // hold a mixture, and it is why the count is of literals rather
             // than of bytes.
-            out.extend((la.literals.len() as u32).to_le_bytes());
+            //
+            // AND THE COUNT IS TWICE THE NUMBER OF LITERALS - G-46, and this
+            // was wrong here until the real compiler was asked. `es2abc` was
+            // given `const xs: number[] = [3, 4, 5]` and wrote **6** into
+            // this field over three tagged integers; given a class with one
+            // field it wrote **2** over one. So the field counts a tag and
+            // its value as two things, which is also what its own dumper
+            // prints - `index 0 tag 0 val 2` in front of every real entry is
+            // the tag counted as an element of its own. Nothing in this tree
+            // had ever used a literal array, so the old count had never been
+            // read by the runtime; the first file that used one would have
+            // been refused or read half an array.
+            out.extend(((2 * la.literals.len()) as u32).to_le_bytes());
             for l in &la.literals {
                 out.push(l.tag());
                 match l {
@@ -720,18 +783,20 @@ which is a different thing from a file with no classes"
                 }
             }
         }
-        let literalarray_idx_off = if literal_array_offs.is_empty() {
-            ABSENT
-        } else {
-            while out.len() % 4 != 0 {
-                out.push(0);
-            }
-            let at = out.len() as u32;
-            for o in &literal_array_offs {
-                out.extend(o.to_le_bytes());
-            }
-            at
-        };
+        // NO LITERAL ARRAY INDEX AT ALL, AND THAT IS THE REAL COMPILER'S OWN
+        // ARRANGEMENT - G-46, measured rather than chosen. A file `es2abc`
+        // wrote for a class with one field holds the class's literal buffer
+        // and says `num_literalarrays = 0xffffffff`,
+        // `literalarray_idx_off = 0xffffffff` - and the buffer is reached as
+        // entry 7 of the method-string-literal region index, which is what
+        // the `defineclasswithbuffer` operand indexes.
+        //
+        // THIS USED TO WRITE A SECOND INDEX and fill the header's pair in
+        // from it. Nothing in this tree had ever written a literal array, so
+        // neither arrangement had been read by the runtime; the one the
+        // shipping compiler writes is the one that is known to load, and the
+        // other was a guess with a plausible shape.
+        let literalarray_idx_off = ABSENT;
 
         // ---- the strings, written once each
         let mut strings: std::collections::BTreeMap<String, u32> =
@@ -744,19 +809,49 @@ which is a different thing from a file with no classes"
             }
         }
 
-        // ---- the strings a method body refers to, IN ORDER
+        // ---- what a body's ids index, IN ORDER
         //
-        // Their positions in this list are what an `lda.str` operand is, so
-        // the order is part of the bytecode and not a detail of the layout.
-        let mut string_offs: Vec<u32> = Vec::with_capacity(self.string_literals.len());
-        for lit in &self.string_literals {
-            match strings.get(lit) {
-                Some(at) => string_offs.push(*at),
-                None => {
-                    let at = out.len() as u32;
-                    mutf8(&mut out, lit);
-                    strings.insert(lit.clone(), at);
-                    string_offs.push(at);
+        // Their positions in this list are what an `lda.str` or a
+        // `definefunc` operand is, so the order is part of the bytecode and
+        // not a detail of the layout.
+        //
+        // A METHOD'S ENTRY IS ITS METHOD ITEM'S OFFSET, which the class items
+        // above have already been laid out at - so this can only be built
+        // here and not before.
+        let mut string_offs: Vec<u32> = Vec::with_capacity(self.region.len());
+        for e in &self.region {
+            match e {
+                RegionEntry::Str(lit) => match strings.get(lit) {
+                    Some(at) => string_offs.push(*at),
+                    None => {
+                        let at = out.len() as u32;
+                        mutf8(&mut out, lit);
+                        strings.insert(lit.clone(), at);
+                        string_offs.push(at);
+                    }
+                },
+                RegionEntry::Method { record, method } => {
+                    let at = method_item_offs
+                        .get(&(*record, *method))
+                        .ok_or_else(|| {
+                            format!(
+                                "the region index names method {method} of record {record}, and this file has no such method"
+                            )
+                        })?;
+                    string_offs.push(*at);
+                }
+                // G-46. The arrays were laid out above, so their offsets are
+                // already known here - unlike a method's, which had to wait
+                // for the class items.
+                RegionEntry::Literal(i) => {
+                    let at = literal_array_offs.get(*i).ok_or_else(|| {
+                        format!(
+                            "the region index names literal array {i}, and this file \
+holds {}",
+                            literal_array_offs.len()
+                        )
+                    })?;
+                    string_offs.push(*at);
                 }
             }
         }
@@ -821,15 +916,12 @@ which is a different thing from a file with no classes"
         h.extend((class_idx_off as u32).to_le_bytes());
         h.extend((lnp_offs.len() as u32).to_le_bytes());
         h.extend(lnp_idx_off.to_le_bytes());
-        // THE HEADER'S PAIR IS ABOUT LITERAL ARRAYS, not about strings.
-        if literal_array_offs.is_empty() {
-            // Absent is all ones, not zero: see this module's note.
-            h.extend(ABSENT.to_le_bytes());
-            h.extend(ABSENT.to_le_bytes());
-        } else {
-            h.extend((literal_array_offs.len() as u32).to_le_bytes());
-            h.extend(literalarray_idx_off.to_le_bytes());
-        }
+        // THE HEADER'S PAIR IS ABOUT LITERAL ARRAYS, not about strings - and
+        // it is ABSENT whether or not this file holds any, which is what the
+        // real compiler writes. See where `literalarray_idx_off` is set.
+        // Absent is all ones, not zero: see this module's note.
+        h.extend(ABSENT.to_le_bytes());
+        h.extend(literalarray_idx_off.to_le_bytes());
         h.extend(1u32.to_le_bytes()); // num_index_regions
         h.extend((index_section_off as u32).to_le_bytes());
         if h.len() != HEADER_SIZE {
@@ -893,7 +985,7 @@ pub fn write_cmd(out: &std::path::Path, also: Option<&str>) -> Result<(), String
         version: VERSION_24,
         records,
         literal_arrays: Vec::new(),
-        string_literals: literals,
+        region: literals.into_iter().map(RegionEntry::Str).collect(),
     };
     let bytes = f.write()?;
     std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -964,7 +1056,7 @@ mod tests {
             version: VERSION_24,
             records: vec![Record::global_with_entry_point()],
             literal_arrays: Vec::new(),
-            string_literals: Vec::new(),
+            region: Vec::new(),
         }
         .write()
         .expect("a file with one record")
@@ -1090,7 +1182,10 @@ index into a proto item"
         let f = AbcFile {
             version: VERSION_24,
             literal_arrays: Vec::new(),
-            string_literals: vec!["librarian 7".into(), "print".into()],
+            region: vec![
+                RegionEntry::Str("librarian 7".into()),
+                RegionEntry::Str("print".into()),
+            ],
             records: vec![Record {
                 name: "L_GLOBAL;".into(),
                 access_flags: 1,
@@ -1128,7 +1223,7 @@ index into a proto item"
         let f = AbcFile {
             version: VERSION_24,
             literal_arrays: Vec::new(),
-            string_literals: Vec::new(),
+            region: Vec::new(),
             records: vec![
                 Record {
                     name: "L_GLOBAL;".into(),

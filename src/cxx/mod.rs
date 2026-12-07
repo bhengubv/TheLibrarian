@@ -44,7 +44,7 @@
 
 /// WHAT THIS FRONT END DOES NOT IMPLEMENT, DECLARED WHERE A TEST CAN READ IT.
 ///
-/// Fourteen places in this front end refuse a program by name, and before this
+/// Twenty-two places in this front end refuse a program by name, and before this
 /// table three of them had a test - all three about exceptions. The rest
 /// existed as a message nobody exercised, which is the state the C front end
 /// was in too: a refusal is only a safeguard while something checks that it
@@ -58,7 +58,7 @@
 ///
 /// THE TRIGGER IS PART OF THE DECLARATION, and writing them down found two
 /// things no reading of the code would have. [`Trigger`] says what it costs to
-/// reach each refusal, and two of the fourteen cannot be reached at all.
+/// reach each refusal, and two of them cannot be reached at all.
 pub struct Unimplemented {
     /// A short name for the feature.
     pub feature: &'static str,
@@ -68,7 +68,7 @@ pub struct Unimplemented {
     pub trigger: Trigger,
 }
 
-/// How a refusal can be reached, which is not the same for all fourteen.
+/// How a refusal can be reached, which is not the same for all of them.
 pub enum Trigger {
     /// Ordinary C++ reaches it, and this test proves it.
     Reachable { case: &'static str },
@@ -110,10 +110,49 @@ pub const UNIMPLEMENTED: &[Unimplemented] = &[
         says: "is not implemented: only an array of known length",
         trigger: Trigger::Reachable { case: "a_range_for_over_a_non_array_is_refused" },
     },
+    // MULTIPLE INHERITANCE IS NO LONGER ONE OF THESE. It was one entry
+    // covering every shape of it; what is left is two narrow refusals about
+    // the ABI's vtable rules, and both name the one thing the program can
+    // change to get past them.
     Unimplemented {
-        feature: "multiple inheritance",
-        says: "multiple inheritance is not implemented",
-        trigger: Trigger::Reachable { case: "multiple_inheritance_is_refused" },
+        feature: "a polymorphic base that is not the first one written",
+        says: "has virtual functions and is not the first base, which is not implemented",
+        trigger: Trigger::Reachable { case: "a_polymorphic_base_written_second_is_refused" },
+    },
+    Unimplemented {
+        feature: "one override of virtual functions in two different bases",
+        says: "overrides a virtual function in more than one base, which is not implemented",
+        trigger: Trigger::Reachable { case: "an_override_in_two_bases_is_refused" },
+    },
+    Unimplemented {
+        feature: "a pack expansion in a lambda's capture list",
+        says: "a pack expansion in a lambda capture list is not implemented",
+        trigger: Trigger::Reachable { case: "a_capture_pack_is_refused" },
+    },
+    Unimplemented {
+        feature: "an init-capture",
+        says: "an init-capture `[name = expr]` is not implemented",
+        trigger: Trigger::Reachable { case: "an_init_capture_is_refused" },
+    },
+    Unimplemented {
+        feature: "a lambda that captures `this`",
+        says: "a capture of `this` is not implemented",
+        trigger: Trigger::Reachable { case: "a_this_capture_is_refused" },
+    },
+    Unimplemented {
+        feature: "a lambda that names a member of the enclosing class",
+        says: "that is not implemented, for the reason a",
+        trigger: Trigger::Reachable { case: "a_lambda_naming_a_member_is_refused" },
+    },
+    Unimplemented {
+        feature: "capturing an array by copy",
+        says: "by copy is not implemented: an array member",
+        trigger: Trigger::Reachable { case: "an_array_captured_by_copy_is_refused" },
+    },
+    Unimplemented {
+        feature: "a lambda that returns another lambda",
+        says: "a lambda that returns another lambda is not implemented",
+        trigger: Trigger::Reachable { case: "a_lambda_returning_a_lambda_is_refused" },
     },
     Unimplemented {
         feature: "choosing between a partial specialisation and the primary template",
@@ -152,6 +191,13 @@ the member parser demands a declaration specifier before a declarator - so the r
 a correct program. Only `int operator int();`, which is not C++ at all, reaches the \
 refusal that was written for this feature. Recorded here rather than left as a surprise; \
 the fix is in the member list and is not taken in the change that found it",
+        },
+    },
+    Unimplemented {
+        feature: "a brace too short for an aggregate with a class member",
+        says: "to be value-initialised, which is not implemented for the",
+        trigger: Trigger::Reachable {
+            case: "a_short_brace_with_a_class_member_is_refused",
         },
     },
     Unimplemented {

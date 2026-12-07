@@ -178,12 +178,20 @@
 //! with libuv's suite unchanged at 426/57/1 on both sides. See
 //! [038](../../experiments/038-wiring-the-own-parse-key/RESULT.md).
 
+/// THE SECOND CODE GENERATOR - G-33. Same tree, same parser, AArch64
+/// instead of x86-64. See the file header for what it covers and what it
+/// refuses by name.
+pub mod a64;
 pub mod ast;
 pub mod driver;
+pub mod dwarf;
 pub mod lex;
 pub mod parse;
 pub mod publish;
 pub mod pp;
+pub mod peephole;
+pub mod shelf;
+pub mod vector;
 pub mod x86;
 
 /// WHAT THIS FRONT END DOES NOT IMPLEMENT, DECLARED WHERE A TEST CAN READ IT.
@@ -238,6 +246,12 @@ pub struct Unimplemented {
 /// the built compiler before it was written down.
 pub const UNIMPLEMENTED: &[Unimplemented] = &[
     Unimplemented {
+        feature: "a sanitizer other than -fsanitize=address",
+        says: "is not implemented: `-fsanitize=address` is",
+        sites: 1,
+        case: "sanitizer_other",
+    },
+    Unimplemented {
         feature: "an attribute that changes the type",
         says: "changes the type and is not implemented",
         sites: 1,
@@ -267,11 +281,24 @@ pub const UNIMPLEMENTED: &[Unimplemented] = &[
         sites: 2,
         case: "chained_designator",
     },
+    // WRITING TO A BIT-FIELD LEFT THIS REGISTER ON 2026-12-05, because it is
+    // implemented: the parser lowers a read into a shift and a mask and a
+    // write into a read-modify-write, and `src/cc/check.sh` has seven cases
+    // comparing the result against the control instead of one case checking
+    // that it still refuses. Taking a bit-field's ADDRESS is still refused and
+    // is not here: C forbids it, so it is the language and not a gap, and
+    // `reject` is the list for those.
     Unimplemented {
-        feature: "writing to a bit-field",
-        says: "taking the address of, or assigning to, a bit-field is not implemented",
+        feature: "an alignment larger than the frame can give",
+        says: "is not implemented: this frame has",
         sites: 1,
-        case: "bitfield_write",
+        case: "alignas_over_sixteen",
+    },
+    Unimplemented {
+        feature: "_Alignas on an array whose size the program computes",
+        says: "on a variable-length array is not implemented",
+        sites: 1,
+        case: "alignas_on_a_vla",
     },
     Unimplemented {
         feature: "an assembly constraint this code generator does not know",
@@ -372,5 +399,161 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(before, seen.len(), "two entries share one case");
+    }
+
+    /// G-56: THE COMMA OPERATOR'S RIGHT OPERAND IS READ, NOT ADDRESSED.
+    ///
+    /// The row that found this asked our answer against gcc's, which is the
+    /// right question and cannot be put on this host - there is no gcc here.
+    /// So it was failing as `UNASKED` on Windows while the defect it describes
+    /// is visible in the assembly with no toolchain at all: `(5, i)` emitted
+    /// the ADDRESS of `i` where its value belongs, and a wrong answer that can
+    /// be asked for free should not wait for a distro.
+    ///
+    /// `-S` is the whole pipeline except the assembler, so this is the same
+    /// code generation the comparison measures, one step short of running it.
+    #[test]
+    fn a_comma_expression_loads_a_place_on_its_right() {
+        let dir = std::env::temp_dir().join(format!("librarian-g56-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let src = dir.join("comma.c");
+        let out = dir.join("comma.s");
+        std::fs::write(
+            &src,
+            "int printf(const char *, ...);\n\
+int main(void) {\n\
+    int i = 7;\n\
+    int j = (5, i);\n\
+    printf(\"%d\\n\", j);\n\
+    return 0;\n\
+}\n",
+        )
+        .expect("the program is written");
+
+        let r = crate::cc::driver::run(&[
+            "-S".to_string(),
+            src.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+        ]);
+        assert!(r.is_ok(), "the program compiles: {r:?}");
+        let asm = std::fs::read_to_string(&out).expect("the assembly is written");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The left operand is the only `mov $5` in this program, so it marks
+        // where the comma is. What follows it is the right operand.
+        let lines: Vec<&str> = asm.lines().map(str::trim).collect();
+        let at = lines
+            .iter()
+            .position(|l| *l == "mov $5, %rax")
+            .expect("the left operand of the comma is emitted");
+
+        // THE VALUE, FROM WHEREVER THE VALUE IS. The bug was the ADDRESS
+        // alone, which the store then truncated to an int - so the program
+        // printed a stack address, differently on every run.
+        //
+        // This used to insist on `movl (` and nothing else, which was the
+        // shape of a read out of a frame slot and was the only shape there
+        // was. `cc::x86::promote` - G-17 - gives `i` one of the five
+        // callee-saved registers, and reading it is then `mov %ebx, %eax`
+        // with no memory operand at all. Both are reads; what this row is
+        // about is that SOMETHING reads, so both count, and a `lea` left to
+        // stand as the operand's value still fails.
+        let after = &lines[at + 1..(at + 4).min(lines.len())];
+        let from_a_register = |l: &str| {
+            let Some((_, ops)) = l.split_once(' ') else { return false };
+            let src = ops.split(',').next().unwrap_or("").trim();
+            ["%rbx", "%ebx", "%bx", "%bl"].contains(&src)
+                || (src.starts_with("%r1") && src.len() >= 4)
+        };
+        // AND A THIRD SHAPE, ADDED 2026-12-06: THE SLOT ITSELF. The two above
+        // are a read through an address in a register and a read of a
+        // promoted local. `cc::x86::direct_place` - G-34 - gave the operand a
+        // third form by reading the slot directly, `mov -4(%rbp), %eax`, with
+        // no address computed first and no register held for a whole
+        // function; and `promote` counting uses means a local read once is
+        // not promoted, so that third form is the one this program now takes.
+        // All three are reads, which is the whole of what this row asks, and
+        // a `lea` left standing as the operand's value still fails all three.
+        let from_a_slot = |l: &str| {
+            let Some((_, ops)) = l.split_once(' ') else { return false };
+            let src = ops.split(',').next().unwrap_or("").trim();
+            src.starts_with('-') && src.ends_with("(%rbp)")
+        };
+        assert!(
+            after
+                .iter()
+                .any(|l| l.starts_with("movl (") || from_a_register(l) || from_a_slot(l)),
+            "the comma's right operand is a place and nothing reads it, so its \
+value is an address: {after:?}"
+        );
+    }
+
+    /// G-44: THE DEPENDENCY RULE, AND WHAT MAKE WILL DO WITH IT.
+    ///
+    /// `-MM` answers instead of compiling, so this needs no assembler and can
+    /// be asked on any host. The comparison against gcc, and feeding the file
+    /// to a real `make`, happen in the distro - but the shape of the rule is
+    /// what `include` either reads or mis-reads, and that is checkable here.
+    ///
+    /// THE SEPARATOR IS THE PART THIS TEST EXISTS FOR. The first version of
+    /// this emitted `usr/include` joined to `stdio.h` with the HOST's
+    /// separator, which on Windows is a backslash - and a backslash is Make's
+    /// own line-continuation character, so the prerequisite list ran into the
+    /// next line and `make` reported `multiple target patterns`. A rule Make
+    /// mis-reads is worse than no rule at all, because nothing says so.
+    #[test]
+    fn the_dependency_rule_names_the_target_the_source_and_every_header() {
+        let dir = std::env::temp_dir().join(format!("librarian-g44-{}", std::process::id()));
+        let inc = dir.join("inc");
+        std::fs::create_dir_all(&inc).expect("a scratch directory");
+        let src = dir.join("u.c");
+        let dep = dir.join("u.d");
+        std::fs::write(inc.join("own.h"), "int seven(void);
+").expect("the header is written");
+        std::fs::write(
+            &src,
+            "#include \"own.h\"
+int seven(void) { return 7; }
+",
+        )
+        .expect("the program is written");
+
+        let r = crate::cc::driver::run(&[
+            "-MM".to_string(),
+            "-I".to_string(),
+            inc.display().to_string(),
+            "-MT".to_string(),
+            "build/seven.o".to_string(),
+            "-MF".to_string(),
+            dep.display().to_string(),
+            src.display().to_string(),
+        ]);
+        assert!(r.is_ok(), "the rule is produced: {r:?}");
+        let rule = std::fs::read_to_string(&dep).expect("the rule is written");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `-MT` said what the target is, and it is not the default.
+        assert!(
+            rule.starts_with("build/seven.o:"),
+            "-MT names the rule's target: {rule:?}"
+        );
+        // The source and the header it reads are both prerequisites.
+        assert!(rule.contains("u.c"), "the source is a prerequisite: {rule:?}");
+        assert!(
+            rule.contains("own.h"),
+            "the header it opened is a prerequisite: {rule:?}"
+        );
+
+        // AND EVERY BACKSLASH IN IT IS A LINE CONTINUATION. One at the end of
+        // a line is Make's own; one inside a path is the bug this test is for.
+        let back = char::from_u32(0x5c).expect("U+005C REVERSE SOLIDUS");
+        for line in rule.lines() {
+            let body = line.strip_suffix(back).unwrap_or(line);
+            assert!(
+                !body.contains(back),
+                "a backslash inside the rule is Make's escape, not a separator: {line:?}"
+            );
+        }
     }
 }

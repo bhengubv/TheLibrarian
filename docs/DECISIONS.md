@@ -3311,7 +3311,8 @@ hello-world pulls in, and those packages' objects laid out. They are reachable
 `crate::coff` reads COFF objects and writes a PE. A freestanding object
 compiled by clang, linked by us, **exits with 7** - the same first milestone
 `crate::elf` was held to. It needs no import directory because a Windows entry
-point's return value becomes the process's exit status. Two things in the format
+point's return value becomes the process's exit status - which is how far this
+got first, and nothing else is reached that way. Two things in the format
 are the whole shape of it: a section name over eight bytes is stored as
 `/19`, a slash and a decimal offset into the string table; and **the symbol
 table is not an array of symbols** - an entry says how many auxiliary records
@@ -3321,8 +3322,58 @@ reported a symbol called `!` with a value of 1,188,355,586, which is `.text`'s
 auxiliary record read as a name and a value. The auxiliary slots are kept as
 `None` rather than removed, because a relocation names a symbol by its raw
 index and closing the gap renumbers everything after the first one. Still
-missing: an import directory, so nothing calling into a DLL; base relocations;
-an exception directory.
+**And the import directory arrived on 2026-12-05**, so a program that calls
+into a DLL links here and runs: `crate::coff::imports` reads the platform's own
+import library - `kernel32.lib` is an `ar` archive of 1401 members, 1396 of
+them short imports of twenty bytes and two strings - `link` writes the
+directory, the two tables and a six-byte `jmp qword [rip+disp32]` thunk for
+every name an object calls by itself, and `crate::linker::PeLinker` is what
+`cc::driver` calls on that host, so `link.exe` is not. The marker of a short
+import is its **second** sixteen-bit word, not the first, and the reader that
+tested the first found no imports at all in a library of 1,396 of them.
+**Which linker runs is read from the objects and from the host, and both
+halves cost a suite run.** Forking on the host alone sent ELF objects to the
+PE writer, because the Windows binary of this compiler cross-compiles through
+a distro's assembler - seven closed rows of `tools/gaps.sh` opened with
+`machine 0x457f`, an ELF magic read as a COFF machine field. Forking on the
+format alone sent an ELF link from a Windows process to `OwnLinker`, which
+opens the platform's own startup files itself, and `libm.a` on Ubuntu is a
+linker script naming `libm.so.6` that no path translation reaches inside:
+`The system cannot find the path specified`. Still
+missing: base relocations, so the image is fixed at its base; an exception
+directory, so no unwinding; and a PE object of our own, because
+`crate::cc::x86` emits GNU assembly for the SysV ABI and `crate::asm`
+assembles exactly that, so every object this tree writes is ELF.
+
+**And the assembler became ours on 2026-12-05 — G-40.** `crate::asm` reads the
+assembly *both* code generators in this tree write and `crate::asm::object`
+writes a relocatable ELF object; `crate::linker::assemble` spawns nothing and
+**has no fallback**, because an assembler that handed a line it could not
+encode to another program would make the step look ours while somebody else
+did the hard part. **The scope was measured before a line was written:** the
+317 single-line cases in `src/cc/check.sh` come to 26,026 lines of assembly
+holding 73 mnemonics in 125 (mnemonic, operand-shape) pairs, six of which are
+four fifths of every line. **The control is the platform's own assembler over
+our own text, byte for byte in `.text`: 317 of 317 identical.** Nine defects
+came out of nine rounds, and the two worst were found not by comparing bytes
+but by *running the program*: `.bss` was left out of every object because its
+bytes are empty by definition, so a `static int m[4096]` had no storage and
+its symbol fell into `.text` — a benchmark segfaulted with a `.text`
+byte-identical to the control's. And `.loc` was refused, which is not a
+comment to drop: our own `-g` writes `.debug_line` **empty** with a label at
+offset zero and leaves the line program to the assembler, exactly as gcc and
+clang do, so dropping it took a closed row from `gdb` stopping at `dbg.c:15`
+to `cc -c -g refused the program`. The assembler now builds the DWARF line
+program itself. The seven the bytes found were: `movq %xmm0, %rax` encoded as
+`mov %rax, %rax`, the `q` read as a width suffix, so the value never left the
+vector register; a call to a **global** in the same section with its
+displacement written in, which cannot be interposed; `lock` before the
+operand-size prefix instead of after; **branch relaxation started from the
+long form and shrank**, which settles three bytes too big at *every* jump
+rather than the shortest layout, so it starts short and grows and growth is
+one-way; a local pc-relative reference left as a relocation where the control
+resolves it; `rep; nop` read as two instructions; and `shr %rdx` by one
+encoded with an immediate rather than as `d1 /5`.
 
 **3. `.class`, proof = `java` executes it. MET.**
 `java -cp . Demo` prints `librarian 7` from a class we wrote, with no Java
@@ -3571,3 +3622,75 @@ scatter of its worse-measured half undivided, so a span that looks like a
 property of silicon is worth checking against the control ratios that produced
 it. And a measurement convention stated in one module's comment and not in the
 other's is not a convention — it is a coincidence waiting to lapse.
+
+## A local lives in a register, and what that uncovered
+
+**2026-12-06.** `cc::x86::promote` gives a scalar local one of the five
+callee-saved registers — `%rbx`, `%r12`, `%r13`, `%r14`, `%r15` — for the whole
+of a function. A two-argument function names the frame **not once** where it
+named it five times before. G-17 is closed.
+
+**Callee-saved is the decision, and it is the reason this is 440 lines and not
+a term project.** The ABI promises those five survive a call, so a register
+held for the whole of a function needs no liveness analysis, no interference
+graph and no spilling: the cost is one push and one pop, paid once in the
+prologue and epilogue. A caller-saved register would have bought more registers
+and demanded all of that machinery to use them, and this compiler does not yet
+have an expression stack worth allocating across.
+
+**The soundness rule is one sentence: a register has no address.** Every access
+to a local goes through `addr()`, which produces an address, so a local is
+promotable only when every one of its nodes has one of exactly three parents —
+`Load(Local)`, the left of `Assign(Local, _)`, the place of
+`PostIncDec(Local, _)` — the three for which `expr()` has a register path.
+Two things make the rule hold rather than merely be stated. `addr()` **returns
+an error** if it is ever handed a promoted local, so the analysis and the
+emitter cannot drift apart quietly; and the matches carry no wildcard, so a new
+`ExprKind` breaks the build rather than being promotable by default. Inline
+assembly anywhere refuses the whole function, because a clobber list can name
+`r12`. So does a `try` or a `throw`, because a landing pad is entered from the
+unwinder and not from the function's own control flow.
+
+**Five defects, four of them found by running programs and not by reading the
+output.** A stack-passed parameter was read at a constant 16 above `%rbp`, but
+pushing *k* registers before `push %rbp` moves `%rbp` 8*k* lower, so every
+stack argument, every variadic spill and every `DW_OP_fbreg` offset was wrong by
+that much. An odd number of saves left `%rbp` only 8-byte aligned and a
+variadic function's `movaps` into the register save area **faulted** — the fix
+pads *before* the pushes, because what has to stay 16-byte aligned is the frame
+pointer and not merely the stack pointer. Then the pad was never dropped and
+`ret` took it as the return address: nearly every program segfaulted. The CFI
+was incomplete between the pushes, where an unwinder may be asked from any
+instruction. And a promoted local was still described to DWARF by a frame
+offset, where a debugger would have printed whatever else that part of the
+frame held.
+
+**And changing the prologue found four more defects in the assembler, one
+closed row away.** `.note.GNU-stack` was being dropped, which gave every
+program an executable stack; relocation suffixes were being kept as part of the
+symbol name, which linked only because GNU ld strips them off as a courtesy;
+widenings from a register had no encoding at all, because until now every
+widening had a memory source; and **`.eh_frame` was never written**, so every
+`.cfi_*` directive this compiler emits on purpose was a comment and gdb had
+been reading the frame layout off a heuristic — CFA = `%rbp+16` — that happened
+to be true of every prologue written until this one. G-36 caught it by going
+red: `gdb did not read the struct` while every location in `.debug_info` was
+correct.
+
+**The lesson is the register, not the allocator.** None of those four would
+have been found by a suite that tested the assembler against its own
+expectations, and none of them is in the component that changed. A register
+asked of the whole tree on every run is what turned one feature into five
+defects found and fixed. The other lesson is smaller and older: measure two
+samples before theorising about a format. `.eh_frame` records pad to 4 while
+the **section** pads to 8, and the final record's length counts that section
+padding — a rule no reading of the specification gives you, and padding every
+record to 8 left 229 of 317 cases differing.
+
+**Measured:** 423 of 423 `src/cc/check.sh` cases compile, run and agree with
+the real compiler; 317 of 317 byte-comparison cases are byte-identical to the
+platform assembler in `.text` **and** in `.eh_frame`; `tools/gaps.sh` reads 36
+closed and 25 open; `cargo test` reads 998 passed of 1039. libuv's `fs.c` came
+down from 19,798 lines of assembly to 19,036, and the arithmetic benchmark from
+2.2x the control's `-O2` to 1.8x. What is left is the expression stack: every
+intermediate value still goes to memory, and that is most of what G-34 counts.

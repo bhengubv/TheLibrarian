@@ -544,6 +544,27 @@ mod tests {
         );
     }
 
+    /// AGGREGATE INITIALISATION GOES AS FAR AS A SCALAR TAIL.
+    ///
+    /// `S s{3}` on `struct S { int a, b; }` sets `b` to zero, which is what
+    /// C++ says and what the control does. A member the brace does not reach
+    /// and that is a CLASS would have to be value-initialised - its default
+    /// constructor called, or its own members zeroed when it has none - and
+    /// that is not done, so it is refused with the member's name in the
+    /// message rather than left holding whatever the frame had. G-49 is the
+    /// row that records what reading an untouched slot looks like.
+    #[test]
+    fn a_short_brace_with_a_class_member_is_refused() {
+        refused_because(
+            "gap-short-brace",
+            "struct Inner { int n; };
+struct S { int a; Inner i; };
+int main() { S s{3}; return s.a; }
+",
+            "to be value-initialised, which is not implemented for the",
+        );
+    }
+
     #[test]
     fn an_explicit_specialisation_is_refused() {
         refused_because(
@@ -581,11 +602,74 @@ mod tests {
     }
 
     #[test]
-    fn multiple_inheritance_is_refused() {
+    fn a_polymorphic_base_written_second_is_refused() {
         refused_because(
-            "gap-multiple-inheritance",
-            "struct A { int a; };\nstruct B { int b; };\nstruct C : A, B { };\nint main() { C c; c.a = 1; return c.a; }\n",
-            "multiple inheritance is not implemented",
+            "gap-poly-base-second",
+            "struct P { int p; };\nstruct V { virtual int k() { return 1; } };\nstruct Bad : P, V { };\nint main() { Bad b; return b.k(); }\n",
+            "has virtual functions and is not the first base, which is not implemented",
+        );
+    }
+
+    #[test]
+    fn an_override_in_two_bases_is_refused() {
+        refused_because(
+            "gap-two-base-override",
+            "struct A { virtual int f() { return 1; } };\nstruct B { virtual int f() { return 2; } };\nstruct C : A, B { int f() { return 3; } };\nint main() { C c; return c.f(); }\n",
+            "overrides a virtual function in more than one base, which is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_capture_pack_is_refused() {
+        refused_because(
+            "gap-capture-pack",
+            "int main() { int n = 1; auto f = [...n] { return 0; }; return f(); }\n",
+            "a pack expansion in a lambda capture list is not implemented",
+        );
+    }
+
+    #[test]
+    fn an_init_capture_is_refused() {
+        refused_because(
+            "gap-init-capture",
+            "int main() { int n = 1; auto f = [m = n] { return m; }; return f(); }\n",
+            "an init-capture `[name = expr]` is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_this_capture_is_refused() {
+        refused_because(
+            "gap-this-capture",
+            "struct S { int n; int go() { auto f = [this] { return 1; }; return f(); } };\nint main() { S s; s.n = 1; return s.go(); }\n",
+            "a capture of `this` is not implemented",
+        );
+    }
+
+    #[test]
+    fn a_lambda_naming_a_member_is_refused() {
+        refused_because(
+            "gap-lambda-member",
+            "struct S { int n; int go() { auto f = [] { return n; }; return f(); } };\nint main() { S s; s.n = 1; return s.go(); }\n",
+            "that is not implemented, for the reason a",
+        );
+    }
+
+    #[test]
+    fn an_array_captured_by_copy_is_refused() {
+        refused_because(
+            "gap-array-capture",
+            "int main() { int a[3]; a[0] = 1; auto f = [a] { return a[0]; }; return f(); }\n",
+            "by copy is not implemented: an array member",
+        );
+    }
+
+    #[test]
+    fn a_lambda_returning_a_lambda_is_refused() {
+        refused_because(
+            "gap-lambda-of-lambda",
+            "int main() { auto f = [] { return [](int z) { return z; }; }; return f()(7); }\n",
+            "a lambda that returns another lambda is not implemented",
         );
     }
 
@@ -703,6 +787,34 @@ mod tests {
 
     // ---------------------------------------------------------------- CFI
 
+    /// WHERE %rbp IS SAVED, WHICH IS NOT A CONSTANT ANY MORE.
+    ///
+    /// This used to look for `.cfi_offset %rbp, -16`, which was right while
+    /// the prologue was `push %rbp` and nothing else. `cc::x86::promote` -
+    /// G-17 - pushes the callee-saved registers it gives locals BEFORE that,
+    /// so %rbp lands a word further from the CFA for each one. The number has
+    /// to be READ rather than asserted, and what is asserted is the thing an
+    /// unwinder actually needs: that the saved %rbp is where the LAST
+    /// `.cfi_def_cfa_offset` of the prologue says the stack pointer had
+    /// reached, so following the frame pointer and following the offsets give
+    /// the same answer. That is a stronger claim than the constant was.
+    fn rbp_is_saved_consistently(text: &str) {
+        let last = text
+            .lines()
+            .map(str::trim)
+            .take_while(|l| !l.starts_with(".cfi_def_cfa_register"))
+            .filter_map(|l| l.strip_prefix(".cfi_def_cfa_offset "))
+            .filter_map(|n| n.trim().parse::<i64>().ok())
+            .last()
+            .unwrap_or_else(|| panic!("no `.cfi_def_cfa_offset` in the prologue:\n{text}"));
+        let want = format!("  .cfi_offset %rbp, -{last}");
+        assert!(
+            text.contains(&want),
+            "the last CFA offset of the prologue is {last}, so the saved %rbp has to be \
+at -{last}, and `{want}` is not there:\n{text}"
+        );
+    }
+
     #[test]
     fn every_function_describes_its_own_prologue_to_the_unwinder() {
         // NOT ONLY THE ONES THAT CATCH. The unwinder walks the stack by
@@ -713,12 +825,12 @@ mod tests {
         for want in [
             "  .cfi_startproc",
             "  .cfi_def_cfa_offset 16",
-            "  .cfi_offset %rbp, -16",
             "  .cfi_def_cfa_register %rbp",
             "  .cfi_endproc",
         ] {
             assert!(text.contains(want), "no `{want}`:\n{text}");
         }
+        rbp_is_saved_consistently(&text);
     }
 
     #[test]

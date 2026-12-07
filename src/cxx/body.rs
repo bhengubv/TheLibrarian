@@ -69,14 +69,17 @@ impl<'a> Lower<'a> {
         self.emit_vtables();
     }
 
-    /// One class's vtable: two leading slots the ABI puts there, then one
-    /// pointer per virtual function.
+    /// ONE CLASS'S VTABLE OBJECT: the primary group, then one group per
+    /// polymorphic base after the first. Each group is an offset-to-top, a
+    /// typeinfo pointer, and one pointer per virtual function.
     ///
-    /// The offset-to-top is zero because there is no multiple inheritance
-    /// here, and the typeinfo pointer is NULL - which is honest rather than
-    /// convenient: a real one needs `_ZTI` objects built out of libstdc++'s
-    /// own class hierarchy, and the two things that read it, `dynamic_cast`
-    /// and `typeid`, are refused by name.
+    /// THE OFFSET-TO-TOP IS ZERO FOR THE PRIMARY GROUP and the negation of
+    /// the base's offset for a secondary one: a caller holding a pointer to
+    /// the second base reads it to find the top of the object. The typeinfo
+    /// pointer is NULL throughout - which is honest rather than convenient: a
+    /// real one needs `_ZTI` objects built out of libstdc++'s own class
+    /// hierarchy, and the two things that read it, `dynamic_cast` and
+    /// `typeid`, are refused by name.
     fn emit_vtables(&mut self) {
         for ci in 0..self.classes.list.len() {
             let slots = self.classes.list[ci].vslots.clone();
@@ -87,39 +90,26 @@ impl<'a> Lower<'a> {
                 (0, c::Init::Bytes(0u64.to_le_bytes().to_vec())),
                 (8, c::Init::Bytes(0u64.to_le_bytes().to_vec())),
             ];
-            for (k, f) in slots.iter().enumerate() {
-                // THE SECOND OF A DESTRUCTOR'S TWO SLOTS is the DELETING
-                // destructor: it runs the destructor and then frees the
-                // object. `assign_vslots` reserves the pair by putting the
-                // same function in both.
-                let deleting = self.funcs[*f].is_dtor
-                    && k > 0
-                    && slots[k - 1] == *f;
-                let sym = if deleting {
-                    let g = self.funcs[*f].clone();
-                    Mangler::new(&self.classes).deleting_dtor(&g)
-                } else {
-                    self.funcs[*f].symbol.clone()
-                };
-                if self.funcs[*f].body.is_none() {
-                    // A pure virtual with no override reaching here would be
-                    // a call into nothing. The ABI puts
-                    // `__cxa_pure_virtual` in the slot, which aborts.
-                    parts.push((16 + 8 * k as u64, c::Init::Addr("__cxa_pure_virtual".into(), 0)));
-                    continue;
-                }
-                if deleting {
-                    self.emit_deleting_dtor(*f, &sym);
-                }
-                parts.push((16 + 8 * k as u64, c::Init::Addr(sym, 0)));
+            self.emit_group(ci, &slots, 16, 0, &mut parts);
+            let mut total = 2 + slots.len() as u64;
+            for g in self.classes.list[ci].secondary.clone() {
+                // THE OFFSET-TO-TOP, as a signed value in two's complement:
+                // a thunk reached through this group subtracts the base's
+                // offset to get back to the object.
+                let top = (-(g.offset as i64)) as u64;
+                parts.push((g.at - 16, c::Init::Bytes(top.to_le_bytes().to_vec())));
+                parts.push((g.at - 8, c::Init::Bytes(0u64.to_le_bytes().to_vec())));
+                self.emit_group(ci, &g.slots, g.at, g.offset, &mut parts);
+                total = g.at / 8 + g.slots.len() as u64;
             }
             let vp = self.types.ptr(c::VOID);
-            let arr = self.types.array(vp, Some(2 + slots.len() as u64));
+            let arr = self.types.array(vp, Some(total));
             let name = Mangler::new(&self.classes).vtable(ci);
             self.unit.globals.push(c::Global {
                 // A VTABLE IS A COMDAT. Every unit that constructs an object
                 // of the class emits one, and the linker keeps a single copy.
                 is_comdat: true,
+                align: None,
                 name,
                 ty: arr,
                 init: c::Init::Parts(parts),
@@ -128,6 +118,176 @@ impl<'a> Lower<'a> {
                 loc: Loc::new(crate::cc::lex::FileId(0), 0, 0),
             });
         }
+    }
+
+    /// ONE GROUP'S FUNCTION POINTERS, written at `at` bytes into the object.
+    ///
+    /// `adjust` is the offset of the subobject whose pointer reaches this
+    /// group - zero for the primary one. Where it is not zero and the
+    /// function in a slot expects a pointer to something that subobject is
+    /// INSIDE of, the entry is a thunk that moves `this` back, because the
+    /// caller has only the subobject's address.
+    fn emit_group(
+        &mut self,
+        ci: usize,
+        slots: &[usize],
+        at: u64,
+        adjust: u64,
+        parts: &mut Vec<(u64, c::Init)>,
+    ) {
+        for (k, f) in slots.iter().enumerate() {
+            // THE SECOND OF A DESTRUCTOR'S TWO SLOTS is the DELETING
+            // destructor: it runs the destructor and then frees the object.
+            // `assign_vslots` reserves the pair by putting the same function
+            // in both.
+            let deleting = self.funcs[*f].is_dtor && k > 0 && slots[k - 1] == *f;
+            let mut sym = if deleting {
+                let g = self.funcs[*f].clone();
+                Mangler::new(&self.classes).deleting_dtor(&g)
+            } else {
+                self.funcs[*f].symbol.clone()
+            };
+            if self.funcs[*f].body.is_none() {
+                // A pure virtual with no override reaching here would be a
+                // call into nothing. The ABI puts `__cxa_pure_virtual` in the
+                // slot, which aborts.
+                parts.push((at + 8 * k as u64, c::Init::Addr("__cxa_pure_virtual".into(), 0)));
+                continue;
+            }
+            if deleting {
+                self.emit_deleting_dtor(*f, &sym);
+            }
+            // DOES THIS ENTRY NEED A THUNK? Only in a secondary group, and
+            // only where the function belongs to a class that the group's
+            // base is a subobject OF - which is exactly the case of an
+            // override written in the derived class. An entry the base
+            // supplied itself already expects a pointer to the base.
+            if adjust != 0 {
+                let owner = self.funcs[*f].owner.unwrap_or(ci);
+                let base = self.classes.list[ci]
+                    .secondary
+                    .iter()
+                    .find(|g| g.at == at)
+                    .map(|g| g.base);
+                let needs = match base {
+                    Some(b) => owner != b && self.classes.derives(owner, b),
+                    None => false,
+                };
+                if needs {
+                    let d = base
+                        .and_then(|b| self.base_offset(owner, b))
+                        .unwrap_or(adjust);
+                    sym = self.emit_thunk(*f, &sym, d, deleting);
+                }
+            }
+            parts.push((at + 8 * k as u64, c::Init::Addr(sym, 0)));
+        }
+    }
+
+    /// A THUNK: move `this` back to the top of the object and call the real
+    /// function.
+    ///
+    /// This is the one piece of multiple inheritance that cannot be arranged
+    /// by layout alone. A caller holding a `Drawable *` knows nothing about
+    /// the `Shape` the object also is; it reads the vtable pointer in the
+    /// `Drawable` subobject and calls the slot with the `Drawable`'s address.
+    /// The override is a member of the derived class and expects the derived
+    /// object's address, which is `d` bytes earlier. The ABI's answer is an
+    /// entry point that subtracts `d` and jumps, named `_ZThn<d>_<symbol>`,
+    /// and that is what this writes.
+    fn emit_thunk(&mut self, fi: usize, target: &str, d: u64, deleting: bool) -> String {
+        let f = self.funcs[fi].clone();
+        let sym = format!("_ZThn{d}_{}", target.strip_prefix("_Z").unwrap_or(target));
+        if self.unit.functions.iter().any(|g| g.name == sym) {
+            return sym;
+        }
+        let loc = f.loc;
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_refs = std::mem::take(&mut self.refs);
+        let saved_ty = std::mem::take(&mut self.local_ty);
+        // THE SAME PARAMETERS, so the thunk is call-compatible with what the
+        // slot promises. A thunk that dropped an argument would pass the
+        // wrong registers through to a function that reads them.
+        let mut cparams: Vec<c::Param> = Vec::new();
+        let mut args: Vec<c::Expr> = Vec::new();
+        for (k, (name, t)) in f.params.iter().enumerate() {
+            let slot = self.add_local(name, t, true);
+            let cty = self.to_c(t, loc);
+            cparams.push(c::Param { name: Some(name.clone()), ty: cty });
+            let p = c::Expr { kind: c::ExprKind::Local(slot), ty: cty, loc };
+            let held = c::Expr { kind: c::ExprKind::Load(Box::new(p)), ty: cty, loc };
+            if k == 0 {
+                let cht = self.types.char_t();
+                let ch = self.types.ptr(cht);
+                let bytes = c::Expr { kind: c::ExprKind::Cast(Box::new(held)), ty: ch, loc };
+                let long = self.types.long_t();
+                let n = c::Expr { kind: c::ExprKind::Int(-(d as i64)), ty: long, loc };
+                let moved = c::Expr {
+                    kind: c::ExprKind::Bin(c::BinOp::Add, Box::new(bytes), Box::new(n)),
+                    ty: ch,
+                    loc,
+                };
+                args.push(c::Expr { kind: c::ExprKind::Cast(Box::new(moved)), ty: cty, loc });
+                continue;
+            }
+            args.push(held);
+        }
+        let ret = self.to_c(&f.ret, loc);
+        let cty = self.types.add(c::TyKind::Func(c::FuncTy {
+            ret,
+            params: cparams,
+            variadic: f.variadic,
+            has_proto: true,
+        }));
+        // THE DELETING DESTRUCTOR'S THUNK CALLS THE DELETING DESTRUCTOR, not
+        // the complete-object one: `delete p` through a second base has to
+        // free the storage as well as run the destructor.
+        let callee_ret = if deleting { c::VOID } else { ret };
+        let fr = self.types.add(c::TyKind::Func(c::FuncTy {
+            ret: callee_ret,
+            params: args.iter().map(|a| c::Param { name: None, ty: a.ty }).collect(),
+            variadic: f.variadic,
+            has_proto: true,
+        }));
+        let frp = self.types.ptr(fr);
+        let g = c::Expr { kind: c::ExprKind::Global(target.to_string()), ty: fr, loc };
+        let callee = c::Expr { kind: c::ExprKind::Addr(Box::new(g)), ty: frp, loc };
+        let call = c::Expr {
+            kind: c::ExprKind::Call(Box::new(callee), args),
+            ty: callee_ret,
+            loc,
+        };
+        let body = if matches!(f.ret, Ty::Void) || deleting {
+            vec![c::Stmt::Expr(call), c::Stmt::Return(None)]
+        } else {
+            vec![c::Stmt::Return(Some(call))]
+        };
+        let nparams = self.locals.len();
+        self.unit.functions.push(c::Function {
+            // THE C++ FRONT END RECORDS NO DECLARATION SITE FOR A LOCAL,
+            // so this is empty and the debug information for a C++ unit
+            // describes its functions and not their variables. Named in
+            // G-36's entry rather than filled with the function's own line,
+            // which would point every local at the signature.
+            declared_at: Vec::new(),
+            is_comdat: true,
+            aliases: Vec::new(),
+            name: sym.clone(),
+            ty: cty,
+            locals: std::mem::take(&mut self.locals),
+            params: nparams,
+            body,
+            is_static: false,
+            stack_size: 0,
+            loc,
+            mentions: Vec::new(),
+            from_header: false,
+        });
+        self.unit.mentions.push(sym.clone());
+        self.locals = saved_locals;
+        self.refs = saved_refs;
+        self.local_ty = saved_ty;
+        sym
     }
 
     /// The DELETING destructor: run the destructor, then free the object.
@@ -200,6 +360,12 @@ impl<'a> Lower<'a> {
             has_proto: true,
         }));
         self.unit.functions.push(c::Function {
+            // THE C++ FRONT END RECORDS NO DECLARATION SITE FOR A LOCAL,
+            // so this is empty and the debug information for a C++ unit
+            // describes its functions and not their variables. Named in
+            // G-36's entry rather than filled with the function's own line,
+            // which would point every local at the signature.
+            declared_at: Vec::new(),
             is_comdat: true,
             aliases: Vec::new(),
             name: sym.to_string(),
@@ -214,6 +380,111 @@ impl<'a> Lower<'a> {
             from_header: false,
         });
         self.unit.mentions.push(sym.to_string());
+    }
+
+    /// One function per translation unit that constructs its namespace-scope
+    /// objects, and the `.init_array` entry that gets it called.
+    ///
+    /// This is the half of G-52 that did not exist. `crate::elf` has gathered
+    /// `.init_array` from other people's objects all along and nothing in this
+    /// tree ever produced one, so a namespace-scope object with a constructor
+    /// was left as zeroes - silently, because a file-scope object is in `.bss`
+    /// and zero is a value a program can use.
+    ///
+    /// The symbol follows the ABI's own spelling, `_GLOBAL__sub_I_<name>`,
+    /// which is what every other C++ compiler emits and what a person reading
+    /// a disassembly or an `nm` listing expects to find.
+    ///
+    /// WHAT IS STILL MISSING, said plainly rather than left to be discovered:
+    /// nothing runs these objects' DESTRUCTORS. That needs `.fini_array` or a
+    /// `__cxa_atexit` registration, and construction had to come first
+    /// because an object that was never built cannot be destroyed.
+    pub(crate) fn emit_static_init(&mut self) {
+        let objects = std::mem::take(&mut self.static_ctors);
+        if objects.is_empty() {
+            return;
+        }
+        let loc = Loc::new(crate::cc::lex::FileId(0), 0, 0);
+        self.locals.clear();
+        self.refs.clear();
+        self.local_ty.clear();
+
+        let mut body: Vec<c::Stmt> = Vec::new();
+        for (sym, ci, args) in &objects {
+            let cty = self.to_c(&Ty::Class(*ci), loc);
+            let object = Val {
+                e: c::Expr { kind: c::ExprKind::Global(sym.clone()), ty: cty, loc },
+                ty: Ty::Class(*ci),
+            };
+            let addr = self.addr_of(object);
+            let mut vals: Vec<Val> = Vec::new();
+            for a in args {
+                let v = self.expr(a);
+                vals.push(v);
+            }
+            let Some(ctor) = self.pick_ctor(*ci, &vals) else {
+                self.fail(
+                    loc,
+                    format!(
+                        "no constructor of `{}` takes {} argument(s), which `{sym}` needs \
+before `main`",
+                        self.classes.list[*ci].qualified(),
+                        vals.len()
+                    ),
+                );
+                continue;
+            };
+            let fitted = self.fit_args(ctor, vals, loc);
+            let mut full = vec![addr];
+            full.extend(fitted);
+            let call = self.direct_call(ctor, full);
+            body.push(c::Stmt::Expr(call.e));
+        }
+        if body.is_empty() {
+            return;
+        }
+
+        // The unit's name is not reachable from here, so the symbol is keyed
+        // on the first object it builds - unique within the unit, and stable
+        // across runs, which matters because G-60 says this compiler is
+        // byte-identical from one run to the next and a name from a counter
+        // would still be while a name from a hash map would not.
+        let sym = format!("_GLOBAL__sub_I_{}", objects[0].0);
+        let fty = self.types.add(c::TyKind::Func(c::FuncTy {
+            ret: c::VOID,
+            params: Vec::new(),
+            variadic: false,
+            has_proto: true,
+        }));
+        self.unit.functions.push(c::Function {
+            // THE C++ FRONT END RECORDS NO DECLARATION SITE FOR A LOCAL,
+            // so this is empty and the debug information for a C++ unit
+            // describes its functions and not their variables. Named in
+            // G-36's entry rather than filled with the function's own line,
+            // which would point every local at the signature.
+            declared_at: Vec::new(),
+            is_comdat: false,
+            aliases: Vec::new(),
+            name: sym.clone(),
+            ty: fty,
+            locals: std::mem::take(&mut self.locals),
+            params: 0,
+            body,
+            // STATIC: it is this unit's own, called only through the pointer
+            // in `.init_array`, and two units that both have one must not
+            // collide on the name.
+            is_static: true,
+            stack_size: 0,
+            loc,
+            mentions: Vec::new(),
+            from_header: false,
+        });
+        // Both of these, and for different reasons: `mentions` keeps the
+        // function out of the dead-code sweep, which would otherwise drop a
+        // function nothing in the unit calls by name, and `init_array` is
+        // what gets it called at all.
+        self.unit.mentions.push(sym.clone());
+        self.unit.init_array.push(sym);
     }
 
     fn define(&mut self, fi: usize) {
@@ -232,6 +503,14 @@ impl<'a> Lower<'a> {
         // that used one report the parameter where it wanted a number.
         for (k, p) in f.tparams.iter().enumerate() {
             let Some(a) = f.targs.get(k).cloned() else { continue };
+            // AN UNNAMED PARAMETER PUTS NOTHING IN SCOPE - G-13. `template
+            // <typename>` is legal and its parameter has no name, so there is
+            // no identifier for a body to write; declaring the empty string
+            // would put a symbol in the scope map under a name no source can
+            // spell, and two unnamed parameters would both write it.
+            if p.name.is_empty() {
+                continue;
+            }
             match (&p.ty, a) {
                 (Some(vt), Ty::Value(v)) => {
                     self.declare_name(&p.name, Sym::Const(v, vt.clone()))
@@ -284,6 +563,12 @@ impl<'a> Lower<'a> {
             Vec::new()
         };
         self.unit.functions.push(c::Function {
+            // THE C++ FRONT END RECORDS NO DECLARATION SITE FOR A LOCAL,
+            // so this is empty and the debug information for a C++ unit
+            // describes its functions and not their variables. Named in
+            // G-36's entry rather than filled with the function's own line,
+            // which would point every local at the signature.
+            declared_at: Vec::new(),
             is_comdat: f.inline,
             aliases,
             name: f.symbol.clone(),
@@ -328,14 +613,41 @@ impl<'a> Lower<'a> {
     fn ctor_prologue(&mut self, ci: usize, fi: usize, _body: &[x::Stmt]) -> Vec<c::Stmt> {
         let mut out = Vec::new();
         let this = self.this_val(ci);
-        let inits = self.ctor_inits(fi);
+        let mut inits = self.ctor_inits(fi);
+
+        // A DEFAULT MEMBER INITIALISER IS AN ENTRY THE AUTHOR DID NOT WRITE.
+        //
+        // `struct B { int a = 3; };` initialises `a` from `= 3` in every
+        // constructor that does not name it, and a constructor that DOES name
+        // it wins - so this appends rather than overrides, and only for the
+        // members the list leaves out. Turning it into the same `(name, args)`
+        // pair the list produces means the member is then built by the code
+        // below that was already handling a class member with arguments, a
+        // class member with none, and a scalar with one value. Omitting this
+        // was G-49.
+        let with_defaults: Vec<(String, Vec<x::Expr>)> = self.classes.list[ci]
+            .fields
+            .iter()
+            .filter(|f| !inits.iter().any(|(n, _)| *n == f.name))
+            .filter_map(|f| {
+                let args = match f.default_init.as_ref()? {
+                    x::Init::Eq(e) => vec![e.clone()],
+                    x::Init::Paren(v) | x::Init::Brace(v) => v.clone(),
+                };
+                Some((f.name.clone(), args))
+            })
+            .collect();
+        inits.extend(with_defaults);
         // THE BASE'S CONSTRUCTOR, with the arguments the initialiser list
         // gives it where it names the base: `XMLText( XMLDocument* doc ) :
         // XMLNode( doc ) {}` is how every node in tinyxml2 is built, and a
         // compiler that only ever called the base's DEFAULT constructor left
         // the base half of each object uninitialised - with no error, since a
         // base with no default constructor simply got no call at all.
-        if let Some(b) = self.classes.list[ci].bases.first().copied() {
+        // EVERY BASE, IN THE ORDER WRITTEN, which is the order the language
+        // specifies. Constructing only the first left a second base's half of
+        // the object as whatever the frame held.
+        for b in self.classes.list[ci].bases.clone() {
             let bname = self.classes.list[b].name.clone();
             let written = inits.iter().find(|(n, _)| *n == bname).cloned();
             match written {
@@ -375,9 +687,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // The vtable pointer.
+        // The vtable pointers.
         if !self.classes.list[ci].vslots.is_empty() {
-            out.push(self.install_vptr(ci, this.clone()));
+            let st = self.install_vptrs(ci, this.clone());
+            out.extend(st);
         }
         // THE MEMBERS, IN DECLARATION ORDER, which is the order the language
         // specifies rather than the order the list happens to be written in.
@@ -385,10 +698,11 @@ impl<'a> Lower<'a> {
         // EVERY member with a constructor is constructed, named in the list or
         // not: `Pool<32> _pool;` left out of `Doc() {}` was never initialised
         // at all, and its first use read a stack value as a length.
-        let base_name = self.classes.list[ci]
+        let base_names: Vec<String> = self.classes.list[ci]
             .bases
-            .first()
-            .map(|b| self.classes.list[*b].name.clone());
+            .iter()
+            .map(|b| self.classes.list[*b].name.clone())
+            .collect();
         let fields = self.classes.list[ci].fields.clone();
         for field in &fields {
             let name = field.name.clone();
@@ -416,6 +730,24 @@ impl<'a> Lower<'a> {
                         }
                     }
                     if args.len() == 1 {
+                        // A REFERENCE MEMBER IS BOUND, NOT ASSIGNED. `: r(x)`
+                        // puts the ADDRESS of `x` into the slot; assigning
+                        // `x`'s value to the place the reference names writes
+                        // through a pointer nothing has set yet, which was
+                        // G-51. There is no later chance to fix it either -
+                        // a reference cannot be rebound, so the constructor is
+                        // the only place this can happen.
+                        if field.ty.is_ref() {
+                            let v = self.expr(&args[0]);
+                            let addr = self.addr_of(v);
+                            if let Some(slot) =
+                                self.ref_field_slot_place(this.clone(), ci, &name)
+                            {
+                                let st = self.store_raw(slot, addr, self.funcs[fi].loc);
+                                out.extend(st);
+                                continue;
+                            }
+                        }
                         let v = self.expr(&args[0]);
                         let st = self.assign_to(place, v, self.funcs[fi].loc);
                         out.extend(st);
@@ -444,7 +776,7 @@ impl<'a> Lower<'a> {
         }
         // Anything the list names that is neither the base nor a member.
         for (name, _) in &inits {
-            if Some(name) == base_name.as_ref() {
+            if base_names.contains(name) {
                 continue;
             }
             if self.find_field(ci, name).is_none() {
@@ -469,9 +801,12 @@ impl<'a> Lower<'a> {
                 out.push(c::Stmt::Expr(call.e));
             }
         }
-        if let Some(b) = self.classes.list[ci].bases.first().copied() {
+        // EVERY BASE, IN REVERSE ORDER, which is the reverse of the order
+        // they were constructed in - the language's rule and the one a
+        // program can depend on.
+        for b in self.classes.list[ci].bases.clone().into_iter().rev() {
             if let Some(d) = self.find_dtor(b) {
-                let base = self.base_place(this, ci, b);
+                let base = self.base_place(this.clone(), ci, b);
                 let addr = self.addr_of(base);
                 let call = self.direct_call(d, vec![addr]);
                 out.push(c::Stmt::Expr(call.e));
@@ -480,7 +815,24 @@ impl<'a> Lower<'a> {
         out
     }
 
-    fn install_vptr(&mut self, ci: usize, this: Val) -> c::Stmt {
+    /// EVERY VTABLE POINTER THE OBJECT HAS: the primary one, and one per
+    /// polymorphic base after the first.
+    ///
+    /// A class with two polymorphic bases has two, and installing only the
+    /// first left the second base's subobject holding whatever the storage
+    /// had - so a call through a pointer to that base jumped through
+    /// uninitialised memory.
+    fn install_vptrs(&mut self, ci: usize, this: Val) -> Vec<c::Stmt> {
+        let mut out = vec![self.install_one(ci, this.clone(), self.vptr_owner(ci), 16)];
+        for g in self.classes.list[ci].secondary.clone() {
+            out.push(self.install_one(ci, this.clone(), g.base, g.at));
+        }
+        out
+    }
+
+    /// One pointer: the address of `_ZTV<ci>` plus `at`, stored at field zero
+    /// of `holder`'s subobject.
+    fn install_one(&mut self, ci: usize, this: Val, holder: usize, at: u64) -> c::Stmt {
         let loc = Loc::new(crate::cc::lex::FileId(0), 0, 0);
         let name = Mangler::new(&self.classes).vtable(ci);
         let vp = self.types.ptr(c::VOID);
@@ -491,15 +843,17 @@ impl<'a> Lower<'a> {
         let g = c::Expr { kind: c::ExprKind::Global(name), ty: arr, loc };
         let base = c::Expr { kind: c::ExprKind::Addr(Box::new(g)), ty: vpp, loc };
         let long = self.types.long_t();
-        let k = c::Expr { kind: c::ExprKind::Int(16), ty: long, loc };
-        let at = c::Expr {
+        let k = c::Expr { kind: c::ExprKind::Int(at as i64), ty: long, loc };
+        let addr = c::Expr {
             kind: c::ExprKind::Bin(c::BinOp::Add, Box::new(base), Box::new(k)),
             ty: vpp,
             loc,
         };
-        // The pointer lives at offset zero of the root of the hierarchy, and
-        // the root's subobject is at offset zero of this one.
-        let root = *self.classes.chain(ci).last().expect("a class is in its own chain");
+        // The pointer lives at field zero of the subobject that introduced
+        // it - for the primary one the root of the primary chain, whose
+        // address is the object's own, and for a secondary one that base's
+        // own subobject.
+        let root = self.vptr_owner(holder);
         let place = self.base_place(this, ci, root);
         let slot = c::Expr {
             kind: c::ExprKind::Member(Box::new(place.e), 0),
@@ -507,7 +861,7 @@ impl<'a> Lower<'a> {
             loc,
         };
         c::Stmt::Expr(c::Expr {
-            kind: c::ExprKind::Assign(Box::new(slot), Box::new(at)),
+            kind: c::ExprKind::Assign(Box::new(slot), Box::new(addr)),
             ty: vpp,
             loc,
         })
@@ -515,7 +869,7 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ statements
 
-    fn stmt(&mut self, s: &x::Stmt) -> Vec<c::Stmt> {
+    pub(crate) fn stmt(&mut self, s: &x::Stmt) -> Vec<c::Stmt> {
         match s {
             x::Stmt::Empty => Vec::new(),
             // A body the parser set aside and never came back for. It can
@@ -542,6 +896,16 @@ impl<'a> Lower<'a> {
                 let v = self.discard(v);
                 vec![c::Stmt::Expr(v)]
             }
+            // SEVERAL DECLARATORS, ONE STATEMENT, NO SCOPE. The names
+            // belong to the scope the declaration was written in, and their
+            // destructors to the end of THAT scope.
+            x::Stmt::Decls(b) => {
+                let mut out = Vec::new();
+                for s in b {
+                    out.extend(self.stmt(s));
+                }
+                out
+            }
             x::Stmt::Block(b) => {
                 self.push();
                 let mut out = Vec::new();
@@ -560,6 +924,25 @@ impl<'a> Lower<'a> {
                 }
             }
             x::Stmt::Return(e) => {
+                // DEDUCING A LAMBDA'S RETURN TYPE: take the type of the
+                // first `return` and emit nothing. There is no type to
+                // convert to yet - finding it is the whole point of the pass -
+                // and `coerce` to the placeholder would report a conversion
+                // the program never asked for. See `exprs::deduce_ret`.
+                if self.deduce.is_some() {
+                    if let Some(x) = e {
+                        let v = self.expr(x);
+                        if self.deduce.as_ref().is_some_and(|d| d.is_none()) {
+                            // `auto` DECAYS AND DROPS `const`: the deduced
+                            // type of `return n;` for a `const int n` is
+                            // `int`, and for an `int&` it is `int`, because
+                            // deduction works on the value and not the place.
+                            let t = v.ty.deref_ref().bare().clone().decay();
+                            self.deduce = Some(Some(t));
+                        }
+                    }
+                    return Vec::new();
+                }
                 let mut out = Vec::new();
                 let want = self.current_ret();
                 let v = e.as_ref().map(|x| {
@@ -583,9 +966,14 @@ impl<'a> Lower<'a> {
                     other => (other, Vec::new()),
                 };
                 out.extend(pre);
-                let mut rev = pending;
-                rev.reverse();
-                out.extend(self.run_dtors(&rev));
+                // IN DECLARATION ORDER, because `run_dtors` is what reverses.
+                // Reversing here as well put them back in declaration order,
+                // which was G-50: two objects in one scope were destroyed
+                // first-declared-first, where the language guarantees the
+                // opposite. Flattening the open scopes outermost-first and
+                // reversing once gives the right thing for nested scopes too -
+                // the innermost scope's locals in reverse, then its parent's.
+                out.extend(self.run_dtors(&pending));
                 out.push(c::Stmt::Return(v.map(|v| v.e)));
                 out
             }
@@ -692,17 +1080,28 @@ impl<'a> Lower<'a> {
                     .flatten()
                     .copied()
                     .collect();
-                let mut rev = pending;
-                rev.reverse();
-                let mut out = self.run_dtors(&rev);
+                // Declaration order, for the reason the `return` arm gives:
+                // `run_dtors` reverses, and reversing here as well was G-50.
+                let mut out = self.run_dtors(&pending);
+                // NO LINE FOR EITHER OF THESE, because the C++ front end's
+                // own AST does not record one: `x::Stmt::Break` is a unit
+                // variant there. A zero line is how this says so - the
+                // emitter writes no `.loc` for it, so the jump's bytes are
+                // covered by the statement before, which is a breakpoint one
+                // line early and not a wrong line. Named in G-36's entry as
+                // what that row leaves behind on the C++ path.
+                let nowhere = crate::cc::lex::Loc::new(crate::cc::lex::FileId(0), 0, 0);
                 out.push(if matches!(s, x::Stmt::Break) {
-                    c::Stmt::Break
+                    c::Stmt::Break(nowhere)
                 } else {
-                    c::Stmt::Continue
+                    c::Stmt::Continue(nowhere)
                 });
                 out
             }
-            x::Stmt::Goto(n) => vec![c::Stmt::Goto(n.clone())],
+            x::Stmt::Goto(n) => vec![c::Stmt::Goto(
+                n.clone(),
+                crate::cc::lex::Loc::new(crate::cc::lex::FileId(0), 0, 0),
+            )],
             x::Stmt::Label(n, body) => {
                 let b = self.stmt(body);
                 vec![c::Stmt::Label(n.clone(), Box::new(c::Stmt::Block(b)))]
@@ -925,6 +1324,7 @@ impl<'a> Lower<'a> {
         };
         self.unit.globals.push(c::Global {
             is_comdat: inline,
+            align: None,
             name: sym.clone(),
             ty: cty,
             init: cinit,
@@ -1079,10 +1479,22 @@ impl<'a> Lower<'a> {
             };
             // A single initialiser of the same class is a copy, not a
             // constructor call, unless a matching constructor exists.
+            //
+            // THE `auto` PATH ALREADY BOUND IT, and binding it again is not
+            // merely wasteful: an initialiser with a side effect would happen
+            // twice, and a LAMBDA bound twice builds two closure types where
+            // the program wrote one - so `auto f = [](int a){ return a; };`
+            // declared a class of the second one and copied an object of the
+            // first.
             let mut vals = Vec::new();
-            for a in &args {
-                let v = self.expr(a);
-                vals.push(v);
+            match pre {
+                Some(v) => vals.push(v),
+                None => {
+                    for a in &args {
+                        let v = self.expr(a);
+                        vals.push(v);
+                    }
+                }
             }
             if let Some(ctor) = self.pick_ctor(cj, &vals) {
                 // THROUGH `fit_args`, LIKE EVERY OTHER CALL. Without it a
@@ -1099,6 +1511,87 @@ impl<'a> Lower<'a> {
             }
             if vals.len() == 1 && vals[0].ty.deref_ref().class_of() == Some(cj) {
                 return self.assign_to(place, vals.remove(0), loc);
+            }
+            // AGGREGATE INITIALISATION - `S s{3, 4}` where `S` has no
+            // constructor at all.
+            //
+            // This used to reach the refusal below and read "no constructor of
+            // `S` takes 2 argument(s)", which blames the program for the one
+            // thing it did not do: an aggregate HAS no constructor, and that
+            // is what makes `{3, 4}` initialise its members in declaration
+            // order. It is how every `struct Point { int x, y; }` in C++ is
+            // written, and there is no workaround short of writing a
+            // constructor nobody wanted.
+            //
+            // WHAT AN AGGREGATE IS, as far as this compiler can tell: no
+            // constructor, no virtual function, no base class, not a union.
+            // C++14 also requires no private or protected non-static data
+            // member, and `cxx::ty::MemberVar` does not record access, so that
+            // condition is NOT checked - the effect is that a class with a
+            // private member is brace-initialised here where the control would
+            // refuse it. Said out loud rather than left to be found: it
+            // accepts a program g++ rejects, which is the direction that costs
+            // a workaround and not a wrong answer.
+            if matches!(init, Some(Init::Brace(_))) && !vals.is_empty() {
+                let cls = &self.classes.list[cj];
+                let has_ctor = cls.methods.iter().any(|m| self.funcs[*m].is_ctor);
+                let aggregate =
+                    !has_ctor && cls.vslots.is_empty() && cls.bases.is_empty() && !cls.is_union;
+                let names: Vec<String> = cls.fields.iter().map(|f| f.name.clone()).collect();
+                let given = vals.len();
+                if aggregate && given <= names.len() {
+                    let mut out = Vec::new();
+                    for (i, v) in vals.into_iter().enumerate() {
+                        let Some(p) = self.field_place(place.clone(), cj, &names[i]) else {
+                            self.fail(
+                                loc,
+                                format!(
+                                    "`{}` has no member to take initialiser {} of this brace",
+                                    self.classes.list[cj].qualified(),
+                                    i + 1
+                                ),
+                            );
+                            return out;
+                        };
+                        let fty = p.ty.clone();
+                        let v = self.coerce(v, &fty);
+                        out.extend(self.assign_to(p, v, loc));
+                    }
+                    // A MEMBER WITH NO INITIALISER IS VALUE-INITIALISED, which
+                    // for a scalar is a zero and is not the same as leaving the
+                    // slot alone: `S s{3}` on `struct S { int a, b; }` has
+                    // `b == 0` in every compiler, and G-49 is the row that
+                    // records what a member read out of an untouched slot
+                    // looks like - 32764 on one run and 740348502 on another.
+                    for name in names.iter().skip(given) {
+                        let Some(p) = self.field_place(place.clone(), cj, name) else {
+                            continue;
+                        };
+                        let fty = p.ty.clone();
+                        if fty.is_arithmetic() || fty.is_ptr() {
+                            let z = self.int_val(0, fty.clone());
+                            let z = self.coerce(z, &fty);
+                            out.extend(self.assign_to(p, z, loc));
+                            continue;
+                        }
+                        // A member this compiler cannot value-initialise is
+                        // refused by name rather than left holding whatever
+                        // the frame had.
+                        self.fail(
+                            loc,
+                            format!(
+                                "this brace gives {} of `{}`'s members and the rest would have \
+to be value-initialised, which is not implemented for the `{}` member `{}`",
+                                given,
+                                self.classes.list[cj].qualified(),
+                                crate::cxx::ty::name_of(&fty),
+                                name
+                            ),
+                        );
+                        return out;
+                    }
+                    return out;
+                }
             }
             if !vals.is_empty() {
                 self.fail(
@@ -1145,6 +1638,14 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// Destroy a scope's objects.
+    ///
+    /// `pending` IS IN DECLARATION ORDER AND THIS REVERSES IT. That is the
+    /// invariant, stated here because breaking it is silent: a caller that
+    /// reverses first gets declaration order back and nothing refuses it. Two
+    /// callers did, which was G-50 - the `return` and `break` paths, both of
+    /// which reach this with the open scopes flattened rather than with one
+    /// scope's list, and reversing a flattened list once is still right.
     fn run_dtors(&mut self, pending: &[(usize, usize)]) -> Vec<c::Stmt> {
         let mut out = Vec::new();
         for (slot, d) in pending.iter().rev() {

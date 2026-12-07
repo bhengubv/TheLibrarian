@@ -56,6 +56,11 @@ pub struct Parser {
     /// returned and the rest wait here for the member loop to drain, because
     /// a function that returns one Member cannot return three.
     pending: Vec<Member>,
+    /// HOW DEEP THE RECURSION IS. G-58, and `crate::cc::parse::Parser::depth`
+    /// says what it is for: a recursive-descent parser killed by its input has
+    /// not read it. MEASURED on this parser: 2,000 nested parentheses parse
+    /// and 20,000 end the process with no message at all.
+    depth: usize,
 }
 
 pub fn unit(src: &str) -> Result<Unit, String> {
@@ -69,13 +74,14 @@ pub fn unit_with(src: &str, defines: &[String]) -> Result<Unit, String> {
         t: super::lex::lex_with(src, defines)?,
         i: 0,
         pending: Vec::new(),
+        depth: 0,
     };
     p.compilation_unit()
 }
 
 /// One expression, for an interpolated string's hole.
 pub fn expression(src: &str) -> Result<Expr, String> {
-    let mut p = Parser { t: lex(src)?, i: 0, pending: Vec::new() };
+    let mut p = Parser { t: lex(src)?, i: 0, pending: Vec::new(), depth: 0 };
     let e = p.expr()?;
     Ok(e)
 }
@@ -316,8 +322,16 @@ impl Parser {
             };
             return Ok(Member::Ctor { mods, params, body, chain });
         }
+        // G-14: `event` sits between the modifiers and the type, and this front
+        // end stopped on it with `expected a type`. It is read here rather than
+        // in `modifiers` because it is not a modifier - it changes what the
+        // declaration IS, not how it is reached.
+        let is_event = self.eat_keyword("event");
         let ret = self.type_ref()?;
         let name = self.want_name()?;
+        if is_event {
+            return self.event_rest(mods, ret, name);
+        }
         // A method: a name followed by `<` or `(`.
         let type_params = self.type_param_list()?;
         if self.at().is_punct("(") {
@@ -407,6 +421,115 @@ impl Parser {
         }
         self.want_punct(";")?;
         Ok(Member::Field { mods, ty: ret, name, init })
+    }
+
+    /// The rest of an `event` declaration, once `event`, the type and the name
+    /// have been read.
+    ///
+    /// # G-14, and what each form of it really is
+    ///
+    /// C# writes an event two ways, and neither of them is a new kind of thing:
+    ///
+    /// - `event Action Done;` is a FIELD of the delegate type. That is not an
+    ///   approximation - it is what the C# compiler itself generates, a private
+    ///   backing field of exactly that type - so this returns a field and the
+    ///   comma-separated form falls through to the same flattening `int a, b;`
+    ///   uses.
+    /// - `event Action Done { add { .. } remove { .. } }` is a PAIR OF METHODS.
+    ///   `add_Done` and `remove_Done` are the names the runtime looks for and
+    ///   the names every other compiler emits, each taking one parameter of the
+    ///   delegate type called `value` - which is the name the accessor body
+    ///   refers to, so lowering it this way is what makes the body mean what it
+    ///   says.
+    ///
+    /// So no `Member` variant is added and no match site elsewhere has to learn
+    /// a new shape. WHAT IS NOT DONE: the field form gets no `add_`/`remove_`
+    /// pair synthesised round it, so a subscriber outside the declaring class
+    /// has no method to call. Inside it the field is an ordinary delegate
+    /// field and behaves like one.
+    fn event_rest(
+        &mut self,
+        mods: Modifiers,
+        ty: TypeRef,
+        name: String,
+    ) -> Result<Member, String> {
+        if self.at().is_punct("{") {
+            self.bump();
+            let mut add = None;
+            let mut remove = None;
+            while !self.at().is_punct("}") && !self.done() {
+                self.skip_attributes()?;
+                let _accessor_mods = self.modifiers();
+                if self.eat_ident("add") {
+                    add = Some(self.accessor_body()?);
+                } else if self.eat_ident("remove") {
+                    remove = Some(self.accessor_body()?);
+                } else {
+                    return Err(format!(
+                        "{}: expected add or remove, found {}",
+                        self.at().at(),
+                        self.show()
+                    ));
+                }
+            }
+            self.want_punct("}")?;
+            let value = Param {
+                ty: ty.clone(),
+                name: "value".to_string(),
+                modifier: None,
+                default: None,
+            };
+            let mut pair = Vec::new();
+            for (what, body) in [("add", add), ("remove", remove)] {
+                let Some(body) = body else {
+                    continue;
+                };
+                pair.push(Member::Method {
+                    mods: mods.clone(),
+                    ret: TypeRef::simple("void"),
+                    name: format!("{what}_{name}"),
+                    type_params: Vec::new(),
+                    params: vec![value.clone()],
+                    body,
+                });
+            }
+            if pair.is_empty() {
+                return Err(format!(
+                    "an event with accessors needs at least an add or a remove: {name}"
+                ));
+            }
+            // The first is returned and the rest go on the pending list, the
+            // same way `int a, b;` hands its second declarator over.
+            let first = pair.remove(0);
+            self.pending.extend(pair);
+            return Ok(first);
+        }
+        // THE FIELD FORM, and the comma-separated one with it: `event Action A,
+        // B;` is two fields, which is what `int a, b;` is.
+        if self.at().is_punct(",") {
+            let mut extra = Vec::new();
+            while self.eat_punct(",") {
+                extra.push(self.want_name()?);
+            }
+            self.want_punct(";")?;
+            self.pending.extend(extra.into_iter().map(|n| Member::Field {
+                mods: mods.clone(),
+                ty: ty.clone(),
+                name: n,
+                init: None,
+            }));
+            return Ok(Member::Field { mods, ty, name, init: None });
+        }
+        // An event cannot have an initialiser in C#, so a `=` here is the
+        // author's mistake and is said rather than silently taken.
+        if self.at().is_punct("=") {
+            return Err(format!(
+                "{}: an event is declared without an initialiser",
+                self.at().at()
+            ));
+        }
+        self.want_punct(";")?;
+        Ok(Member::Field { mods, ty, name, init: None })
     }
 
     fn accessor_body(&mut self) -> Result<Option<Vec<Stmt>>, String> {
@@ -675,6 +798,13 @@ impl Parser {
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
+        self.deeper()?;
+        let r = self.stmt_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.at().is_punct("{") {
             return Ok(Stmt::Block(self.block()?));
         }
@@ -869,17 +999,25 @@ impl Parser {
             if matches!(self.at().tok, Tok::Ident(_)) {
                 let name = self.want_name()?;
                 if self.at().is_punct("=") || self.at().is_punct(";") || self.at().is_punct(",") {
-                    let init = if self.eat_punct("=") { Some(self.expr()?) } else { None };
+                    let init = if self.eat_punct("=") {
+                        Some(self.initialiser(&ty)?)
+                    } else {
+                        None
+                    };
                     // `int a = 1, b = 2;` keeps only the first here; the rest
                     // become their own statements in the enclosing block.
                     if self.at().is_punct(",") {
                         let mut out = vec![Stmt::Local { ty: ty.clone(), name, init }];
                         while self.eat_punct(",") {
                             let n = self.want_name()?;
-                            let i2 = if self.eat_punct("=") { Some(self.expr()?) } else { None };
+                            let i2 = if self.eat_punct("=") {
+                                Some(self.initialiser(&ty)?)
+                            } else {
+                                None
+                            };
                             out.push(Stmt::Local { ty: ty.clone(), name: n, init: i2 });
                         }
-                        return Ok(Stmt::Block(out));
+                        return Ok(Stmt::Decls(out));
                     }
                     return Ok(Stmt::Local { ty, name, init });
                 }
@@ -1046,7 +1184,31 @@ impl Parser {
         }
     }
 
+    /// The ceiling, and the refusal that replaces the crash.
+    /// `crate::cc::parse::Parser::MAX_DEPTH` is the same number for the same
+    /// reason. This front end's errors carry no location, so the message says
+    /// what it can: that the file is too deep and how deep this reads.
+    const MAX_DEPTH: usize = 1000;
+
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > Self::MAX_DEPTH {
+            return Err(format!(
+                "this file nests deeper than {} levels, which is as far as this compiler reads",
+                Self::MAX_DEPTH
+            ));
+        }
+        Ok(())
+    }
+
     fn unary(&mut self) -> Result<Expr, String> {
+        self.deeper()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr, String> {
         for op in ["!", "-", "+", "~", "++", "--", "&", "*"] {
             if self.at().is_punct(op) {
                 self.bump();
@@ -1309,6 +1471,34 @@ impl Parser {
         let args = if self.at().is_punct("(") { self.arg_list()? } else { Vec::new() };
         let init = if self.at().is_punct("{") { self.initializer_list()? } else { Vec::new() };
         Ok(Expr::New { ty, args, init })
+    }
+
+    /// A declaration's initialiser, which is an expression unless it is a
+    /// BRACE LIST.
+    ///
+    /// `int[] xs = { 3, 4 };` is the one place C# lets an array initialiser
+    /// stand without `new int[]` in front of it, and it is only legal
+    /// because the declared type says what the elements are. So this is the
+    /// one place that can read it: `{` is not an expression anywhere else,
+    /// which is exactly what the old message said.
+    fn initialiser(&mut self, ty: &TypeRef) -> Result<Expr, String> {
+        if !self.at().is_punct("{") {
+            return self.expr();
+        }
+        let of = match ty {
+            TypeRef::Array { of, .. } => (**of).clone(),
+            // `var xs = { 3, 4 };` is not legal C# either: a brace list has
+            // no type of its own, so there is nothing for `var` to infer.
+            other => {
+                return Err(format!(
+                    "{}: a brace initialiser needs an array type, not {}",
+                    self.at().at(),
+                    other.name()
+                ))
+            }
+        };
+        let items = self.initializer_list()?;
+        Ok(Expr::NewArray { of, sizes: Vec::new(), items })
     }
 
     fn initializer_list(&mut self) -> Result<Vec<Expr>, String> {

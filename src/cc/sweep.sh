@@ -26,7 +26,11 @@ mapfile -t SYS < <(bash "$HERE/sysinclude.sh")
 
 TREEFLAGS=(-I "$TREE/include" -I "$TREE/src"
            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE)
-FLAGS=("${SYS[@]}" "${TREEFLAGS[@]}")
+# `OPT` IS HOW THIS SWEEP IS RUN TWICE, for the reason `check.sh` gives: the
+# peephole pass G-16 closed with has to read a real tree's assembly and not
+# only the suite's.
+OPT=${OPT:-}
+FLAGS=(${OPT:+$OPT} "${SYS[@]}" "${TREEFLAGS[@]}")
 
 # THE CONTROL, WHICH DECIDES WHOSE FAILURE A FAILURE IS.
 #

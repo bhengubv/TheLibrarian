@@ -30,6 +30,17 @@ fn err(loc: Loc, m: impl Into<String>) -> Error {
     Error { loc, message: m.into() }
 }
 
+/// The low `width` bits set. `width` of 64 is every bit, which `1 << 64`
+/// would not give: shifting by the width of the type is undefined in C and
+/// panics in Rust, and a 64-bit-wide bit-field is the whole unit.
+fn mask_of(width: u32) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Sym {
     Local(usize),
@@ -45,6 +56,25 @@ struct Specs {
     is_typedef: bool,
     is_static: bool,
     is_extern: bool,
+    /// `volatile`, WHICH IS THE ONE QUALIFIER THAT CHANGES THE CODE.
+    ///
+    /// It was in the dropped list below until 2026-12-06, with the rest of
+    /// the qualifiers, on the reasoning that none of them "changes the layout
+    /// or the arithmetic". That reasoning was right about `const` and
+    /// `restrict` and WRONG ABOUT THIS ONE: `volatile` says every read and
+    /// every write in the program has to happen, in order, exactly as
+    /// written, because something outside the program can see them. A
+    /// compiler that drops it is free to hold the object in a register
+    /// (G-17's promoter did), to delete a store nothing reads, or to reuse a
+    /// value it loaded a moment ago - and a `volatile` object is exactly the
+    /// object where all three are wrong.
+    ///
+    /// WHAT USES IT. [`crate::cc::vector::unaddressed`] marks a volatile
+    /// local as if its address had been taken, which keeps it in its frame
+    /// slot and off both the promoter and the vectoriser; and
+    /// [`crate::cc::peephole`]'s store-to-load rule is sound only because of
+    /// that - a slot it forwards through cannot be volatile.
+    is_volatile: bool,
     attrs: Attrs,
 }
 
@@ -107,6 +137,62 @@ pub struct Parser<'a> {
     /// A depth rather than a flag, because a parameter list can contain a
     /// function pointer whose own parameters contain another array.
     in_parameters: usize,
+    /// HOW DEEP THE RECURSION IS, AND THE ONLY THING STANDING BETWEEN A DEEP
+    /// FILE AND A DEAD PROCESS.
+    ///
+    /// G-58: 180 nested parentheses ended this compiler with `thread 'main'
+    /// has overflowed its stack` and nothing else - no file, no line, nothing
+    /// an author can act on - and 200 nested blocks did the same, so it was
+    /// the recursive descent itself and not one production. A compiler that
+    /// cannot refuse an input has not read it; it has been killed by it.
+    ///
+    /// Counted at the two places the recursion actually turns: `unary`, which
+    /// every expression goes through, and `statement`. A parenthesis recurses
+    /// expression to unary to primary to expression, and a block recurses
+    /// statement to compound_statement to block_item to statement, so these
+    /// two cover both directions of nesting with two guards rather than forty.
+    depth: usize,
+    /// EVERY ERROR THIS FILE HAS, NOT THE FIRST ONE.
+    ///
+    /// G-39: three independent errors in one file produced one message and the
+    /// compiler stopped, so an author fixed errors one compile at a time. The
+    /// first error is the only one a parser can be SURE of - everything after
+    /// it is read in a state the program did not intend - which is why this is
+    /// a list with a cap and a resynchronisation point rather than a promise to
+    /// carry on indefinitely.
+    errors: Vec<Error>,
+    /// WHAT THIS FILE DOES THAT IS LEGAL AND PROBABLY NOT MEANT.
+    ///
+    /// G-37: `-Wall -Wextra` over a declared-and-never-used local and an
+    /// assignment in an `if` condition produced nothing, where the control
+    /// gives a warning for each. A warning is not an error and does not stop
+    /// anything, which is why these are a separate list from `errors` and
+    /// why the driver prints them whether the parse succeeded or not.
+    ///
+    /// OFF UNLESS ASKED, because a compiler that warns when nobody asked is a
+    /// compiler whose output a Makefile cannot read.
+    warnings: Vec<Error>,
+    pub warn: bool,
+    /// WHERE THE LAST PLAIN `=` WAS, and `None` once anything has put
+    /// parentheses round it.
+    ///
+    /// G-37: the control warns about `if (x = 2)` and NOT about `if (x += 2)`
+    /// nor about `if ((x = 2))` - measured, both of them, because this is the
+    /// kind of rule that is easy to get a third of right. The AST cannot tell
+    /// those three apart: `+=` is desugared to the same `Assign` node, and
+    /// parentheses leave no node at all. So the fact is recorded where the
+    /// shape is still visible - in the parser, as it reads the `=` - and
+    /// CLEARED by `primary` when it reads a parenthesised expression, which is
+    /// exactly the author writing the parentheses the warning asks for.
+    plain_assign: Option<Loc>,
+    /// Every local this function DECLARED, with the line it was declared on.
+    ///
+    /// Only the ones an author wrote: parameters are not in here, because an
+    /// unused parameter is an interface and not a mistake, and neither are this
+    /// compiler's own temporaries. `Local` carries no location of its own and
+    /// codegen has no use for one, so the location lives here rather than
+    /// growing a field that only a warning reads.
+    declared_at: Vec<(usize, Loc)>,
     /// Whether a function body is being parsed. A compound literal needs
     /// somewhere to put its object, and inside a function that is a frame
     /// slot; at file scope it would need a static, which is a different
@@ -156,7 +242,8 @@ const KEYWORDS: &[&str] = &[
     "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
     "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
     "union", "unsigned", "void", "volatile", "while", "_Bool", "_Alignof", "_Noreturn",
-    "_Static_assert", "_Thread_local", "_Atomic",
+    "_Static_assert", "_Thread_local", "_Atomic", "_Alignas", "_Generic", "_Complex",
+    "__complex__", "__real__", "__imag__",
 ];
 
 impl<'a> Parser<'a> {
@@ -204,6 +291,12 @@ impl<'a> Parser<'a> {
             switch_default: Vec::new(),
             labels: 0,
             in_parameters: 0,
+            depth: 0,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            warn: false,
+            plain_assign: None,
+            declared_at: Vec::new(),
             in_func: false,
             asm_label: None,
             last_attrs: Attrs::default(),
@@ -641,6 +734,14 @@ impl<'a> Parser<'a> {
                 | "_Noreturn"
                 | "_Thread_local"
                 | "_Atomic"
+                // A DECLARATION CAN BEGIN WITH IT, which is the only reason
+                // this list exists: `_Alignas(16) int n = 7;` inside a block
+                // is a declaration, and a statement parser that does not know
+                // the keyword reads it as an expression and refuses the
+                // program at the `(`.
+                | "_Alignas"
+                | "_Complex"
+                | "__complex__"
                 | "__signed"
                 | "__signed__"
                 | "__const"
@@ -691,7 +792,12 @@ impl<'a> Parser<'a> {
                 self.unit.file_asm.push(a.template.clone());
                 continue;
             }
-            self.external_declaration()?;
+            if let Err(e) = self.external_declaration() {
+                if !self.note(e) {
+                    return Err(self.errors.last().cloned().expect("an error was noted"));
+                }
+                self.resynchronise();
+            }
         }
         Ok(())
     }
@@ -893,11 +999,37 @@ impl<'a> Parser<'a> {
                         }
                         if has_init || bigger {
                             self.unit.globals[slot].ty = ty;
+                        }
+                        // AND A DECLARATION WITHOUT `extern` DEFINES THE
+                        // OBJECT HERE, initialiser or none. C11 6.9.2: a
+                        // file-scope declaration with no storage-class
+                        // specifier and no initialiser is a TENTATIVE
+                        // DEFINITION, and the only thing that stops it being
+                        // one is `extern` on that declaration - not `extern`
+                        // on an earlier one.
+                        //
+                        // THIS WAS WRONG AND libuv'S OWN TEST SUITE FOUND IT.
+                        // `is_extern` used to be cleared only when this
+                        // declaration carried an initialiser or completed the
+                        // type, so `extern char ep[4096];` in a header
+                        // followed by `char ep[sizeof(ep)];` in the .c file -
+                        // which is how `test/runner.c` defines
+                        // `executable_path` - compiled without a word and
+                        // emitted NOTHING, and 545 cases failed to link on
+                        // `2 symbol(s) nothing defines`. Measured against the
+                        // control: gcc gives `B ep` of 0x1000 and we gave
+                        // `U ep`. It is not about arrays and not about
+                        // `sizeof` - `extern int a; int a;` was dropped the
+                        // same way, and the same file without the `extern`
+                        // line was always right, which is why 447 programs
+                        // that declare their globals once never saw it.
+                        if !specs.is_extern {
                             self.unit.globals[slot].is_extern = false;
                         }
                     }
                     None => self.unit.globals.push(Global {
                         is_comdat: false,
+                        align: specs.attrs.aligned,
                         name,
                         ty,
                         init,
@@ -939,6 +1071,9 @@ impl<'a> Parser<'a> {
                 offset: 0,
                 is_param: true,
                 vla_size: None,
+                align: None,
+                used: false,
+                is_volatile: false,
             });
             self.declare(&pname, Sym::Local(idx));
         }
@@ -963,9 +1098,22 @@ impl<'a> Parser<'a> {
         self.in_func = true;
         let body = self.compound_statement()?;
         self.in_func = was_in_func;
+        // G-37: ASKED HERE, BECAUSE THIS IS WHERE A LOCAL'S LIFE ENDS. The
+        // scope is still open, so the names are still the ones the author
+        // wrote.
+        if self.warn {
+            self.warn_unused_locals();
+        }
         self.pop_scope();
         self.unit.functions.push(Function {
             is_comdat: false,
+            // TAKEN RATHER THAN CLEARED, which is the same reset and keeps the
+            // list. It used to be cleared here, one line above the push that
+            // now carries it.
+            declared_at: std::mem::take(&mut self.declared_at)
+                .into_iter()
+                .map(|(i, at)| (at, i))
+                .collect(),
             aliases: Vec::new(),
             // Filled in by the caller once the body's tokens are known.
             mentions: Vec::new(),
@@ -994,6 +1142,9 @@ impl<'a> Parser<'a> {
         let mut signed: Option<bool> = None;
         let mut base: Option<&'static str> = None;
         let mut named: Option<TypeId> = None;
+        // `_Complex` is a modifier on whatever type the list names, so it is
+        // a flag read at the end rather than a base of its own.
+        let mut complex = false;
         let start = self.here();
 
         loop {
@@ -1019,7 +1170,16 @@ impl<'a> Parser<'a> {
                 // a checking feature this compiler does not yet have. Silently
                 // ignoring one that DID change the result would be a defect,
                 // so the list is explicit rather than a catch-all.
-                "auto" | "register" | "const" | "volatile" | "restrict" | "inline"
+                // `volatile` IS NOT IN THE DROPPED LIST, and the comment
+                // above used to say the list was explicit so that nothing
+                // which changed the result could be ignored silently. This
+                // one did change the result, and was ignored, for as long as
+                // the list has existed.
+                "volatile" | "__volatile" | "__volatile__" => {
+                    s.is_volatile = true;
+                    self.bump();
+                }
+                "auto" | "register" | "const" | "restrict" | "inline"
                 | "_Noreturn" | "_Thread_local"
                 // The double-underscore spellings are the SAME KEYWORDS, and a
                 // compiler sees them because a header that must work under
@@ -1027,7 +1187,7 @@ impl<'a> Parser<'a> {
                 // defines most of them away when `__GNUC__` is undefined - as
                 // it is here, because claiming to be gcc would be a lie - but
                 // the kernel's headers use them as keywords regardless.
-                | "__const" | "__const__" | "__volatile" | "__volatile__"
+                | "__const" | "__const__"
                 | "__restrict" | "__restrict__" | "__inline" | "__inline__"
                 | "__extension__" => {
                     self.bump();
@@ -1064,6 +1224,59 @@ impl<'a> Parser<'a> {
                 // with. The moment it does, this has to become a real
                 // qualifier rather than a silent no-op, and that is why it is
                 // written down here instead of folded into the list above.
+                // `_Alignas(16)` AND `_Alignas(type)` - C11 6.7.5.
+                //
+                // It is the same request `__attribute__((aligned(n)))` makes,
+                // so it lands in the same field and every consumer of that
+                // field already honours it. The type form means the alignment
+                // of that type, which is what `_Alignof` would have answered,
+                // and glibc writes it: `_Alignas(max_align_t)`.
+                //
+                // NOT in the accepted-and-ignored list above, and this is the
+                // line that decides it: that list is for specifiers that
+                // change neither the layout nor the arithmetic, and this one
+                // changes a layout. A dropped alignment is a program that
+                // compiled and will fault on an aligned load, which is the
+                // silent-miscompile shape principle 7 is about.
+                // `_Complex` AND `__complex__`, THE SAME KEYWORD TWICE.
+                //
+                // glibc writes the second one: `bits/cmathcalls.h` declares
+                // every complex function in terms of `_Mdouble_complex_`,
+                // which is `_Complex double` under `__STDC__` and
+                // `__complex__ double` otherwise, and `<complex.h>` is
+                // unreadable without it - which is where this row's probe
+                // died, 55 lines into a header, on `cacos`.
+                //
+                // It is a MODIFIER rather than a type: `_Complex double` and
+                // `double _Complex` are the same declaration, and `_Complex`
+                // alone means `_Complex double`. So it is remembered and
+                // applied to whatever base type the list ends up naming.
+                "_Complex" | "__complex__" => {
+                    complex = true;
+                    self.bump();
+                }
+                "_Alignas" => {
+                    self.bump();
+                    self.expect("(")?;
+                    let n = if self.is_typename(self.peek()) {
+                        let ty = self.type_name()?;
+                        self.types.align_of(ty).max(1) as u64
+                    } else {
+                        let v = self.const_expr()?;
+                        if v <= 0 || (v as u64).count_ones() != 1 {
+                            return Err(err(
+                                t.loc,
+                                format!(
+                                    "`_Alignas({v})` asks for an alignment that is not a \
+positive power of two, which no object can have"
+                                ),
+                            ));
+                        }
+                        v as u64
+                    };
+                    self.expect(")")?;
+                    s.attrs.merge(Attrs { packed: false, aligned: Some(n) });
+                }
                 "_Atomic" => {
                     self.bump();
                     if self.peek().is_punct("(") {
@@ -1181,20 +1394,83 @@ impl<'a> Parser<'a> {
             if longs > 0 || shorts > 0 || signed.is_some() {
                 return Err(err(start, "a named type cannot also be long, short or signed"));
             }
+            // `__complex__ Mdouble` where the base came through a typedef,
+            // which is how glibc's own `_Mdouble_complex_` is spelled in the
+            // non-standard branch of `bits/cmathcalls.h`.
+            if complex {
+                if !self.types.is_float(id) {
+                    return Err(err(
+                        start,
+                        format!(
+                            "`_Complex {}` is not a complex type: C has complex float, \
+double and long double and no others",
+                            self.types.name_of(id)
+                        ),
+                    ));
+                }
+                s.ty = Some(self.types.complex(id));
+                return Ok(s);
+            }
             s.ty = Some(id);
             return Ok(s);
         }
 
         let sgn = signed.unwrap_or(true);
+        let wrap = |p: &mut Parser, id: TypeId| -> Result<TypeId, Error> {
+            if !complex {
+                return Ok(id);
+            }
+            // C11 6.7.2p2 lists the complex type specifiers, and `_Complex
+            // int` is not among them. gcc accepts it as an extension; this
+            // refuses it, because accepting an extension means implementing
+            // the arithmetic for it and the arithmetic below is written for
+            // floating parts.
+            if !p.types.is_float(id) {
+                return Err(err(
+                    start,
+                    format!(
+                        "`_Complex {}` is not a complex type: C has complex float, double \
+and long double and no others",
+                        p.types.name_of(id)
+                    ),
+                ));
+            }
+            Ok(p.types.complex(id))
+        };
         s.ty = Some(match base {
             Some("void") => VOID,
             Some("_Bool") => self.types.int(IntKind::Bool, false),
             Some("char") => self.types.int(IntKind::Char, signed.unwrap_or(true)),
-            Some("float") => self.types.float(4),
+            Some("float") => {
+                let f = self.types.float(4);
+                wrap(self, f)?
+            }
             // `long double` is mapped to double. Recorded in ast.rs as a
             // narrowing rather than pretended away.
-            Some("double") => self.types.float(8),
+            Some("double") => {
+                let f = self.types.float(8);
+                wrap(self, f)?
+            }
+            // `_Complex` WITH NO BASE TYPE IS `_Complex double` - 6.7.2p2
+            // again, where `_Complex` appears alone in the list. glibc's
+            // `_Complex_I` is `(__extension__ 1.0iF)` and does not need this,
+            // but `__complex__ x;` in older code does.
+            None if complex => {
+                let f = self.types.float(8);
+                wrap(self, f)?
+            }
             Some("int") | None => {
+                if complex {
+                    let it = self.types.int_t();
+                    return Err(err(
+                        start,
+                        format!(
+                            "`_Complex {}` is not a complex type: C has complex float, \
+double and long double and no others",
+                            self.types.name_of(it)
+                        ),
+                    ));
+                }
                 if longs == 2 {
                     self.types.int(IntKind::LongLong, sgn)
                 } else if longs == 1 {
@@ -1319,6 +1595,14 @@ impl<'a> Parser<'a> {
             loop {
                 let (fname, fty) = self.declarator(fbase)?;
                 let mut fattrs = self.last_attrs;
+                // AND WHAT THE MEMBER'S OWN SPECIFIERS SAID, which until
+                // `_Alignas` existed could only be `packed` or `aligned` on a
+                // declarator and so was never needed here. `_Alignas(16) int
+                // a;` inside a record puts the request on the SPECIFIERS, and
+                // a member whose alignment request is dropped is a record
+                // whose offsets are wrong - the shape that cost this compiler
+                // `struct uv__io_uring_sqe` above.
+                fattrs.merge(specs.attrs);
                 // `int x : 3 __attribute__((packed));` - after the width, too.
                 let bits = if self.eat(":") {
                     let w = Some(self.const_expr()? as u32);
@@ -1796,7 +2080,20 @@ computes, because that is the only place with somewhere to take the storage from
                 self.pop_scope();
                 return Err(err(self.here(), "unterminated block"));
             }
-            out.push(self.block_item()?);
+            // G-39: ONE BAD STATEMENT IS NOT A BAD FILE. The error is kept,
+            // the stream is moved to where a statement can start again, and
+            // the next one is read - so three independent errors are three
+            // messages from one compile.
+            match self.block_item() {
+                Ok(st) => out.push(st),
+                Err(e) => {
+                    if !self.note(e) {
+                        self.pop_scope();
+                        return Err(self.errors.last().cloned().expect("an error was noted"));
+                    }
+                    self.resynchronise();
+                }
+            }
         }
         self.pop_scope();
         Ok(out)
@@ -1972,8 +2269,12 @@ computes, because that is the only place with somewhere to take the storage from
             offset: 0,
             is_param: false,
             vla_size: None,
+            align: None,
+            used: false,
+            is_volatile: false,
         });
         self.declare(&name, Sym::Local(idx));
+        self.declared_at.push((idx, loc));
         let place = Expr { kind: ExprKind::Local(idx), ty, loc };
         let assign = self.make_assign(place, rhs, loc)?;
         self.expect(";")?;
@@ -2026,6 +2327,7 @@ computes, because that is the only place with somewhere to take the storage from
                 let ty = self.complete_array(ty, &init);
                 self.unit.globals.push(Global {
                     is_comdat: false,
+                    align: specs.attrs.aligned,
                     name: label.clone(),
                     ty,
                     init,
@@ -2047,6 +2349,25 @@ computes, because that is the only place with somewhere to take the storage from
                 // The two statements are an ordinary assignment and the
                 // allocation, in that order, because the allocation reads what
                 // the assignment wrote.
+                // `_Alignas` ON A VARIABLE-LENGTH ARRAY IS REFUSED BY NAME.
+                //
+                // Its storage does not come from the frame layout that honours
+                // every other alignment here: it is taken where the
+                // declaration stands, from whatever the stack pointer happens
+                // to be. Honouring the request would mean rounding that
+                // pointer up, which is real work and is not done - so the
+                // choice is to refuse or to accept the program and lay it out
+                // wrong, and this compiler has paid for the second one.
+                if let Some(n) = specs.attrs.aligned {
+                    return Err(err(
+                        vloc,
+                        format!(
+                            "`_Alignas({n})` on a variable-length array is not implemented: \
+its storage is taken from the stack pointer where the declaration stands rather than \
+from the frame layout, so the alignment would be dropped"
+                        ),
+                    ));
+                }
                 let TyKind::Array(elem, None) = *self.types.kind(ty) else {
                     return Err(err(
                         vloc,
@@ -2085,6 +2406,9 @@ cannot have an initialiser"),
                     offset: 0,
                     is_param: false,
                     vla_size: None,
+                    align: None,
+                    used: false,
+                    is_volatile: false,
                 });
                 let idx = self.locals.len();
                 self.locals.push(Local {
@@ -2093,8 +2417,12 @@ cannot have an initialiser"),
                     offset: 0,
                     is_param: false,
                     vla_size: Some(sidx),
+                    align: None,
+                    used: false,
+                    is_volatile: specs.is_volatile,
                 });
                 self.declare(&name, Sym::Local(idx));
+                self.declared_at.push((idx, loc));
                 let place = Expr { kind: ExprKind::Local(sidx), ty: ul, loc };
                 let set = self.make_assign(place, bytes, loc)?;
                 stmts.push(Stmt::Expr(set));
@@ -2107,8 +2435,12 @@ cannot have an initialiser"),
                     offset: 0,
                     is_param: false,
                     vla_size: None,
+                    align: specs.attrs.aligned,
+                    used: false,
+                    is_volatile: specs.is_volatile,
                 });
                 self.declare(&name, Sym::Local(idx));
+                self.declared_at.push((idx, loc));
                 if self.eat("=") {
                     stmts.extend(self.local_initialiser(idx, ty, loc)?);
                 }
@@ -2126,6 +2458,13 @@ cannot have an initialiser"),
     }
 
     fn statement(&mut self) -> Result<Stmt, Error> {
+        self.deeper()?;
+        let r = self.statement_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn statement_inner(&mut self) -> Result<Stmt, Error> {
         let loc = self.here();
         if self.peek().is_punct("{") {
             return Ok(Stmt::Block(self.compound_statement()?));
@@ -2144,8 +2483,7 @@ cannot have an initialiser"),
         }
         if self.eat("if") {
             self.expect("(")?;
-            let c = self.expression()?;
-            let c = self.rvalue(c);
+            let c = self.condition()?;
             self.expect(")")?;
             let then = Box::new(self.statement()?);
             let els = if self.eat("else") {
@@ -2157,8 +2495,7 @@ cannot have an initialiser"),
         }
         if self.eat("while") {
             self.expect("(")?;
-            let c = self.expression()?;
-            let c = self.rvalue(c);
+            let c = self.condition()?;
             self.expect(")")?;
             return Ok(Stmt::While(c, Box::new(self.statement()?)));
         }
@@ -2166,8 +2503,7 @@ cannot have an initialiser"),
             let body = Box::new(self.statement()?);
             self.expect("while")?;
             self.expect("(")?;
-            let c = self.expression()?;
-            let c = self.rvalue(c);
+            let c = self.condition()?;
             self.expect(")")?;
             self.expect(";")?;
             return Ok(Stmt::DoWhile(body, c));
@@ -2188,8 +2524,7 @@ cannot have an initialiser"),
             let cond = if self.peek().is_punct(";") {
                 None
             } else {
-                let c = self.expression()?;
-                Some(self.rvalue(c))
+                Some(self.condition()?)
             };
             self.expect(";")?;
             let step = if self.peek().is_punct(")") {
@@ -2253,16 +2588,16 @@ cannot have an initialiser"),
         }
         if self.eat("break") {
             self.expect(";")?;
-            return Ok(Stmt::Break);
+            return Ok(Stmt::Break(loc));
         }
         if self.eat("continue") {
             self.expect(";")?;
-            return Ok(Stmt::Continue);
+            return Ok(Stmt::Continue(loc));
         }
         if self.eat("goto") {
             let name = self.ident()?;
             self.expect(";")?;
-            return Ok(Stmt::Goto(name));
+            return Ok(Stmt::Goto(name, loc));
         }
         // A label: an identifier followed by a colon.
         if self.peek().kind == Kind::Ident
@@ -2285,11 +2620,31 @@ cannot have an initialiser"),
 
     // --------------------------------------------------------- expressions
 
+    /// A comma expression, `a, b`, whose value is `b`.
+    ///
+    /// THE RIGHT OPERAND GOES THROUGH `rvalue` LIKE EVERY OTHER OPERAND IN
+    /// THIS PARSER, and for a while it was the only one that did not. C11
+    /// 6.5.17p2 is explicit that the result is the right operand's value and
+    /// not the operand itself - a comma expression is never an lvalue - so a
+    /// place on the right has to be loaded here, where the place is still in
+    /// hand.
+    ///
+    /// Leaving it out was G-56, and the shape of the bug is worth keeping: the
+    /// value of `(5, i)` was the ADDRESS of `i`, truncated to an int and
+    /// stored, so the program printed a stack address. `(3, 7)` was right and
+    /// so was `(i, 5)`, because an integer literal is not a place and needs no
+    /// load; a comma in a `for` header was right because its value is
+    /// discarded. Only a READ on the right was wrong, which is why 394
+    /// programs and a real libuv compile never touched it.
     pub fn expression(&mut self) -> Result<Expr, Error> {
         let mut e = self.assignment()?;
         while self.peek().is_punct(",") {
             let loc = self.bump().loc;
             let r = self.assignment()?;
+            // The type comes from the CONVERTED operand: an array on the right
+            // decays to a pointer here, the same as it would anywhere else a
+            // value is wanted.
+            let r = self.rvalue(r);
             let ty = r.ty;
             e = Expr { kind: ExprKind::Comma(Box::new(e), Box::new(r)), ty, loc };
         }
@@ -2300,9 +2655,16 @@ cannot have an initialiser"),
         let lhs = self.conditional()?;
         let loc = self.here();
         if self.eat("=") {
+            // G-37: the lhs's own location, because that is where the control
+            // puts the caret. Recorded for the PLAIN `=` only - the compound
+            // loop below deliberately does not, since the control does not
+            // warn about `if (x += 2)`.
+            let at = lhs.loc;
             let rhs = self.assignment()?;
             let rhs = self.assign_rhs(&lhs, rhs);
-            return self.make_assign(lhs, rhs, loc);
+            let a = self.make_assign(lhs, rhs, loc)?;
+            self.plain_assign = Some(at);
+            return Ok(a);
         }
         // The compound assignments. `a += b` is `a = a + b` with `a` evaluated
         // once, and this compiler relies on `a` being a simple place for that
@@ -2399,7 +2761,151 @@ cannot have an initialiser"),
         Ok(lhs)
     }
 
+    /// THE CEILING, AND WHY THIS NUMBER.
+    ///
+    /// MEASURED on Windows' one-megabyte main thread: 160 levels of nesting
+    /// survived and 180 did not, so a level costs this parser something near
+    /// six kilobytes of frame. `crate::STACK` therefore gives the compiler 64
+    /// MiB to work in, and 1,000 levels of that is six - a factor of ten of
+    /// headroom, and ten times what the deepest real header asks for.
+    ///
+    /// It is not a match for the control, which takes 1,600. It is a number
+    /// this compiler can state and keep, which is the difference between a
+    /// limit and a crash.
+    const MAX_DEPTH: usize = 1000;
+
+    /// One level deeper, or the refusal that says so.
+    ///
+    /// The message names the depth and the limit, because the one thing an
+    /// author needs to know here is that the file is the problem and roughly
+    /// where - and `loc` gives the line, which is what the stack overflow
+    /// could never do.
+    fn deeper(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > Self::MAX_DEPTH {
+            let loc = self.here();
+            return Err(err(
+                loc,
+                format!(
+                    "this file nests deeper than {} levels, which is as far as this compiler reads",
+                    Self::MAX_DEPTH
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// HOW MANY ERRORS ARE WORTH PRINTING.
+    ///
+    /// Past the first, every message is read in a state the program did not
+    /// intend, so the twentieth is far more likely to be an artefact of the
+    /// first than a defect of its own. gcc stops at a hundred by default and
+    /// this stops sooner, because the point of the list is to let an author
+    /// fix several things in one pass and not to produce a wall.
+    const MAX_ERRORS: usize = 20;
+
+    /// Record an error and say whether reading should carry on.
+    ///
+    /// `false` means the cap is reached, and the caller returns the error the
+    /// old way - so the worst case is exactly the behaviour this replaced.
+    /// Read a condition and say so if it is a bare assignment.
+    ///
+    /// G-37: every truth-value context goes through here - `if`, `while`,
+    /// `do`-`while` and a `for`'s middle clause - so the four cannot drift
+    /// apart. The control warns in all four; measured on `if` and `while`.
+    fn condition(&mut self) -> Result<Expr, Error> {
+        self.plain_assign = None;
+        let c = self.expression()?;
+        // BOTH tests, and both are needed: `plain_assign` says a plain `=` was
+        // read and no parentheses were put round it, and the node test says the
+        // assignment is the whole condition rather than buried in it - `if
+        // (f(x = 2))` is a call, and the control does not warn about it.
+        if self.warn && matches!(c.kind, ExprKind::Assign(..)) {
+            if let Some(at) = self.plain_assign {
+                self.warnings.push(err(
+                    at,
+                    "suggest parentheses around assignment used as truth value".to_string(),
+                ));
+            }
+        }
+        self.plain_assign = None;
+        Ok(self.rvalue(c))
+    }
+
+    /// Say which of this function's locals nothing ever used.
+    ///
+    /// G-37: in declaration order, which is the order the control reports them
+    /// in and the order an author reads the file in. `declared_at` holds only
+    /// the locals an author wrote, so nothing here has to filter out a
+    /// parameter or one of this compiler's own temporaries by name - a filter
+    /// on a leading `.` would have been a rule about spelling rather than about
+    /// where the name came from.
+    fn warn_unused_locals(&mut self) {
+        let mut found = Vec::new();
+        for (i, at) in &self.declared_at {
+            if !self.locals[*i].used {
+                found.push(err(
+                    *at,
+                    format!("unused variable `{}`", self.locals[*i].name),
+                ));
+            }
+        }
+        self.warnings.extend(found);
+    }
+
+    fn note(&mut self, e: Error) -> bool {
+        // THE SAME PLACE TWICE IS ONE ERROR. Recovery can leave the stream
+        // where it already was, and a loop that reports from a position it
+        // cannot leave would print until the cap.
+        if self.errors.iter().any(|p| p.loc == e.loc && p.message == e.message) {
+            return self.errors.len() < Self::MAX_ERRORS;
+        }
+        self.errors.push(e);
+        self.errors.len() < Self::MAX_ERRORS
+    }
+
+    /// Skip to somewhere a new statement or declaration can begin.
+    ///
+    /// A semicolon at the brace depth this started at ends the thing that went
+    /// wrong, so reading resumes after it. A closing brace at that depth ends
+    /// the enclosing block and is LEFT WHERE IT IS, because the loop that
+    /// called this is the one that owns it. Either way the stream moves at
+    /// least one token, which is what stops the caller's loop spinning.
+    fn resynchronise(&mut self) {
+        let mut nesting: i32 = 0;
+        let mut moved = false;
+        while !self.done() {
+            let t = self.peek();
+            if t.is_punct("{") || t.is_punct("(") || t.is_punct("[") {
+                nesting += 1;
+            } else if t.is_punct(")") || t.is_punct("]") {
+                nesting -= 1;
+            } else if t.is_punct("}") {
+                if nesting == 0 {
+                    // The enclosing block's own brace. Leave it.
+                    if !moved {
+                        self.bump();
+                    }
+                    return;
+                }
+                nesting -= 1;
+            } else if t.is_punct(";") && nesting <= 0 {
+                self.bump();
+                return;
+            }
+            self.bump();
+            moved = true;
+        }
+    }
+
     fn unary(&mut self) -> Result<Expr, Error> {
+        self.deeper()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr, Error> {
         let loc = self.here();
         // `__extension__` ALSO PREFIXES AN EXPRESSION. It is accepted as a
         // declaration specifier already, but glibc's `<stdatomic.h>` writes
@@ -2418,6 +2924,16 @@ cannot have an initialiser"),
         if self.eat("-") {
             let e = self.unary()?;
             let e = self.rvalue(e);
+            // NEGATING A COMPLEX NUMBER NEGATES BOTH PARTS, which `Unary` on a
+            // record would not do - it would hand codegen two doubles and ask
+            // for one negation.
+            if let Some(part) = self.types.complex_part(e.ty) {
+                let (set, re, im) = self.parts_of(e, loc)?;
+                let re = Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(re)), ty: part, loc };
+                let im = Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(im)), ty: part, loc };
+                let built = self.complex_of(re, im, part, loc)?;
+                return Ok(self.comma(set, built));
+            }
             let e = self.promote(e);
             let ty = e.ty;
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), ty, loc });
@@ -2426,7 +2942,43 @@ cannot have an initialiser"),
             let e = self.unary()?;
             let e = self.rvalue(e);
             let ty = self.types.int_t();
+            // `!z` is "z is zero", and a complex number is zero when both
+            // parts are.
+            if self.types.complex_part(e.ty).is_some() {
+                let (set, re, im) = self.parts_of(e, loc)?;
+                let truth = self.truth_of_parts(re, im, loc)?;
+                let n = Expr { kind: ExprKind::Unary(UnOp::Not, Box::new(truth)), ty, loc };
+                return Ok(self.comma(set, n));
+            }
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Not, Box::new(e)), ty, loc });
+        }
+        // `__real__ z` AND `__imag__ z`, which are gcc's operators and the
+        // only way to reach a part without a library call. `<complex.h>` is
+        // written in terms of `creal` and `cimag`, which are real functions in
+        // libm - those work through the ABI and need nothing here - but glibc's
+        // own headers use these two, and so does any code that wants the part
+        // as an LVALUE: `__imag__ z = 4.0` is how you set one.
+        if self.peek().is_ident("__real__") || self.peek().is_ident("__imag__") {
+            let which = self.bump().text;
+            let e = self.unary()?;
+            let want = if which == "__real__" { "__real" } else { "__imag" };
+            if self.types.complex_part(e.ty).is_some() {
+                // Left as a PLACE and not loaded, so it can be assigned to.
+                // Every operand site puts it through `rvalue` when it wants a
+                // value, which is the same rule every other member follows.
+                let base = self.materialise(e);
+                return self.member(base, want, loc);
+            }
+            // On a REAL operand both are defined: the real part is the value
+            // and the imaginary part is zero. gcc does this, and glibc's
+            // macros rely on it.
+            let e = self.rvalue(e);
+            let ty = e.ty;
+            if which == "__real__" {
+                return Ok(e);
+            }
+            let zero = Expr { kind: ExprKind::Float(0.0), ty, loc };
+            return Ok(self.comma(e, zero));
         }
         if self.eat("~") {
             let e = self.unary()?;
@@ -2579,6 +3131,85 @@ cannot have an initialiser"),
                 return Ok(e);
             }
         }
+        // `_Generic(x, int: 7, default: 0)` - C11 6.5.1.1.
+        //
+        // IT IS A PRIMARY EXPRESSION AND NOT A MACRO, and that is the whole
+        // of what makes it worth having: `<tgmath.h>` is written in it, and so
+        // is every library that wants one name for `fabsf`, `fabs` and
+        // `fabsl`. Without it a header that uses it is not a header this
+        // compiler can read at all.
+        //
+        // NOTHING HERE IS EVALUATED EXCEPT THE SELECTED BRANCH - p3 says so in
+        // those words. The controlling expression contributes its TYPE and its
+        // node is dropped, so `_Generic(i++, int: 1)` increments nothing,
+        // which is what every other compiler does. The branches that were not
+        // selected are parsed, because they have to be well-formed, and then
+        // dropped too.
+        //
+        // The type is taken after LVALUE CONVERSION - `self.rvalue` - which is
+        // p2's rule and not decoration: it is why an array never matches an
+        // array association (it has decayed to a pointer by then) and why a
+        // `const int` lvalue matches `int`.
+        if self.peek().is_ident("_Generic") {
+            self.bump();
+            self.expect("(")?;
+            let control = self.assignment()?;
+            let control = self.rvalue(control);
+            let cty = control.ty;
+            self.expect(",")?;
+            let mut chosen: Option<Expr> = None;
+            let mut chosen_is_default = false;
+            let mut seen_default = false;
+            loop {
+                if self.eat("default") {
+                    if seen_default {
+                        return Err(err(loc, "`_Generic` has two `default` associations"));
+                    }
+                    seen_default = true;
+                    self.expect(":")?;
+                    let e = self.assignment()?;
+                    // A `default` is taken only if nothing else matches, so it
+                    // is remembered and never allowed to displace a type that
+                    // already matched.
+                    if chosen.is_none() {
+                        chosen = Some(e);
+                        chosen_is_default = true;
+                    }
+                } else {
+                    let tloc = self.here();
+                    let aty = self.type_name()?;
+                    self.expect(":")?;
+                    let e = self.assignment()?;
+                    if self.types.compatible(cty, aty) {
+                        // TWO MATCHING ASSOCIATIONS IS AN ERROR AND NOT A
+                        // CHOICE - p2. A compiler that silently took the first
+                        // would compile a program whose meaning depends on the
+                        // order someone wrote the list in.
+                        if chosen.is_some() && !chosen_is_default {
+                            return Err(err(
+                                tloc,
+                                "two of this `_Generic`'s types are compatible with the \
+controlling expression, so which one it selects is not defined",
+                            ));
+                        }
+                        chosen = Some(e);
+                        chosen_is_default = false;
+                    }
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+            let Some(e) = chosen else {
+                return Err(err(
+                    loc,
+                    "no association in this `_Generic` matches the controlling expression, \
+and it has no `default`",
+                ));
+            };
+            return Ok(e);
+        }
         if self.peek().is_ident("_Alignof")
             || self.peek().is_ident("__alignof__")
             || self.peek().is_ident("__alignof")
@@ -2719,6 +3350,25 @@ cannot have an initialiser"),
             if self.peek().is_punct("++") || self.peek().is_punct("--") {
                 let delta = if self.bump().text == "++" { 1 } else { -1 };
                 let ty = e.ty;
+                // A BIT-FIELD HAS NO PLACE FOR `PostIncDec` TO TAKE.
+                //
+                // That node hands codegen an address and lets it read, add and
+                // write through it, which is exactly what a bit-field does not
+                // have. So it is spelled out instead: bind the old value, store
+                // the new one, yield the old. The prefix form needed nothing,
+                // because it is already written as `place = place + 1` and both
+                // halves go through the two gates above.
+                if self.bitfield_at(&e).is_some() {
+                    let cur = self.rvalue(e.clone());
+                    let (set, old) = self.bind(cur, ty, loc)?;
+                    let one = Expr { kind: ExprKind::Int(delta), ty: self.types.int_t(), loc };
+                    let was = self.rvalue(old.clone());
+                    let sum = self.make_binary(BinOp::Add, was, one, loc)?;
+                    let store = self.make_assign(e, sum, loc)?;
+                    let was = self.rvalue(old);
+                    e = self.comma(set, self.comma(store, was));
+                    continue;
+                }
                 e = Expr { kind: ExprKind::PostIncDec(Box::new(e), delta), ty, loc };
                 continue;
             }
@@ -3010,6 +3660,9 @@ implemented",
             offset: 0,
             is_param: false,
             vla_size: None,
+            align: None,
+            used: false,
+            is_volatile: false,
         });
         let place = Expr { kind: ExprKind::Local(idx), ty, loc };
         let mut steps: Vec<Expr> = Vec::new();
@@ -3165,6 +3818,10 @@ implemented",
             self.bump();
             let e = self.expression()?;
             self.expect(")")?;
+            // G-37: THE AUTHOR WROTE THE PARENTHESES THE WARNING ASKS FOR, so
+            // there is nothing left to suggest. This is the only record of it -
+            // a parenthesised expression leaves no node behind.
+            self.plain_assign = None;
             return Ok(e);
         }
         match t.kind {
@@ -3177,13 +3834,35 @@ implemented",
                 {
                     let body: String = t
                         .text
-                        .trim_end_matches(|c| matches!(c, 'f' | 'F' | 'l' | 'L'))
+                        .trim_end_matches(|c| {
+                            matches!(c, 'f' | 'F' | 'l' | 'L' | 'i' | 'I' | 'j' | 'J')
+                        })
                         .to_string();
                     let v: f64 = body
                         .parse()
                         .map_err(|_| err(t.loc, format!("`{}` is not a number", t.text)))?;
                     let is_f = t.text.ends_with('f') || t.text.ends_with('F');
                     let ty = self.types.float(if is_f { 4 } else { 8 });
+                    // AN IMAGINARY CONSTANT - `1.0i`, `1.0iF`, `2.0j`.
+                    //
+                    // Not in C11 and in every compiler, which is why it is
+                    // here: glibc defines `_Complex_I` as
+                    // `(__extension__ 1.0iF)` and `<complex.h>`'s `I` is that
+                    // macro, so a program writing `3.0 + 4.0 * I` cannot be
+                    // compiled without it. The value is the IMAGINARY part and
+                    // the real part is zero.
+                    // THE SUFFIX IS READ OFF THE TOKEN AND NOT OFF `body`,
+                    // which has just had it trimmed away. The first version of
+                    // this asked `body` and so never found one.
+                    if t.text.contains('i')
+                        || t.text.contains('I')
+                        || t.text.contains('j')
+                        || t.text.contains('J')
+                    {
+                        let zero = Expr { kind: ExprKind::Float(0.0), ty, loc: t.loc };
+                        let v = Expr { kind: ExprKind::Float(v), ty, loc: t.loc };
+                        return self.complex_of(zero, v, ty, t.loc);
+                    }
                     return Ok(Expr { kind: ExprKind::Float(v), ty, loc: t.loc });
                 }
                 let v = pp::parse_int(&t.text)
@@ -3230,6 +3909,10 @@ implemented",
                     Some(Sym::Local(i)) => {
                         let i = *i;
                         let ty = self.locals[i].ty;
+                        // G-37: THE ONE PLACE A LOCAL'S NAME BECOMES A USE.
+                        // Every read and every assignment's left side comes
+                        // through here, which is what makes one flag enough.
+                        self.locals[i].used = true;
                         Ok(Expr { kind: ExprKind::Local(i), ty, loc: t.loc })
                     }
                     Some(Sym::Global(label, ty)) => Ok(Expr {
@@ -3337,6 +4020,9 @@ implemented",
                     offset: 0,
                     is_param: false,
                     vla_size: None,
+                    align: None,
+                    used: false,
+                    is_volatile: false,
                 });
                 let place = Expr { kind: ExprKind::Local(idx), ty, loc };
                 let assign = Expr {
@@ -3374,8 +4060,451 @@ implemented",
         self.rvalue(rhs)
     }
 
+    // ------------------------------------------------------- bit-fields
+    //
+    // A BIT-FIELD IS NOT AN OBJECT, and that is the whole difficulty. It has
+    // no address, so it cannot be loaded or stored the way every other place
+    // in this parser is: `struct B { unsigned a : 3; unsigned b : 5; }` puts
+    // both members in one byte, and `b.a = 3` has to read that byte, replace
+    // three bits of it and write it back without disturbing the other five.
+    //
+    // So the lowering happens HERE, in the parser, and codegen learns nothing
+    // new: a bit-field read becomes a shift and a mask over the storage unit,
+    // and a bit-field write becomes a read-modify-write of it. `x86.rs` used
+    // to refuse `addr` of one by name - "taking the address of, or assigning
+    // to, a bit-field is not implemented" - which was two different things in
+    // one message. Taking the address is illegal C and stays refused; the
+    // assignment is ordinary C and is now done.
+    //
+    // THE UNIT IS WHAT THE LAYOUT SAID IT IS. `layout` sets `offset` to the
+    // byte where the storage unit starts and `bit_offset` to the bit within
+    // it, counting from the least significant - which is the x86 ABI's own
+    // order and is why nothing here reverses anything.
+
+    /// A bit-field member, once its record has been laid out. `None` for every
+    /// other expression, which is what makes this cheap to ask everywhere.
+    fn bitfield_at(&self, e: &Expr) -> Option<(u64, u32, u32, TypeId)> {
+        let ExprKind::Member(base, idx) = &e.kind else {
+            return None;
+        };
+        let TyKind::Record(r) = *self.types.kind(base.ty) else {
+            return None;
+        };
+        let f = self.types.records[r].fields.get(*idx)?;
+        f.bit_width.map(|w| (f.offset, w, f.bit_offset, f.ty))
+    }
+
+    /// Bind a value to an unnamed local, so that what follows can use it twice
+    /// without evaluating it twice.
+    ///
+    /// THIS IS THE WHOLE REASON THE BIT-FIELD LOWERING IS NOT A MACRO.
+    /// `(*p++).a = f()` names its base once and its value once, and a lowering
+    /// that wrote either of them into the expression twice would increment `p`
+    /// twice or call `f` twice. Both are evaluated here, once, into a slot.
+    fn bind(&mut self, v: Expr, ty: TypeId, loc: Loc) -> Result<(Expr, Expr), Error> {
+        let idx = self.locals.len();
+        self.locals.push(Local {
+            name: format!(".Lbf{idx}"),
+            ty,
+            offset: 0,
+            is_param: false,
+            vla_size: None,
+            align: None,
+            // Read by the lowering itself, so it is a use and no
+            // unused-variable warning is owed for it.
+            used: true,
+            is_volatile: false,
+        });
+        let place = Expr { kind: ExprKind::Local(idx), ty, loc };
+        let set = self.make_assign(place, v, loc)?;
+        Ok((set, Expr { kind: ExprKind::Local(idx), ty, loc }))
+    }
+
+    /// `*(U *)(p + off)` - the storage unit, reached through a bound pointer.
+    fn unit_place(&mut self, p: &Expr, off: u64, uty: TypeId, loc: Loc) -> Result<Expr, Error> {
+        let long = self.types.long_t();
+        let k = Expr { kind: ExprKind::Int(off as i64), ty: long, loc };
+        let base = self.rvalue(p.clone());
+        let sum = self.make_binary(BinOp::Add, base, k, loc)?;
+        let uptr = self.types.ptr(uty);
+        let sum = self.cast(sum, uptr);
+        Ok(Expr { kind: ExprKind::Deref(Box::new(sum)), ty: uty, loc })
+    }
+
+    /// The bits of `v` that belong to a field of this width at this offset,
+    /// sign-extended if the field is signed.
+    ///
+    /// EVERYTHING HAPPENS IN `unsigned long` AND THEN IS CAST BACK, because
+    /// the obvious shift-left-then-arithmetic-shift-right trick does not
+    /// survive integer promotion: `unsigned char a : 3` promotes to `int`
+    /// before any shift, so an arithmetic right shift would extend from bit 31
+    /// of an `int` rather than from bit 7 of the unit. Masking and then
+    /// correcting the sign by `(v ^ s) - s` is the same answer in any width.
+    fn field_bits(&mut self, v: Expr, shift: u32, width: u32, fty: TypeId, loc: Loc) -> Expr {
+        let ul = self.types.int(IntKind::Long, false);
+        let mut v = self.cast(v, ul);
+        if shift > 0 {
+            let k = Expr { kind: ExprKind::Int(shift as i64), ty: ul, loc };
+            v = self
+                .make_binary(BinOp::Shr, v, k, loc)
+                .expect("a shift of an unsigned long by a constant");
+        }
+        let mask = mask_of(width);
+        let m = Expr { kind: ExprKind::Int(mask as i64), ty: ul, loc };
+        v = self
+            .make_binary(BinOp::And, v, m, loc)
+            .expect("an and of two unsigned longs");
+        if self.types.is_signed(fty) && width < 64 {
+            // Two's complement by hand: the field's own sign bit becomes the
+            // sign bit of the result. `(v ^ s) - s` is the standard form and
+            // it is exact in unsigned arithmetic, which wraps by definition.
+            let s = 1u64 << (width - 1);
+            let sb = Expr { kind: ExprKind::Int(s as i64), ty: ul, loc };
+            v = self
+                .make_binary(BinOp::Xor, v, sb.clone(), loc)
+                .expect("an xor of two unsigned longs");
+            v = self
+                .make_binary(BinOp::Sub, v, sb, loc)
+                .expect("a subtraction of two unsigned longs");
+        }
+        self.cast(v, fty)
+    }
+
+    /// Reading a bit-field: the unit, shifted and masked.
+    fn bitfield_read(&mut self, e: Expr) -> Result<Expr, Error> {
+        let Some((off, width, bit, fty)) = self.bitfield_at(&e) else {
+            unreachable!("asked for a bit-field read of something else");
+        };
+        let loc = e.loc;
+        let ExprKind::Member(base, _) = e.kind else {
+            unreachable!("a bit-field is a member");
+        };
+        let base = self.materialise(*base);
+        let addr = self.address_of(base, loc)?;
+        let ch = self.types.char_t();
+        let cptr = self.types.ptr(ch);
+        let addr = self.cast(addr, cptr);
+        let unit = self.unit_place(&addr, off, fty, loc)?;
+        let v = self.rvalue(unit);
+        Ok(self.field_bits(v, bit, width, fty, loc))
+    }
+
+    /// Writing a bit-field: read the unit, replace this field's bits, write it
+    /// back - and the expression's value is the value STORED, which for a
+    /// narrow field is not the value given.
+    ///
+    /// `(b.a = 9)` on a three-bit field is 1, because nine does not fit and C
+    /// says the value of an assignment is the left operand's value after it.
+    /// Taking it from the bound value rather than reading the unit back saves a
+    /// load and gives the same answer.
+    fn bitfield_assign(&mut self, lhs: Expr, rhs: Expr, loc: Loc) -> Result<Expr, Error> {
+        let Some((off, width, bit, fty)) = self.bitfield_at(&lhs) else {
+            unreachable!("asked for a bit-field store to something else");
+        };
+        let ExprKind::Member(base, _) = lhs.kind else {
+            unreachable!("a bit-field is a member");
+        };
+        let ul = self.types.int(IntKind::Long, false);
+        let base = self.materialise(*base);
+        let addr = self.address_of(base, loc)?;
+        let ch = self.types.char_t();
+        let cptr = self.types.ptr(ch);
+        let addr = self.cast(addr, cptr);
+        let (setp, p) = self.bind(addr, cptr, loc)?;
+        let rhs = self.rvalue(rhs);
+        let rhs = self.cast(rhs, ul);
+        let (setv, v) = self.bind(rhs, ul, loc)?;
+
+        let unit = self.unit_place(&p, off, fty, loc)?;
+        let old = self.rvalue(unit.clone());
+        let old = self.cast(old, ul);
+        let mask = mask_of(width);
+        let keep = Expr { kind: ExprKind::Int(!(mask << bit) as i64), ty: ul, loc };
+        let kept = self.make_binary(BinOp::And, old, keep, loc)?;
+        let m = Expr { kind: ExprKind::Int(mask as i64), ty: ul, loc };
+        let vv = self.rvalue(v.clone());
+        let narrowed = self.make_binary(BinOp::And, vv, m, loc)?;
+        let placed = if bit > 0 {
+            let k = Expr { kind: ExprKind::Int(bit as i64), ty: ul, loc };
+            self.make_binary(BinOp::Shl, narrowed, k, loc)?
+        } else {
+            narrowed
+        };
+        let merged = self.make_binary(BinOp::Or, kept, placed, loc)?;
+        let merged = self.cast(merged, fty);
+        let store = self.make_assign(unit, merged, loc)?;
+
+        let vv = self.rvalue(v);
+        let value = self.field_bits(vv, 0, width, fty, loc);
+        let seq = self.comma(setp, self.comma(setv, self.comma(store, value)));
+        Ok(seq)
+    }
+
+    // ------------------------------------------------------ complex numbers
+    //
+    // `Types::complex` says why a complex number IS a record of two parts and
+    // why that gives the ABI for nothing. What it does not give is the
+    // ARITHMETIC: `a + b` on two records means nothing at all, so every
+    // complex operator is lowered here into operations on the parts, exactly
+    // as the standard defines them (C11 6.3.1.8p2 and Annex G).
+    //
+    // EVERY OPERAND IS BOUND BEFORE IT IS USED TWICE. `z1 * z2` reads four
+    // parts out of two values, and a lowering that wrote each value into the
+    // tree twice would call `f()` twice in `f() * z`. Each side goes into a
+    // slot first, which is what `bind` is for.
+
+    /// The real and imaginary parts of a value, after binding it.
+    fn parts_of(&mut self, e: Expr, loc: Loc) -> Result<(Expr, Expr, Expr), Error> {
+        let cty = e.ty;
+        let (set, slot) = self.bind(e, cty, loc)?;
+        let re = self.member(slot.clone(), "__real", loc)?;
+        let re = self.rvalue(re);
+        let im = self.member(slot, "__imag", loc)?;
+        let im = self.rvalue(im);
+        Ok((set, re, im))
+    }
+
+    /// A complex value built from two parts.
+    fn complex_of(&mut self, re: Expr, im: Expr, part: TypeId, loc: Loc) -> Result<Expr, Error> {
+        let cty = self.types.complex(part);
+        let idx = self.locals.len();
+        self.locals.push(Local {
+            name: format!(".Lcx{idx}"),
+            ty: cty,
+            offset: 0,
+            is_param: false,
+            vla_size: None,
+            align: None,
+            used: true,
+            is_volatile: false,
+        });
+        let slot = Expr { kind: ExprKind::Local(idx), ty: cty, loc };
+        let rp = self.member(slot.clone(), "__real", loc)?;
+        let re = self.convert(re, part);
+        let setr = self.make_assign(rp, re, loc)?;
+        let ip = self.member(slot.clone(), "__imag", loc)?;
+        let im = self.convert(im, part);
+        let seti = self.make_assign(ip, im, loc)?;
+        let value = self.rvalue(slot);
+        Ok(self.comma(setr, self.comma(seti, value)))
+    }
+
+    /// Whatever this value is, as a complex of `part`: its own parts if it is
+    /// already complex, and itself with a zero imaginary part if it is real.
+    ///
+    /// C11 6.3.1.7: a real converted to a complex has a ZERO imaginary part,
+    /// and that is not the same as an unspecified one - `3.0 + 4.0 * I` is
+    /// `(3, 4)` only because the 3 brings a 0 with it.
+    fn as_complex(&mut self, e: Expr, part: TypeId, loc: Loc) -> Result<(Expr, Expr, Expr), Error> {
+        if self.types.complex_part(e.ty).is_some() {
+            let want = self.types.complex(part);
+            // A `_Complex float` in a `_Complex double` expression needs both
+            // parts widened, which is a rebuild rather than a cast: the record
+            // is a different size.
+            if e.ty != want {
+                let (set, re, im) = self.parts_of(e, loc)?;
+                let re = self.convert(re, part);
+                let im = self.convert(im, part);
+                let (seta, a) = self.bind(re, part, loc)?;
+                let (setb, b) = self.bind(im, part, loc)?;
+                let a = self.rvalue(a);
+                let b = self.rvalue(b);
+                let pre = self.comma(set, self.comma(seta, setb));
+                return Ok((pre, a, b));
+            }
+            return self.parts_of(e, loc);
+        }
+        let v = self.convert(e, part);
+        let (set, slot) = self.bind(v, part, loc)?;
+        let re = self.rvalue(slot);
+        let zero = Expr { kind: ExprKind::Float(0.0), ty: part, loc };
+        Ok((set, re, zero))
+    }
+
+    /// An operator with at least one complex operand.
+    fn complex_binary(&mut self, op: BinOp, l: Expr, r: Expr, loc: Loc) -> Result<Expr, Error> {
+        // THE PART TYPE IS THE WIDER OF THE TWO - 6.3.1.8p1, which says the
+        // corresponding real types are converted first and the result is
+        // complex with that part.
+        let lpart = self.types.complex_part(l.ty).unwrap_or(l.ty);
+        let rpart = self.types.complex_part(r.ty).unwrap_or(r.ty);
+        if !self.types.is_float(lpart) && !self.types.is_integer(lpart) {
+            return Err(err(loc, "a complex number cannot be combined with this type"));
+        }
+        if !self.types.is_float(rpart) && !self.types.is_integer(rpart) {
+            return Err(err(loc, "a complex number cannot be combined with this type"));
+        }
+        let part = {
+            let p = self.usual_arithmetic(lpart, rpart);
+            // An integer operand makes the part `double`, not `int`: there is
+            // no complex integer type here, and 6.3.1.8 converts the integer
+            // to the complex's own part type.
+            if self.types.is_float(p) {
+                p
+            } else if self.types.is_float(lpart) {
+                lpart
+            } else {
+                rpart
+            }
+        };
+        match op {
+            // ORDERING A COMPLEX NUMBER IS NOT DEFINED and the control refuses
+            // it too - 6.5.8p2 wants real operands. Refused by name rather
+            // than compared on the real part, which is what a lowering that
+            // forgot this would do.
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                return Err(err(
+                    loc,
+                    "a complex number has no ordering, so `<`, `<=`, `>` and `>=` cannot \
+be applied to it",
+                ));
+            }
+            BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor => {
+                return Err(err(
+                    loc,
+                    "this operator needs integer operands, and a complex number is not one",
+                ));
+            }
+            _ => {}
+        }
+        let (lset, a, b) = self.as_complex(l, part, loc)?;
+        let (rset, c, d) = self.as_complex(r, part, loc)?;
+        let pre = self.comma(lset, rset);
+        let body = match op {
+            BinOp::Add => {
+                let re = self.make_binary(BinOp::Add, a, c, loc)?;
+                let im = self.make_binary(BinOp::Add, b, d, loc)?;
+                self.complex_of(re, im, part, loc)?
+            }
+            BinOp::Sub => {
+                let re = self.make_binary(BinOp::Sub, a, c, loc)?;
+                let im = self.make_binary(BinOp::Sub, b, d, loc)?;
+                self.complex_of(re, im, part, loc)?
+            }
+            // (a + bi)(c + di) = (ac - bd) + (ad + bc)i. The four products are
+            // written out rather than factored, because every factoring of
+            // this changes which roundings happen.
+            BinOp::Mul => {
+                let (seta, a2) = self.bind(a, part, loc)?;
+                let (setb, b2) = self.bind(b, part, loc)?;
+                let (setc, c2) = self.bind(c, part, loc)?;
+                let (setd, d2) = self.bind(d, part, loc)?;
+                let binds = self.comma(seta, self.comma(setb, self.comma(setc, setd)));
+                let (av, bv) = (self.rvalue(a2.clone()), self.rvalue(b2.clone()));
+                let (cv, dv) = (self.rvalue(c2.clone()), self.rvalue(d2.clone()));
+                let ac = self.make_binary(BinOp::Mul, av, cv, loc)?;
+                let bd = self.make_binary(BinOp::Mul, bv, dv, loc)?;
+                let re = self.make_binary(BinOp::Sub, ac, bd, loc)?;
+                let (av, bv) = (self.rvalue(a2), self.rvalue(b2));
+                let (cv, dv) = (self.rvalue(c2), self.rvalue(d2));
+                let ad = self.make_binary(BinOp::Mul, av, dv, loc)?;
+                let bc = self.make_binary(BinOp::Mul, bv, cv, loc)?;
+                let im = self.make_binary(BinOp::Add, ad, bc, loc)?;
+                let built = self.complex_of(re, im, part, loc)?;
+                self.comma(binds, built)
+            }
+            // DIVISION IS A CALL TO THE SAME HELPER GCC CALLS.
+            //
+            // The schoolbook formula - (ac+bd)/(c2+d2), (bc-ad)/(c2+d2) -
+            // overflows for operands whose squares do not fit even when the
+            // answer does, and underflows to zero for small ones. libgcc's
+            // `__divdc3` and `__divsc3` implement Smith's method, which scales
+            // first; every gcc-compiled program on this machine is already
+            // linked against them. Emitting the call rather than the formula
+            // is the difference between an answer that matches the control and
+            // one that matches it only in the middle of the range.
+            BinOp::Div => {
+                let name = if self.types.size_of(part) == 4 { "__divsc3" } else { "__divdc3" };
+                let cty = self.types.complex(part);
+                let fty = self.types.add(TyKind::Func(FuncTy {
+                    ret: cty,
+                    params: vec![
+                        Param { name: None, ty: part },
+                        Param { name: None, ty: part },
+                        Param { name: None, ty: part },
+                        Param { name: None, ty: part },
+                    ],
+                    variadic: false,
+                    has_proto: true,
+                }));
+                let callee = Expr { kind: ExprKind::Global(name.to_string()), ty: fty, loc };
+                let callee = self.rvalue(callee);
+                Expr {
+                    kind: ExprKind::Call(Box::new(callee), vec![a, b, c, d]),
+                    ty: cty,
+                    loc,
+                }
+            }
+            // `z1 == z2` is both parts equal; `!=` is either part different.
+            // 6.5.9p2 allows it, and unlike ordering it has an answer.
+            BinOp::Eq | BinOp::Ne => {
+                let re = self.make_binary(op, a, c, loc)?;
+                let im = self.make_binary(op, b, d, loc)?;
+                let join = if matches!(op, BinOp::Eq) { BinOp::LogAnd } else { BinOp::LogOr };
+                self.make_binary(join, re, im, loc)?
+            }
+            BinOp::LogAnd | BinOp::LogOr => {
+                // Truth of a complex number is "not zero", which is either
+                // part non-zero. Built from the parts rather than from the
+                // record, which has no truth value at all.
+                let zl = self.truth_of_parts(a, b, loc)?;
+                let zr = self.truth_of_parts(c, d, loc)?;
+                self.make_binary(op, zl, zr, loc)?
+            }
+            // EVERY OPERATOR IS ACCOUNTED FOR ABOVE, and this arm says so
+            // rather than printing a refusal nothing can reach: the four
+            // orderings and the six integer-only operators return early, and
+            // the other eight are built here. A refusal that cannot be
+            // produced is a refusal no case can test, which `cc::mod`'s
+            // register would then have to carry for nothing.
+            BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Rem
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor => unreachable!("refused above"),
+        };
+        Ok(self.comma(pre, body))
+    }
+
+    /// `re != 0 || im != 0` - whether a complex number is non-zero, which is
+    /// its truth value in a condition.
+    fn truth_of_parts(&mut self, re: Expr, im: Expr, loc: Loc) -> Result<Expr, Error> {
+        let pty = re.ty;
+        let z1 = Expr { kind: ExprKind::Float(0.0), ty: pty, loc };
+        let z2 = Expr { kind: ExprKind::Float(0.0), ty: pty, loc };
+        let a = self.make_binary(BinOp::Ne, re, z1, loc)?;
+        let b = self.make_binary(BinOp::Ne, im, z2, loc)?;
+        self.make_binary(BinOp::LogOr, a, b, loc)
+    }
+
+    /// `(a, b)`, with `b`'s type.
+    fn comma(&self, a: Expr, b: Expr) -> Expr {
+        let ty = b.ty;
+        let loc = a.loc;
+        Expr { kind: ExprKind::Comma(Box::new(a), Box::new(b)), ty, loc }
+    }
+
     /// Wrap a place in a load, or decay an array or function to its address.
     fn rvalue(&mut self, e: Expr) -> Expr {
+        // A BIT-FIELD READ IS LOWERED HERE, at the one gate every operand
+        // passes through. `rvalue` is what turns a place into a value, so a
+        // bit-field that reaches codegen as a place is a bit-field nobody
+        // lowered - and the 46 operand sites this parser has do not each need
+        // to know what a bit-field is.
+        if self.bitfield_at(&e).is_some() {
+            // The lowering can only fail where `address_of` can, and the base
+            // of a member access is a place by construction. A failure here is
+            // this compiler's bug and not the program's, so it is left as a
+            // place for codegen's own refusal to name rather than swallowed.
+            if let Ok(v) = self.bitfield_read(e.clone()) {
+                return v;
+            }
+        }
         let e = self.materialise(e);
         match self.types.kind(e.ty) {
             TyKind::Array(of, _) => {
@@ -3405,6 +4534,16 @@ implemented",
         if !is_place(&e.kind) {
             return Err(err(loc, "cannot take the address of this expression"));
         }
+        // A BIT-FIELD HAS NO ADDRESS, and that is the language rather than a
+        // gap - C11 6.5.3.2p1. The control refuses it too. It used to share a
+        // message with the assignment, which is now implemented, so the two
+        // are said separately.
+        if self.bitfield_at(&e).is_some() {
+            return Err(err(
+                loc,
+                "a bit-field has no address, so `&` cannot be applied to it",
+            ));
+        }
         let ty = self.types.ptr(e.ty);
         Ok(Expr { kind: ExprKind::Addr(Box::new(e)), ty, loc })
     }
@@ -3415,6 +4554,12 @@ implemented",
         }
         if matches!(self.types.kind(lhs.ty), TyKind::Array(..)) {
             return Err(err(loc, "cannot assign to an array"));
+        }
+        // AND A BIT-FIELD STORE IS LOWERED HERE, which is the other gate.
+        // Compound assignment and `++` are built out of this function and
+        // `make_binary`, so they come along without a line of their own.
+        if self.bitfield_at(&lhs).is_some() {
+            return self.bitfield_assign(lhs, rhs, loc);
         }
         let ty = lhs.ty;
         let rhs = self.convert(rhs, ty);
@@ -3470,6 +4615,49 @@ implemented",
         if e.ty == to {
             return e;
         }
+        // A COMPLEX NUMBER IS CONVERTED BY REBUILDING IT, NOT BY A CAST.
+        //
+        // `Cast` hands codegen one value and a width; a complex number is two
+        // values in a record, and the two directions are not symmetrical:
+        // real to complex brings a ZERO imaginary part (6.3.1.7), and complex
+        // to real DISCARDS the imaginary part (6.3.1.7 again, which is why gcc
+        // warns about it under `-Wconversion`).
+        //
+        // This is where `double complex z = 3.0;` and passing a `double` to a
+        // function declared with a complex parameter both come through, so
+        // getting it wrong is not an edge case - it is every initialisation.
+        let from_cx = self.types.complex_part(e.ty);
+        let to_cx = self.types.complex_part(to);
+        if from_cx.is_some() || to_cx.is_some() {
+            let loc = e.loc;
+            match (from_cx, to_cx) {
+                (Some(_), Some(part)) => {
+                    // Both complex, different widths: both parts converted.
+                    let (set, re, im) = self
+                        .parts_of(e, loc)
+                        .expect("the parts of a complex value this parser built");
+                    let built = self
+                        .complex_of(re, im, part, loc)
+                        .expect("a complex value from two parts");
+                    return self.comma(set, built);
+                }
+                (None, Some(part)) => {
+                    let zero = Expr { kind: ExprKind::Float(0.0), ty: part, loc };
+                    let re = self.cast(e, part);
+                    return self
+                        .complex_of(re, zero, part, loc)
+                        .expect("a complex value from a real one");
+                }
+                (Some(_), None) => {
+                    let (set, re, _im) = self
+                        .parts_of(e, loc)
+                        .expect("the parts of a complex value this parser built");
+                    let re = self.cast(re, to);
+                    return self.comma(set, re);
+                }
+                (None, None) => unreachable!("one of the two is complex"),
+            }
+        }
         let loc = e.loc;
         Expr { kind: ExprKind::Cast(Box::new(e)), ty: to, loc }
     }
@@ -3490,6 +4678,13 @@ implemented",
         r: Expr,
         loc: Loc,
     ) -> Result<Expr, Error> {
+        // A COMPLEX OPERAND TAKES OVER THE WHOLE OPERATOR, before any of the
+        // real rules below: the result is complex, the conversions are 6.3.1.8's
+        // rather than the usual arithmetic ones, and four of the operators do
+        // not apply at all. `complex_binary` is the only place that knows it.
+        if self.types.complex_part(l.ty).is_some() || self.types.complex_part(r.ty).is_some() {
+            return self.complex_binary(op, l, r, loc);
+        }
         let int_t = self.types.int_t();
         // Pointer arithmetic, which is not arithmetic: `p + 1` advances by
         // sizeof(*p), and `p - q` divides by it.
@@ -4086,6 +5281,15 @@ fn string_bytes(text: &str) -> Vec<u8> {
     let mut cs = inner.chars().peekable();
     while let Some(c) = cs.next() {
         if c != '\\' {
+            // A BYTE THE SOURCE CARRIED THAT IS NO PART OF A CHARACTER comes
+            // back out as the one byte it was. `cc::lex::bump_char` maps such a
+            // byte to `U+E0xx` so that a `String` can hold it at all, and this
+            // is the other half of that convention; nothing in C can produce a
+            // private-use character by any other route.
+            if ('\u{e000}'..='\u{e0ff}').contains(&c) {
+                out.push((u32::from(c) - 0xe000) as u8);
+                continue;
+            }
             let mut buf = [0u8; 4];
             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             continue;
@@ -4139,7 +5343,53 @@ pub fn parse(
     src: &Sources,
     primary: FileId,
 ) -> Result<(Unit, Types), Error> {
+    parse_all(toks, src, primary).map_err(|mut es| es.remove(0))
+}
+
+/// The same parse, handing back EVERY error rather than the first.
+///
+/// G-39: three independent errors in one file produced one message and the
+/// compiler stopped. `parse` is kept for the callers that want one error,
+/// and it is the first one - which is the only error a parser can be sure of.
+pub fn parse_all(
+    toks: Vec<Token>,
+    src: &Sources,
+    primary: FileId,
+) -> Result<(Unit, Types), Vec<Error>> {
+    parse_warned(toks, src, primary, false).0
+}
+
+/// The same parse again, saying as well what the file does that is legal and
+/// probably not meant.
+///
+/// G-37: `-Wall -Wextra` over a declared-and-never-used local and an
+/// assignment in an `if` condition produced nothing where the control gives a
+/// warning for each. The warnings come back ALONGSIDE the result and not inside
+/// it, in both directions: a file with an error has its warnings reported too,
+/// which is what the control does, and a caller that did not ask gets an empty
+/// list rather than a flag to test.
+pub fn parse_warned(
+    toks: Vec<Token>,
+    src: &Sources,
+    primary: FileId,
+    warn: bool,
+) -> (Result<(Unit, Types), Vec<Error>>, Vec<Error>) {
     let mut p = Parser::new(toks, src, primary);
-    p.translation_unit()?;
-    Ok((std::mem::take(&mut p.unit), std::mem::replace(&mut p.types, Types::new())))
+    p.warn = warn;
+    // A hard stop still stops: `translation_unit` returns Err only when the
+    // cap is reached or the file cannot be resynchronised at all.
+    let r = match p.translation_unit() {
+        Err(e) => {
+            if p.errors.is_empty() {
+                p.errors.push(e);
+            }
+            Err(std::mem::take(&mut p.errors))
+        }
+        Ok(()) if !p.errors.is_empty() => Err(std::mem::take(&mut p.errors)),
+        Ok(()) => Ok((
+            std::mem::take(&mut p.unit),
+            std::mem::replace(&mut p.types, Types::new()),
+        )),
+    };
+    (r, std::mem::take(&mut p.warnings))
 }

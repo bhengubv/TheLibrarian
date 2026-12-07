@@ -224,11 +224,12 @@ is in this tree",
             "PARTS OF THE FORMAT. crate::java and crate::kotlin compile \
 into this container through crate::jvm and the JVM runs what comes out; what \
 crate::classfile writes is the pool entries a method body needs, fields, \
-methods, Code and SourceFile. Generics, annotations, inner classes, stack map \
-tables and the module system are not written. The version written is 49 FOR \
-THAT REASON: a missing StackMapTable is fatal from 50 onwards, where the \
-verifier demands frames instead of inferring them, so the one unwritten \
-attribute is pinning the class-file version this tree can emit",
+methods, Code, SourceFile, StackMapTable and LineNumberTable. Generics, \
+annotations, inner classes, LocalVariableTable and the module system are not \
+written. The version written is 52, and it was 49 until G-45 closed on \
+2026-12-05 FOR ONE REASON: a missing StackMapTable is fatal from 50 onwards, \
+where the verifier demands frames instead of inferring them, so one unwritten \
+attribute was pinning the class-file version this tree could emit",
         ),
         note: "TWO LANGUAGES, ONE CONTAINER. kotlinc stops at the same files \
 javac produces and the JVM cannot tell them apart, which is why one JIT serves \
@@ -593,17 +594,40 @@ two formats that are not the same one"
         // machine-code branch. A language in neither register is a language
         // whose final step nobody has thought about; a language in both is a
         // map that contradicts itself.
-        let mut seen: Vec<&str> = Vec::new();
+        // A LANGUAGE MAY HAVE MORE THAN ONE PROTOCOL AND THAT IS NOT A
+        // CONTRADICTION, which this test said it was until 2026-12-06. It
+        // counted every (protocol, language) pair and asserted ten, so the
+        // day `crate::linker` grew a THIRD protocol - Mach-O, for G-43 - the
+        // count went to twelve and the message read "a language is in two
+        // branches", which is not what had happened: C and C++ are in one
+        // branch, reached two ways. One object format per platform is the
+        // ordinary shape of a compiler and the register is right to say it.
+        //
+        // What must still hold is the thing the test is for: the two
+        // BRANCHES - machine code and a container - must not overlap, and
+        // between them they must name all ten. So each branch is reduced to
+        // a set first, and the sets are compared.
+        let mut machine: Vec<&str> = Vec::new();
         for p in crate::linker::PROTOCOLS {
-            seen.extend(p.languages);
+            machine.extend(p.languages);
         }
+        machine.sort_unstable();
+        machine.dedup();
+        let mut container: Vec<&str> = Vec::new();
         for c in CONTAINERS {
-            seen.extend(c.languages);
+            container.extend(c.languages);
         }
+        container.sort_unstable();
+        container.dedup();
+        for l in &container {
+            assert!(
+                !machine.contains(l),
+                "`{l}` both reaches machine code and stops at a container, so the two registers contradict each other"
+            );
+        }
+        let mut seen: Vec<&str> = machine.clone();
+        seen.extend(&container);
         seen.sort_unstable();
-        let before = seen.len();
-        seen.dedup();
-        assert_eq!(before, seen.len(), "a language is in two branches: {seen:?}");
         // TEN, NOT NINE. The first version of this asserted nine because its
         // author forgot that C++ is NAMED beside C on the system protocol
         // rather than left implicit in it. The register says what it says and
@@ -725,7 +749,13 @@ missing",
     fn a_container_names_a_gap_in_its_own_format_and_not_in_another_layer() {
         // Each row, and a phrase from the bound its own writer declares.
         let own = [
-            (".class", "stack map"),
+            // `.class` SAID `stack map` UNTIL 2026-12-05, when G-45 closed and
+            // the table became something this writes. The row's bound moved
+            // to the attribute a debugger wants and still does not get: a
+            // `LocalVariableTable` names the slots, and without one a stepping
+            // debugger shows numbers. Leaving the old phrase here would have
+            // held the row to a bound it had grown out of.
+            (".class", "LocalVariableTable"),
             (".abc", "literal array"),
             (".pyc", "3.11"),
         ];

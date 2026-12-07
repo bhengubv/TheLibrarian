@@ -107,6 +107,29 @@ impl Func {
 
 /// Append `v` as an unsigned varint, which is how both halves of a pc-value
 /// entry are stored.
+pub fn uvarint_into(out: &mut Vec<u8>, v: u32) {
+    uvarint(out, v)
+}
+
+/// A pc-value program with one entry per `(value, up to this offset)` pair.
+///
+/// THE SHARED ENCODER, because [`crate::gowrite`] writes the same six tables
+/// into an object that this module writes into a linked image, and two
+/// encoders for one format is how the two drift apart.
+pub fn program(pairs: &[(i32, u32)]) -> Vec<u8> {
+    let mut p = Vec::new();
+    let mut value = -1i32;
+    let mut pc = 0u32;
+    for (v, end) in pairs {
+        uvarint(&mut p, zigzag(v - value));
+        uvarint(&mut p, end.saturating_sub(pc));
+        value = *v;
+        pc = *end;
+    }
+    p.push(0);
+    p
+}
+
 fn uvarint(out: &mut Vec<u8>, mut v: u32) {
     loop {
         let mut b = (v & 0x7f) as u8;

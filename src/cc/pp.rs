@@ -1907,6 +1907,16 @@ impl Entry {
 /// output.
 const MIN_TOKENS: usize = 4096;
 
+/// The same floor when the shelf is a FILE. The 4096 above buys back the
+/// memory an entry costs for the rest of a run; a file costs that memory
+/// only while the entry is being written and read, and the re-parse it
+/// saves is the WHOLE of the next process's work on that header rather
+/// than a second visit inside one. So the two numbers are not the same
+/// number, and a header too small to be worth a slot in RAM is still worth
+/// the bytes on disk. This one is still a floor and not zero, because a
+/// one-line header is cheaper to read than to look up.
+const FILE_MIN_TOKENS: usize = 256;
+
 /// How many tokens the shelf may hold. About 16 bytes of `Token` plus its text,
 /// so this is a few hundred megabytes at worst and is reported rather than
 /// assumed - `Shelf::report` says what was actually held.
@@ -2036,6 +2046,282 @@ pub fn stop_sharing() {
 
 pub fn shelf_report() -> Option<Report> {
     with_shelf(|s| s.report())
+}
+
+// ---------------------------------------------------------------------------
+// G-28: THE SHELF OUTLIVES THE PROCESS.
+//
+// The row said "no compiler state outlives a process", and it was right: the
+// shelf above is a `static` and a process is where a static ends. What
+// follows writes it to a file and reads it back, in the primitives
+// `crate::cc::shelf` provides - which is where the format's version, its
+// magic and the reason a file is validated by CONTENT rather than by a
+// timestamp are all written down.
+//
+// THE ENCODERS LIVE HERE, BESIDE THE TYPES, and that is deliberate: an
+// encoder written away from the thing it encodes goes stale the moment a
+// field is added. What stops it going stale SILENTLY is `shelf::VERSION`, so
+// a changed field is a cold start and never a wrong replay - and
+// `a_field_added_without_the_version_is_caught` below is the test that says
+// the fields this writes are the fields the types have.
+
+/// What `save_shelf` wrote.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Written {
+    pub entries: usize,
+    pub tokens: usize,
+    pub bytes: usize,
+}
+
+/// Write this process's shelf where the next process will look for it.
+///
+/// NOTHING IS WRITTEN IF NOTHING WAS SHELVED, because an empty file is a
+/// file the next run has to open, read and discard in order to learn
+/// nothing.
+pub fn save_shelf(path: &std::path::Path) -> Result<Written, String> {
+    let shelved = with_shelf(|s| {
+        let mut body = crate::cc::shelf::Writer::new();
+        let mut entries = 0usize;
+        let mut tokens = 0usize;
+        for (key, versions) in &s.entries {
+            // ONE RECORD PER VERSION AND NOT PER KEY. The same header
+            // preprocesses to different things under different macro states,
+            // which is why `Shelf::entries` holds a LIST for each key - and
+            // a format that wrote one of them would turn a hit into a miss
+            // for every unit that needed another.
+            for e in versions {
+                entries += 1;
+                tokens += e.toks.len();
+                put_key(&mut body, key);
+                put_entry(&mut body, e);
+            }
+        }
+        (entries, tokens, body.into_bytes())
+    });
+    let (entries, tokens, body) = match shelved {
+        Some(v) => v,
+        None => return Ok(Written::default()),
+    };
+    if entries == 0 {
+        return Ok(Written::default());
+    }
+    let mut out = Vec::with_capacity(body.len() + 16);
+    out.extend_from_slice(crate::cc::shelf::MAGIC);
+    let mut head = crate::cc::shelf::Writer::new();
+    head.u32(crate::cc::shelf::VERSION);
+    head.u32(entries as u32);
+    out.extend_from_slice(&head.into_bytes());
+    out.extend_from_slice(&body);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Written { entries, tokens, bytes: out.len() })
+}
+
+
+/// Read a shelf another process wrote, keep the entries whose files still
+/// hash the same, and turn sharing on with those already on it.
+///
+/// A MISSING FILE IS NOT AN ERROR. The first run of a build has no shelf to
+/// read and that is the ordinary case, so this reports zero and leaves an
+/// empty shelf behind it. A file that is THERE and cannot be read IS
+/// reported, because a corrupt cache is worth knowing about even though the
+/// answer to it is the same: preprocess again.
+pub fn load_shelf(
+    path: &std::path::Path,
+    budget_tokens: usize,
+) -> Result<crate::cc::shelf::Loaded, String> {
+    use crate::cc::shelf::{digest_of, Loaded, Reader, VERSION};
+    share_headers_tuned(budget_tokens, FILE_MIN_TOKENS);
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Ok(Loaded::default()),
+    };
+    let mut r = Reader::new(&bytes);
+    r.magic()?;
+    let version = r.u32()?;
+    if version != VERSION {
+        return Err(format!(
+            "this shelf was written by format {version} and this is format {VERSION}, \
+so it is a cold start rather than a guess"
+        ));
+    }
+    let held = r.u32()? as usize;
+    let mut out = Loaded { held, ..Loaded::default() };
+    // ONE DIGEST PER FILE PER LOAD AND NOT PER ENTRY, because the same header
+    // appears in the `opened` list of every entry above it in the tree.
+    let mut seen: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for _ in 0..held {
+        let key = get_key(&mut r)?;
+        let (entry, digests) = get_entry(&mut r)?;
+        let fresh = digests.iter().all(|(p, want)| {
+            let got = seen
+                .entry(p.clone())
+                .or_insert_with(|| digest_of(p))
+                .clone();
+            got.as_deref() == Some(want.as_str())
+        });
+        if !fresh {
+            out.stale += 1;
+            continue;
+        }
+        out.kept += 1;
+        out.tokens += entry.toks.len();
+        with_shelf(|s| s.insert(key, entry));
+    }
+    Ok(out)
+}
+
+fn put_key(w: &mut crate::cc::shelf::Writer, k: &Key) {
+    w.path(&k.path);
+    w.option(k.cur_dir.as_ref(), |w, v| w.u64(*v as u64));
+}
+
+fn get_key(r: &mut crate::cc::shelf::Reader) -> Result<Key, String> {
+    Ok(Key {
+        path: r.path()?,
+        cur_dir: r.option(|r| r.u64())?.map(|v| v as usize),
+    })
+}
+
+fn put_token(w: &mut crate::cc::shelf::Writer, t: &Token) {
+    w.u8(match t.kind {
+        Kind::Ident => 0,
+        Kind::Number => 1,
+        Kind::Char => 2,
+        Kind::Str => 3,
+        Kind::Punct => 4,
+        Kind::Newline => 5,
+        Kind::Eof => 6,
+    });
+    w.str(&t.text);
+    w.u32(t.loc.file.0);
+    w.u32(t.loc.line);
+    w.u32(t.loc.col);
+    w.bool(t.space_before);
+    w.bool(t.at_bol);
+    w.list(&t.no_expand, |w, n| w.str(n));
+}
+
+fn get_token(r: &mut crate::cc::shelf::Reader) -> Result<Token, String> {
+    let kind = match r.u8()? {
+        0 => Kind::Ident,
+        1 => Kind::Number,
+        2 => Kind::Char,
+        3 => Kind::Str,
+        4 => Kind::Punct,
+        5 => Kind::Newline,
+        6 => Kind::Eof,
+        other => return Err(format!("{other} is not a token kind")),
+    };
+    let text = r.str()?;
+    let loc = Loc {
+        file: FileId(r.u32()?),
+        line: r.u32()?,
+        col: r.u32()?,
+    };
+    Ok(Token {
+        kind,
+        text,
+        loc,
+        space_before: r.bool()?,
+        at_bol: r.bool()?,
+        no_expand: r.list(|r| r.str())?,
+    })
+}
+
+fn put_macro(w: &mut crate::cc::shelf::Writer, m: &Macro) {
+    w.str(&m.name);
+    w.option(m.params.as_ref(), |w, ps| w.list(ps, |w, p| w.str(p)));
+    w.bool(m.variadic);
+    w.list(&m.body, put_token);
+    w.bool(m.builtin);
+    // `sig` IS NOT WRITTEN. It is a digest of the five fields above it,
+    // computed at definition, so writing it would be writing the same fact
+    // twice and reading it would be trusting a file about something this
+    // program can work out - `Macro::new` recomputes it on the way in.
+}
+
+fn get_macro(r: &mut crate::cc::shelf::Reader) -> Result<Macro, String> {
+    let name = r.str()?;
+    let params = r.option(|r| r.list(|r| r.str()))?;
+    let variadic = r.bool()?;
+    let body = r.list(get_token)?;
+    let builtin = r.bool()?;
+    Ok(Macro::new(name, params, variadic, body, builtin))
+}
+
+fn put_facts(w: &mut crate::cc::shelf::Writer, f: &Facts) {
+    w.list(&f.deps, |w, (n, sig)| {
+        w.str(n);
+        w.option(sig.as_ref(), |w, v| w.u64(*v));
+    });
+    w.list(&f.mutations, |w, (n, m)| {
+        w.str(n);
+        w.option(m.as_ref(), put_macro);
+    });
+    w.list(&f.once_required, |w, p| w.path(p));
+    w.list(&f.once_added, |w, p| w.path(p));
+    w.list(&f.used, |w, (a, b)| {
+        w.str(a);
+        w.str(b);
+    });
+    w.list(&f.tested, |w, (n, v)| {
+        w.str(n);
+        w.bool(*v);
+    });
+}
+
+fn get_facts(r: &mut crate::cc::shelf::Reader) -> Result<Facts, String> {
+    Ok(Facts {
+        deps: r.list(|r| Ok((r.str()?, r.option(|r| r.u64())?)))?,
+        mutations: r.list(|r| Ok((r.str()?, r.option(get_macro)?)))?,
+        once_required: r.list(|r| r.path())?,
+        once_added: r.list(|r| r.path())?,
+        used: r.list(|r| Ok((r.str()?, r.str()?)))?,
+        tested: r.list(|r| Ok((r.str()?, r.bool()?)))?,
+    })
+}
+
+fn put_entry(w: &mut crate::cc::shelf::Writer, e: &Entry) {
+    put_facts(w, &e.facts);
+    w.list(&e.opened, |w, p| w.path(p));
+    w.list(&e.opened_canon, |w, p| w.path(p));
+    w.list(&e.files, |w, (name, text)| {
+        w.str(name);
+        w.str(text);
+    });
+    w.list(&e.toks, put_token);
+    // AND THE DIGEST OF EVERY FILE THIS ENTRY READ, which is what makes the
+    // entry checkable on the way back in. The list is `opened` and not
+    // `files`: `files` holds only the ones this entry's TOKENS point at, and
+    // a header that contributed nothing but a `#define` is not among them
+    // while a change to it still changes what this entry should be.
+    let digests: Vec<(std::path::PathBuf, String)> = e
+        .opened
+        .iter()
+        .filter_map(|p| crate::cc::shelf::digest_of(p).map(|d| (p.clone(), d)))
+        .collect();
+    w.list(&digests, |w, (p, d)| {
+        w.path(p);
+        w.str(d);
+    });
+}
+
+#[allow(clippy::type_complexity)]
+fn get_entry(
+    r: &mut crate::cc::shelf::Reader,
+) -> Result<(Entry, Vec<(std::path::PathBuf, String)>), String> {
+    let entry = Entry {
+        facts: get_facts(r)?,
+        opened: r.list(|r| r.path())?,
+        opened_canon: r.list(|r| r.path())?,
+        files: r.list(|r| Ok((r.str()?, r.str()?)))?,
+        toks: r.list(get_token)?,
+    };
+    let digests = r.list(|r| Ok((r.path()?, r.str()?)))?;
+    Ok((entry, digests))
 }
 
 struct Cond {
@@ -2490,6 +2776,28 @@ pub fn char_value(text: &str) -> Option<i64> {
     let mut chars = inner.chars();
     let c = chars.next()?;
     if c != '\\' {
+        // A NON-ASCII CHARACTER CONSTANT IS ITS SOURCE BYTES, PACKED, which is
+        // what the control does: gcc reads a two-byte character as those two
+        // bytes and gives 0xC39F with a multi-character-constant warning, not
+        // the code point 0xDF. It matters here because `cc::lex::bump_char` now
+        // carries one CHARACTER where it used to carry one byte: without this,
+        // a program that read 195 before that change would read 223, and the
+        // control reads 50079. The private-use mapping is undone first, for the
+        // same reason `cc::parse::string_bytes` undoes it.
+        if !c.is_ascii() {
+            let mut v: i64 = 0;
+            let mut buf = [0u8; 4];
+            for ch in std::iter::once(c).chain(chars) {
+                if ('\u{e000}'..='\u{e0ff}').contains(&ch) {
+                    v = (v << 8) | i64::from((u32::from(ch) - 0xe000) as u8);
+                    continue;
+                }
+                for b in ch.encode_utf8(&mut buf).as_bytes() {
+                    v = (v << 8) | i64::from(*b);
+                }
+            }
+            return Some(v as i32 as i64);
+        }
         return Some(c as i64);
     }
     let e = chars.next()?;

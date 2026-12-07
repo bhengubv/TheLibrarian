@@ -48,6 +48,12 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
+
+/// A shared object - what `-shared` writes, and what every `.so` on a link
+/// line already is. The loader maps one at whatever address it likes, which
+/// is why the image is laid out from zero and why an absolute address inside
+/// it would have to be relocated at load time.
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 
 const SHT_PROGBITS: u32 = 1;
@@ -55,6 +61,9 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 /// A section group: its data lists the sections that belong together.
+const SHT_HASH: u32 = 5;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_DYNSYM: u32 = 11;
 const SHT_GROUP: u32 = 17;
 /// The group flag that says "keep one of these and discard the rest".
 const GRP_COMDAT: u32 = 1;
@@ -94,6 +103,11 @@ const R_X86_64_REX_GOTPCRELX: u32 = 42;
 // version had them the other way round in the message a reader would act on.
 /// The relocation a static program applies to ITSELF before `main`: run
 /// the resolver at the addend and store what it returns at the offset.
+/// "Add the address this image was mapped at to the eight bytes here."
+///
+/// The only relocation a position-independent image needs for its own
+/// addresses, and the only one in the table this linker writes for `-pie`.
+const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
 const R_X86_64_GOTTPOFF: u32 = 22;
 const R_X86_64_TPOFF32: u32 = 23;
@@ -139,6 +153,49 @@ fn wants_got(kind: u32) -> bool {
 }
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+
+/// How many entries a position-independent program's `.dynamic` holds.
+///
+/// Fixed, because the section is reserved before its contents are known: see
+/// where it is reserved in `link_as`. Ten tags and the terminator.
+///
+/// THIS CONSTANT'S DOC COMMENT WAS ATTACHED TO THE WRONG ITEM FOR ONE EDIT -
+/// `crate::linker` records the same hazard. A doc comment binds to an item BY
+/// POSITION, so inserting a declaration between a comment and what it
+/// describes silently rehomes it and nothing warns.
+const DYN_ENTRIES: usize = 11;
+
+/// The tags a `.dynamic` carries, which is the whole of what the loader is
+/// told about an image. SONAME is the name a program that links against a
+/// library records; without HASH there is no way to look a symbol up at all;
+/// and RELA is where a position-independent program keeps the list of its own
+/// addresses for the startup code to redo.
+mod dt {
+    pub const NULL: i64 = 0;
+    pub const RELA: i64 = 7;
+    pub const RELASZ: i64 = 8;
+    pub const RELAENT: i64 = 9;
+    /// How many of the entries in `DT_RELA` are `R_X86_64_RELATIVE`, which
+    /// lets the loader run the common case as a tight loop.
+    pub const RELACOUNT: i64 = 0x6fff_fff9;
+    pub const HASH: i64 = 4;
+    pub const STRTAB: i64 = 5;
+    pub const SYMTAB: i64 = 6;
+    pub const STRSZ: i64 = 10;
+    pub const SYMENT: i64 = 11;
+    pub const SONAME: i64 = 14;
+    /// The flags word every tool reads to tell a position-independent
+    /// PROGRAM from a shared LIBRARY, which are the same ELF type.
+    pub const FLAGS_1: i64 = 0x6fff_fffb;
+    /// "This is a position-independent executable." Without it `file` calls
+    /// the image a shared object and a debugger treats it as a library,
+    /// which is a program misdescribing itself to everything that looks.
+    pub const DF_1_PIE: u64 = 0x0800_0000;
+}
+
+const STT_OBJECT: u8 = 1;
+const STT_FUNC: u8 = 2;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -305,6 +362,23 @@ fn parse(name: &str, bytes: &[u8], from: PathBuf) -> Result<Object, String> {
         return Err(format!("{name}: not little-endian"));
     }
     let etype = u16le(&bytes, 16)?;
+    // A SHARED OBJECT SAYS SO IN ITS OWN WORDS - G-41. It is a legitimate
+    // thing to put on a link line and this linker cannot yet take one: a
+    // `.so` contributes no code, it contributes the names it publishes plus a
+    // `DT_NEEDED` recording that the PROGRAM must load it at start-up, and
+    // that means a dynamic executable - `PT_INTERP`, a procedure linkage
+    // table, a `.rela.plt` and a `.dynamic` of its own. Writing one is the
+    // half of G-41 that is still open; `-shared`, which writes a `.so`, is
+    // the half that is done.
+    if etype == ET_DYN {
+        return Err(format!(
+            "{name}: a shared object, and this links statically. Its code is not \
+copied into a program - the program records that it needs this library and the \
+loader maps it at start-up, which takes a dynamic executable this linker does \
+not write yet. An `ar` archive of the same code links today, and `-shared` \
+writes one of these"
+        ));
+    }
     if etype != ET_REL {
         return Err(format!(
             "{name}: this is ELF type {etype} and a linker's input is type \
@@ -876,7 +950,57 @@ fn expand_inputs(objects: &[PathBuf], root: Option<&Path>) -> Result<Vec<PathBuf
     Ok(out)
 }
 
+/// What a link produces.
+///
+/// An executable is laid out at a fixed address and begins at an entry point.
+/// A shared object is laid out from ZERO and begins nowhere: the loader maps
+/// it where it likes and finds everything through the dynamic section, so the
+/// two differ in the image base, the entry, the ELF type, four sections and
+/// one segment - and in nothing else. One layout engine does both, because a
+/// second copy of the placement rules would be a second set of bugs.
+pub enum Output {
+    /// A program, laid out at [`IMAGE_BASE`] and entered at `_start`.
+    Executable,
+    /// A shared object with this SONAME, which is the name a program linked
+    /// against it records and asks the loader for.
+    Shared { soname: String },
+    /// A POSITION-INDEPENDENT EXECUTABLE, which is a program with a shared
+    /// object's layout: laid out from zero, mapped wherever the kernel likes,
+    /// and entered at `_start` all the same.
+    ///
+    /// The whole cost of it is that every absolute address this linker writes
+    /// into the image is then wrong, so the image has to carry a relocation
+    /// per occurrence for the startup code to redo - 1,140 of them in a
+    /// printf program against glibc, measured. glibc's `rcrt1.o` is the
+    /// startup object that does that work, which is why `-pie` changes which
+    /// file is on the link line as well as what comes out.
+    Pie,
+}
+
+/// Link to an executable, which is what every caller but `-shared` wants.
 pub fn link(objects: &[PathBuf], output: &Path, explain: bool) -> Result<(), String> {
+    link_as(objects, output, explain, Output::Executable)
+}
+
+pub fn link_as(
+    objects: &[PathBuf],
+    output: &Path,
+    explain: bool,
+    kind: Output,
+) -> Result<(), String> {
+    // THE IMAGE BASE IS THE WHOLE DIFFERENCE AT THE BOTTOM. A shared object
+    // laid out at a fixed address would load at that address only when
+    // nothing else wanted it, so it is laid out from zero and every reference
+    // inside it has to be relative. Our code generator emits `lea sym(%rip)`
+    // rather than an absolute address, which is what makes that possible -
+    // and the relocation pass below refuses, by name, anything that would
+    // need an absolute address written into the image.
+    let shared = matches!(kind, Output::Shared { .. });
+    let pie = matches!(kind, Output::Pie);
+    // BOTH ARE LAID OUT FROM ZERO, and that is the one thing a library and a
+    // position-independent program have in common: neither knows where it
+    // will be.
+    let image_base = if shared || pie { 0 } else { IMAGE_BASE };
     if objects.is_empty() {
         return Err("nothing to link: no objects were given".into());
     }
@@ -1032,7 +1156,7 @@ groups, keeping one copy of each"
         }
     }
 
-    let exec_at = IMAGE_BASE + PAGE;
+    let exec_at = image_base + PAGE;
     let mut cursor = exec_at;
     let mut text_bytes: Vec<u8> = Vec::new();
 
@@ -1357,6 +1481,28 @@ groups, keeping one copy of each"
     let pad = (8 - (dcursor % 8)) % 8;
     data_bytes.extend(std::iter::repeat(0u8).take(pad as usize));
     dcursor += pad;
+    // ---- THE THREE RESERVED SLOTS AT THE FRONT OF THE TABLE - G-41.
+    //
+    // `_GLOBAL_OFFSET_TABLE_[0]` HOLDS THE LINK-TIME ADDRESS OF `_DYNAMIC`,
+    // and that is a convention every ELF linker honours and this one did not.
+    // It is how a position-independent program finds its own dynamic section
+    // before anything has been relocated: glibc's `elf_machine_dynamic()` is
+    // `return _GLOBAL_OFFSET_TABLE_[0];` and `_dl_relocate_static_pie` adds
+    // the load address to it. With no such symbol the reference resolved to
+    // zero, so glibc read the first eight bytes of the ELF HEADER as a
+    // pointer to the dynamic section and died inside an assertion two frames
+    // deep, which says nothing at all about a missing linker convention.
+    //
+    // Slots one and two belong to the dynamic linker - the link map and the
+    // lazy resolver - and stay zero here, because nothing resolves lazily in
+    // an image this linker writes.
+    //
+    // MEASURED ON THE CONTROL: its `_GLOBAL_OFFSET_TABLE_` is at 0xb2e78 and
+    // the eight bytes there read `c8 2c 0b 00 ...`, which is 0xb2cc8, which
+    // is where its `_DYNAMIC` is.
+    let got_reserved_at = dcursor;
+    data_bytes.extend(std::iter::repeat(0u8).take(24));
+    dcursor += 24;
     let got_at = dcursor;
     data_bytes.extend(std::iter::repeat(0u8).take(got_syms.len() * 8));
     dcursor += (got_syms.len() * 8) as u64;
@@ -1415,6 +1561,41 @@ groups, keeping one copy of each"
     data_bytes.extend(std::iter::repeat(0u8).take(ifuncs.len() * 24));
     dcursor += (ifuncs.len() * 24) as u64;
     let rela_iplt_end = dcursor;
+
+    // ---- EVERY ABSOLUTE ADDRESS THIS LINKER WRITES, FOR `-pie` TO UNDO.
+    //
+    // `R_X86_64_RELATIVE` is the one relocation a position-independent image
+    // fixes itself up with, and it says: add the address this image was
+    // actually mapped at to the eight bytes here. So every place this linker
+    // writes an address needs one, and there are four kinds of place - a
+    // relocation of type 64 in an input's data, a global offset table slot,
+    // and the two address fields in each ifunc relocation. Recorded as they
+    // are written rather than looked for afterwards, because a place that is
+    // missed is a pointer that is wrong by however far the image moved.
+    let mut relative: Vec<(u64, u64)> = Vec::new();
+
+    // ---- THE DYNAMIC SECTION'S PLACE, RESERVED NOW AND FILLED LAST - G-41.
+    //
+    // A position-independent program finds its own relocation table through
+    // `_DYNAMIC`, and `_DYNAMIC` is a SYMBOL: `rcrt1.o` takes its address and
+    // hands it to `_dl_relocate_static_pie`. So the address has to exist
+    // before the symbol table below is built, while the CONTENTS cannot be
+    // written until the relocation table has been counted. The way out is a
+    // fixed-size reservation: ten entries, named one by one where the section
+    // is filled, so the number here and the number written there cannot
+    // drift without the assertion at the end noticing.
+    let (dyn_at_pie, dyn_len_pie) = if pie {
+        let pad = (8 - (dcursor % 8)) % 8;
+        data_bytes.extend(std::iter::repeat(0u8).take(pad as usize));
+        dcursor += pad;
+        let at = dcursor;
+        let len = DYN_ENTRIES as u64 * 16;
+        data_bytes.extend(std::iter::repeat(0u8).take(len as usize));
+        dcursor += len;
+        (at, len)
+    } else {
+        (0, 0)
+    };
 
     // THE BUFFER AND THE CURSOR MUST AGREE, CHECKED RATHER THAN ASSUMED.
     //
@@ -1588,11 +1769,14 @@ on the command line, so which one is meant is not this linker's to choose",
                 ifunc: false,
             });
         };
-        define("__ehdr_start", IMAGE_BASE);
-        define("__executable_start", IMAGE_BASE);
-        // No dynamic section in a static image, and zero is the answer the
-        // startup code tests for.
-        define("_DYNAMIC", 0);
+        define("__ehdr_start", image_base);
+        define("__executable_start", image_base);
+        // ZERO IN A FIXED-ADDRESS IMAGE, because there is no dynamic section
+        // and zero is the answer glibc's startup tests for. In a
+        // position-independent one it is the address reserved above, and this
+        // is the symbol `rcrt1.o` reads to find the relocation table it has
+        // to apply before anything else in the program runs.
+        define("_DYNAMIC", if pie { dyn_at_pie } else { 0 });
         for (i, (start, end)) in array_bounds.iter().enumerate() {
             let base = array_groups[i].trim_start_matches('.');
             define(&format!("__{base}_start"), *start);
@@ -1653,7 +1837,7 @@ on the command line, so which one is meant is not this linker's to choose",
         // a static destructor belongs to. A single static executable has one,
         // and its address only has to be unique - the image base is the
         // conventional answer.
-        define("__dso_handle", IMAGE_BASE);
+        define("__dso_handle", image_base);
 
         // AN ABSENT SECTION STILL HAS BOUNDS, AND THEY ARE EQUAL.
         //
@@ -1681,6 +1865,10 @@ on the command line, so which one is meant is not this linker's to choose",
                 define(name, dcursor);
             }
         }
+        // The table's own name, which is the base of the three reserved
+        // slots rather than of the per-symbol ones: a reader of
+        // `_GLOBAL_OFFSET_TABLE_[0]` means the first reserved slot.
+        define("_GLOBAL_OFFSET_TABLE_", got_reserved_at);
         define("__rela_iplt_start", rela_iplt_at);
         define("__rela_iplt_end", rela_iplt_end);
         // `etext` is defined where the other boundaries are, and the unwind
@@ -1740,6 +1928,15 @@ is nothing for the startup code to call"
         e[0..8].copy_from_slice(&slot.to_le_bytes());
         e[8..16].copy_from_slice(&(R_X86_64_IRELATIVE as u64).to_le_bytes());
         e[16..24].copy_from_slice(&resolver.to_le_bytes());
+        // BOTH ADDRESSES IN A RELOCATION ARE ADDRESSES. glibc's ifunc loop
+        // reads `r_offset` and `r_addend` as they stand and adds no load
+        // bias, so in a position-independent image this table has to have
+        // been fixed up before that loop runs - which is a relocation
+        // pointing at a relocation, and correct.
+        if pie {
+            relative.push((rela_iplt_at + (i * 24) as u64, slot));
+            relative.push((rela_iplt_at + (i * 24) as u64 + 16, resolver));
+        }
 
         // And every reference to the symbol now means the stub.
         if let Some(p) = defined.get_mut(name) {
@@ -1747,11 +1944,21 @@ is nothing for the startup code to call"
         }
     }
 
-    let main_at = defined
-        .get("main")
-        .map(|p| p.address)
-        .ok_or("no `main` is defined in any of these objects, so there is \
-nothing for the entry stub to call")?;
+    // A SHARED OBJECT HAS NO `main` AND MUST NOT BE ASKED FOR ONE. It is
+    // entered through whatever a program calls in it, so there is no entry
+    // stub to give an address to - and the sixty-four bytes reserved for one
+    // above stay reserved and zero rather than being conditionally skipped,
+    // because a cursor and a buffer that stop agreeing is the one bug this
+    // layout has already paid for once.
+    let main_at = if shared {
+        0
+    } else {
+        defined
+            .get("main")
+            .map(|p| p.address)
+            .ok_or("no `main` is defined in any of these objects, so there is \
+nothing for the entry stub to call")?
+    };
 
     // THE SLOTS, FILLED NOW THAT EVERY ADDRESS IS KNOWN. A slot left at zero
     // is a null pointer the program dereferences, which is a segfault rather
@@ -1768,6 +1975,13 @@ nothing for the entry stub to call")?;
             .get_mut(at..at + 8)
             .ok_or_else(|| format!("the table slot for `{name}` is past the segment"))?;
         s.copy_from_slice(&address.to_le_bytes());
+        // A ZERO SLOT IS LEFT ALONE, and that is not an optimisation: a weak
+        // undefined symbol is legitimately null, and a relocation on it would
+        // turn the null into the image's load address - so `if (sym)` would
+        // be true and the program would call the start of its own header.
+        if pie && address != 0 {
+            relative.push((got_at + (i * 8) as u64, address));
+        }
     }
 
     // The thread-local slots, which hold offsets and not addresses.
@@ -1827,11 +2041,18 @@ here",
     // The symptom was a 748 KB binary that linked cleanly and segfaulted, and
     // nothing in the link could have told us: both stubs are valid code and
     // only one of them is the program's actual beginning.
-    let entry = match defined.get("_start") {
-        Some(p) => p.address,
-        None => stub_at,
+    // AND A SHARED OBJECT BEGINS NOWHERE. `e_entry` of zero is what the
+    // control writes and what the loader expects: there is no `_start` in a
+    // library, and naming one would make `ld.so` jump into it.
+    let entry = if shared {
+        0
+    } else {
+        match defined.get("_start") {
+            Some(p) => p.address,
+            None => stub_at,
+        }
     };
-    let ours_runs = entry == stub_at;
+    let ours_runs = !shared && entry == stub_at;
 
     if explain {
         // THE TABLE WITH ITS NAMES, which is the one view that could have
@@ -1845,20 +2066,22 @@ here",
         }
     }
 
-    let stub = start_stub(
-        main_at,
-        stub_at,
-        if has_tls && ours_runs {
-            Some(tls_at + tls_size)
-        } else {
-            None
-        },
-    );
-    let at = (stub_at - exec_at) as usize;
-    if at + stub.len() > text_bytes.len() {
-        text_bytes.resize(at + stub.len(), 0);
+    if !shared {
+        let stub = start_stub(
+            main_at,
+            stub_at,
+            if has_tls && ours_runs {
+                Some(tls_at + tls_size)
+            } else {
+                None
+            },
+        );
+        let at = (stub_at - exec_at) as usize;
+        if at + stub.len() > text_bytes.len() {
+            text_bytes.resize(at + stub.len(), 0);
+        }
+        text_bytes[at..at + stub.len()].copy_from_slice(&stub);
     }
-    text_bytes[at..at + stub.len()].copy_from_slice(&stub);
 
     // ---- THE UNWIND HEADER, which is how an unwinder finds anything.
     //
@@ -1907,6 +2130,17 @@ is an index into the buffer, so they have to be the same number",
 
     // ------------------------------------------------------------ relocations
     let mut unresolved: Vec<String> = Vec::new();
+    // EVERY ABSOLUTE ADDRESS WRITTEN INTO THE IMAGE, BY THE SYMBOL IT NAMES.
+    //
+    // In a program these are correct: the image is laid out at one address
+    // and loaded there. In a shared object every one of them is wrong,
+    // because the loader maps the library wherever it likes - and the only
+    // right answer is a relocation in the library for the loader to apply.
+    // This writer produces none, so a library that would need one is refused
+    // by name at the end of this pass rather than written and loaded crooked.
+    let mut abs_in_image: Vec<String> = Vec::new();
+    let mut abs64 = 0usize;
+    let mut abs32 = 0usize;
     for oi in 0..objs.len() {
         let relocs: Vec<(usize, u64, u32, usize, i64)> = objs[oi]
             .relocs
@@ -2030,7 +2264,7 @@ is an index into the buffer, so they have to be the same number",
             // the check is worth more than the fix: a write into our own
             // bookkeeping is always a defect in the layout, and it should say
             // so at the moment it happens rather than four stages later.
-            let tables = got_at..dcursor;
+            let tables = got_reserved_at..dcursor;
             if tables.contains(&place) {
                 return Err(format!(
                     "a relocation for `{symname}` in {} would write at {place:#x}, \
@@ -2207,6 +2441,68 @@ bytes before that"
                 // the field. The addend is normally -4 for these, which is how
                 // the instruction accounts for its own length.
                 k if wants_got(k) => {
+                    // ---- RELAXED WHERE IT CAN BE, WHICH IN A
+                    // POSITION-INDEPENDENT IMAGE IS NOT AN OPTIMISATION.
+                    //
+                    // `R_X86_64_GOTPCRELX` exists to say "this went through
+                    // the table because the compiler did not know whether it
+                    // had to; if the linker knows the symbol is right here,
+                    // rewrite the instruction and skip the table". Every
+                    // symbol is right here in a static link, so the table was
+                    // never needed - and in a `-pie` image it is WRONG,
+                    // because the first thing `_start` does is
+                    // `call *__libc_start_main@GOTPCREL(%rip)` and nothing
+                    // has added the load address to that slot yet. The
+                    // program jumps to the un-based address and faults at the
+                    // first instruction, which is what it did.
+                    //
+                    // MEASURED ON THE CONTROL, which is how the encodings
+                    // below are known rather than guessed: `ld` turns
+                    // `48 8b 3d` (`mov main@GOTPCREL(%rip),%rdi`) into
+                    // `48 8d 3d` (`lea main(%rip),%rdi`) and `ff 15`
+                    // (`call *...`) into `67 e8` - an `addr32` prefix padding
+                    // a five-byte direct call into the six bytes the
+                    // indirect one occupied. The displacement is the same
+                    // arithmetic either way, because the instruction's end
+                    // has not moved.
+                    //
+                    // AN IFUNC IS NEVER RELAXED. Its slot is the whole
+                    // mechanism: the resolver writes the answer there at
+                    // startup, so a direct call would reach the resolver
+                    // instead of what it chose.
+                    let relaxable = matches!(k, R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX)
+                        && defined.get(&symname).is_some_and(|p| !p.ifunc);
+                    if relaxable && at >= 2 {
+                        let d = target_value + 0 - place as i64;
+                        if let Ok(d32) = i32::try_from(d) {
+                            let (op0, op1) = (buf[at - 2], buf[at - 1]);
+                            let rewrite: Option<(usize, u8, usize, u8)> = match (op0, op1) {
+                                // call *mem -> addr32 call
+                                (0xff, 0x15) => Some((at - 2, 0x67, at - 1, 0xe8)),
+                                // jmp *mem -> addr32 jmp
+                                (0xff, 0x25) => Some((at - 2, 0x67, at - 1, 0xe9)),
+                                // mov mem,reg -> lea, with and without a REX
+                                // byte in front of it. THE MODRM IS CHECKED
+                                // AS WELL AS THE OPCODE: only `mod=00,
+                                // r/m=101` is the RIP-relative form this
+                                // rewrite is correct for, and a byte that
+                                // happens to read 0x8b in some other
+                                // instruction's encoding would otherwise be
+                                // turned into an `lea` that addresses
+                                // something else entirely.
+                                (0x8b, m) if m & 0xc7 == 0x05 => {
+                                    Some((at - 2, 0x8d, at - 2, 0x8d))
+                                }
+                                _ => None,
+                            };
+                            if let Some((i0, v0, i1, v1)) = rewrite {
+                                buf[i0] = v0;
+                                buf[i1] = v1;
+                                write32(buf, at, d32 as u32)?;
+                                continue;
+                            }
+                        }
+                    }
                     let slot = got_slot(&symname).ok_or_else(|| {
                         format!("`{symname}` wants a table slot and none was reserved")
                     })?;
@@ -2223,7 +2519,31 @@ bytes before that"
                         write32(buf, at, d32 as u32)?;
                     }
                 }
+                R_X86_64_32 | R_X86_64_32S | R_X86_64_64 if shared => {
+                    abs_in_image.push(format!("`{symname}`"));
+                }
                 R_X86_64_32 | R_X86_64_32S => {
+                    // FOUR BYTES CANNOT BE RELOCATED AT LOAD TIME, so a
+                    // position-independent image carrying one of these is
+                    // refused by name here. `R_X86_64_RELATIVE` writes eight,
+                    // and there is no four-byte form of it - which is why
+                    // `ld` refuses the same thing with "can not be used when
+                    // making a PIE object". An absolute symbol is fine: its
+                    // value is a constant rather than a place.
+                    if pie && (exec_at..dcursor).contains(&(target_value as u64)) {
+                        return Err(format!(
+                            "`{symname}` is written into {} as a 32-bit absolute address at {place:#x}, and a position-independent image cannot carry one: the loader fixes addresses up eight bytes at a time and there is no four-byte relocation to do it with. The object would have to be compiled with `-fPIE`",
+                            objs[oi].from.display()
+                        ));
+                    }
+                    // COUNTED, because the count is the size of what `-pie`
+                    // would be: an absolute address is right for exactly one
+                    // load address. These two are counted APART from the
+                    // 64-bit form, because `R_X86_64_RELATIVE` - the one
+                    // relocation a position-independent image fixes itself up
+                    // with - writes eight bytes and cannot stand in for a
+                    // four-byte field at all.
+                    abs32 += 1;
                     let v = i32::try_from(target_value).map_err(|_| {
                         format!("`{symname}` is at {target_value:#x}, outside a signed 32-bit field")
                     })?;
@@ -2237,6 +2557,15 @@ bytes before that"
                     sl.copy_from_slice(&(d as u64).to_le_bytes());
                 }
                 R_X86_64_64 => {
+                    abs64 += 1;
+                    // AND IN A POSITION-INDEPENDENT IMAGE, A RELOCATION FOR
+                    // THE LOADER TO REDO - unless the value is not an address
+                    // in this image at all. An absolute symbol's value is a
+                    // constant and moving the image does not move it, so
+                    // relocating it would corrupt it.
+                    if pie && (exec_at..dcursor).contains(&(target_value as u64)) {
+                        relative.push((place, target_value as u64));
+                    }
                     let s = buf
                         .get_mut(at..at + 8)
                         .ok_or_else(|| format!("a relocation for `{symname}` is past its section"))?;
@@ -2294,6 +2623,260 @@ standard library uses"
         ));
     }
 
+    // ------------------------------------------- a shared object's own tables
+    //
+    // Everything above this line is the same for a program and for a library:
+    // the same objects, the same placement, the same relocations. What a
+    // library needs on top is the information the LOADER reads, since nothing
+    // else will ever tell it what is inside: the symbols it publishes, their
+    // names, a hash table to find them by, and the `.dynamic` array that
+    // points at those three.
+    //
+    // The read-only tables go at the end of the executable segment and
+    // `.dynamic` at the end of the writable one, which is where the control
+    // puts them as well. They are appended AFTER every address above is
+    // settled, so no symbol can land inside them.
+    let mut dyn_at = 0u64;
+    let mut dyn_len = 0u64;
+    let mut rela_dyn_at = 0u64;
+    let mut rela_dyn_len = 0u64;
+    let mut hash_at = 0u64;
+    let mut dynsym_at = 0u64;
+    let mut dynstr_at = 0u64;
+    let mut dyn_ro_sizes = (0u64, 0u64, 0u64);
+    let mut exported = 0usize;
+    if let Output::Shared { soname } = &kind {
+        // WHAT A LIBRARY OF OURS CANNOT HOLD YET, EACH REFUSED BY NAME.
+        //
+        // A shared object is mapped at an address nobody knows at link time,
+        // so every absolute address inside it has to be fixed up by the
+        // loader through a relocation this writer does not produce. Our code
+        // generator reaches its own data with `lea sym(%rip)`, which needs no
+        // fixing - so the ordinary case works and the cases that do not are
+        // named rather than written wrong.
+        if !ifuncs.is_empty() {
+            return Err(format!(
+                "a shared object with {} ifunc(s) in it is not written here - \
+{} - because an ifunc in a library is resolved by the loader through \
+`R_X86_64_IRELATIVE` in the library's own relocation table, and this writes \
+no relocation table. In a program it is the table glibc's startup applies, \
+which is a different mechanism with the same name",
+                ifuncs.len(),
+                ifuncs.join(", ")
+            ));
+        }
+        if has_tls {
+            return Err(
+                "a shared object with thread-local storage in it is not written here: a \
+program's `PT_TLS` block is the only one and its offsets are known at link time, while a \
+library's is assigned a module id by the loader and reached through `__tls_get_addr`"
+                    .to_string(),
+            );
+        }
+        if !abs_in_image.is_empty() {
+            abs_in_image.sort();
+            abs_in_image.dedup();
+            return Err(format!(
+                "a shared object needs the loader to fix up {} absolute address(es) and \
+this writes no relocation table for it to read: {}. An absolute address is only ever \
+right for the one place the image was laid out at, and a library is not laid out at any \
+place",
+                abs_in_image.len(),
+                abs_in_image.join(", ")
+            ));
+        }
+        // WHICH SYMBOLS A LIBRARY PUBLISHES: the ones its objects define, and
+        // not the ones this linker invented. `__ehdr_start`, `_end` and the
+        // rest of the runtime contract are a program's, and publishing them
+        // from a library would offer the loader a definition of somebody
+        // else's symbol.
+        let synthetic = PathBuf::from("<linker-defined>");
+        let text_lo = exec_at;
+        let text_hi = exec_at + text_bytes.len() as u64;
+        let data_lo = data_at;
+        let data_hi = data_at + data_bytes.len() as u64;
+        let mut exports: Vec<Export> = Vec::new();
+        for (name, placed) in &defined {
+            if placed.from == synthetic || name.is_empty() {
+                continue;
+            }
+            let shndx: u16 = if (text_lo..text_hi).contains(&placed.address) {
+                1
+            } else if (data_lo..data_hi).contains(&placed.address) {
+                2
+            } else {
+                continue;
+            };
+            exports.push(Export {
+                name: name.clone(),
+                address: placed.address,
+                bind: if placed.weak { STB_WEAK } else { STB_GLOBAL },
+                // The type comes from the object that defined it, because a
+                // caller linking against this library reads it: `ld` writes a
+                // `R_X86_64_JUMP_SLOT` for a function and a `GLOB_DAT` for an
+                // object, and a function published as NOTYPE gets the wrong
+                // one.
+                kind: match first_kind.get(name) {
+                    Some(&k) if k == STT_FUNC || k == STT_OBJECT => k,
+                    _ => 0,
+                },
+                shndx,
+            });
+        }
+        if exports.is_empty() {
+            return Err(
+                "a shared object that publishes nothing: no object on this link line \
+defines a global symbol, so nothing could ever be linked against it"
+                    .to_string(),
+            );
+        }
+        exported = exports.len();
+        // THE TABLES GO IN THE WRITABLE SEGMENT, AND THAT IS NOT A CHOICE
+        // ABOUT PERMISSIONS - IT IS THE ONLY SEGMENT THAT CAN STILL GROW.
+        //
+        // The executable segment's length was fixed when the data segment's
+        // address was chosen, one page above it. Appending to the executable
+        // segment here grows it PAST that address, so the two segments
+        // overlap and the loader maps the data over the end of the code. It
+        // cost a `-pie` image whose relocation table was half overwritten by
+        // `.data` and an assertion three frames inside glibc that says
+        // nothing about segments at all. The invariant is checked below now.
+        let ro = dyn_ro(&exports, soname);
+        while data_bytes.len() % 8 != 0 {
+            data_bytes.push(0);
+        }
+        hash_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.hash);
+        dynsym_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.dynsym);
+        dynstr_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.dynstr);
+        dyn_ro_sizes = (
+            ro.hash.len() as u64,
+            ro.dynsym.len() as u64,
+            ro.dynstr.len() as u64,
+        );
+        while data_bytes.len() % 8 != 0 {
+            data_bytes.push(0);
+        }
+        dyn_at = data_at + data_bytes.len() as u64;
+        let d = dyn_section(
+            hash_at,
+            dynsym_at,
+            dynstr_at,
+            ro.dynstr.len() as u64,
+            u64::from(ro.soname_off),
+        );
+        dyn_len = d.len() as u64;
+        data_bytes.extend(&d);
+    }
+
+    // ---------------------------- a position-independent program's own tables
+    //
+    // Same three read-only tables as a library's, plus the one thing a
+    // library of ours does not have: a relocation table. Every address this
+    // linker wrote into the image is in it, as `R_X86_64_RELATIVE` - "add the
+    // address this image was actually mapped at to the eight bytes here" -
+    // and glibc's `rcrt1.o` applies the lot before the program's first
+    // instruction runs.
+    if pie {
+        relative.sort_unstable();
+        relative.dedup();
+        let mut rela: Vec<u8> = Vec::with_capacity(relative.len() * 24);
+        for (at, value) in &relative {
+            rela.extend(at.to_le_bytes());
+            rela.extend(u64::from(R_X86_64_RELATIVE).to_le_bytes());
+            rela.extend(value.to_le_bytes());
+        }
+        // The symbol tables are empty of symbols on purpose: nothing looks a
+        // name up in a program, and `elf_get_dynamic_info` wants the tags to
+        // be there. A hash over the one reserved null entry is what an empty
+        // table is.
+        let ro = dyn_ro(&[], "");
+        // In the writable segment for the reason the shared branch above
+        // records: it is the only one left that can grow.
+        while data_bytes.len() % 8 != 0 {
+            data_bytes.push(0);
+        }
+        rela_dyn_at = data_at + data_bytes.len() as u64;
+        rela_dyn_len = rela.len() as u64;
+        data_bytes.extend(&rela);
+        hash_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.hash);
+        dynsym_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.dynsym);
+        dynstr_at = data_at + data_bytes.len() as u64;
+        data_bytes.extend(&ro.dynstr);
+        dyn_ro_sizes = (
+            ro.hash.len() as u64,
+            ro.dynsym.len() as u64,
+            ro.dynstr.len() as u64,
+        );
+        // AND THE RESERVED SECTION, FILLED. Ten entries, which is what
+        // `DYN_ENTRIES` promised when the space was taken; the assertion
+        // below is what keeps the two numbers honest.
+        let mut d: Vec<u8> = Vec::with_capacity(DYN_ENTRIES * 16);
+        {
+            let mut put = |tag: i64, val: u64| {
+                d.extend(tag.to_le_bytes());
+                d.extend(val.to_le_bytes());
+            };
+            put(dt::HASH, hash_at);
+            put(dt::SYMTAB, dynsym_at);
+            put(dt::STRTAB, dynstr_at);
+            put(dt::STRSZ, ro.dynstr.len() as u64);
+            put(dt::SYMENT, 24);
+            put(dt::RELA, rela_dyn_at);
+            put(dt::RELASZ, rela_dyn_len);
+            put(dt::RELAENT, 24);
+            put(dt::RELACOUNT, relative.len() as u64);
+            put(dt::FLAGS_1, dt::DF_1_PIE);
+            put(dt::NULL, 0);
+        }
+        if d.len() as u64 != dyn_len_pie {
+            return Err(format!(
+                "the dynamic section was reserved at {dyn_len_pie} bytes and came to {} - \
+DYN_ENTRIES says {DYN_ENTRIES} and the code above writes a different number, which \
+would overwrite whatever follows it in the segment",
+                d.len()
+            ));
+        }
+        let into = (dyn_at_pie - data_at) as usize;
+        data_bytes
+            .get_mut(into..into + d.len())
+            .ok_or("the reserved dynamic section is past the data segment")?
+            .copy_from_slice(&d);
+        // AND THE SLOT THAT POINTS AT IT, WRITTEN WITHOUT A RELOCATION.
+        // glibc adds the load address to this value itself - `l_ld =
+        // l_addr + elf_machine_dynamic()` - so a relocation here would add it
+        // twice and the dynamic section would be looked for at double the
+        // offset into nothing.
+        let into = (got_reserved_at - data_at) as usize;
+        data_bytes
+            .get_mut(into..into + 8)
+            .ok_or("the reserved table slots are past the data segment")?
+            .copy_from_slice(&dyn_at_pie.to_le_bytes());
+        dyn_at = dyn_at_pie;
+        dyn_len = dyn_len_pie;
+    }
+
+    // ---- THE TWO SEGMENTS MUST NOT OVERLAP, CHECKED RATHER THAN ASSUMED.
+    //
+    // The data segment's address was chosen one page above where the
+    // executable segment ended AT THAT TIME. Anything appended to the
+    // executable segment afterwards eats into it, and the loader then maps
+    // the writable pages over the end of the code - which is not a link error
+    // and not a crash at the overlap, but whatever reads the overwritten
+    // bytes next. Here it was a relocation table, so glibc walked half a
+    // table and half a `.data` and failed an assertion about relocation
+    // types three frames deep.
+    if exec_at + text_bytes.len() as u64 > data_at {
+        return Err(format!(
+            "the executable segment runs to {:#x} and the writable one starts at {data_at:#x}, so the loader would map the second over the end of the first. Something was appended to the executable segment after the data segment's address was chosen",
+            exec_at + text_bytes.len() as u64
+        ));
+    }
+
     // ----------------------------------------------------------------- output
     let ehsize = 64u64;
     let phentsize = 56u64;
@@ -2306,9 +2889,12 @@ standard library uses"
     // bytes and exists only to say the stack is not executable. Without it the
     // kernel falls back to whatever the architecture's default is, and on some
     // kernels that default is executable.
+    // And `PT_DYNAMIC` for a shared object, which is how the loader finds
+    // the `.dynamic` array: it walks the program headers and nothing else.
     let phnum = 2u64
         + u64::from(has_tls)
         + u64::from(eh_hdr.is_some())
+        + u64::from(shared || pie)
         + 1;
     let headers = ehsize + phentsize * phnum;
     // The executable segment's file offset has to be congruent to its virtual
@@ -2325,7 +2911,10 @@ standard library uses"
     ident[5] = ELFDATA2LSB;
     ident[6] = 1; // EV_CURRENT
     out.extend(ident);
-    out.extend(ET_EXEC.to_le_bytes());
+    // THE TYPE IS THE LOADER'S FIRST QUESTION. `ET_EXEC` says "map me where
+    // my headers say"; `ET_DYN` says "map me anywhere", which is the whole
+    // contract a shared object is written under.
+    out.extend(if shared || pie { ET_DYN } else { ET_EXEC }.to_le_bytes());
     out.extend(EM_X86_64.to_le_bytes());
     out.extend(1u32.to_le_bytes()); // version
     out.extend(entry.to_le_bytes()); // entry: theirs when they have one
@@ -2368,7 +2957,7 @@ standard library uses"
         PT_LOAD,
         PF_R | PF_X,
         0,
-        IMAGE_BASE,
+        image_base,
         text_off + text_bytes.len() as u64,
         text_off + text_bytes.len() as u64,
     );
@@ -2407,6 +2996,22 @@ standard library uses"
         out.extend(hdr_len.to_le_bytes());
         out.extend(hdr_len.to_le_bytes());
         out.extend(4u64.to_le_bytes());
+    }
+    // ---- THE DYNAMIC SEGMENT, which is the only way in.
+    //
+    // A library's section headers are for `ld` when something links against
+    // it; the LOADER reads program headers alone, so `.dynamic` being in the
+    // writable segment is not enough - there has to be a `PT_DYNAMIC`
+    // pointing at it, or `ld.so` reports the file as not a dynamic object.
+    if shared || pie {
+        out.extend(PT_DYNAMIC.to_le_bytes());
+        out.extend((PF_R | PF_W).to_le_bytes());
+        out.extend((data_off + (dyn_at - data_at)).to_le_bytes());
+        out.extend(dyn_at.to_le_bytes());
+        out.extend(dyn_at.to_le_bytes());
+        out.extend(dyn_len.to_le_bytes());
+        out.extend(dyn_len.to_le_bytes());
+        out.extend(8u64.to_le_bytes());
     }
     // ---- AND THE STACK MARKER, which carries nothing.
     //
@@ -2448,6 +3053,15 @@ standard library uses"
         ".symtab",
         ".strtab",
         ".shstrtab",
+        // A SHARED OBJECT'S FOUR, which `ld` reads when something links
+        // against this library: it finds the published symbols through the
+        // section table, while the loader finds them through `PT_DYNAMIC`.
+        // Both views have to be there and both have to say the same thing.
+        ".hash",
+        ".dynsym",
+        ".dynstr",
+        ".dynamic",
+        ".rela.dyn",
     ];
     let mut shstrtab: Vec<u8> = Vec::new();
     let mut shname: Vec<u32> = Vec::new();
@@ -2523,13 +3137,17 @@ standard library uses"
         out.extend(entsize.to_le_bytes());
     };
     sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // `.text` STOPS WHERE THE DYNAMIC TABLES START. They share the segment
+    // because they share its permissions, and a `.text` header that covered
+    // them would describe a hash table as code.
+    let text_section_len = text_bytes.len() as u64;
     sh(
         shname[1],
         SHT_PROGBITS,
         SHF_ALLOC | SHF_EXECINSTR,
         exec_at,
         text_off,
-        text_bytes.len() as u64,
+        text_section_len,
         0,
         0,
         16,
@@ -2576,11 +3194,71 @@ standard library uses"
         0,
     );
 
+    // ---- AND A SHARED OBJECT'S FOUR. Section six onwards, so `.shstrtab`
+    // keeps index five and `e_shstrndx` does not move.
+    if shared || pie {
+        let (hash_sz, dynsym_sz, dynstr_sz) = dyn_ro_sizes;
+        let ro_off = |addr: u64| data_off + (addr - data_at);
+        // `link` on a hash or a symbol table is the table its names are in,
+        // and `info` on a symbol table is the index of the first global.
+        // Every symbol a library publishes is global, so that index is one.
+        sh(shname[6], SHT_HASH, SHF_ALLOC, hash_at, ro_off(hash_at), hash_sz, 7, 0, 8, 4);
+        sh(
+            shname[7],
+            SHT_DYNSYM,
+            SHF_ALLOC,
+            dynsym_at,
+            ro_off(dynsym_at),
+            dynsym_sz,
+            8,
+            1,
+            8,
+            24,
+        );
+        sh(shname[8], SHT_STRTAB, SHF_ALLOC, dynstr_at, ro_off(dynstr_at), dynstr_sz, 0, 0, 1, 0);
+        sh(
+            shname[9],
+            SHT_DYNAMIC,
+            SHF_ALLOC | SHF_WRITE,
+            dyn_at,
+            data_off + (dyn_at - data_at),
+            dyn_len,
+            8,
+            0,
+            8,
+            16,
+        );
+        // AND THE RELOCATION TABLE, WHICH ONLY A PROGRAM HAS HERE. A library
+        // of ours carries none - a library that would need one is refused by
+        // name instead - so this header exists for `-pie` alone.
+        if pie {
+            sh(
+                shname[10],
+                SHT_RELA,
+                SHF_ALLOC,
+                rela_dyn_at,
+                ro_off(rela_dyn_at),
+                rela_dyn_len,
+                7,
+                0,
+                8,
+                24,
+            );
+        }
+    }
+
     // And the four fields in the ELF header that describe all of it, patched
     // now that the sizes are known.
+    let shnum: u16 = if pie {
+        11
+    } else if shared {
+        10
+    } else {
+        6
+    };
     out[40..48].copy_from_slice(&shoff.to_le_bytes());
     out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out[60..62].copy_from_slice(&6u16.to_le_bytes()); // e_shnum
+    out[60..62].copy_from_slice(&shnum.to_le_bytes()); // e_shnum
     out[62..64].copy_from_slice(&5u16.to_le_bytes()); // e_shstrndx
 
     // WHAT WAS BUILT, IN ONE LINE.
@@ -2590,9 +3268,24 @@ standard library uses"
     // result prints `?? ()` for every frame. These are the numbers that
     // explain a crash in the produced image, and not having them cost an hour
     // of guessing at a null call.
+    if let Output::Shared { soname } = &kind {
+        println!(
+            "wrote a shared object from {} object(s), soname `{}`, publishing {} symbol(s) through a {}-byte hash and a {}-entry dynamic section",
+            objs.len(),
+            soname,
+            exported,
+            dyn_ro_sizes.0,
+            dyn_len / 16,
+        );
+        std::fs::write(output, &out).map_err(|e| format!("{}: {e}", output.display()))?;
+        // NOT EXECUTABLE, DELIBERATELY. A `.so` is mapped, not run, and the
+        // control's is 0644: a library with the execute bit set is a file the
+        // shell will try to start.
+        return Ok(());
+    }
     println!(
         "linked {} object(s), {} symbol(s), {} ifunc(s), tls {} of {} bytes, \
-got {}, entry {:#x}{}",
+got {}, entry {:#x}{}, {} absolute address(es) written ({} of them 32-bit)",
         objs.len(),
         defined.len(),
         ifuncs.len(),
@@ -2600,7 +3293,9 @@ got {}, entry {:#x}{}",
         tls_size,
         got_syms.len(),
         entry,
-        if ours_runs { " (ours)" } else { " (theirs)" }
+        if ours_runs { " (ours)" } else { " (theirs)" },
+        abs64 + abs32,
+        abs32
     );
     if !ifuncs.is_empty() {
         println!(
@@ -2614,6 +3309,129 @@ got {}, entry {:#x}{}",
     // that produced one would be a linker whose output nobody can use.
     make_executable(output)?;
     Ok(())
+}
+
+
+/// ELF's own symbol hash, which `DT_HASH` indexes a shared object by.
+///
+/// The loader computes this over a name it is looking for and walks one
+/// bucket, so a table built with a different function is a library whose
+/// symbols cannot be found - and nothing says so at link time. The shifts and
+/// the mask are the System V ABI's, written out rather than borrowed.
+fn elf_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    for &c in name {
+        h = (h << 4).wrapping_add(u32::from(c));
+        let g = h & 0xf000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+/// One symbol a shared object publishes.
+struct Export {
+    name: String,
+    address: u64,
+    bind: u8,
+    kind: u8,
+    shndx: u16,
+}
+
+/// The read-only half of a shared object's dynamic information.
+///
+/// Three tables that the loader reads and never writes: the hash, the symbols
+/// and their names. They go in the executable segment because that segment is
+/// the one that is mapped read-only, and `.dynamic` - which the loader DOES
+/// write, through `DT_DEBUG` - goes in the writable one.
+struct DynRo {
+    hash: Vec<u8>,
+    dynsym: Vec<u8>,
+    dynstr: Vec<u8>,
+    /// Where the SONAME sits in `dynstr`, because `DT_SONAME` is an offset
+    /// into it rather than a string - and a caller working that out for
+    /// itself would be a second copy of this layout.
+    soname_off: u32,
+}
+
+/// Build those three tables for a set of exports and a SONAME.
+///
+/// The null symbol at index zero is the format's and not a placeholder: a
+/// hash bucket or chain entry of zero means "nothing", so index zero can
+/// never be a real symbol.
+fn dyn_ro(exports: &[Export], soname: &str) -> DynRo {
+    let mut dynstr: Vec<u8> = vec![0];
+    let soname_off = dynstr.len() as u32;
+    dynstr.extend(soname.as_bytes());
+    dynstr.push(0);
+
+    let mut dynsym: Vec<u8> = vec![0u8; 24];
+    let mut hashes: Vec<u32> = vec![0];
+    for e in exports {
+        let nameoff = dynstr.len() as u32;
+        dynstr.extend(e.name.as_bytes());
+        dynstr.push(0);
+        hashes.push(elf_hash(e.name.as_bytes()));
+        dynsym.extend(nameoff.to_le_bytes());
+        dynsym.push((e.bind << 4) | e.kind);
+        dynsym.push(0); // st_other
+        dynsym.extend(e.shndx.to_le_bytes());
+        dynsym.extend(e.address.to_le_bytes());
+        dynsym.extend(0u64.to_le_bytes()); // st_size, which is not tracked here
+    }
+
+    // THE BUCKETS, AND A CHAIN PER SYMBOL. `nchain` is the number of symbols
+    // rather than a length of its own: the chain is indexed BY symbol index,
+    // which is what lets the loader follow a bucket through the table.
+    let nsym = hashes.len();
+    let nbucket = std::cmp::max(1, nsym / 3);
+    let mut bucket = vec![0u32; nbucket];
+    let mut chain = vec![0u32; nsym];
+    for i in (1..nsym).rev() {
+        let b = (hashes[i] as usize) % nbucket;
+        chain[i] = bucket[b];
+        bucket[b] = i as u32;
+    }
+    let mut hash: Vec<u8> = Vec::new();
+    hash.extend((nbucket as u32).to_le_bytes());
+    hash.extend((nsym as u32).to_le_bytes());
+    for b in bucket {
+        hash.extend(b.to_le_bytes());
+    }
+    for c in chain {
+        hash.extend(c.to_le_bytes());
+    }
+    DynRo {
+        hash,
+        dynsym,
+        dynstr,
+        soname_off,
+    }
+}
+
+/// The `.dynamic` array, which is everything the loader is told about a
+/// shared object.
+///
+/// Seven entries and the terminator. `SYMENT` is 24 because that is the size
+/// of an ELF64 symbol and the loader strides the table by it; `STRSZ` is read
+/// to bound the names. A missing `HASH` is a library whose symbols cannot be
+/// looked up at all, which is why it is first.
+fn dyn_section(hash_at: u64, symtab_at: u64, strtab_at: u64, strsz: u64, soname_off: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |tag: i64, val: u64| {
+        out.extend(tag.to_le_bytes());
+        out.extend(val.to_le_bytes());
+    };
+    put(dt::HASH, hash_at);
+    put(dt::SYMTAB, symtab_at);
+    put(dt::STRTAB, strtab_at);
+    put(dt::STRSZ, strsz);
+    put(dt::SYMENT, 24);
+    put(dt::SONAME, soname_off);
+    put(dt::NULL, 0);
+    out
 }
 
 /// Overwrite a run of bytes, which is what relaxing a TLS sequence does.

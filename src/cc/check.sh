@@ -13,27 +13,102 @@
 # is the thing most likely to be wrong.
 set -u
 
+# `OPT` IS HOW THIS SUITE IS RUN TWICE. G-16 of the gap register closed with
+# a peephole pass behind `-O`, and a pass that shortens the code is only worth
+# having if the shorter code still does what the program says - so these cases
+# are the control for it, run `OPT=-O2 bash src/cc/check.sh` as well as plain.
+# The control compiler is NOT given the flag: it is here to say what the
+# program means, and `cc -O2` means the same thing as `cc`.
+OPT=${OPT:-}
+
+# `ARCH` IS HOW THIS SUITE ASKS THE OTHER CODE GENERATOR. G-33 of the gap
+# register said this compiler emits for one instruction set, and the device the
+# project ships on is aarch64 - so a second generator is only worth having if
+# these same programs still do what the programs say on that instruction set.
+#
+# `ARCH=aarch64 bash src/cc/check.sh` builds each case with
+# `librarian cc -S --target=aarch64-linux-gnu`, hands the assembly to the cross
+# toolchain to assemble and link, and runs it under `qemu-aarch64`. THE CONTROL
+# MOVES WITH IT: `aarch64-linux-gnu-gcc` on the same instruction set, run the
+# same way - so a difference is this compiler's and not the architecture's.
+# Borrowing the control's assembler and linker is deliberate: the generator is
+# what is being measured.
+ARCH=${ARCH:-x86_64}
+A64=${A64:-aarch64-linux-gnu-gcc}
+QEMU=${QEMU:-qemu-aarch64}
 L=${L:-/tmp/librarian-target/debug/librarian}
 CC=${CC:-cc}
 W=${W:-/tmp/librarian-check}
 HERE=$(cd "$(dirname "$0")" && pwd)
+
+# One place says what "the control" and "run it" mean, so every case below
+# reads the same whichever instruction set is being asked about. An empty array
+# expands to no word at all, which is how the x86-64 route stays exactly the
+# command it was before this existed.
+case $ARCH in
+  x86_64)
+    CTRL_CC=$CC;  CTRL_FLAGS=();        RUN=();         TARGET=() ;;
+  aarch64)
+    CTRL_CC=$A64; CTRL_FLAGS=(-static); RUN=("$QEMU");  TARGET=(--target=aarch64-linux-gnu) ;;
+  *)
+    echo "ABORTED: no control compiler is known for $ARCH" >&2; exit 1 ;;
+esac
 
 # The system include path, for the cases that use a real header. `cc` has it
 # built in and `librarian cc` deliberately does not - a path that changes the
 # result is a declared fact, not ambient state - so without this the two
 # compilers are not being given the same problem, and a case that includes
 # <stdatomic.h> fails as "no such file" against a control that found it.
-mapfile -t SYS < <(bash "$HERE/sysinclude.sh")
+mapfile -t SYS < <(CC=$CTRL_CC bash "$HERE/sysinclude.sh")
 
 die() { echo "ABORTED: $*" >&2; exit 1; }
 [ -x "$L" ] || die "no librarian at $L"
 command -v "$CC" >/dev/null 2>&1 || die "no $CC"
 command -v as >/dev/null 2>&1 || die "no as"
+command -v "$CTRL_CC" >/dev/null 2>&1 || \
+  die "no $CTRL_CC, which is the control for $ARCH"
+[ ${#RUN[@]} -eq 0 ] || command -v "${RUN[0]}" >/dev/null 2>&1 || \
+  die "no ${RUN[0]}, and an $ARCH program cannot be run on this machine without it"
 rm -rf "$W"; mkdir -p "$W" || die "cannot create $W"
 
 pass=0
 fail=0
 : > "$W/failures.txt"
+
+# ours <name>
+# ours_obj <source> <object> <error file>
+#
+# WHAT THIS COMPILER IS ASKED, in one place, because it is not the same
+# question on both instruction sets. On x86-64 it writes the executable or the
+# object itself. On aarch64 it writes ASSEMBLY and the cross toolchain turns
+# that into the object or the image - `-c` is refused for a target this
+# compiler cannot write an object for, and that refusal is correct, so the
+# suite asks for what the backend actually produces.
+#
+# `ours_obj` exists for `cross`, which links one half built here against one
+# half built by the control. That is the only case here that can catch a wrong
+# ABI, and going through the control's assembler does not weaken it: the two
+# halves still have to agree with the ABI rather than with each other.
+ours() {
+  local name=$1
+  if [ "$ARCH" = x86_64 ]; then
+    "$L" cc ${OPT:+$OPT} "${SYS[@]}" -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"
+    return
+  fi
+  "$L" cc "${TARGET[@]}" "${SYS[@]}" -S -o "$W/$name.s" "$W/$name.c" \
+    2>"$W/$name.lberr" || return 1
+  "$CTRL_CC" "${CTRL_FLAGS[@]}" -o "$W/$name.lb" "$W/$name.s" 2>>"$W/$name.lberr"
+}
+
+ours_obj() {
+  local src=$1 obj=$2 err=$3
+  if [ "$ARCH" = x86_64 ]; then
+    "$L" cc ${OPT:+$OPT} "${SYS[@]}" -c -o "$obj" "$src" 2>"$err"
+    return
+  fi
+  "$L" cc "${TARGET[@]}" "${SYS[@]}" -S -o "$obj.s" "$src" 2>"$err" || return 1
+  "$CTRL_CC" -c -o "$obj" "$obj.s" 2>>"$err"
+}
 
 # check <name> <source>
 check() {
@@ -50,16 +125,17 @@ check() {
 
   # The control first. A case the real compiler rejects is a bad case, not a
   # finding - and it would otherwise be scored as a librarian bug.
-  if ! "$CC" -w -o "$W/$name.cc" "$W/$name.c" 2>"$W/$name.ccerr"; then
+  if ! "$CTRL_CC" -w "${CTRL_FLAGS[@]}" -o "$W/$name.cc" "$W/$name.c" \
+       2>"$W/$name.ccerr"; then
     printf '  SKIP %-28s cc itself rejects it: %s\n' "$name" \
       "$(head -1 "$W/$name.ccerr")"
     return
   fi
   local want_out want_rc
-  want_out=$("$W/$name.cc" 2>&1)
+  want_out=$("${RUN[@]}" "$W/$name.cc" 2>&1)
   want_rc=$?
 
-  if ! "$L" cc "${SYS[@]}" -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"; then
+  if ! ours "$name"; then
     fail=$((fail + 1))
     printf '  FAIL %-28s %s\n' "$name" "$(head -1 "$W/$name.lberr" | cut -c1-90)"
     printf '%s\tcompile: %s\n' "$name" "$(head -3 "$W/$name.lberr" | tr '\n' ' ')" \
@@ -67,7 +143,7 @@ check() {
     return
   fi
   local got_out got_rc
-  got_out=$("$W/$name.lb" 2>&1)
+  got_out=$("${RUN[@]}" "$W/$name.lb" 2>&1)
   got_rc=$?
 
   if [ "$got_rc" = "$want_rc" ] && [ "$got_out" = "$want_out" ]; then
@@ -96,11 +172,12 @@ check() {
 reject() {
   local name=$1 src=$2
   printf '%s' "$src" > "$W/$name.c"
-  if "$CC" -w -o "$W/$name.cc" "$W/$name.c" 2>"$W/$name.ccerr"; then
+  if "$CTRL_CC" -w "${CTRL_FLAGS[@]}" -o "$W/$name.cc" "$W/$name.c" \
+     2>"$W/$name.ccerr"; then
     printf '  SKIP %-28s cc accepts it, so there is nothing to refuse\n' "$name"
     return
   fi
-  if "$L" cc "${SYS[@]}" -o "$W/$name.lb" "$W/$name.c" 2>"$W/$name.lberr"; then
+  if ours "$name"; then
     fail=$((fail + 1))
     printf '  TOOK %-28s but cc refuses it\n' "$name"
     printf '%s\taccepted a program cc refuses\n' "$name" >> "$W/failures.txt"
@@ -132,7 +209,11 @@ reject() {
 # does not name one is the same as dropping it. So a vague refusal fails here
 # just as an accepted program does.
 names() {
-  local name=$1 src=$2 want=$3
+  # A FOURTH ARGUMENT FOR THE REFUSALS THAT ARE ABOUT A FLAG. Most of these
+  # are a construct in a program; `-fsanitize=` is a refusal of the COMMAND
+  # LINE, and the program it is given is beside the point. Optional, so the
+  # cases that need no flag are unchanged.
+  local name=$1 src=$2 want=$3 extra=${4:-}
   printf '%s' "$src" > "$W/$name.c"
   # -S RATHER THAN -fsyntax-only, and the difference is three cases. Half of
   # these refusals come from the CODE GENERATOR - a bit-field written to, an
@@ -140,7 +221,7 @@ names() {
   # reaches it, so three features this list was written to cover were reported
   # as accepted. Assembly is as far as this compiler's own work goes, so it is
   # the right end to ask at and it needs no assembler.
-  if "$L" cc "${SYS[@]}" -S -o "$W/$name.s" "$W/$name.c" 2>"$W/$name.lberr"; then
+  if "$L" cc ${OPT:+$OPT} ${extra:+$extra} "${TARGET[@]}" "${SYS[@]}" -S -o "$W/$name.s" "$W/$name.c" 2>"$W/$name.lberr"; then
     fail=$((fail + 1))
     printf '  TOOK %-28s but this is not implemented\n' "$name"
     printf '%s\taccepted an unimplemented feature\n' "$name" >> "$W/failures.txt"
@@ -178,22 +259,21 @@ cross() {
   local name=$1 callee=$2 caller=$3
   printf '%s' "$callee" > "$W/$name.ce.c"
   printf '%s' "$caller" > "$W/$name.cr.c"
-  if ! "$CC" -w -o "$W/$name.both" "$W/$name.ce.c" "$W/$name.cr.c" \
-       2>"$W/$name.ccerr"; then
+  if ! "$CTRL_CC" -w "${CTRL_FLAGS[@]}" -o "$W/$name.both" \
+       "$W/$name.ce.c" "$W/$name.cr.c" 2>"$W/$name.ccerr"; then
     printf '  SKIP %-28s cc itself rejects it: %s\n' "$name" \
       "$(head -1 "$W/$name.ccerr")"
     return
   fi
   local want_out want_rc
-  want_out=$("$W/$name.both" 2>&1)
+  want_out=$("${RUN[@]}" "$W/$name.both" 2>&1)
   want_rc=$?
 
   local half other
   for half in ce cr; do
     other=cr
     if [ "$half" = cr ]; then other=ce; fi
-    if ! "$L" cc "${SYS[@]}" -c -o "$W/$name.$half.o" "$W/$name.$half.c" \
-         2>"$W/$name.$half.err"; then
+    if ! ours_obj "$W/$name.$half.c" "$W/$name.$half.o" "$W/$name.$half.err"; then
       fail=$((fail + 1))
       printf '  FAIL %-28s %s\n' "$name/$half" \
         "$(head -1 "$W/$name.$half.err" | cut -c1-80)"
@@ -201,14 +281,14 @@ cross() {
         "$(head -3 "$W/$name.$half.err" | tr '\n' ' ')" >> "$W/failures.txt"
       continue
     fi
-    if ! "$CC" -w -c -o "$W/$name.$other.o" "$W/$name.$other.c" \
+    if ! "$CTRL_CC" -w -c -o "$W/$name.$other.o" "$W/$name.$other.c" \
          2>>"$W/$name.$half.err"; then
       printf '  SKIP %-28s cc cannot compile the other half on its own\n' \
         "$name/$half"
       continue
     fi
-    if ! "$CC" -o "$W/$name.$half.bin" "$W/$name.ce.o" "$W/$name.cr.o" \
-         2>>"$W/$name.$half.err"; then
+    if ! "$CTRL_CC" "${CTRL_FLAGS[@]}" -o "$W/$name.$half.bin" \
+         "$W/$name.ce.o" "$W/$name.cr.o" 2>>"$W/$name.$half.err"; then
       fail=$((fail + 1))
       printf '  FAIL %-28s link: %s\n' "$name/$half" \
         "$(tail -1 "$W/$name.$half.err" | cut -c1-70)"
@@ -216,7 +296,7 @@ cross() {
       continue
     fi
     local got_out got_rc
-    got_out=$("$W/$name.$half.bin" 2>&1)
+    got_out=$("${RUN[@]}" "$W/$name.$half.bin" 2>&1)
     got_rc=$?
     if [ "$got_rc" = "$want_rc" ] && [ "$got_out" = "$want_out" ]; then
       pass=$((pass + 1))
@@ -234,7 +314,7 @@ cross() {
   done
 }
 
-echo "######## librarian cc, against $($CC --version 2>/dev/null | head -1) ########"
+echo "######## librarian cc for $ARCH, against $($CTRL_CC --version 2>/dev/null | head -1) ########"
 echo
 
 check return_constant 'int main(void) { return 42; }'
@@ -524,6 +604,65 @@ check unsigned_char_to_double 'int main(void) { unsigned char c = 200; double d 
 # compiled silently. These are the conflicts that must now be caught, and - the
 # harder half - the refinements that must still be allowed, because rejecting
 # correct C is worse than the gap.
+# `_Generic`, `_Alignas` AND `_Complex`, AGAINST THE CONTROL.
+#
+# All three closed G-30 on 2026-12-05 and all three can be asked here, because
+# each one has an answer a return code can carry.
+#
+# The complex cases use `__real__` and `__imag__` rather than `creal` and
+# `cimag`, which live in libm and would need a library this harness does not
+# pass. They are gcc's own operators and they reach the same two parts.
+check generic_selects 'int main(void) { int i = 0; return _Generic(i, int: 7, double: 1, default: 2); }'
+check generic_default 'int main(void) { long l = 0; return _Generic(l, int: 1, double: 2, default: 7); }'
+check generic_decays 'int main(void) { int a[4]; return _Generic(a, int *: 7, int[4]: 1, default: 2); }'
+check generic_unevaluated 'int main(void) { int i = 0; (void)_Generic(i++, int: 1, default: 2); return i + 7; }'
+check alignas_local 'int main(void) { _Alignas(16) int n = 7; return n + (int)(((unsigned long)&n) % 16); }'
+check alignas_global 'static _Alignas(16) int g = 7; int main(void) { return g + (int)(((unsigned long)&g) % 16); }'
+check alignas_member 'struct s { _Alignas(8) char a; int b; }; int main(void) { return (int)sizeof(struct s); }'
+check complex_add 'int main(void) { double _Complex z = 3.0 + 4.0 * 1.0i, w = 1.0 + 2.0 * 1.0i, s = z + w; return (int)(__real__ s) + (int)(__imag__ s) - 3; }'
+check complex_mul 'int main(void) { double _Complex z = 3.0 + 4.0 * 1.0i, w = 1.0 + 2.0 * 1.0i, m = z * w; return (int)(__imag__ m) - (int)(__real__ m) + 2; }'
+check complex_div 'int main(void) { double _Complex z = 4.0 + 0.0 * 1.0i, w = 2.0 + 0.0 * 1.0i, q = z / w; return (int)(__real__ q) + 5; }'
+check complex_from_real 'int main(void) { double _Complex z = 2.0; return (int)(__real__ z) * 4 - (int)(__imag__ z) - 1; }'
+check complex_to_real 'int main(void) { double _Complex z = 7.0 + 4.0 * 1.0i; return (int)(double)z; }'
+check complex_negate 'int main(void) { double _Complex z = 3.0 + 4.0 * 1.0i, n = -z; return -(int)(__real__ n) - (int)(__imag__ n); }'
+check complex_equality 'int main(void) { double _Complex z = 1.0 + 2.0 * 1.0i, w = 1.0 + 2.0 * 1.0i; return (z == w) * 7 + (z != w); }'
+check complex_set_part 'int main(void) { double _Complex z = 3.0 + 1.0 * 1.0i; __imag__ z = 4.0; return (int)(__real__ z) + (int)(__imag__ z); }'
+check complex_float_size 'int main(void) { float _Complex f = 1.5f + 2.5f * 1.0i; return (int)sizeof f + (int)(__real__ f) - 1; }'
+check complex_sizeof 'int main(void) { double _Complex z = 0.0; return (int)sizeof z - 9; }'
+
+# AND THE THREE REFUSALS THAT ARE THE LANGUAGE RATHER THAN A GAP. `reject`
+# skips a case the control accepts, so each of these is here only because gcc
+# refuses it too.
+reject complex_ordering 'int main(void) { double _Complex z = 1.0, w = 2.0; return z < w; }'
+reject generic_no_match 'int main(void) { return _Generic(1.0f, int: 1, double: 2); }'
+reject generic_two_matches 'int main(void) { int i = 0; return _Generic(i, int: 1, int: 2); }'
+
+# BIT-FIELDS, READ AND WRITTEN, AGAINST THE CONTROL.
+#
+# The write used to be refused by name and the READ was never asked at all -
+# which is the worse half, because a read was not refused: `v.a` loaded the
+# whole storage unit and returned whatever the neighbouring fields held. The
+# refusal made the write safe and left the read silently wrong, and no case
+# here would have caught it.
+#
+# Six cases, and each one is a different way for the lowering to be wrong: the
+# offset within the unit, the truncation on store, the sign extension of a
+# signed field, the value an assignment yields when it does not fit, a field
+# wider than an int, and a base that must be evaluated once.
+#
+# The increment case was written as `v.a++ + v.a` first, and that is UNDEFINED:
+# one object read and modified with no sequence point between. The control gave
+# 13, this compiler gave 12, and neither was wrong - which is the one kind of
+# failing case worth nothing at all, because no answer to it can be right. It
+# is sequenced now, through a local.
+check bitfield_read 'struct s { unsigned a : 3; unsigned b : 5; }; int main(void) { struct s v; v.a = 3; v.b = 4; return v.a + v.b; }'
+check bitfield_truncates 'struct s { unsigned a : 3; }; int main(void) { struct s v; v.a = 9; return v.a; }'
+check bitfield_signed 'struct s { int x : 3; int y : 4; }; int main(void) { struct s v; v.x = -3; v.y = 7; return v.y - v.x; }'
+check bitfield_assign_value 'struct s { unsigned a : 3; }; int main(void) { struct s v; return (v.a = 9); }'
+check bitfield_wide 'struct s { unsigned char c : 3; unsigned long w : 40; }; int main(void) { struct s v; v.c = 5; v.w = 1099511627775UL; return (int)(v.w & 7) + v.c; }'
+check bitfield_increment 'struct s { unsigned a : 3; }; int main(void) { struct s v; v.a = 6; unsigned t = v.a++; return t + v.a; }'
+check bitfield_base_once 'struct s { unsigned a : 3; }; static int side; static struct s *bump(struct s *p) { side++; return p; } int main(void) { struct s v; bump(&v)->a = 7; return side * 10 + v.a; }'
+
 reject conflict_return_type 'long f(void); int f(void) { return 1; } int main(void) { return f(); }'
 reject conflict_param_type 'void g(int); void g(double); int main(void) { return 0; }'
 reject conflict_param_count 'void g(int); void g(int, int); int main(void) { return 0; }'
@@ -827,12 +966,26 @@ check attribute_on_typedef 'typedef struct { int a; long b; } __attribute__((pac
 # WHICH feature, because that sentence is the only thing standing between a
 # missing feature and a reader who thinks their program is wrong.
 names attribute_mode 'typedef int qi __attribute__((mode(QI))); int main(void) { return sizeof(qi); }' 'mode'
+# G-38: THE SANITIZERS THAT ARE NOT IMPLEMENTED SAY SO. `-fsanitize=address`
+# is implemented, as a red zone checked when a function returns; every other
+# one used to be swallowed, which is a command line asking to be protected
+# and being answered yes.
+names sanitizer_other 'int main(void) { return 0; }' 'sanitize' '-fsanitize=undefined'
 names attribute_vector_size 'typedef int v4 __attribute__((vector_size(16))); int main(void) { return sizeof(v4); }' 'vector_size'
 names variable_length_array_inner 'int main(void) { int n = 4; char p[3][n]; return p[0][0]; }' 'is not implemented here'
 names variable_length_array_with_a_jump 'int main(void) { int n = 4; char p[n]; p[0] = 1; goto d; d: return p[0]; }' 'also contains a `goto`'
 names asm_goto 'int main(void) { __asm__ goto ("jmp %l0" : : : : lab); lab: return 0; }' 'asm goto'
 names chained_designator 'struct q { int a; }; struct p { struct q b; }; int main(void) { struct p x = { .b.a = 3 }; return x.b.a; }' 'chained designator'
-names bitfield_write 'struct s { int a : 3; }; int main(void) { struct s v; v.a = 2; return v.a; }' 'assigning to, a bit-field is not implemented'
+# AND THE BIT-FIELD WRITE LEFT THIS LIST ON 2026-12-05, because it is
+# implemented: the case moved up to the compile-and-run section and five more
+# joined it. What stays here is the half of that old message that was never a
+# gap - a bit-field has no address, and C says so.
+# AND THE TWO ALIGNMENTS THIS COMPILER WILL NOT GIVE, each refused with the
+# number the program asked for in the message. gcc gives both, so neither can
+# be judged by the control and both belong here.
+names alignas_over_sixteen 'int main(void) { _Alignas(32) int n = 7; return n; }' 'this frame has 16-byte alignment'
+names alignas_on_a_vla 'int main(void) { int k = 4; _Alignas(16) char p[k]; return p[0]; }' 'its storage is taken from the stack pointer'
+names bitfield_address 'struct s { int a : 3; }; int main(void) { struct s v; v.a = 1; return *(&v.a); }' 'a bit-field has no address'
 names asm_unknown_constraint 'int main(void) { int x = 1; __asm__ ("" : : "X"(x)); return x; }' 'refused rather than guessed at'
 names asm_float_operand 'int main(void) { double d = 1.5; __asm__ ("" : "+r"(d)); return (int)d; }' 'floating-point operand needs an SSE constraint'
 # THE PARAMETER CASE IS NOT ONE OF THESE, and it was written here first.
@@ -874,6 +1027,75 @@ reject vla_initialised 'int main(void) { int n = 4; char p[n] = { 1 }; return p[
 # was defined - a skipped label links to whatever happens to share the name.
 check asm_label_renames 'int real(void) { return 7; } int alias(void) __asm__("real"); int main(void) { return alias(); }'
 check asm_label_concatenated 'int real(void) { return 8; } int alias(void) __asm__("" "real"); int main(void) { return alias(); }'
+
+# ---- the vectoriser, G-29
+#
+# EVERY ONE OF THESE RUNS AT BOTH LEVELS, which is the whole reason they are
+# here and not in a test of their own. `cc::vector` fires only when `-O` asked
+# for something, so `OPT=` compiles the scalar loop and `OPT=-O2` compiles the
+# vector one, both are compared against the SAME control answer, and a
+# vectoriser that got a lane wrong shows up as the two levels disagreeing.
+#
+# The aliasing cases are the ones that matter most. `a` and `b` are pointers
+# this compiler knows nothing about, so four lanes at a time is only the same
+# answer as one at a time when the spans do not overlap - and the three cases
+# below hand it spans that overlap forwards, backwards and exactly, which is
+# where a vectoriser with no runtime check prints a different number.
+check vector_add_int 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { int x[20], y[20]; for (int i = 0; i < 20; i++) { x[i] = i * 7 + 1; y[i] = i * 3; } f(x, y, 20); int t = 0; for (int i = 0; i < 20; i++) t += x[i]; return t % 251; }'
+check vector_tail_is_not_a_multiple_of_the_lane_count 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { int t = 0; for (int n = 0; n <= 11; n++) { int x[16], y[16]; for (int i = 0; i < 16; i++) { x[i] = i + 1; y[i] = i * 2; } f(x, y, n); for (int i = 0; i < 16; i++) t = t * 31 + x[i]; } return t % 241; }'
+check vector_trip_count_zero_and_negative 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { int x[8], y[8]; for (int i = 0; i < 8; i++) { x[i] = i + 1; y[i] = 100; } f(x, y, 0); f(x, y, -5); int t = 0; for (int i = 0; i < 8; i++) t += x[i]; return t; }'
+check vector_overlapping_spans_fall_back_to_scalar 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { int t = 0; for (int off = -3; off <= 3; off++) { int x[32]; for (int i = 0; i < 32; i++) x[i] = i + 1; f(x + 8, x + 8 + off, 12); for (int i = 0; i < 32; i++) t = t * 7 + x[i]; } return t % 239; }'
+check vector_source_is_the_destination 'void f(int *a, int n) { for (int i = 0; i < n; i++) a[i] += a[i]; } int main(void) { int x[13]; for (int i = 0; i < 13; i++) x[i] = i + 1; f(x, 13); int t = 0; for (int i = 0; i < 13; i++) t += x[i]; return t % 251; }'
+check vector_subtract_and_bitwise 'void s(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] -= b[i]; } void n1(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] &= b[i]; } void o(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] |= b[i]; } void x1(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] ^= b[i]; } int main(void) { int a[9], b[9]; int t = 0; for (int k = 0; k < 4; k++) { for (int i = 0; i < 9; i++) { a[i] = i * 11 + 5; b[i] = i * 7 + 3; } if (k == 0) s(a, b, 9); else if (k == 1) n1(a, b, 9); else if (k == 2) o(a, b, 9); else x1(a, b, 9); for (int i = 0; i < 9; i++) t = t * 13 + a[i]; } return t % 233; }'
+check vector_copy_with_no_operator 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] = b[i]; } int main(void) { int x[10], y[10]; for (int i = 0; i < 10; i++) { x[i] = 0; y[i] = i * 9 + 1; } f(x, y, 10); int t = 0; for (int i = 0; i < 10; i++) t += x[i]; return t % 251; }'
+check vector_three_arrays 'void f(int *a, const int *b, const int *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i] + c[i]; } int main(void) { int x[10], y[10], z[10]; for (int i = 0; i < 10; i++) { x[i] = 0; y[i] = i; z[i] = i * 5; } f(x, y, z, 10); int t = 0; for (int i = 0; i < 10; i++) t += x[i]; return t % 251; }'
+check vector_constant_operand_is_broadcast 'void f(int *a, int n) { for (int i = 0; i < n; i++) a[i] = a[i] + 5; } void g(int *a, int n) { for (int i = 0; i < n; i++) a[i] = a[i] & 255; } int main(void) { int x[11]; for (int i = 0; i < 11; i++) x[i] = i * 100 + 1; f(x, 11); g(x, 11); int t = 0; for (int i = 0; i < 11; i++) t = t * 5 + x[i]; return t % 229; }'
+check vector_eight_byte_elements 'void f(long *a, const long *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { long x[11], y[11]; for (int i = 0; i < 11; i++) { x[i] = (long)i * 1000003 + 1; y[i] = (long)i * 7; } f(x, y, 11); long t = 0; for (int i = 0; i < 11; i++) t += x[i]; return (int)(t % 251); }'
+check vector_doubles_add_and_multiply 'void a1(double *a, const double *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } void m1(double *a, const double *b, int n) { for (int i = 0; i < n; i++) a[i] *= b[i]; } int main(void) { double x[9], y[9]; for (int i = 0; i < 9; i++) { x[i] = i * 0.5 + 1.25; y[i] = i * 0.25 + 2.5; } a1(x, y, 9); m1(x, y, 9); double t = 0; for (int i = 0; i < 9; i++) t += x[i]; return (int)(t * 4) % 251; }'
+check vector_floats_add_and_divide 'void a1(float *a, const float *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } void d1(float *a, const float *b, int n) { for (int i = 0; i < n; i++) a[i] /= b[i]; } int main(void) { float x[9], y[9]; for (int i = 0; i < 9; i++) { x[i] = i * 0.5f + 1.25f; y[i] = i * 0.25f + 2.5f; } a1(x, y, 9); d1(x, y, 9); float t = 0; for (int i = 0; i < 9; i++) t += x[i]; return (int)(t * 16) % 251; }'
+check vector_counter_does_not_start_at_zero 'void f(int *a, const int *b, int n, int s) { for (int i = s; i < n; i++) a[i] += b[i]; } int main(void) { int t = 0; for (int s = 0; s <= 5; s++) { int x[20], y[20]; for (int i = 0; i < 20; i++) { x[i] = i + 1; y[i] = i * 3; } f(x, y, 20, s); for (int i = 0; i < 20; i++) t = t * 11 + x[i]; } return t % 227; }'
+check vector_bound_is_a_constant 'void f(int *a, const int *b) { for (int i = 0; i < 13; i++) a[i] += b[i]; } int main(void) { int x[13], y[13]; for (int i = 0; i < 13; i++) { x[i] = i * 3 + 1; y[i] = i; } f(x, y); int t = 0; for (int i = 0; i < 13; i++) t += x[i]; return t % 251; }'
+check vector_unsigned_elements_wrap_the_same_way 'void f(unsigned *a, const unsigned *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; } int main(void) { unsigned x[9], y[9]; for (int i = 0; i < 9; i++) { x[i] = 0xfffffff0u + (unsigned)i; y[i] = 0x20u; } f(x, y, 9); unsigned t = 0; for (int i = 0; i < 9; i++) t += x[i]; return (int)(t % 251); }'
+check vector_is_not_applied_to_a_body_with_two_statements 'void f(int *a, int *c, const int *b, int n) { for (int i = 0; i < n; i++) { a[i] += b[i]; c[i] = a[i]; } } int main(void) { int x[9], y[9], z[9]; for (int i = 0; i < 9; i++) { x[i] = i + 1; y[i] = i * 2; z[i] = 0; } f(x, z, y, 9); int t = 0; for (int i = 0; i < 9; i++) t += x[i] + z[i]; return t % 251; }'
+check vector_is_not_applied_when_the_counter_is_addressed 'void f(int *a, const int *b, int n) { int i; int *p = &i; for (i = 0; i < n; i++) a[i] += b[i]; (void)p; } int main(void) { int x[9], y[9]; for (int i = 0; i < 9; i++) { x[i] = i + 1; y[i] = i * 2; } f(x, y, 9); int t = 0; for (int i = 0; i < 9; i++) t += x[i]; return t % 251; }'
+# AND THE OTHER KIND OF BASE. A local array is not a pointer: its address is a
+# fixed offset in the frame rather than a value in a slot, and two different
+# array locals are two different objects - so that pair needs no runtime check
+# and the vector loop runs unconditionally. These cases are what hold that
+# second path to the control's answer.
+check vector_over_local_arrays 'int main(void) { int t = 0; for (int n = 0; n <= 13; n++) { int a[20], b[20]; for (int i = 0; i < 20; i++) { a[i] = i * 7 + 1; b[i] = i * 3 + 2; } for (int i = 0; i < n; i++) a[i] += b[i]; for (int i = 0; i < n; i++) b[i] = a[i] ^ 85; for (int i = 0; i < 20; i++) t = t * 31 + a[i] + b[i]; } return t % 251; }'
+check vector_over_one_local_array 'int main(void) { int a[17]; for (int i = 0; i < 17; i++) a[i] = i * 5 + 1; for (int i = 0; i < 17; i++) a[i] += a[i]; for (int i = 0; i < 17; i++) a[i] = a[i] + 9; int t = 0; for (int i = 0; i < 17; i++) t = t * 7 + a[i]; return t % 251; }'
+check vector_local_array_of_doubles 'int main(void) { double a[13], b[13]; for (int i = 0; i < 13; i++) { a[i] = i * 0.5 + 1.25; b[i] = i * 0.25 + 2.5; } for (int i = 0; i < 13; i++) a[i] += b[i]; for (int i = 0; i < 13; i++) a[i] /= b[i]; double t = 0; for (int i = 0; i < 13; i++) t += a[i]; return (int)(t * 32) % 251; }'
+check vector_local_array_and_a_pointer_into_it 'void f(int *p, int n) { int a[24]; for (int i = 0; i < 24; i++) a[i] = i + 1; for (int i = 0; i < n; i++) a[i] += p[i]; int t = 0; for (int i = 0; i < 24; i++) t = t * 3 + a[i]; p[0] = t; } int main(void) { int x[24]; for (int i = 0; i < 24; i++) x[i] = i * 2; f(x, 16); return x[0] % 251; }'
+check vector_variable_length_array_is_left_alone 'int main(void) { int n = 12; int a[n]; int b[n]; for (int i = 0; i < n; i++) { a[i] = i + 1; b[i] = i * 3; } for (int i = 0; i < n; i++) a[i] += b[i]; int t = 0; for (int i = 0; i < n; i++) t = t * 5 + a[i]; return t % 251; }'
+check vector_strided_subscript_is_left_alone 'void f(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i * 2] += b[i]; } int main(void) { int x[24], y[24]; for (int i = 0; i < 24; i++) { x[i] = i + 1; y[i] = i * 2; } f(x, y, 10); int t = 0; for (int i = 0; i < 24; i++) t = t * 3 + x[i]; return t % 251; }'
+
+# ---- WHAT libuv'S OWN TEST SUITE FOUND, three cases for three defects.
+#
+# Every one of them is a program this suite could have held since the day it
+# was written, and none of it occurred to anybody here. That is the argument
+# for running somebody else's tests, and these are the cases that keep the
+# three fixes honest.
+#
+# A NON-ASCII BYTE IN A STRING LITERAL was written TWICE: the lexer pushed
+# each source byte as a Unicode scalar and the `String` holding the token
+# encoded it as UTF-8 again, so `c3 9f` came out `c3 83 c2 9f`. libuv's
+# `idna_toascii` asked for a domain encoded and got an answer two bytes long.
+# The bytes are RAW in this file on purpose: `"stra\303\237e.de"` written as an
+# octal escape always worked, and comparing the two was how the defect was
+# narrowed. What was broken is a byte above 0x7F that the SOURCE carried.
+check literal_keeps_its_non_ascii_bytes 'int main(void) { const char s[] = "straße.de"; unsigned i; for (i = 0; i < sizeof s; i++) printf("%02x ", (unsigned char) s[i]); printf("|%d\n", (int) sizeof s); return 0; }' stdio
+# AND A CHARACTER CONSTANT IS ITS SOURCE BYTES PACKED, which is what the
+# control does with one: the two bytes, not the code point. This case is here
+# because fixing the literal changed what the lexer carries, and a change that
+# moves a second answer has to be measured against the control too.
+check character_constant_is_its_source_bytes 'int main(void) { return (int) ('"'"'ß'"'"' & 0xff); }'
+# A TENTATIVE DEFINITION AFTER AN `extern` DECLARATION defines the object -
+# C11 6.9.2 - and this emitted nothing for it, so a header declaring the name
+# and a .c file defining it with no initialiser produced an undefined symbol.
+# That is how `test/runner.c` defines `executable_path`, and it stopped all
+# 545 of libuv's cases at the link.
+check tentative_definition_after_extern 'extern char ep[4096]; char ep[sizeof(ep)]; int main(void) { ep[0] = 7; ep[4095] = 3; return ep[0] + ep[4095] + (int) (sizeof ep % 251); }'
 
 echo
 echo "######## $pass passed, $fail failed ########"

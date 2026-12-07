@@ -374,6 +374,317 @@ pub enum Op {
     },
     /// Leave the entry point.
     Return,
+    /// Call a function THIS UNIT DEFINES: pop `args` values - the last
+    /// argument on top - and push what it hands back, if it hands anything
+    /// back.
+    ///
+    /// THE NAME AND A COUNT, AND NOTHING ELSE. The signature lives on
+    /// [`StackFunc`], where the declaration put it, so a call site carries no
+    /// types for the three encoders to disagree about - the same argument
+    /// [`Op::Store`] makes about a local's slot. What the count is FOR is
+    /// [`StackProgram::depth`]: a call's effect on the stack cannot be read
+    /// off its name.
+    CallHere {
+        /// Which function of this unit.
+        name: String,
+        /// How many values it takes off the stack.
+        args: usize,
+    },
+    /// Push a new array of `len` numbers, every one of them zero.
+    ///
+    /// EMPTY AND THEN FILLED, rather than built from the top `len` values of
+    /// the stack. Those are the same thing on CPython - `BUILD_LIST` takes
+    /// them - and they are NOT the same thing on the JVM, where `iastore`
+    /// wants the array reference and the index UNDERNEATH the value: an array
+    /// built from values already pushed would have to be reordered through a
+    /// temporary on every store. Zero is also what `int[2]` holds in Java and
+    /// Kotlin before anything is written, so the operation matches a real
+    /// language's own meaning rather than only the encoders' convenience.
+    NewArray { len: usize },
+    /// Push `name[at]`, where `name` is a local holding an array.
+    ///
+    /// THE ARRAY IS A NAMED LOCAL AND NOT A STACK VALUE, which is the same
+    /// decision as [`Op::Load`] and made for the same reason twice over: Ark's
+    /// `ldobjbyindex` reads the object out of the accumulator and its index
+    /// out of an IMMEDIATE, and the JVM's `aload` is how an array reference
+    /// gets onto the stack at all. A front end that writes `[3, 4][0]` with no
+    /// name in it mints one, the way `crate::pycode` mints a temporary.
+    ///
+    /// AND THE INDEX IS A CONSTANT. See [`RegOp::Index`]: the register form
+    /// has no bounds check to write, so an index it cannot prove is refused -
+    /// and a form with a computed index on three machines and a constant one
+    /// on three others would be two forms. The three languages whose machines
+    /// DO check (`java`, `kotlin`, `python`, `arkts`) therefore give up
+    /// something they could have had, and that is written down rather than
+    /// quietly true.
+    IndexOf { name: String, at: usize },
+    /// Pop a number and store it at `name[at]`.
+    SetIndexOf { name: String, at: usize },
+    /// Pop one value and leave the current function with it.
+    ///
+    /// AND NOT [`Op::Return`], WHICH LEAVES THE ENTRY POINT. The two are
+    /// different contracts and the JVM makes the difference an instruction:
+    /// `main` is `void` and ends in `return`, a function handing back an
+    /// integer ends in `ireturn`, and one handing back a string in `areturn`.
+    /// A single operation would have the encoder guess which, from a frame it
+    /// has already written.
+    ReturnValue,
+    /// Push a double constant.
+    ///
+    /// AN f64 IN THE OPERATION AND NOT AN INDEX INTO A POOL. Two of the three
+    /// machines hold a double in their constant pool and one does not, and
+    /// their pools are numbered differently - so an index decided here would
+    /// be right for one encoder and meaningless to the others, which is the
+    /// same argument [`Op::Store`] makes about a local's slot.
+    Float(f64),
+    /// Pop two doubles, push their sum.
+    AddFloat,
+    /// Pop two doubles, push the second minus the first.
+    ///
+    /// THE ORDER, AGAIN, AND IT MATTERS MORE HERE THAN IT DOES FOR INTEGERS:
+    /// a subtraction the wrong way round gives the negation of the answer,
+    /// which for `3.5 - 3.5` is zero either way. The deeper operand is the
+    /// left one, the same as [`Op::SubInt`].
+    SubFloat,
+    /// Pop two doubles, push their product.
+    MulFloat,
+    /// Pop two doubles, push the second divided by the first.
+    ///
+    /// NO CHECK AND NO TRAP. Dividing a double by zero is infinity in IEEE
+    /// 754 and in all three of these machines, which is not what
+    /// [`Op::DivInt`] does on any of them - said here rather than left for
+    /// somebody to find out from a program that printed `inf`.
+    DivFloat,
+    /// Pop an integer, push it as a double.
+    IntToFloat,
+    /// Pop a double, push it as an integer, truncated toward zero.
+    ///
+    /// TRUNCATION AND NOT ROUNDING, because that is what every one of the
+    /// seven languages' own conversion does - `as i32`, `Int(d)`, `int(d)`,
+    /// `(int) d`, `d.toInt()` - and a form that rounded would print 4 for
+    /// `Int(3.5)` where every one of those compilers prints 3.
+    FloatToInt,
+    /// Pop a double, push its text.
+    ///
+    /// A THIRD CONVERSION AND NOT [`Op::IntToStr`] WITH A WIDER INPUT,
+    /// because the three machines do not agree on what the text IS. 7.0
+    /// prints as `7.0` from Java's `String.valueOf(double)` and from
+    /// CPython's `str`, and as `7` from the Ark virtual machine, which is
+    /// JavaScript's rule. The operation says "the text this machine would
+    /// print"; it does not promise one spelling across the three, and a form
+    /// that promised one would be making two of the encoders lie.
+    FloatToStr,
+    /// The operations after this one came from this line of the source.
+    ///
+    /// NOT AN OPERATION THE MACHINE RUNS. It pushes nothing, pops nothing and
+    /// emits no byte; what it does is let an encoder write down WHERE the
+    /// next byte came from. The JVM's `LineNumberTable` is the attribute that
+    /// turns a crash into `T.java:2`, and it maps a bytecode offset to a
+    /// source line - a mapping only the encoder can build, because only the
+    /// encoder knows the offset, and only the front end knows the line.
+    ///
+    /// WHY A MARKER AND NOT A FIELD ON EVERY OPERATION. A line on each `Op`
+    /// would be a field that thirty-odd arms carry and three encoders ignore,
+    /// and every front end would have to fill it in for operations it
+    /// synthesises - a concatenation's `IntToStr` has no line of its own. A
+    /// marker is emitted where a front end genuinely knows the answer, which
+    /// is at the head of a statement, and nowhere else.
+    ///
+    /// AN ENCODER MAY IGNORE IT, and two of the three do: a `.pyc` carries
+    /// its line table in a different shape and the Ark container carries none
+    /// at all. Ignoring it is correct rather than a gap, because the marker
+    /// says what the source was, not what the container must hold.
+    Line(u32),
+    /// Run `body`. If it raises something `caught` matches, run `handler`
+    /// instead of the rest of `body` and carry on after the whole operation.
+    ///
+    /// STRUCTURED, LIKE [`Op::If`] AND [`Op::While`], AND FOR THE SAME REASON
+    /// TWICE OVER. All three machines express a handler as a RANGE - the JVM's
+    /// `exception_table` holds `start_pc`, `end_pc`, `handler_pc`; CPython's
+    /// `co_exceptiontable` holds a start, a length and a target; Ark's code
+    /// item holds `start_pc`, `length` and a catch list - and a range is two
+    /// offsets, which only the encoder knows. A form that carried offsets here
+    /// would be deciding them for one of the three.
+    ///
+    /// BOTH LISTS LEAVE THE STACK AS THEY FOUND IT, and [`StackProgram::depth`]
+    /// refuses a program where one does not - the same rule a branch's arms
+    /// follow. There is a second rule here that a branch has no need of: A TRY
+    /// MAY NOT BEGIN WITH ANYTHING ON THE STACK. All three machines CLEAR the
+    /// operand stack when they enter a handler and then push the exception, so
+    /// anything the guarded code was sitting on top of is gone by the time the
+    /// handler runs - and the JVM's verifier says so in as many words: the
+    /// frame at a handler has exactly one entry on its stack. A try inside an
+    /// expression would lose the operands under it with no instruction
+    /// anywhere to blame.
+    ///
+    /// THE EXCEPTION OBJECT IS DROPPED AND NOT BOUND. `catch (e)` parses in
+    /// all four front ends and the name goes nowhere: this form has three
+    /// kinds and none of them is a reference, so a local holding an exception
+    /// would be typed `a number` on the JVM - and `istore` on a reference is a
+    /// class its verifier refuses to load. A fourth kind whose only operation
+    /// is "store it" would be a write-only local, which is worse than saying
+    /// so. What a handler can do is everything the form can already do, which
+    /// is what these programs ask of it.
+    Try {
+        /// The guarded operations.
+        body: Vec<Op>,
+        /// Which raise this handler takes.
+        caught: Caught,
+        /// Run when one of those is raised inside `body`.
+        handler: Vec<Op>,
+    },
+    /// Pop a string and raise a machine-native error carrying it as its
+    /// message.
+    ///
+    /// A STRING AND NOT AN EXCEPTION, because the form has no exception to
+    /// push. What each encoder builds out of it is that machine's own error
+    /// class - `java/lang/RuntimeException`, Python's `Exception`,
+    /// JavaScript's `Error` - which is the same promise [`Op::FloatToStr`]
+    /// makes: the thing this machine would have made, not one spelling across
+    /// the three.
+    ///
+    /// NOTHING AFTER IT RUNS, and the measurement below does not know that: it
+    /// counts this as one pop and no push and goes on. That is deliberately
+    /// the conservative direction - a `max_stack` worked out over unreachable
+    /// code is too large and never too small, and too large costs words
+    /// nothing uses while too small is refused at load.
+    Throw,
+    /// Declare a class whose fields have constant initial values, and bind it
+    /// to its name - G-46.
+    ///
+    /// WHAT A CLASS IS HERE IS A SHAPE AND A CONSTRUCTOR, and nothing else:
+    /// no methods, no inheritance, no field a program can write. That is not
+    /// a smaller version of the general thing - it is the WHOLE of what the
+    /// row asks for, which is a record that holds a field, and every machine
+    /// builds the same object out of it.
+    ///
+    /// THE INITIAL VALUES ARE CONSTANTS AND THE CONSTRUCTOR IS SYNTHESISED.
+    /// `class R { v: number = 7 }` has no constructor on the page, and the
+    /// one the real compiler writes for it is `ldai 7; stobjbyname v, this`
+    /// and a return - measured, from `es2abc --dump-assembly` on exactly this
+    /// programme. An encoder can write that from the field list alone, so the
+    /// form carries the fields rather than a [`StackFunc`] with a `this` the
+    /// other two machines would have to invent.
+    ///
+    /// IT LEAVES THE STACK AS IT FOUND IT. The binding is to the name, the
+    /// way [`Op::Store`] binds one, and not to a value on the stack: a class
+    /// is not a value this form has a kind for.
+    DefineClass {
+        /// What the class is called, and what [`Op::NewObject`] names.
+        name: String,
+        /// Each field, in declaration order, with the value it starts at.
+        fields: Vec<(String, Lit)>,
+    },
+    /// Build an instance of a class [`Op::DefineClass`] declared and bind it
+    /// to a local - G-46.
+    ///
+    /// INTO A NAMED LOCAL AND NOT ONTO THE STACK, and that is the one
+    /// decision in this row worth arguing about. An object is not any of this
+    /// form's three [`Kind`]s, so an object on the stack would need a fourth -
+    /// and a fourth kind is not a word: on the JVM a reference occupies one
+    /// slot where a double occupies two, `istore` on one is a class the
+    /// verifier refuses to load, and every place that counts slots would have
+    /// to learn it. For a record built once and read by name - which is what
+    /// this row asks for and what every programme here writes - the local IS
+    /// where the object lives, so the form says so and the stack never holds
+    /// one. An object-valued expression is refused by name rather than
+    /// half-typed.
+    ///
+    /// NO ARGUMENTS, because the constructor takes none: the field values are
+    /// in the declaration. A constructor with parameters is a second thing
+    /// and is refused by name rather than half-written.
+    NewObjectInto {
+        /// The class, which must be one this program declares.
+        class: String,
+        /// The local the instance is bound to.
+        local: String,
+    },
+    /// Push one field of the object a local holds - G-46.
+    ///
+    /// BY NAME AND NOT BY INDEX, which is the opposite of [`Op::IndexOf`] next
+    /// door and is the machines' own difference: an Ark field is reached with
+    /// `ldobjbyname` against a string in the file's own table, and a JVM field
+    /// with `getfield` against a name-and-type. Neither has an index to use.
+    LoadFieldOf {
+        /// The local holding the object. See [`Op::NewObjectInto`] for why it
+        /// is a name here rather than a value on the stack.
+        object: String,
+        /// Which field. Refused if the object's class has no such one.
+        field: String,
+    },
+}
+
+/// A value that is known where it is written - G-46.
+///
+/// THE THREE KINDS THE FORM ALREADY HAS, which is the point: a field's
+/// initial value is a constant of the same vocabulary as everything else
+/// here, so it needs no new kind and no new conversion. See [`Kind`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lit {
+    /// A whole number.
+    Int(i32),
+    /// A number written with a fractional part.
+    Float(f64),
+    /// A string.
+    Str(String),
+}
+
+impl Lit {
+    /// Which kind of value this is, for the arithmetic every form checks.
+    pub fn kind(&self) -> Kind {
+        match self {
+            Lit::Int(_) => Kind::Int,
+            Lit::Float(_) => Kind::Float,
+            Lit::Str(_) => Kind::Str,
+        }
+    }
+}
+
+/// What a handler takes.
+///
+/// A KIND AND NOT A CLASS NAME, which is the same argument [`Op::Store`]
+/// makes about a local's slot: the three machines spell their exception
+/// hierarchies differently and share none of it. A divide by zero is
+/// `java.lang.ArithmeticException` on the JVM, `ZeroDivisionError` in CPython
+/// and nothing at all on the Ark virtual machine - where `7 / 0` is
+/// `Infinity`, because that machine runs JavaScript's arithmetic and
+/// JavaScript has no integer division to fault. So a front end that wrote
+/// `"ArithmeticException"` here would be handing two encoders a name they
+/// cannot look up, and one of them would have to guess which of its own
+/// classes was meant.
+///
+/// TWO, AND BOTH ARE ASKED FOR BY A PROGRAM. The four programs this closes
+/// G-21 with are three divisions by zero and one `throw`, and those are
+/// exactly the two shapes: catch the arithmetic fault, or catch whatever
+/// comes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caught {
+    /// The error an integer division by zero raises.
+    ///
+    /// AND NOT EVERY MACHINE HAS ONE. Ark divides the way JavaScript does, so
+    /// there is no raise to catch and `crate::arkbc` refuses this by name
+    /// rather than writing a handler that can never run. That refusal is the
+    /// honest answer for that machine and it is why this is a kind rather
+    /// than a class: a name would have had the encoder silently write a catch
+    /// for a class the runtime never throws.
+    DivideByZero,
+    /// Anything at all.
+    ///
+    /// The JVM writes `catch_type = 0`, CPython a handler with no
+    /// `CHECK_EXC_MATCH` in front of it, and Ark a catch block whose
+    /// `type_idx` is zero. All three already have the concept, which is why
+    /// this one needs no refusal anywhere.
+    Any,
+}
+
+impl Caught {
+    /// The word for this in an error message.
+    pub fn word(self) -> &'static str {
+        match self {
+            Caught::DivideByZero => "a division by zero",
+            Caught::Any => "anything",
+        }
+    }
 }
 
 /// What a value in the stack form is.
@@ -387,6 +698,33 @@ pub enum Op {
 pub enum Kind {
     Int,
     Str,
+    /// A double.
+    ///
+    /// THE THIRD, AND THE JVM IS AGAIN WHY THERE HAS TO BE ONE. A double
+    /// occupies TWO local slots and two stack words there, and `istore` on
+    /// one is a class the verifier refuses to load - so a form that called a
+    /// double a number would give the encoder one slot for a value that needs
+    /// two, and the frame after it would be off by one for every local that
+    /// followed.
+    ///
+    /// SINGLE PRECISION IS NOT HERE. Every one of the seven languages this
+    /// form serves writes an unsuffixed `3.5` as a double - Rust's `f64`,
+    /// Swift's `Double`, Go's `float64`, Java's and Kotlin's `double`,
+    /// Python's `float`, ArkTS's `number` - so one kind covers the literal
+    /// each of them actually writes. A `float` would be a second kind, four
+    /// more instructions per machine and a second rounding, for a literal
+    /// none of these programs has.
+    Float,
+    /// AN ARRAY OF NUMBERS, AND NOT AN ARRAY OF ANYTHING.
+    ///
+    /// `Kind` IS `Copy` AND AN ELEMENT TYPE WOULD END THAT: `Array(Box<Kind>)`
+    /// is a heap allocation in a type that is passed by value through every
+    /// one of these functions, and `Array(Array(Int))` is a shape no front
+    /// end here can write anyway. So this is ONE kind for the one array the
+    /// seven languages' programs build, and an array of strings, of doubles or
+    /// of arrays is refused BY NAME rather than typed wrongly - which is the
+    /// honest version of "no type system" getting one step smaller.
+    IntArray,
 }
 
 impl Kind {
@@ -395,6 +733,27 @@ impl Kind {
         match self {
             Kind::Int => "a number",
             Kind::Str => "a string",
+            Kind::Float => "a double",
+            Kind::IntArray => "an array of numbers",
+        }
+    }
+
+    /// How many local slots and stack words a value of this kind takes.
+    ///
+    /// ONE FOR TWO OF THEM AND TWO FOR A DOUBLE, which is the JVM's rule and
+    /// nobody else's: CPython's stack holds objects and Ark's registers hold
+    /// tagged values, so both count one. The number lives here rather than in
+    /// `crate::jvm` because `max_locals` is written into the container before
+    /// a byte of the body, and the slot a later local gets depends on it.
+    pub fn slots(self) -> u8 {
+        match self {
+            // AN ARRAY REFERENCE IS ONE SLOT, however long the array is: the
+            // elements live in the object and not in the frame. That is true
+            // on all three of these machines and NOT true of the register
+            // form, where an array IS frame slots - which is why the two
+            // forms carry it differently.
+            Kind::Int | Kind::Str | Kind::IntArray => 1,
+            Kind::Float => 2,
         }
     }
 }
@@ -412,12 +771,46 @@ impl Kind {
 /// until the ten calculators had to be told WHICH operator to apply. The loop
 /// arrived the same way, with G-18: a shape with no way round is a shape that
 /// compiles arithmetic and no program.
+/// One function of the stack form that is not the entry point.
+///
+/// ITS SIGNATURE IS DECLARED AND ITS LOCALS ARE NOT, which looks inconsistent
+/// and is the one thing that cannot be otherwise. A local's kind falls out of
+/// the operations - [`StackProgram::locals`] walks them with an abstract
+/// stack, the way the JVM's own verifier does - because every write to it is
+/// in the body. A call's RESULT is not: nothing at the call site says what
+/// comes back, and the callee may be below the caller in the file. So the one
+/// thing a call site cannot derive is the one thing written down, which is
+/// also what every one of these languages writes at the declaration.
+#[derive(Clone, Debug)]
+pub struct StackFunc {
+    /// What an [`Op::CallHere`] names it by.
+    pub name: String,
+    /// Each parameter, in order, with what it holds.
+    ///
+    /// NAMED, UNLIKE THE REGISTER FORM'S COUNT, because this side's locals
+    /// are named: the body reads a parameter with [`Op::Load`] and the
+    /// encoders number the locals themselves, parameters first, which is what
+    /// both the JVM and CPython require.
+    pub params: Vec<(String, Kind)>,
+    /// What it hands back, or `None` if it hands back nothing.
+    ///
+    /// AN OPTION AND NOT A KIND, because the entry point is one of these too
+    /// when [`StackProgram::parts`] hands it over, and `main` hands back
+    /// nothing. A kind with a fourth "void" member would put a value's
+    /// vocabulary on something that is not a value.
+    pub returns: Option<Kind>,
+    /// The operations, in order.
+    pub ops: Vec<Op>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StackProgram {
     /// What the entry point is called. The JVM wants this to match the file.
     pub name: String,
     /// The operations, in order.
     pub ops: Vec<Op>,
+    /// Every other function of the same unit.
+    pub functions: Vec<StackFunc>,
 }
 
 impl StackProgram {
@@ -441,7 +834,86 @@ impl StackProgram {
                 Op::PrintLine,
                 Op::Return,
             ],
+            functions: Vec::new(),
         }
+    }
+
+    /// Every function of this unit, the entry point first.
+    ///
+    /// The same answer [`RegisterProgram::parts`] gives, for the same reason:
+    /// the entry point's contract differs - a name the runtime demands, and
+    /// nothing handed back - and an encoder that had to know that would have
+    /// the asymmetry copied into it.
+    pub fn parts(&self) -> Vec<StackFunc> {
+        let mut out = vec![StackFunc {
+            name: self.name.clone(),
+            params: Vec::new(),
+            returns: None,
+            ops: self.ops.clone(),
+        }];
+        out.extend(self.functions.iter().cloned());
+        out
+    }
+
+    /// Refuse a unit no encoder should be asked to emit.
+    ///
+    /// The three things only the unit can answer: a call naming a function
+    /// that is not here, two functions with one name, and a function whose
+    /// body does not end by handing back what it declares. The first two
+    /// would be an undefined symbol or a silently chosen duplicate; the third
+    /// is a frame the JVM's verifier refuses to load, which is the good case,
+    /// and a `None` back from CPython, which is not.
+    pub fn check(&self) -> Result<(), String> {
+        let parts = self.parts();
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for f in &parts {
+            if !seen.insert(f.name.as_str()) {
+                return Err(format!(
+                    "two functions in this unit are called `{}`",
+                    f.name
+                ));
+            }
+        }
+        for f in &parts {
+            for o in self.every_of(f) {
+                if let Op::CallHere { name, args } = o {
+                    let callee = parts.iter().find(|g| &g.name == name).ok_or_else(|| {
+                        format!(
+                            "`{}` calls `{name}`, which this unit does not define",
+                            f.name
+                        )
+                    })?;
+                    if callee.params.len() != *args {
+                        return Err(format!(
+                            "`{}` calls `{name}` with {args} argument(s) and \
+`{name}` declares {}",
+                            f.name,
+                            callee.params.len()
+                        ));
+                    }
+                }
+            }
+            self.depth_of(f)?;
+            self.locals_of(f)?;
+            match f.returns {
+                Some(_) if !matches!(f.ops.last(), Some(Op::ReturnValue)) => {
+                    return Err(format!(
+                        "`{}` declares a result and does not end by handing one \
+back. A function that runs off its end hands back whatever the machine has - \
+`None` in CPython, and a frame the JVM refuses to load",
+                        f.name
+                    ))
+                }
+                None if f.ops.iter().any(|o| matches!(o, Op::ReturnValue)) => {
+                    return Err(format!(
+                        "`{}` hands back a value and declares none",
+                        f.name
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// How deep the operand stack gets, and what it ends with.
@@ -452,7 +924,13 @@ impl StackProgram {
     /// error in one of them and a silent overwrite in another. Computed once
     /// here rather than counted three times.
     pub fn depth(&self) -> Result<usize, String> {
-        let (at, most) = measure(&self.ops, 0)?;
+        self.depth_of(&self.parts()[0])
+    }
+
+    /// As [`StackProgram::depth`], for one function of the unit.
+    pub fn depth_of(&self, f: &StackFunc) -> Result<usize, String> {
+        let funcs = self.parts();
+        let (at, most) = measure(&f.ops, 0, &funcs)?;
         if at != 0 {
             return Err(format!(
                 "the program ends with {at} value(s) still on the stack. \
@@ -472,6 +950,19 @@ frame that outlives the method"
     /// at the outside of a branch, and a local first stored INSIDE one would
     /// get no slot and a panic, or worse a slot somebody else is using.
     pub fn every(&self) -> Vec<&Op> {
+        self.every_in(&self.ops)
+    }
+
+    /// As [`StackProgram::every`], for one function of the unit.
+    ///
+    /// BY REFERENCE INTO THE FUNCTION'S OWN `ops`, which is why this takes a
+    /// `&StackFunc` and not an index: [`StackProgram::parts`] hands out
+    /// copies, and a walk over a copy that outlived it would borrow nothing.
+    pub fn every_of<'a>(&self, f: &'a StackFunc) -> Vec<&'a Op> {
+        self.every_in(&f.ops)
+    }
+
+    fn every_in<'a>(&self, ops: &'a [Op]) -> Vec<&'a Op> {
         let mut out = Vec::new();
         fn walk<'a>(ops: &'a [Op], out: &mut Vec<&'a Op>) {
             for o in ops {
@@ -493,11 +984,19 @@ frame that outlives the method"
                     // where a `Load` can live too: `n != 0 && n < 4` reads
                     // the local twice and the second read is in here.
                     Op::AndAlso { rhs } => walk(rhs, out),
+                    // AND A TRY HOLDS TWO LISTS, either of which may be the
+                    // only place a local is stored: `n` assigned in a handler
+                    // and nowhere else would get no slot on the JVM and a
+                    // panic here.
+                    Op::Try { body, handler, .. } => {
+                        walk(body, out);
+                        walk(handler, out);
+                    }
                     _ => {}
                 }
             }
         }
-        walk(&self.ops, &mut out);
+        walk(ops, &mut out);
         out
     }
 
@@ -526,10 +1025,40 @@ frame that outlives the method"
     /// and two types, and which one the frame holds would depend on the
     /// input.
     pub fn locals(&self) -> Result<Vec<(String, Kind)>, String> {
+        self.locals_of(&self.parts()[0])
+    }
+
+    /// As [`StackProgram::locals`], for one function of the unit.
+    ///
+    /// ITS PARAMETERS COME FIRST AND IN ORDER, because that is where both
+    /// machines that number locals put them: the JVM gives slot 0 to the
+    /// first parameter of a static method, and CPython's `co_varnames` begins
+    /// with them. An encoder that numbered them in the order the body first
+    /// touched them would hand a caller's argument to the wrong name.
+    pub fn locals_of(&self, f: &StackFunc) -> Result<Vec<(String, Kind)>, String> {
+        let funcs = self.parts();
         let mut known: std::collections::BTreeMap<String, Kind> =
             std::collections::BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
-        kinds(&self.ops, &mut Vec::new(), &mut known, &mut order)?;
+        for (n, k) in &f.params {
+            if known.insert(n.clone(), *k).is_some() {
+                return Err(format!(
+                    "`{}` declares two parameters called `{n}`",
+                    f.name
+                ));
+            }
+            order.push(n.clone());
+        }
+        let mut shapes = Shapes::default();
+        kinds(
+            &f.ops,
+            &mut Vec::new(),
+            &mut known,
+            &mut order,
+            &funcs,
+            f.returns,
+            &mut shapes,
+        )?;
         Ok(order
             .into_iter()
             .map(|n| {
@@ -545,7 +1074,7 @@ frame that outlives the method"
 /// Returns where the stack ends up and the deepest it got. Recursive because
 /// [`Op::If`] holds programs, and the arms are measured from the depth the
 /// condition leaves rather than from zero.
-fn measure(ops: &[Op], at: i32) -> Result<(i32, i32), String> {
+fn measure(ops: &[Op], at: i32, funcs: &[StackFunc]) -> Result<(i32, i32), String> {
     let mut at = at;
     let mut most = at;
     for (i, op) in ops.iter().enumerate() {
@@ -559,8 +1088,8 @@ the encoders can be asked about",
                     at + 1
                 ));
             }
-            let (then_at, then_most) = measure(then, at)?;
-            let (else_at, else_most) = measure(otherwise, at)?;
+            let (then_at, then_most) = measure(then, at, funcs)?;
+            let (else_at, else_most) = measure(otherwise, at, funcs)?;
             // BOTH ARMS HAVE TO LEAVE IT WHERE THEY FOUND IT. One `max_stack`
             // is written for the whole method, and an arm that returns a
             // different depth makes the figure right for one input and wrong
@@ -580,7 +1109,7 @@ stack depth for the whole method"
             // THE CONDITION IS MEASURED FROM THE DEPTH THE LOOP STARTS AT,
             // because that is what it finds on every round: the stack it is
             // given the first time is the stack the body gives it back.
-            let (cond_at, cond_most) = measure(cond, at)?;
+            let (cond_at, cond_most) = measure(cond, at, funcs)?;
             if cond_at != at + 1 {
                 return Err(format!(
                     "operation {i} is a loop whose condition leaves the stack \
@@ -591,7 +1120,7 @@ one value for the test to take, and this one leaves {}",
             }
             // The test takes the condition's value, which puts the stack back
             // where the loop found it before the body runs.
-            let (body_at, body_most) = measure(body, at)?;
+            let (body_at, body_most) = measure(body, at, funcs)?;
             if body_at != at {
                 return Err(format!(
                     "a loop's body leaves the stack {body_at} deep, where it \
@@ -619,7 +1148,7 @@ the encoders can be asked about",
             // the zero the left side short-circuits to, so both paths through
             // this operation leave exactly one - which is what the `at + 1`
             // below records.
-            let (rhs_at, rhs_most) = measure(rhs, at)?;
+            let (rhs_at, rhs_most) = measure(rhs, at, funcs)?;
             if rhs_at != at + 1 {
                 return Err(format!(
                     "operation {i} is a short-circuit `&&` whose right side \
@@ -630,6 +1159,41 @@ value of the whole operation on the path that evaluates it"
             }
             at += 1;
             most = most.max(rhs_most).max(at);
+            continue;
+        }
+        if let Op::Try { body, caught, handler } = op {
+            // A TRY MAY NOT BEGIN WITH ANYTHING ON THE STACK, and this is the
+            // machines' rule rather than a convenience. All three CLEAR the
+            // operand stack on entering a handler and push the exception, so
+            // whatever the guarded code was sitting on top of is gone when the
+            // handler runs - and on the JVM the frame at a handler is
+            // type-checked against a stack of exactly one entry, so a deeper
+            // one is refused at load. A try in the middle of an expression
+            // would lose those operands with no instruction to blame.
+            if at != 0 {
+                return Err(format!(
+                    "operation {i} is a `try` that begins with {at} value(s) \
+on the stack. The three machines clear the operand stack when they enter a \
+handler and push the exception, so a `try` inside an expression loses \
+whatever was under it - which is why this is refused here rather than \
+encoded ({} is what this one catches)",
+                    caught.word()
+                ));
+            }
+            let (body_at, body_most) = measure(body, at, funcs)?;
+            let (handler_at, handler_most) = measure(handler, at, funcs)?;
+            if body_at != at || handler_at != at {
+                return Err(format!(
+                    "a try's body leaves the stack {body_at} deep and its \
+handler {handler_at}, where it was {at} before. Both are statement lists and \
+have to leave it as they found it - the container is given one stack depth \
+for the whole method"
+                ));
+            }
+            // AND AT LEAST ONE WORD, FOR THE EXCEPTION ITSELF. Every one of
+            // the three pushes it at the handler, so a method whose guarded
+            // code needs no stack at all still needs room for that one value.
+            most = most.max(body_most).max(handler_most).max(at + 1);
             continue;
         }
         let (pops, pushes) = match op {
@@ -647,13 +1211,66 @@ value of the whole operation on the path that evaluates it"
             | Op::OrInt
             | Op::ShlInt => (2, 1),
             Op::IntToStr => (1, 1),
+            // A DOUBLE IS ONE VALUE HERE AND TWO WORDS ON THE JVM, and this
+            // measurement is the form's own depth rather than the JVM's
+            // `max_stack`. `crate::jvm` multiplies by [`Kind::slots`] where it
+            // writes the frame; counting two here would make CPython and Ark
+            // reserve a word neither machine has.
+            Op::Float(_) => (0, 1),
+            Op::AddFloat | Op::SubFloat | Op::MulFloat | Op::DivFloat => (2, 1),
+            Op::IntToFloat | Op::FloatToInt | Op::FloatToStr => (1, 1),
             Op::PrintLine => (1, 0),
             Op::ReadInt | Op::ReadStr | Op::Load(_) => (0, 1),
             Op::Store(_) => (1, 0),
-            Op::If { .. } | Op::While { .. } | Op::AndAlso { .. } => {
+            // AN ARRAY IS ONE VALUE ON THE STACK whatever its length: the
+            // slots are the object's, not the stack's. `NewArray` pushes a
+            // reference and `len` says how big the object is.
+            Op::NewArray { .. } | Op::IndexOf { .. } => (0, 1),
+            Op::SetIndexOf { .. } => (1, 0),
+            // ONE POP AND NO PUSH, AND NOTHING AFTER IT RUNS.
+            // See [`Op::Throw`]: the operations following a raise are
+            // unreachable, and measuring them anyway is the direction
+            // that costs words rather than the one refused at load.
+            Op::Throw => (1, 0),
+            Op::If { .. }
+            | Op::While { .. }
+            | Op::AndAlso { .. }
+            | Op::Try { .. } => {
                 unreachable!("handled above")
             }
             Op::Return => (0, 0),
+            // A CALL'S EFFECT ON THE STACK IS IN THE CALLEE'S SIGNATURE AND
+            // NOWHERE ELSE, which is why this measurement is given the
+            // unit's functions. A call site carrying its own copy of "and it
+            // returns something" would be a second place for the answer to
+            // live, and the two would disagree the first time a declaration
+            // changed.
+            Op::CallHere { name, args } => {
+                let callee = funcs
+                    .iter()
+                    .find(|g| &g.name == name)
+                    .ok_or_else(|| format!("a call names `{name}`, which this unit does not define"))?;
+                (*args as i32, if callee.returns.is_some() { 1 } else { 0 })
+            }
+            // ONE POP AND NO PUSH, AND NOTHING AFTER IT RUNS - the same
+            // conservative direction [`Op::Throw`] takes, for the same
+            // reason.
+            Op::ReturnValue => (1, 0),
+            // A POSITION IS NOT AN OPERAND. It touches the stack at neither
+            // end, which is what lets a front end put one between any two
+            // operations without changing the frame the container is asked
+            // for.
+            Op::Line(_) => (0, 0),
+            // A DECLARATION IS NOT AN OPERAND EITHER - G-46. It binds a name,
+            // the way `Op::Store` does, and the value it binds is a class,
+            // which this form has no kind for.
+            Op::DefineClass { .. } => (0, 0),
+            // NEITHER IS BUILDING ONE - G-46. It binds a local, and the
+            // object never reaches the stack; see [`Op::NewObjectInto`].
+            Op::NewObjectInto { .. } => (0, 0),
+            // AND READING A FIELD IS A PUSH AND NOTHING ELSE, because the
+            // object it reads from is a local and not an operand.
+            Op::LoadFieldOf { .. } => (0, 1),
         };
         at -= pops;
         if at < 0 {
@@ -677,11 +1294,55 @@ program the encoders can be asked about",
 /// needs the answer rather than because the form wanted a type system. The
 /// refusals are the JVM verifier's refusals, moved to where the cause is
 /// still visible: its own message names a method and an offset.
+/// Insist that `name` is a local holding an array.
+///
+/// THE LENGTH IS NOT CHECKED HERE AND THAT IS NOT AN OVERSIGHT. The stack
+/// form does not carry it: an array arrives as a `NewArray` whose `len` is
+/// known where it is written, and the local that holds it may be stored again.
+/// The three machines underneath this form all bounds-check at run time, so an
+/// index past the end raises rather than reads - which is a different failure
+/// from the register form's, where there is nothing to raise and the length IS
+/// carried. The front end that knows the literal's length is where the two are
+/// made to agree.
+fn array(
+    known: &std::collections::BTreeMap<String, Kind>,
+    name: &str,
+    at: usize,
+) -> Result<(), String> {
+    match known.get(name) {
+        Some(Kind::IntArray) => Ok(()),
+        Some(k) => Err(format!(
+            "`{name}[{at}]` indexes {}, which is not an array",
+            k.word()
+        )),
+        None => Err(format!(
+            "`{name}[{at}]` reads `{name}` before anything stores it, so nothing says what it holds"
+        )),
+    }
+}
+
+/// What the classes of a body are, and which locals hold their instances.
+///
+/// SEPARATE FROM `known` NEXT DOOR, which maps a local to one of the three
+/// [`Kind`]s: an object is not one of them, so a local holding an object is
+/// recorded here and NOT there - and a local in both would be a local the
+/// walk disagrees with itself about, which is the check below.
+#[derive(Default)]
+struct Shapes {
+    /// Each class this body declares, with its fields in order - G-46.
+    classes: std::collections::BTreeMap<String, Vec<(String, Kind)>>,
+    /// Each local holding an instance, and of what class.
+    objects: std::collections::BTreeMap<String, String>,
+}
+
 fn kinds(
     ops: &[Op],
     stack: &mut Vec<Kind>,
     known: &mut std::collections::BTreeMap<String, Kind>,
     order: &mut Vec<String>,
+    funcs: &[StackFunc],
+    returns: Option<Kind>,
+    shapes: &mut Shapes,
 ) -> Result<(), String> {
     for op in ops {
         match op {
@@ -707,7 +1368,7 @@ fn kinds(
                 // TAKEN, because the test takes it before the jump - the same
                 // rule a loop's condition follows next door.
                 let mut r = stack.clone();
-                kinds(rhs, &mut r, known, order)?;
+                kinds(rhs, &mut r, known, order, funcs, returns, shapes)?;
                 match r.pop() {
                     Some(Kind::Int) => {}
                     Some(k) => {
@@ -739,6 +1400,23 @@ for the test to take"
                 one(op, stack, Kind::Int)?;
                 stack.push(Kind::Str);
             }
+            Op::Float(_) => stack.push(Kind::Float),
+            Op::AddFloat | Op::SubFloat | Op::MulFloat | Op::DivFloat => {
+                two(op, stack, Kind::Float)?;
+                stack.push(Kind::Float);
+            }
+            Op::IntToFloat => {
+                one(op, stack, Kind::Int)?;
+                stack.push(Kind::Float);
+            }
+            Op::FloatToInt => {
+                one(op, stack, Kind::Float)?;
+                stack.push(Kind::Int);
+            }
+            Op::FloatToStr => {
+                one(op, stack, Kind::Float)?;
+                stack.push(Kind::Str);
+            }
             Op::PrintLine => {
                 one(op, stack, Kind::Str)?;
             }
@@ -763,6 +1441,21 @@ types, and which the frame holds would depend on the input",
                     Some(_) => {}
                 }
             }
+            Op::NewArray { len } => {
+                if *len == 0 {
+                    return Err("an array of no numbers. Every one of these machines can hold one, and no program here can do anything with it - so it is refused where it is written rather than indexed where it cannot be"
+                        .into());
+                }
+                stack.push(Kind::IntArray);
+            }
+            Op::IndexOf { name, at } => {
+                array(known, name, *at)?;
+                stack.push(Kind::Int);
+            }
+            Op::SetIndexOf { name, at } => {
+                one(op, stack, Kind::Int)?;
+                array(known, name, *at)?;
+            }
             Op::Load(name) => {
                 let k = known.get(name).copied().ok_or_else(|| {
                     format!(
@@ -778,9 +1471,9 @@ nothing says what it holds"
                 // a branch. The depth check next door has already refused any
                 // program where they do not leave it the same either.
                 let mut a = stack.clone();
-                kinds(then, &mut a, known, order)?;
+                kinds(then, &mut a, known, order, funcs, returns, shapes)?;
                 let mut b = stack.clone();
-                kinds(otherwise, &mut b, known, order)?;
+                kinds(otherwise, &mut b, known, order, funcs, returns, shapes)?;
             }
             Op::While { cond, body } => {
                 // THE CONDITION IS WALKED FIRST AND ITS VALUE IS TAKEN HERE,
@@ -788,7 +1481,7 @@ nothing says what it holds"
                 // condition's own operations are what push it, and they are
                 // inside the loop.
                 let mut c = stack.clone();
-                kinds(cond, &mut c, known, order)?;
+                kinds(cond, &mut c, known, order, funcs, returns, shapes)?;
                 match c.pop() {
                     Some(Kind::Int) => {}
                     Some(k) => {
@@ -811,9 +1504,151 @@ the test to take"
                 // next door has already refused a body that does not hand it
                 // back that way.
                 let mut b = stack.clone();
-                kinds(body, &mut b, known, order)?;
+                kinds(body, &mut b, known, order, funcs, returns, shapes)?;
             }
-            Op::Return => {}
+            Op::Try { body, handler, .. } => {
+                // EACH LIST SEES THE STACK THE TRY BEGAN WITH, which the depth
+                // check next door has already insisted is empty, and the
+                // exception the machine pushes at the handler is not in either
+                // of them: this form cannot name its kind, and the three
+                // encoders each take it off the stack themselves before the
+                // handler's first operation.
+                let mut a = stack.clone();
+                kinds(body, &mut a, known, order, funcs, returns, shapes)?;
+                let mut b = stack.clone();
+                kinds(handler, &mut b, known, order, funcs, returns, shapes)?;
+            }
+            Op::Throw => {
+                one(op, stack, Kind::Str)?;
+            }
+            // A CALL TAKES ITS ARGUMENTS OFF THE STACK WITH THE LAST ONE ON
+            // TOP, which is the order they were pushed in, so the parameters
+            // are checked in REVERSE. Getting this backwards would accept
+            // `f(7, "x")` for `f(s: Str, n: Int)` and hand the JVM an
+            // `istore` on a reference.
+            Op::CallHere { name, args } => {
+                let callee = funcs.iter().find(|g| &g.name == name).ok_or_else(|| {
+                    format!("a call names `{name}`, which this unit does not define")
+                })?;
+                if callee.params.len() != *args {
+                    return Err(format!(
+                        "`{name}` is called with {args} argument(s) and declares {}",
+                        callee.params.len()
+                    ));
+                }
+                for (n, k) in callee.params.iter().rev() {
+                    match stack.pop() {
+                        Some(got) if got == *k => {}
+                        Some(got) => {
+                            return Err(format!(
+                                "`{name}`'s parameter `{n}` wants {} and is given {}",
+                                k.word(),
+                                got.word()
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "`{name}` is called with the stack empty where its \
+parameter `{n}` should be"
+                            ))
+                        }
+                    }
+                }
+                if let Some(k) = callee.returns {
+                    stack.push(k);
+                }
+            }
+            // WHAT A FUNCTION HANDS BACK IS CHECKED AGAINST WHAT IT
+            // DECLARED, here, because this is the walk that knows what the
+            // value on top of the stack IS. A function declaring a number
+            // and handing back a string is `ireturn` on a reference, which
+            // the JVM's verifier refuses to load - the good case - and a
+            // string printed as a number in CPython, which is not.
+            Op::ReturnValue => {
+                let want = returns.ok_or_else(|| {
+                    "a value is handed back by something that declares no result".to_string()
+                })?;
+                one(op, stack, want)?;
+            }
+            Op::Return | Op::Line(_) => {}
+            // A CLASS IS DECLARED ONCE AND ITS FIELDS ARE DISTINCT - G-46.
+            // Two fields of one name would be two `stobjbyname` against the
+            // same property, and the second value would win with nothing
+            // anywhere to say which.
+            Op::DefineClass { name, fields } => {
+                let mut shape: Vec<(String, Kind)> = Vec::new();
+                for (n, v) in fields {
+                    if shape.iter().any(|(m, _)| m == n) {
+                        return Err(format!(
+                            "`class {name}` declares the field `{n}` twice"
+                        ));
+                    }
+                    shape.push((n.clone(), v.kind()));
+                }
+                if shapes.classes.insert(name.clone(), shape).is_some() {
+                    return Err(format!("`class {name}` is declared twice"));
+                }
+            }
+            // AN INSTANCE GOES IN A LOCAL THAT HOLDS NOTHING ELSE. A name
+            // bound to a number here and to an object there is a local whose
+            // kind depends on the path, which is what every one of the three
+            // verifiers refuses - and this refuses it where the cause is
+            // still on the page.
+            Op::NewObjectInto { class, local } => {
+                if !shapes.classes.contains_key(class) {
+                    return Err(format!(
+                        "`new {class}` names a class this program does not declare"
+                    ));
+                }
+                if known.contains_key(local) {
+                    return Err(format!(
+                        "`{local}` already holds {} and is given an instance of \
+`{class}`. A local holds one kind of thing",
+                        known[local].word()
+                    ));
+                }
+                match shapes.objects.get(local) {
+                    Some(had) if had != class => {
+                        return Err(format!(
+                            "`{local}` holds an instance of `{had}` and is given one \
+of `{class}`"
+                        ))
+                    }
+                    _ => {
+                        shapes.objects.insert(local.clone(), class.clone());
+                    }
+                }
+            }
+            // AND READING A FIELD IS WHERE A NAME THAT IS NOT AN OBJECT, AND
+            // A FIELD THE CLASS HAS NOT GOT, ARE BOTH CAUGHT. On the Ark
+            // machine `ldobjbyname` of an absent property is `undefined` and
+            // the programme prints `undefined` - a wrong answer and not a
+            // refusal, which is the failure this register is about.
+            Op::LoadFieldOf { object, field } => {
+                let class = shapes.objects.get(object).ok_or_else(|| {
+                    format!("`{object}.{field}` reads a field of `{object}`, which holds no object")
+                })?;
+                let shape = &shapes.classes[class];
+                let k = shape
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, k)| *k)
+                    .ok_or_else(|| {
+                        format!(
+                            "`class {class}` has no field `{field}`. It has {}",
+                            if shape.is_empty() {
+                                "none".to_string()
+                            } else {
+                                shape
+                                    .iter()
+                                    .map(|(n, _)| n.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            }
+                        )
+                    })?;
+                stack.push(k);
+            }
         }
     }
     Ok(())
@@ -865,6 +1700,33 @@ pub enum RegOp {
     /// call behind it writes through a pointer. Everything else in this form
     /// names slots and lets the encoder load them.
     ReadInt { dst: Reg },
+    /// `dst` holds this double.
+    ///
+    /// EVERY VIRTUAL REGISTER IS AN EIGHT-BYTE FRAME SLOT ALREADY, so a
+    /// double needs no second register class and the allocator learns
+    /// nothing: what changes is which processor register the encoder loads it
+    /// into. An integer goes through a general-purpose register and a double
+    /// through an `%xmm`, and no instruction here mixes the two - the
+    /// conversions below are the only crossings, which is exactly what the
+    /// psABI says of `cvtsi2sd` and `cvttsd2si`.
+    Float { dst: Reg, value: f64 },
+    /// `dst = a + b`, as doubles.
+    AddF { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a - b`, as doubles.
+    SubF { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a * b`, as doubles.
+    MulF { dst: Reg, a: Reg, b: Reg },
+    /// `dst = a / b`, as doubles.
+    ///
+    /// NO TRAP, UNLIKE [`RegOp::Div`]. `divsd` by zero sets a flag and
+    /// produces an infinity; `idivq` by zero is #DE and the process dies.
+    /// Same spelling in the source, two different machines underneath, so the
+    /// two operations say so separately.
+    DivF { dst: Reg, a: Reg, b: Reg },
+    /// `dst` holds what `src` holds, as a double.
+    IntToFloat { dst: Reg, src: Reg },
+    /// `dst` holds what `src` holds, truncated toward zero.
+    FloatToInt { dst: Reg, src: Reg },
     /// `dst = a + b`, as integers.
     Add { dst: Reg, a: Reg, b: Reg },
     /// `dst = a - b`, as integers.
@@ -983,17 +1845,103 @@ pub enum RegOp {
     /// that it hands an object to a linker, and a call to something another
     /// object defines is the thing an object is for.
     Call { name: String, args: Vec<Reg> },
+    /// Call a function THIS UNIT DEFINES, with these registers as its
+    /// arguments in order, and keep its result in `dst`.
+    ///
+    /// TWO CALL OPERATIONS AND NOT ONE WITH AN OPTIONAL DESTINATION, and the
+    /// difference is what can be CHECKED rather than how the processor
+    /// encodes it - `call f` is the same instruction either way.
+    /// [`RegOp::Call`]'s name is external and unchecked on purpose: the
+    /// machine side's whole point is that it hands an object to a linker, and
+    /// nothing here can know what another object defines. This one names a
+    /// function in the same unit, so [`RegisterProgram::check`] can insist it
+    /// exists and that the argument count matches what it declares - and an
+    /// `Option<Reg>` on one operation would leave the checker unable to tell
+    /// "discard what `printf` returned", which is ordinary, from "the
+    /// destination was left out", which is a front end's bug.
+    CallHere { dst: Reg, name: String, args: Vec<Reg> },
     /// Leave the entry point with this status.
+    ///
+    /// AND NOT A FUNCTION'S RESULT, which is [`RegOp::ReturnValue`]. The two
+    /// are different operations because they are different contracts: this
+    /// one is what `main` hands the operating system, which takes the low
+    /// EIGHT BITS of it and nothing else, and that one is a value a caller in
+    /// this same program reads whole. A single operation would make
+    /// `return 3 + 4` from a function and `exit(7)` the same instruction, and
+    /// a function returning 256 would hand its caller a zero.
+    /// Leave the ADDRESS of the `len` registers starting at `base` in `dst`.
+    ///
+    /// THE STORAGE IS REGISTERS AND THERE IS NO ALLOCATION AT ALL. Every
+    /// virtual register of this form is an eight-byte frame slot, so an array
+    /// of two numbers is two adjacent slots and this operation takes their
+    /// address. Nothing is allocated, nothing is freed, and the limit is the
+    /// same sentence: an array cannot outlive the frame it was written in, so
+    /// nothing in this form hands one back or takes one as a parameter.
+    ///
+    /// THE SLOTS ARE FILLED BY ORDINARY WRITES BEFORE THIS RUNS, with
+    /// [`RegOp::Int`] or [`RegOp::Move`] into `base` upwards - which is why
+    /// `check` can insist every one of them has been written and why this
+    /// operation does not need to carry the values. One operation, one job.
+    Array { dst: Reg, base: Reg, len: usize },
+    /// `dst = base[at]`, where `base` holds an address an [`RegOp::Array`]
+    /// left and `at` is a CONSTANT.
+    ///
+    /// AN IMMEDIATE AND NOT A REGISTER, AND THAT IS THIS FORM'S BOUNDS CHECK.
+    /// `Array` says how long the array is, `check` knows which register holds
+    /// which array, so an index past the end is refused where it is written -
+    /// exactly, with no instruction emitted and no comparison at run time. A
+    /// computed index would need a test and somewhere to jump when it fails,
+    /// and this form has no trap, no panic and nothing to print: it would
+    /// either read the frame past the array - the wrong answer this whole
+    /// register shape is checked to avoid - or need a machine's whole
+    /// unwinding story. So it is not expressible, and the front ends that
+    /// lower to this refuse a computed index by name.
+    Index { dst: Reg, base: Reg, at: usize },
+    /// `base[at] = src`.
+    SetIndex { base: Reg, at: usize, src: Reg },
     Return { status: i32 },
+    /// Leave this function with the value `src` holds.
+    ReturnValue { src: Reg },
 }
 
-/// A program in the register form.
+/// One function of the register form.
+///
+/// THE ENTRY POINT IS NOT ONE OF THESE and that is the asymmetry below: it
+/// has a name the runtime demands and it leaves with a process status rather
+/// than a value, so [`RegisterProgram`] carries it inline and holds the rest
+/// in a list. [`RegisterProgram::parts`] hands every consumer the same shape
+/// anyway, so no encoder has to know about the difference.
+#[derive(Clone, Debug)]
+pub struct Func {
+    /// What a [`RegOp::CallHere`] names it by, and what the assembler emits.
+    pub name: String,
+    /// How many of the lowest-numbered virtual registers are its parameters.
+    ///
+    /// THE CALLER WRITES THEM, WHICH IS WHY THIS IS A COUNT AND NOT A LIST.
+    /// `v0` to `v{params-1}` hold the arguments when the body starts, so the
+    /// body reads them like any other written register - and
+    /// [`Func::check`] has to know that, or every parameter reads as a
+    /// register nothing has written.
+    pub params: u8,
+    /// The instructions, in order.
+    pub ops: Vec<RegOp>,
+}
+
+/// A program in the register form: an entry point, and the functions it is
+/// compiled beside.
 #[derive(Clone, Debug)]
 pub struct RegisterProgram {
     /// The entry point's name. `main`, for anything a C runtime starts.
     pub name: String,
-    /// The instructions, in order.
+    /// The entry point's instructions, in order.
     pub ops: Vec<RegOp>,
+    /// Every other function of the same unit.
+    ///
+    /// A LIST AND NOT A TREE: a function a function calls is not its child,
+    /// and nesting them would make the depth of the call graph into the depth
+    /// of the data structure. They are all in one unit and they can call each
+    /// other.
+    pub functions: Vec<Func>,
 }
 
 impl RegisterProgram {
@@ -1018,9 +1966,139 @@ impl RegisterProgram {
                 },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         }
     }
 
+    /// Every function of this unit, the entry point first.
+    ///
+    /// ONE SHAPE FOR EVERY CONSUMER. The entry point is carried inline
+    /// because its contract differs - a name the runtime demands, and a
+    /// process status rather than a value - and an encoder that had to know
+    /// that would have the asymmetry copied into it. So it is answered here,
+    /// once.
+    pub fn parts(&self) -> Vec<Func> {
+        let mut out = vec![Func {
+            name: self.name.clone(),
+            params: 0,
+            ops: self.ops.clone(),
+        }];
+        out.extend(self.functions.iter().cloned());
+        out
+    }
+
+    /// How many virtual registers the ENTRY POINT names.
+    ///
+    /// Per function and not per unit, because each one opens its own frame:
+    /// a unit's registers are not a pool its functions share.
+    pub fn registers(&self) -> usize {
+        self.parts()[0].registers()
+    }
+
+    /// Refuse a program no encoder should be asked to emit.
+    ///
+    /// Every function's own check, and then the two things only the unit can
+    /// answer: a call naming a function that is not here, and a call whose
+    /// argument count is not what the callee declares. BOTH WOULD LINK: an
+    /// unknown name becomes an undefined symbol the linker reports, which is
+    /// the good case, and a wrong argument count links CLEANLY and reads
+    /// whatever the register held - a program that runs and prints something.
+    pub fn check(&self) -> Result<(), String> {
+        let parts = self.parts();
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for f in &parts {
+            if !seen.insert(f.name.as_str()) {
+                return Err(format!(
+                    "two functions in this unit are called `{}`. The assembler \
+would emit the name twice and the linker would pick one",
+                    f.name
+                ));
+            }
+        }
+        for f in &parts {
+            f.check()?;
+            for o in &f.ops {
+                let (name, args) = match o {
+                    RegOp::CallHere { name, args, .. } => (name, args),
+                    _ => continue,
+                };
+                let callee = parts.iter().find(|g| &g.name == name).ok_or_else(|| {
+                    format!(
+                        "`{}` calls `{name}`, which this unit does not define. A \
+call to something outside it is `Call`, whose name the linker resolves",
+                        f.name
+                    )
+                })?;
+                if callee.params as usize != args.len() {
+                    return Err(format!(
+                        "`{}` calls `{name}` with {} argument(s) and `{name}` \
+declares {}. The call would link and read whatever the register held",
+                        f.name,
+                        args.len(),
+                        callee.params
+                    ));
+                }
+            }
+        }
+        // THE ENTRY POINT LEAVES WITH A STATUS AND A FUNCTION WITH A VALUE,
+        // and mixing them is refused by name rather than encoded. `main`'s
+        // status is truncated to eight bits by the operating system, so a
+        // function that returned 256 through it would hand its caller a zero.
+        if self.ops.iter().any(|o| matches!(o, RegOp::ReturnValue { .. })) {
+            return Err(format!(
+                "the entry point `{}` returns a value. What `main` hands back \
+is a process status - `Return` - and the operating system keeps eight bits of \
+it",
+                self.name
+            ));
+        }
+        for f in &self.functions {
+            if f.ops.iter().any(|o| matches!(o, RegOp::Return { .. })) {
+                return Err(format!(
+                    "`{}` leaves with a process status. Only the entry point \
+does that; a function hands its caller a value",
+                    f.name
+                ));
+            }
+            // A FUNCTION THAT RUNS OFF ITS END HANDS BACK WHATEVER `%rax`
+            // HELD, which is the result of the last call it made or the
+            // remains of its own arithmetic. Refused here rather than
+            // emitted, because it is a program that runs and prints
+            // something.
+            if !matches!(f.ops.last(), Some(RegOp::ReturnValue { .. })) {
+                return Err(format!(
+                    "`{}` does not end by returning a value. A function that \
+runs off its end hands its caller whatever the result register happened to \
+hold",
+                    f.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuse an index this form cannot prove is inside its array.
+fn bound(
+    lengths: &std::collections::BTreeMap<Reg, usize>,
+    base: Reg,
+    at: usize,
+    how: &str,
+) -> Result<(), String> {
+    let len = lengths.get(&base).ok_or_else(|| {
+        format!(
+            "v{base} is indexed and no `Array` has left an address there. An address this form did not compute is a number being used as one, and the slot it points at is whatever the frame holds"
+        )
+    })?;
+    if at >= *len {
+        return Err(format!(
+            "v{base}[{at}] is {how} and the array holds {len}. There is no bounds check on this machine and nothing to raise, so the program would {how} the frame past the array and run"
+        ));
+    }
+    Ok(())
+}
+
+impl Func {
     /// How many virtual registers the program names.
     ///
     /// The encoder needs this before it emits anything, because the frame it
@@ -1044,12 +2122,20 @@ impl RegisterProgram {
                 | RegOp::Lt { dst, a, b }
                 | RegOp::And { dst, a, b }
                 | RegOp::Or { dst, a, b }
-                | RegOp::Shl { dst, a, b } => {
+                | RegOp::Shl { dst, a, b }
+                | RegOp::AddF { dst, a, b }
+                | RegOp::SubF { dst, a, b }
+                | RegOp::MulF { dst, a, b }
+                | RegOp::DivF { dst, a, b } => {
                     seen(*dst);
                     seen(*a);
                     seen(*b);
                 }
-                RegOp::StrToInt { dst, src } | RegOp::Move { dst, src } => {
+                RegOp::Float { dst, .. } => seen(*dst),
+                RegOp::StrToInt { dst, src }
+                | RegOp::Move { dst, src }
+                | RegOp::IntToFloat { dst, src }
+                | RegOp::FloatToInt { dst, src } => {
                     seen(*dst);
                     seen(*src);
                 }
@@ -1058,11 +2144,39 @@ impl RegisterProgram {
                         seen(*a);
                     }
                 }
+                RegOp::CallHere { dst, args, .. } => {
+                    seen(*dst);
+                    for a in args {
+                        seen(*a);
+                    }
+                }
+                RegOp::ReturnValue { src } => seen(*src),
+                // EVERY SLOT OF THE RUN AND NOT JUST ITS FIRST. The frame has
+                // to hold the whole array, and a frame sized by `base` alone
+                // would put the second element where the next local goes.
+                RegOp::Array { dst, base, len } => {
+                    seen(*dst);
+                    for k in 0..*len {
+                        seen(base.saturating_add(k as Reg));
+                    }
+                }
+                RegOp::Index { dst, base, .. } => {
+                    seen(*dst);
+                    seen(*base);
+                }
+                RegOp::SetIndex { base, src, .. } => {
+                    seen(*base);
+                    seen(*src);
+                }
                 RegOp::JumpIfZero { cond, .. } => seen(*cond),
                 RegOp::Label(_) | RegOp::Jump { .. } | RegOp::Return { .. } => {}
             }
         }
-        (most + 1) as usize
+        // A PARAMETER NEEDS ITS SLOT WHETHER OR NOT THE BODY NAMES IT. The
+        // caller writes `v0` to `v{params-1}` before the body starts, so a
+        // frame sized only by what the body mentions would have the caller
+        // writing past the end of it.
+        (most + 1).max(self.params as i32) as usize
     }
 
     /// Refuse a program that reads a register nothing has written.
@@ -1153,11 +2267,26 @@ this check reasons about a loop entered at its top"
             !skips.iter().any(|&(k, t)| k < j && j < t && t <= i)
         };
         let mut writes: Vec<Vec<usize>> = vec![Vec::new(); self.registers()];
+        // HOW LONG EACH ARRAY IS, BY THE REGISTER THAT HOLDS ITS ADDRESS.
+        // This is what makes a constant index provable rather than checked at
+        // run time - see [`RegOp::Index`] for why there is nothing to check
+        // it with at run time.
+        let mut lengths: std::collections::BTreeMap<Reg, usize> =
+            std::collections::BTreeMap::new();
+        let params = self.params;
         let read = |r: Reg,
                     at: usize,
                     writes: &Vec<Vec<usize>>,
                     what: &str|
          -> Result<(), String> {
+            // A PARAMETER IS WRITTEN BY THE CALLER, BEFORE THE FIRST
+            // INSTRUCTION. There is no earlier index to record that at, and
+            // inventing one - a write at operation 0 - would still fail a
+            // read AT operation 0, which is where a one-line function reads
+            // its argument. So it is a rule rather than a bookkeeping entry.
+            if (r as usize) < params as usize {
+                return Ok(());
+            }
             let w = writes.get(r as usize).map(|v| v.as_slice()).unwrap_or(&[]);
             if w.is_empty() {
                 return Err(format!(
@@ -1210,6 +2339,19 @@ so the program runs and prints something"
                     read(*b, i, &writes, "a bitwise operation")?;
                     writes[*dst as usize].push(i);
                 }
+                RegOp::Float { dst, .. } => writes[*dst as usize].push(i),
+                RegOp::AddF { dst, a, b }
+                | RegOp::SubF { dst, a, b }
+                | RegOp::MulF { dst, a, b }
+                | RegOp::DivF { dst, a, b } => {
+                    read(*a, i, &writes, "a double arithmetic operation")?;
+                    read(*b, i, &writes, "a double arithmetic operation")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::IntToFloat { dst, src } | RegOp::FloatToInt { dst, src } => {
+                    read(*src, i, &writes, "a conversion between a number and a double")?;
+                    writes[*dst as usize].push(i);
+                }
                 RegOp::StrToInt { dst, src } => {
                     read(*src, i, &writes, "a conversion to a number")?;
                     writes[*dst as usize].push(i);
@@ -1221,10 +2363,43 @@ so the program runs and prints something"
                 RegOp::JumpIfZero { cond, .. } => {
                     read(*cond, i, &writes, "a conditional jump")?;
                 }
+                RegOp::Array { dst, base, len } => {
+                    if *len == 0 {
+                        return Err("an array of no numbers. The address would be the next local's slot, and an index into it would read that local"
+                            .into());
+                    }
+                    for k in 0..*len {
+                        let r = base.checked_add(k as Reg).ok_or_else(|| {
+                            format!("an array of {len} numbers from v{base} runs past v255")
+                        })?;
+                        read(r, i, &writes, "an array literal")?;
+                    }
+                    lengths.insert(*dst, *len);
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::Index { dst, base, at } => {
+                    read(*base, i, &writes, "an index")?;
+                    bound(&lengths, *base, *at, "read")?;
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::SetIndex { base, at, src } => {
+                    read(*base, i, &writes, "an indexed store")?;
+                    read(*src, i, &writes, "an indexed store")?;
+                    bound(&lengths, *base, *at, "written")?;
+                }
                 RegOp::Call { name, args } => {
                     for a in args {
                         read(*a, i, &writes, &format!("the call to `{name}`"))?;
                     }
+                }
+                RegOp::CallHere { dst, name, args } => {
+                    for a in args {
+                        read(*a, i, &writes, &format!("the call to `{name}`"))?;
+                    }
+                    writes[*dst as usize].push(i);
+                }
+                RegOp::ReturnValue { src } => {
+                    read(*src, i, &writes, "a return")?;
                 }
                 RegOp::Label(_) | RegOp::Jump { .. } | RegOp::Return { .. } => {}
             }
@@ -1276,11 +2451,11 @@ constant would pass the row"
     /// CPython reads past its own frame.
     #[test]
     fn an_unbalanced_program_is_refused_rather_than_measured() {
-        let p = StackProgram { name: "X".into(), ops: vec![Op::AddInt] };
+        let p = StackProgram { name: "X".into(), ops: vec![Op::AddInt], functions: Vec::new() };
         let e = p.depth().expect_err("pops an empty stack");
         assert!(e.contains("pops an empty stack"), "{e}");
 
-        let p = StackProgram { name: "X".into(), ops: vec![Op::Int(1)] };
+        let p = StackProgram { name: "X".into(), ops: vec![Op::Int(1)], functions: Vec::new() };
         let e = p.depth().expect_err("leaves a value behind");
         assert!(e.contains("still on the stack"), "{e}");
     }
@@ -1307,6 +2482,7 @@ constant would pass the row"
         let p = RegisterProgram {
             name: "main".into(),
             ops: vec![RegOp::Add { dst: 0, a: 1, b: 2 }],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("v1 was never written");
         assert!(e.contains("nothing has written"), "{e}");
@@ -1326,6 +2502,7 @@ constant would pass the row"
                     otherwise: vec![Op::Str("b".into()), Op::PrintLine],
                 },
             ],
+            functions: Vec::new(),
         };
         assert_eq!(balanced.depth().expect("both arms balance"), 1);
 
@@ -1338,6 +2515,7 @@ constant would pass the row"
                     otherwise: vec![],
                 },
             ],
+            functions: Vec::new(),
         };
         let e = lopsided.depth().expect_err("the then arm leaves one behind");
         assert!(e.contains("leave the stack"), "{e}");
@@ -1359,6 +2537,7 @@ constant would pass the row"
                     otherwise: vec![Op::Int(8), Op::Store("n".into())],
                 },
             ],
+            functions: Vec::new(),
         };
         assert_eq!(
             p.locals().expect("both kinds are determined"),
@@ -1379,6 +2558,7 @@ constant would pass the row"
                 Op::Str("a".into()),
                 Op::Store("x".into()),
             ],
+            functions: Vec::new(),
         };
         let e = p.locals().expect_err("one slot, two types");
         assert!(e.contains("cannot hold both"), "{e}");
@@ -1399,6 +2579,7 @@ constant would pass the row"
                     otherwise: vec![],
                 },
             ],
+            functions: Vec::new(),
         };
         assert_eq!(p.depth().expect("balances"), 2);
         p.locals().expect("the kinds work out");
@@ -1406,6 +2587,7 @@ constant would pass the row"
         let wrong = StackProgram {
             name: "T".into(),
             ops: vec![Op::Int(1), Op::Int(2), Op::EqStr, Op::Store("x".into())],
+            functions: Vec::new(),
         };
         let e = wrong.locals().expect_err("numbers are not strings");
         assert!(e.contains("wants a string"), "{e}");
@@ -1429,6 +2611,7 @@ constant would pass the row"
                 },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("v1 is written only when the jump is not taken");
         assert!(e.contains("a jump can skip"), "{e}");
@@ -1447,6 +2630,7 @@ constant would pass the row"
                 },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         ok.check().expect("written before the jump");
     }
@@ -1464,6 +2648,7 @@ constant would pass the row"
         let p = RegisterProgram {
             name: "main".into(),
             ops: vec![RegOp::Jump { to: 9 }, RegOp::Return { status: 0 }],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("no label 9");
         assert!(e.contains("does not have"), "{e}");
@@ -1493,6 +2678,7 @@ constant would pass the row"
                 RegOp::Call { name: "printf".into(), args: vec![6, 0] },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         p.check()
             .expect("the variable is written before the loop and again inside it");
@@ -1517,6 +2703,7 @@ constant would pass the row"
                 RegOp::Label(1),
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("v1 is read before anything writes it");
         assert!(e.contains("nothing has written"), "{e}");
@@ -1540,6 +2727,7 @@ constant would pass the row"
                 RegOp::Call { name: "printf".into(), args: vec![1] },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("the body can run zero times");
         assert!(e.contains("a jump can skip"), "{e}");
@@ -1563,6 +2751,7 @@ constant would pass the row"
                 RegOp::Jump { to: 0 },
                 RegOp::Return { status: 0 },
             ],
+            functions: Vec::new(),
         };
         let e = p.check().expect_err("the round can start in the middle");
         assert!(e.contains("past the top"), "{e}");
@@ -1589,6 +2778,7 @@ constant would pass the row"
                 Op::PrintLine,
                 Op::Return,
             ],
+            functions: Vec::new(),
         };
         // Two for the condition's operands, two for the body's, two for the
         // concatenation: the deepest is two.
@@ -1609,6 +2799,7 @@ constant would pass the row"
         let no_value = StackProgram {
             name: "T".into(),
             ops: vec![Op::While { cond: vec![], body: vec![] }],
+            functions: Vec::new(),
         };
         let e = no_value.depth().expect_err("nothing to test");
         assert!(e.contains("exactly one value"), "{e}");
@@ -1619,6 +2810,7 @@ constant would pass the row"
                 cond: vec![Op::Int(1)],
                 body: vec![Op::Int(2)],
             }],
+            functions: Vec::new(),
         };
         let e = grows.depth().expect_err("a round that grows the stack");
         assert!(e.contains("when the round began"), "{e}");
@@ -1629,6 +2821,7 @@ constant would pass the row"
                 cond: vec![Op::Str("x".into())],
                 body: vec![],
             }],
+            functions: Vec::new(),
         };
         let e = text.locals().expect_err("none of the machines branches on text");
         assert!(e.contains("the test wants"), "{e}");
@@ -1644,6 +2837,7 @@ constant would pass the row"
             let p = StackProgram {
                 name: "T".into(),
                 ops: vec![Op::Int(6), Op::Int(3), op.clone(), Op::Store("x".into())],
+                functions: Vec::new(),
             };
             assert_eq!(p.depth().expect("balances"), 2, "{op:?}");
             assert_eq!(
@@ -1658,6 +2852,7 @@ constant would pass the row"
             let wrong = StackProgram {
                 name: "T".into(),
                 ops: vec![Op::Str("a".into()), Op::Str("b".into()), op.clone()],
+                functions: Vec::new(),
             };
             let e = wrong.locals().expect_err("text is not a number");
             assert!(e.contains("wants a number"), "{op:?}: {e}");
@@ -1683,6 +2878,7 @@ constant would pass the row"
                 },
                 Op::Return,
             ],
+            functions: Vec::new(),
         };
         // Two for the comparison's operands, and the right side gets no
         // deeper than the two its own `and` needs.
@@ -1695,6 +2891,7 @@ constant would pass the row"
         let empty = StackProgram {
             name: "T".into(),
             ops: vec![Op::Int(1), Op::AndAlso { rhs: vec![] }, Op::Store("x".into())],
+            functions: Vec::new(),
         };
         let e = empty.depth().expect_err("nothing for the value to be");
         assert!(e.contains("exactly one value"), "{e}");
@@ -1708,6 +2905,7 @@ constant would pass the row"
                 Op::AndAlso { rhs: vec![Op::Int(1), Op::Int(2)] },
                 Op::Store("x".into()),
             ],
+            functions: Vec::new(),
         };
         let e = two.depth().expect_err("two values where one was wanted");
         assert!(e.contains("exactly one value"), "{e}");
@@ -1721,6 +2919,7 @@ constant would pass the row"
                 Op::AndAlso { rhs: vec![Op::Str("a".into())] },
                 Op::Store("x".into()),
             ],
+            functions: Vec::new(),
         };
         let e = text.locals().expect_err("none of the machines branches on text");
         assert!(e.contains("the test wants"), "{e}");
@@ -1746,6 +2945,7 @@ constant would pass the row"
                 Op::If { then: vec![], otherwise: vec![] },
                 Op::Return,
             ],
+            functions: Vec::new(),
         };
         p.depth().expect("balances");
         assert_eq!(
@@ -1787,7 +2987,7 @@ constant would pass the row"
                 RegOp::Call { name: "printf".into(), args: vec![0] },
                 RegOp::Return { status: 0 },
             ]);
-            RegisterProgram { name: "main".into(), ops: v }
+            RegisterProgram { name: "main".into(), ops: v, functions: Vec::new() }
         };
         ops(true)
             .check()
@@ -1821,7 +3021,7 @@ constant would pass the row"
                 },
             )
         }) {
-            let p = RegisterProgram { name: "main".into(), ops: vec![make.clone()] };
+            let p = RegisterProgram { name: "main".into(), ops: vec![make.clone()], functions: Vec::new() };
             let e = p.check().expect_err("v1 was never written");
             assert!(e.contains("nothing has written"), "{make:?}: {e}");
             assert!(e.contains(what), "{make:?} should be named {what}: {e}");
@@ -1871,4 +3071,130 @@ constant would pass the row"
             "two shapes that hand on to the same consumer would be one shape"
         );
     }
+
+    /// A TRY MAY NOT BEGIN WITH ANYTHING ON THE STACK, and the reason is the
+    /// three machines rather than this module's convenience: all of them
+    /// CLEAR the operand stack when they enter a handler. A `try` in the
+    /// middle of an expression would lose whatever was under it, with no
+    /// instruction anywhere to blame.
+    #[test]
+    fn a_try_inside_an_expression_is_refused_because_the_handler_clears_the_stack() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Str("librarian ".into()),
+                Op::Try {
+                    body: vec![Op::Int(7), Op::Store("n".into())],
+                    caught: Caught::DivideByZero,
+                    handler: vec![Op::Int(3), Op::Store("n".into())],
+                },
+                Op::PrintLine,
+                Op::Return,
+            ],
+            functions: Vec::new(),
+        };
+        let why = p.depth().err().expect("a try over a live operand is refused");
+        assert!(
+            why.contains("clear the operand stack"),
+            "the refusal does not say why: {why:?}"
+        );
+
+        // AND THE SAME TRY AT STATEMENT LEVEL IS FINE, which is the control:
+        // without it the assertion above would also pass on a module that
+        // refused every `try` there is.
+        let ok = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Try {
+                    body: vec![Op::Int(7), Op::Store("n".into())],
+                    caught: Caught::DivideByZero,
+                    handler: vec![Op::Int(3), Op::Store("n".into())],
+                },
+                Op::Load("n".into()),
+                Op::IntToStr,
+                Op::PrintLine,
+                Op::Return,
+            ],
+            functions: Vec::new(),
+        };
+        let depth = ok.depth().expect("a try at statement level balances");
+        assert!(
+            depth >= 1,
+            "the depth is {depth}, and every machine pushes the exception at \
+the handler - so one word is the floor even for a body that needs none"
+        );
+    }
+
+    /// A LOCAL FIRST STORED INSIDE A HANDLER STILL GETS A SLOT. Two of the
+    /// three encoders number their locals before they emit a byte, so a walk
+    /// that stopped at the outside of a `try` would leave one of them a name
+    /// it never numbered - a panic in the encoder, or worse a slot somebody
+    /// else is using.
+    #[test]
+    fn a_local_stored_only_in_a_handler_is_still_one_of_the_programs_locals() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Try {
+                    body: vec![Op::Int(7), Op::Int(0), Op::DivInt, Op::Store("a".into())],
+                    caught: Caught::DivideByZero,
+                    handler: vec![Op::Str("x".into()), Op::Store("b".into())],
+                },
+                Op::Return,
+            ],
+            functions: Vec::new(),
+        };
+        let locals = p.locals().expect("the kinds work out");
+        assert_eq!(
+            locals,
+            vec![("a".to_string(), Kind::Int), ("b".to_string(), Kind::Str)],
+            "a handler's own local is missing or mistyped"
+        );
+    }
+
+    /// A HANDLER THAT LEAVES SOMETHING BEHIND IS REFUSED, the same way a
+    /// branch's arm is: one `max_stack` is written for the whole method, and
+    /// a list that does not hand the stack back makes the figure right for
+    /// one input and wrong for another.
+    #[test]
+    fn a_handler_has_to_leave_the_stack_as_it_found_it() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![
+                Op::Try {
+                    body: vec![Op::Int(7), Op::Store("n".into())],
+                    caught: Caught::Any,
+                    handler: vec![Op::Int(3)],
+                },
+                Op::Return,
+            ],
+            functions: Vec::new(),
+        };
+        let why = p.depth().err().expect("an unbalanced handler is refused");
+        assert!(
+            why.contains("handler") && why.contains("leave it as they found it"),
+            "the refusal does not name the rule: {why:?}"
+        );
+    }
+
+    /// A THROW TAKES A STRING AND NOT A NUMBER. The operation promises an
+    /// error carrying a MESSAGE, and the three encoders each call a
+    /// constructor that takes one.
+    #[test]
+    fn a_throw_wants_the_message_it_promises() {
+        let p = StackProgram {
+            name: "m".into(),
+            ops: vec![Op::Int(7), Op::Throw],
+            functions: Vec::new(),
+        };
+        let why = p
+            .locals()
+            .err()
+            .expect("a throw of a number is refused");
+        assert!(
+            why.contains("Throw"),
+            "the refusal does not name the operation: {why:?}"
+        );
+    }
+
 }

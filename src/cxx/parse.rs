@@ -94,6 +94,12 @@ pub struct Parser<'a> {
     /// every parameter of every function was invisible inside it and the
     /// first body reported its own arguments as undeclared.
     last_params: Vec<Param>,
+    /// HOW DEEP THE RECURSION IS. G-58, and `crate::cc::parse::Parser::depth`
+    /// says what it is for at length: a recursive-descent parser killed by its
+    /// input has not read it. MEASURED on this parser: 2,000 nested
+    /// parentheses parse and 20,000 end the process with no message at all,
+    /// which is the same defect the C parser had, ten times further out.
+    depth: usize,
     /// Classes and enums DEFINED INSIDE A TYPE POSITION, waiting to be
     /// hoisted to where a declaration can hold them.
     ///
@@ -172,6 +178,7 @@ impl<'a> Parser<'a> {
         Parser {
             toks,
             i: 0,
+            depth: 0,
             src,
             types: vec![builtin],
             templates: std::collections::HashSet::new(),
@@ -967,6 +974,41 @@ impl<'a> Parser<'a> {
         self.at(n).is_punct("{") || self.at(n).is_punct(":")
     }
 
+    /// A TEMPLATE PARAMETER'S NAME, OR NO NAME AT ALL - G-13.
+    ///
+    /// `template<typename>` IS LEGAL AND IS WHAT LIBSTDC++ WRITES. A
+    /// parameter nothing refers to needs no name, and the library uses that
+    /// constantly: `bits/memoryfwd.h` opens with `template<typename>` for a
+    /// forward declaration whose definition names the parameter, and the
+    /// SFINAE idiom `template<typename, typename = void>` relies on it.
+    /// Requiring a name here stopped `<string>`, `<vector>`, `<map>`,
+    /// `<memory>` and `<algorithm>` on the first declaration they reach, with
+    /// `expected a name, found >` - a message about this compiler and not
+    /// about the header.
+    ///
+    /// THE NAME IS EMPTY RATHER THAN INVENTED. Substitution is by name
+    /// (`exprs::deduce` matches a written type against a list of them), so an
+    /// empty name can never be matched by anything on the page - which is
+    /// exactly the behaviour an unnamed parameter has. Inventing `__T0`
+    /// instead would put a name in scope that a header could also write.
+    fn tparam_name(&mut self) -> Result<String, Error> {
+        // `>`, `,` and `=` are the three things that can follow a parameter
+        // that has no name: the end of the list, the next parameter, and a
+        // default argument.
+        // `>>`, `>>=` and `>=` are among them because the lexer makes each of
+        // those ONE token and `close_angle` splits it - see there.
+        if self.peek().is_punct(">")
+            || self.peek().is_punct(">>")
+            || self.peek().is_punct(">>=")
+            || self.peek().is_punct(">=")
+            || self.peek().is_punct(",")
+            || self.peek().is_punct("=")
+        {
+            return Ok(String::new());
+        }
+        self.name()
+    }
+
     fn template_item(&mut self) -> Result<Vec<Item>, Error> {
         let loc = self.here();
         self.bump();
@@ -991,10 +1033,20 @@ impl<'a> Parser<'a> {
         // that a PARTIAL specialisation is. The partial form is refused
         // below, where the two can be told apart.
         if self.close_angle() {
-            if (self.peek().is_ident("class")
+            // A BODY IS NOT REQUIRED - G-13, measured 2026-12-06. This
+            // branch used to ask `class_ahead()`, which looks for a `{` or a
+            // `:`, so `template<> class allocator<void>;` - a specialisation
+            // DECLARED and defined elsewhere - fell through to the error
+            // below and was reported as a specialisation of a FUNCTION,
+            // which it is not. `bits/memoryfwd.h:67` is exactly that line,
+            // and it is what libstdc++ stops on now that the unnamed
+            // parameter two lines above it reads. The keyword is enough to
+            // tell a class specialisation from a function one, and
+            // `class_decl` already returns `forward: true` for a declaration
+            // with no body.
+            if self.peek().is_ident("class")
                 || self.peek().is_ident("struct")
-                || self.peek().is_ident("union"))
-                && self.class_ahead()
+                || self.peek().is_ident("union")
             {
                 let d = self.class_decl(Vec::new())?;
                 self.eat(";");
@@ -1016,7 +1068,7 @@ impl<'a> Parser<'a> {
         loop {
             // `class T`, `typename T`, and `int N` for a non-type parameter.
             if self.eat("class") || self.eat("typename") {
-                params.push(TParam { name: self.name()?, ty: None });
+                params.push(TParam { name: self.tparam_name()?, ty: None });
             } else {
                 // A NON-TYPE PARAMETER, AND ITS TYPE IS KEPT. It used to be
                 // read and dropped, on the grounds that only type parameters
@@ -1025,7 +1077,7 @@ impl<'a> Parser<'a> {
                 // sign to guess from and made every such mangled name
                 // differ from every other compiler's. See `ast::TParam`.
                 let t = self.type_expr()?;
-                params.push(TParam { name: self.name()?, ty: Some(t) });
+                params.push(TParam { name: self.tparam_name()?, ty: Some(t) });
             }
             if self.eat("=") {
                 // A default argument, read and dropped.
@@ -1042,10 +1094,21 @@ impl<'a> Parser<'a> {
         let saved = std::mem::replace(&mut self.tparams, names);
         self.tparams.extend(saved.clone());
         let out = (|| -> Result<Vec<Item>, Error> {
-            if (self.peek().is_ident("class")
+            // AND A FORWARD DECLARATION IS ONE - G-13, measured 2026-12-06.
+            // `class_ahead()` looks for a `{` or a `:`, so
+            // `template<typename, typename, typename> class basic_string;`
+            // was not read as a class template at all: it fell through to the
+            // function-template path below and the NAME WAS NEVER REGISTERED
+            // as a template. `stringfwd.h:77` then read
+            // `typedef basic_string<char> string;` with `<` as a less-than,
+            // and reported "a typedef needs a name" about a line that has
+            // one. A declaration without a body still says the name is a
+            // class template taking these parameters, which is the whole of
+            // what `self.templates` is for, and `class_decl` returns
+            // `forward: true` for it.
+            if self.peek().is_ident("class")
                 || self.peek().is_ident("struct")
-                || self.peek().is_ident("union"))
-                && self.class_ahead()
+                || self.peek().is_ident("union")
             {
                 let mut d = self.class_decl(params.clone())?;
                 d.tparams = params.clone();
@@ -1114,6 +1177,7 @@ impl<'a> Parser<'a> {
         let loc = self.here();
         let kw = self.bump();
         let is_union = kw.text == "union";
+        let is_class = kw.text == "class";
         // `class __attribute__((packed)) C { ... }` writes it between the
         // keyword and the tag, where it would otherwise be read as the tag.
         self.skip_attributes()?;
@@ -1157,6 +1221,7 @@ impl<'a> Parser<'a> {
             return Ok(ClassDecl {
                 name,
                 is_union,
+                is_class,
                 bases,
                 members: Vec::new(),
                 tparams,
@@ -1187,7 +1252,7 @@ impl<'a> Parser<'a> {
                     members.push(match it {
                         Item::Class(c) => Member::Class(c),
                         Item::Enum(e) => Member::Enum(e),
-                        _ => Member::Access,
+                        _ => Member::Access(Access::Public),
                     });
                 }
                 members.extend(got);
@@ -1209,19 +1274,24 @@ impl<'a> Parser<'a> {
         // writes eleven of them.
         self.pop_types_keeping();
         self.skip_attributes()?;
-        Ok(ClassDecl { name, is_union, bases, members, tparams, forward: false, spec, loc })
+        Ok(ClassDecl { name, is_union, is_class, bases, members, tparams, forward: false, spec, loc })
     }
 
     fn member(&mut self, owner: &str) -> Result<Vec<Member>, Error> {
         self.last_inline = false;
         self.skip_attributes()?;
         let loc = self.here();
-        // `public:` and friends.
+        // `public:` and friends. WHICH ONE IS KEPT - see `ast::Member`.
         for a in ["public", "private", "protected"] {
             if self.peek().is_ident(a) && self.at(1).is_punct(":") {
                 self.bump();
                 self.bump();
-                return Ok(vec![Member::Access]);
+                let which = match a {
+                    "public" => Access::Public,
+                    "protected" => Access::Protected,
+                    _ => Access::Private,
+                };
+                return Ok(vec![Member::Access(which)]);
             }
         }
         if self.peek().is_ident("static_assert") {
@@ -1430,7 +1500,7 @@ impl<'a> Parser<'a> {
                 Item::Class(c) => Member::Class(c),
                 Item::Enum(e) => Member::Enum(e),
                 Item::Alias { name, ty } => Member::Alias { name, ty },
-                _ => Member::Access,
+                _ => Member::Access(Access::Public),
             })
             .collect())
     }
@@ -2392,6 +2462,7 @@ impl<'a> Parser<'a> {
                         self.pending.push(Item::Class(ClassDecl {
                             name: first.name.clone(),
                             is_union: kw.text == "union",
+                            is_class: kw.text == "class",
                             bases: Vec::new(),
                             members: Vec::new(),
                             tparams: Vec::new(),
@@ -2607,6 +2678,13 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt(&mut self) -> Result<Stmt, Error> {
+        self.deeper()?;
+        let r = self.stmt_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn stmt_inner(&mut self) -> Result<Stmt, Error> {
         self.skip_attributes()?;
         let loc = self.here();
         if self.peek().is_punct("{") {
@@ -2877,7 +2955,8 @@ impl<'a> Parser<'a> {
         Ok(if out.len() == 1 {
             out.pop().unwrap()
         } else {
-            Stmt::Block(out)
+            // NOT A `Block`: see `ast::Stmt::Decls`.
+            Stmt::Decls(out)
         })
     }
 
@@ -3010,7 +3089,34 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    /// The ceiling, and the refusal that replaces the crash.
+    /// `crate::cc::parse::Parser::MAX_DEPTH` is the same number for the same
+    /// reason, and `crate::STACK` is the room it is measured against.
+    const MAX_DEPTH: usize = 1000;
+
+    fn deeper(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > Self::MAX_DEPTH {
+            let loc = self.here();
+            return Err(Error {
+                loc,
+                message: format!(
+                    "this file nests deeper than {} levels, which is as far as this compiler reads",
+                    Self::MAX_DEPTH
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn unary(&mut self) -> Result<Expr, Error> {
+        self.deeper()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr, Error> {
         let loc = self.here();
         for op in ["+", "-", "!", "~", "*", "&"] {
             if self.peek().is_punct(op) {
@@ -3396,9 +3502,107 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 
+    /// `[captures](params) mutable -> R { body }`.
+    ///
+    /// A `[` CAN START AN EXPRESSION, and only this one. C++ has no other
+    /// prefix `[`, which is why the introducer can be recognised from the
+    /// token alone with no speculation - unlike `(`, which may open a cast,
+    /// a parenthesis or a function-style conversion.
+    ///
+    /// The parser does no desugaring. It would have to invent a class name,
+    /// and the name has to be unique per enclosing FUNCTION, which the parser
+    /// does not know it is inside of; worse, `[=]` and `[&]` capture whatever
+    /// the body names AND the enclosing function owns, and the parser has no
+    /// symbol table to ask. Both of those are facts lowering has, so the
+    /// syntax is kept and `lower::lambda` builds the closure.
+    fn lambda(&mut self) -> Result<Expr, Error> {
+        let loc = self.here();
+        self.want("[")?;
+        let mut captures: Vec<Capture> = Vec::new();
+        let mut default = None;
+        let mut first = true;
+        while !self.eat("]") {
+            if !first {
+                self.want(",")?;
+            }
+            first = false;
+            let here = self.here();
+            // A DEFAULT IS ONLY THE FIRST ITEM, and `&` is a default only
+            // when nothing follows it: `[&]` is a default and `[&x]` is a
+            // by-reference capture of `x`.
+            if self.peek().is_punct("=") && captures.is_empty() && default.is_none() {
+                self.bump();
+                default = Some(CaptureDefault::Copy);
+                continue;
+            }
+            if self.peek().is_punct("&")
+                && (self.at(1).is_punct("]") || self.at(1).is_punct(","))
+                && captures.is_empty()
+                && default.is_none()
+            {
+                self.bump();
+                default = Some(CaptureDefault::Ref);
+                continue;
+            }
+            if self.peek().is_punct("...") {
+                return Err(err(here, "a pack expansion in a lambda capture list is not implemented"));
+            }
+            let by_ref = self.eat("&");
+            if self.peek().is_ident("this") {
+                self.bump();
+                captures.push(Capture { name: "this".into(), by_ref: false, is_this: true, loc: here });
+                continue;
+            }
+            let name = self.name()?;
+            // AN INIT-CAPTURE, `[n = x]`, names a NEW variable whose type
+            // comes from an initialiser. It is a different thing from a
+            // capture of `n` and refusing it by name is the only honest
+            // answer while it is not built.
+            if self.peek().is_punct("=") {
+                return Err(err(here, "an init-capture `[name = expr]` is not implemented"));
+            }
+            captures.push(Capture { name, by_ref, is_this: false, loc: here });
+        }
+        let (params, variadic) = if self.peek().is_punct("(") {
+            self.param_list()?
+        } else {
+            (Vec::new(), false)
+        };
+        let mutable = self.eat("mutable");
+        // `noexcept` and an attribute say nothing this compiler acts on.
+        self.eat("noexcept");
+        let ret = if self.eat("->") {
+            let base = self.type_expr()?;
+            let (_, t) = self.abstract_declarator(base)?;
+            Some(t)
+        } else {
+            None
+        };
+        if !self.peek().is_punct("{") {
+            return Err(err(self.here(), "a lambda needs a body"));
+        }
+        let body = self.block()?;
+        Ok(Expr {
+            kind: ExprKind::Lambda(Box::new(Lambda {
+                captures,
+                default,
+                params,
+                variadic,
+                ret,
+                body,
+                mutable,
+                loc,
+            })),
+            loc,
+        })
+    }
+
     fn primary(&mut self) -> Result<Expr, Error> {
         let t = self.peek().clone();
         let loc = t.loc;
+        if t.is_punct("[") {
+            return self.lambda();
+        }
         if t.is_punct("(") {
             self.bump();
             let e = self.expr()?;

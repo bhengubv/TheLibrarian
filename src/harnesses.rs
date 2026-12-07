@@ -603,7 +603,213 @@ pub const HARNESSES: &[Harness] = &[
         // AND SIX OF THE SEVEN FRONT ENDS' OLD LIMIT TESTS MOVED rather than
         // went: `!` is now read by Java, ArkTS, Kotlin and Python, so the
         // tests that named it foreign name a character that still is.
-        cases: 952,
+        // 953 SINCE THE SIX WRONG ANSWERS WERE FIXED, 2026-12-04. One more,
+        // and the reason it is only one is the point: of the six rows closed
+        // that day - G-49 to G-53 and G-56 - five are comparisons against
+        // g++, gcc or the .NET runtime, and the first four of those cannot be
+        // asked on Windows at all. They fail here as `UNASKED` and pass in
+        // the distro, which is the arrangement this row's `Needs` describes.
+        //
+        // THE ONE THAT COULD BE ASKED FOR FREE NOW IS. G-56's own probe is
+        // our answer against gcc's and there is no gcc here, so it failed as
+        // `UNASKED` while the defect it describes - the comma operator
+        // yielding an address where a value belongs - was visible in the
+        // assembly with no toolchain involved: `cc -S` is the whole pipeline
+        // except the assembler. A wrong answer that can be asked for nothing
+        // should not wait for a distro, so `cc::tests` asks it.
+        //
+        // 954 SINCE THE FIVE CHEAP REFUSALS WERE WORKED THROUGH, 2026-12-04.
+        // One more again, and the same reason runs through it: of G-15, G-44,
+        // G-58, G-39 and G-20, four have questions that need a distro - a
+        // real `make` to read our dependency rule, a real `gcc` to say how
+        // many errors a file has, a JVM and a CPython to run a long branch.
+        // The one that can be asked here is the shape of the rule itself,
+        // which is what `include` either reads or mis-reads, so `cc::tests`
+        // asks it: a backslash inside a path is Make's escape, and the rule
+        // that carried one was read under a name no file has.
+        //
+        // 959 SINCE FOUR OF THE NINE PRINCIPLES ROWS CLOSED, 2026-12-04. Five
+        // more: a cost model that separates a fixed cost from a per-byte one,
+        // a peak-memory figure on both hosts, and a position query - and these
+        // are rows cargo CAN ask, because none of them needs a toolchain. That
+        // is the first batch in a while where the register and this suite
+        // moved together.
+        // STILL 959 AFTER THE 2026-12-04 EVENING BATCH, and that is worth
+        // saying rather than leaving as an unchanged number. G-37, G-57 and
+        // G-14 closed, and G-41 narrowed, with NO new case: every one of them
+        // already had a failing test in `src/missing/` asking the right
+        // question, so what changed is that three of those tests now pass and
+        // each of them got STRICTER on the way through. G-37's asks for both
+        // of the control's warnings and for silence on the two the control
+        // declines to give; G-14's asks both forms an event is written in;
+        // G-41's list still holds `libm.so`, because a path that is not there
+        // is refused for being a missing file rather than for being an input
+        // too many, which is the right refusal. A row that closes without the
+        // suite growing is the suite having been right in advance.
+        //
+        // 960 SINCE ONE MORE WAS ADDED, on 2026-12-05, and it is a REFUSAL
+        // rather than a claim: C++ aggregate initialisation landed - `S s{3,
+        // 4}` on a class with no constructor, which used to be refused as "no
+        // constructor of `S` takes 2 argument(s)" and blamed the program for
+        // the one thing it did not do - and it goes as far as a scalar tail. A
+        // member the brace does not reach and that is a CLASS would have to be
+        // value-initialised, which is not done, so `cxx::mod`'s register
+        // gained an entry and that entry needs a case proving a program can
+        // still reach it. The number moving without a reason beside it is how
+        // a suite quietly loses questions.
+        //
+        // 967 SINCE G-31 CLOSED, on 2026-12-05, and SEVEN of the eight new
+        // cases are refusals. That is the shape of a row closing honestly:
+        // lambdas and multiple inheritance both landed, and what is left of
+        // each is narrow and named - a capture of `this`, an init-capture, a
+        // capture pack, an array captured by copy, a lambda returning a
+        // lambda, a polymorphic base written after a plain one, and one
+        // function overriding virtuals in two bases. Each needs a case
+        // proving a program still reaches its message, because a refusal that
+        // stops firing tells the next reader their correct program is wrong.
+        // The eighth replaced `multiple_inheritance_is_refused`, which could
+        // no longer be true of a compiler that implements it.
+        //
+        // 978 SINCE G-32 CLOSED, on 2026-12-05, and these eleven are the
+        // other shape: four of them guard a WRONG ANSWER that the row's work
+        // uncovered rather than a refusal. `int p = 3, q = 4;` declared
+        // neither name; a base class's field was invisible by its own name
+        // inside a derived method; `override` was parsed and dropped, so
+        // `B b = new D(); b.V()` ran B's body; and a class's base list was
+        // parsed and dropped entirely. Each of those compiled and ran before,
+        // which is why a case for it is worth more than one for a message.
+        // Three are refusals that have to keep firing - a brace initialiser
+        // without an array type, a LINQ selector, two base classes - and one
+        // names the `using System.Linq;` a missing extension method needs,
+        // because "not a member" sent the reader to look at the array.
+        //
+        // 981 SINCE G-45 CLOSED, later the same day, and the three are all in
+        // `crate::classfile`: a `full_frame`'s offset_delta is its own offset
+        // the first time and the gap MINUS ONE after it, a trailing undefined
+        // local is left off rather than written as `top`, and a reference in a
+        // frame names a class that is in the constant pool. Each of those
+        // writes a table the JVM LOADS when it is wrong - the verifier reads
+        // the frame it was given and refuses the method for a state it was
+        // told about, so the message names a slot and not the mistake.
+        //
+        // 987 SINCE G-36 CLOSED on 2026-12-05, and all six are in
+        // `crate::cc::dwarf`: a DIE's values are the forms its abbreviation
+        // declares, every `ref4` points at the start of a DIE and not into
+        // the middle of one, a signed LEB's computed length is the length it
+        // encodes to, an array's bound is its last index and not its length,
+        // a struct that points at itself terminates, and a rendered unit has
+        // the four sections and the whole abbreviation table. The first of
+        // those is the failure the module exists to make impossible: a DIE
+        // whose shape disagrees with its abbreviation produces a section that
+        // READS, which `readelf` prints without complaint, and describes
+        // something else.
+        //
+        // AND 1000 SINCE G-21 CLOSED the same day, which is thirteen more
+        // across six modules: the stack form refuses a `try` over a live
+        // operand and insists both of its lists balance, `crate::jvm` writes
+        // the exception table entry and the frame at the handler and no
+        // `return` after an `athrow`, `crate::pycode`'s exception-table
+        // varint reproduces the bytes a real compile wrote, `crate::arkbc`
+        // refuses the arithmetic kind by name on a machine that has no such
+        // fault, and each of the four front ends is held to its OWN
+        // language's clause - `catch (Exception e)` accepted in Python and
+        // refused on the JVM, which is right both times.
+        //
+        // AND 1008 SINCE G-42 CLOSED on 2026-12-05, which is eight more in
+        // crate::coff: the marker a short-import member carries is its SECOND
+        // sixteen-bit word, an ordinal import and a data import are read as
+        // what they are, the lookup table and the address table are built
+        // from ONE order because the loader walks them in step, an ordinal
+        // cell has the top bit set and puts no name in the image, an object
+        // calling into a DLL gets a six-byte thunk whose displacement reaches
+        // its slot, a data import called by its own name is refused, a line of
+        // nothing but libraries is not a link, and `.idata` makes three
+        // sections - exactly one 0x200 block of headers, with nothing spare.
+        //
+        // AND A 1009TH, WHICH EIGHT ROWS OF tools/gaps.sh PAID FOR OVER TWO
+        // RUNS: whether a PE link is in play is read from the OBJECTS, and an
+        // ELF link from a Windows process still goes to the toolchain.
+        // Forking on the host alone opened seven closed rows - the Windows
+        // binary cross-compiles through a distro's assembler, so it handed
+        // ELF objects to the PE writer and they answered `machine 0x457f`,
+        // which is an ELF magic read as a COFF machine field. Forking on the
+        // format alone opened one, because `OwnLinker` opens the platform's
+        // startup files itself and from Windows those are across the
+        // boundary: `libm.so.6: The system cannot find the path specified`.
+        // AND EIGHTEEN MORE FOR THE ASSEMBLER ITSELF, which is 1027. Eleven are
+        // the measurements that do not need a control on the PATH: that a
+        // branch close by is two bytes and a distant one five, that relaxing
+        // one branch is what lets the next one relax, that the direction of
+        // an SSE move is a whole byte of opcode, that the prefix telling four
+        // identical opcodes apart IS the precision, that a prefix on a line of
+        // its own binds to the instruction under it, that two instructions on
+        // one line are both encoded, that the object says ET_REL and x86-64
+        // and has no entry point, that a name nothing defines goes in
+        // undefined, that a rip-relative reference leaves zeros and an addend
+        // of minus four, that a mnemonic, a register and a directive outside
+        // the set are each refused BY NAME, and that a value too wide for
+        // four bytes takes the ten-byte load without being told to.
+        //
+        // FOUR THAT THE CONTROL'S BYTES FOUND AND NOTHING ELSE WOULD HAVE:
+        // `movq` is two instructions and the registers decide which,
+        // a call to a GLOBAL in this same section keeps its relocation, the
+        // operand-size prefix comes before `lock` and not after it, and a
+        // pc-relative reference to a local label is resolved here. Every one
+        // of the four was a program that RAN.
+        //
+        // AND THREE MORE THAT ONLY RUNNING THE PROGRAM FOUND, which is 1027:
+        // `.bss` was left out of every object because its bytes are empty by
+        // definition, so a `static int m[4096]` had no storage and its symbol
+        // fell into `.text` - bench2 SEGFAULTED with a `.text` byte-identical
+        // to the control's; the `.bss` header then said size zero for the
+        // same reason; `.loc` and `.file` were refused, which took a closed
+        // row (G-36) from `gdb` stopping at dbg.c:15 to `cc -c -g refused the
+        // program`; and a difference of two labels is a constant this has to
+        // work out, because the format cannot ask the linker to subtract.
+        //
+        // AND NINE MORE WITH G-17, WHICH IS 1036 - the register allocator,
+        // and four of the nine are assembler cases the allocator's output
+        // needed. FOUR ON THE ASSEMBLER: a relocation suffix names the
+        // relocation and is not part of the symbol (`@PLT` had survived only
+        // because GNU ld strips it back off as a courtesy, and `@GOTPCREL`
+        // failed four `check.sh` cases outright), a suffix outside the set is
+        // refused BY NAME, the stack note is written even though it has no
+        // bytes (its absence is what gives a program an executable stack),
+        // and a widening with a REGISTER source is a different encoding from
+        // one with a memory source - a form this compiler had never emitted
+        // until locals lived in registers.
+        //
+        // FIVE ON THE ALLOCATOR: a local whose address is never taken lives
+        // in a register, one whose address IS taken keeps its frame slot, an
+        // odd number of saves is padded at BOTH ends (the epilogue's half was
+        // missing and 120 of the 423 `check.sh` cases segfaulted, because
+        // `ret` took the pad for the return address), a function containing
+        // inline assembly promotes nothing, and a stack-passed parameter is
+        // found past the saved registers rather than at a constant 16 - the
+        // last of which fifteen `check.sh` cases caught by reading the word
+        // next to the one they wanted and returning a plausible wrong number.
+        //
+        // AND THREE MORE FOR THE FRAME INFORMATION, WHICH IS 1039. G-17's
+        // prologue is what exposed it: the `.cfi_` directives this compiler
+        // writes in EVERY function were read and DROPPED by our own
+        // assembler, so no `.eh_frame` was written and an unwinder had
+        // nothing to walk. gdb coped by assuming the CFA is `%rbp + 16`,
+        // which held for every prologue this compiler had ever written -
+        // and the moment one saved a register before `push %rbp`, gdb read
+        // a `double` as the return address and printed a struct out of the
+        // wrong slots. The three are: the directives become the frame
+        // description the control writes, byte for byte; a frame is
+        // relocated against the SECTION rather than the interposable global
+        // name of the function it describes; and a function that can catch
+        // names its personality and its exception table in the frame.
+        //
+        // 1,084 ON 2026-12-06, counted from the run rather than carried
+        // forward: 1,055 passed and 29 failed, and every one of the 29 is a
+        // `missing::` row - eleven of them rows that are open, eighteen of
+        // them rows the shell suite closes but the in-process test cannot,
+        // because linking an ELF needs the host's startup files across the
+        // WSL boundary.
+        cases: 1084,
     },
     // EVERY GAP THIS COMPILER HAS, AS ONE QUESTION EACH.
     //
@@ -628,6 +834,34 @@ pub const HARNESSES: &[Harness] = &[
         asks: "every gap in docs/GAPS.md, asked as a command, so that a gap closing is an answer changing",
         needs: Needs::PosixToolchain,
         cases: crate::gaps::GAPS.len(),
+    },
+    // A SUITE NOBODY HERE WROTE, which is the one thing no other row in this
+    // table is. Every count above is this tree agreeing with questions this
+    // tree thought to ask; three rows compile files other people wrote, and
+    // compiling somebody else's source is not running somebody else's SUITE -
+    // the pass or fail there is still ours to declare. libuv's suite brings
+    // its own verdict: 189 test sources, a TAP plan of its own, and a runner
+    // written by other people over a library of 36 more C files, all of it in
+    // the reference corpus already so nothing is downloaded.
+    //
+    // TWO QUESTIONS, AND BOTH OF THEM ARE ABOUT THE CONTROL. The control
+    // builds and runs the same suite with the same flags in the same run, and
+    // its own number is NOT zero: on this machine 52 of its 545 cases fail on
+    // a pipe bind over DrvFs, udp binds and /proc readings, which are the
+    // host's limits and not a compiler's. A gate demanding zero would be a
+    // gate nothing passes and would say nothing about us. So the two
+    // questions are: every file the control compiled, we compile; every case
+    // the control passed, we pass.
+    //
+    // POSIX-TOOLCHAIN AND A NATIVE BUILD BOTH. libuv on a POSIX host is POSIX
+    // source, and `tools/native.sh` says why an ELF link from a Windows
+    // process would make this suite a measurement of gcc.
+    Harness {
+        name: "outside",
+        runs: "tools/outside.sh",
+        asks: "libuv's own test suite, built and run by this compiler, against the control's own result on the same machine",
+        needs: Needs::PosixToolchain,
+        cases: 2,
     },
     Harness {
         name: "collection",
@@ -682,7 +916,38 @@ and two are reached through a batch file",
         runs: "src/cc/check.sh",
         asks: "C programs compiled AND RUN, against what the control compiler does with them",
         needs: Needs::PosixToolchain,
-        cases: 394,
+        // 450 SINCE libuv'S OWN SUITE WAS RUN. Three of these cases are
+        // three defects it found that 447 programs written here never did:
+        // a non-ASCII byte in a string literal written twice, the character
+        // constant that moved when that was fixed, and a tentative
+        // definition after an `extern` declaration emitting nothing.
+        cases: 450,
+    },
+    Harness {
+        name: "check-aarch64",
+        runs: "src/cc/check64.sh",
+        asks: "the same C programs compiled by the OTHER code generator, assembled and linked by the cross toolchain, and RUN under qemu against aarch64-linux-gnu-gcc",
+        // THE SAME REQUIREMENT AS `check` AND NOT A LIGHTER ONE, which is
+        // what this variant buys and the reason it is not `OwnCheck`. This
+        // suite reaches our binary the same way, through the same crossing,
+        // and `tools/all.sh` hands a `posix-toolchain` row the `L` and `W`
+        // the script reads - an `own-check` row is invoked with `BIN` and
+        // `WORK` instead, so declaring the lighter requirement would have run
+        // the suite with no binary to test and no work directory to test it
+        // in. TWO THINGS MORE THAN `check` NEEDS, and they are the suite's
+        // own to check: a compiler for an architecture this machine is not,
+        // and an emulator to run what it builds. `src/cc/check.sh` aborts
+        // naming whichever is missing, so the row goes RED with the name in
+        // its log rather than UNASKED - which is the right colour, because a
+        // requirement nobody installed is not a question nobody asked.
+        needs: Needs::PosixToolchain,
+        // FEWER THAN THE x86-64 ROW ASKS, and the difference is the CONTROL
+        // rather than this compiler: `check` and `reject` both SKIP a case
+        // the control disagrees with the premise of, and a cross `gcc`
+        // rejects a handful the host one accepts. A skipped case measures
+        // nothing, so it is not in `asked` - which is why this number is not
+        // 450 and must not be written as though it were.
+        cases: 436,
     },
     Harness {
         name: "classifier",
@@ -783,6 +1048,10 @@ finding and not a typo",
 one, sourced by declared.sh which asks whether their verdicts are right and by \
 efficiency.sh which asks what they cost - one table, two harnesses, for the same \
 reason patterns.sh is one table",
+    },
+    Helper {
+        path: "tools/native.sh",
+        is_not_a_suite_because: "the path of a Linux-native build of this compiler, or nothing - and it deliberately does not MAKE one: crate::linker sends an ELF link to our own linker on a Linux host and to the toolchain from anywhere else, so a row about our linker asked through the Windows binary is answered by gcc. It finds the binary that can answer and prints the one command that makes one when there is none",
     },
     Helper {
         path: "tools/cc-via-wsl.sh",

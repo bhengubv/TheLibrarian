@@ -80,11 +80,105 @@ const ARGSF: [&str; 8] =
 const RETI: [&str; 2] = ["%rax", "%rdx"];
 const RETF: [&str; 2] = ["%xmm0", "%xmm1"];
 
+/// WHICH HARDENING THE COMMAND LINE ASKED FOR - G-38.
+///
+/// Two flags and not one bool, because they are two different mechanisms
+/// that happen to be spelled near each other. `-fstack-protector*` puts ONE
+/// word at the top of the frame and reads it from `%fs:40`, which is where
+/// glibc keeps the per-thread guard, and a mismatch calls
+/// `__stack_chk_fail`: it catches an overflow that reaches the saved
+/// registers and nothing nearer. `-fsanitize=address` puts a RED ZONE above
+/// every array in the frame and checks it on the way out, which catches an
+/// overflow of that array whether or not anything else is above it.
+///
+/// WHAT NEITHER OF THEM IS. This is not AddressSanitizer: there is no shadow
+/// memory, no instrumented allocator, no poisoning of freed storage and no
+/// check at the point of the store, so a heap overflow, a use-after-free, an
+/// overflow of a global and a read past an array are all invisible here, and
+/// the report comes when the function RETURNS rather than when the write
+/// happens. It is the stack half of what the flag names, honestly reported
+/// as such by the message it prints, and `docs/GAPS.md` says so under G-38.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Harden {
+    /// `-fstack-protector`, `-fstack-protector-all` or `-strong`: one guard
+    /// word, read from `%fs:40` and checked before the epilogue.
+    pub guard: bool,
+    /// `-fsanitize=address`: sixteen bytes of magic above every array.
+    pub redzones: bool,
+}
+
+/// The byte a red zone is filled with, repeated. AddressSanitizer writes
+/// 0xf1 into the red zone before a stack frame, and the same byte is used
+/// here so that anyone reading a core dump of a program this compiler built
+/// finds the pattern they already know.
+const REDZONE_BYTE: u8 = 0xf1;
+
+/// How many bytes of red zone go above each array. Sixteen keeps the frame's
+/// 16-byte alignment intact, so no local below it moves to a worse offset
+/// than it would have had, and it is wide enough that a write of a long or a
+/// double just past the end lands inside rather than over.
+const REDZONE: i64 = 16;
+
+/// What a red zone failure says. ONE LINE AND NO ADDRESSES, because the
+/// check is at the end of the function and the address of the write is gone
+/// by then: printing one would be printing the red zone's own address as
+/// though it were the program's mistake. The second half of the line says
+/// which mechanism found it, so nobody reads the first half as a shadow-
+/// memory sanitizer catching the store.
+const HARDMSG: &str =
+    "ERROR: AddressSanitizer: stack-buffer-overflow (librarian red zone, checked on return)
+";
+
+/// The red zone pattern as a four-byte immediate, signed, because that is
+/// what `movl $imm, mem` takes and 0xf1f1f1f1 does not fit in a positive
+/// one. The same bytes either way.
+fn redzone_word() -> i32 {
+    i32::from_le_bytes([REDZONE_BYTE; 4])
+}
+
 pub struct Gen<'a> {
     out: String,
     types: &'a Types,
     src: &'a Sources,
     label: usize,
+    /// WHETHER `-g` WAS GIVEN, which is the one flag in this compiler that
+    /// changes the output and is therefore declared rather than inferred. See
+    /// `crate::cc::driver::Options::debug`.
+    dbg: bool,
+    /// Which hardening was asked for. See [`Harden`].
+    harden: Harden,
+    /// WHAT `-O` ASKED FOR, as a level and not a bag of switches.
+    ///
+    /// Two things in this compiler read it and they read it at different
+    /// times: `cc::peephole` runs over the finished text when the level is
+    /// above zero, and `cc::vector` - G-29 - decides inside this generator
+    /// whether a loop may be vectorised. The second one cannot be a pass over
+    /// the text, because a vector loop is new control flow and a peephole over
+    /// assembly has no way to prove the aliasing question it rests on.
+    opt: u8,
+
+    /// Whether any function emitted a red zone report, so the message it
+    /// names is written into `.rodata` once and only when something refers
+    /// to it.
+    hardmsg: bool,
+    /// The debug information for this unit, built as the functions are
+    /// emitted and rendered after them. Empty and unrendered when `dbg` is
+    /// false, which costs one unused allocation and keeps every `if` in this
+    /// file to one place.
+    dw: super::dwarf::Unit,
+    /// The files named in `.file` directives, in the order they were named.
+    /// The index plus one is the number a `.loc` uses, because DWARF 4's file
+    /// table counts from one.
+    files: Vec<u32>,
+    /// How many functions have been emitted, which is where `.LFB` and `.LFE`
+    /// get their numbers.
+    funcs: usize,
+    /// WHETHER ANY FUNCTION WENT INTO A SECTION OF ITS OWN.
+    ///
+    /// A `comdat` function is not in `.text`, so the unit's code is not one
+    /// range and `DW_AT_low_pc`/`DW_AT_high_pc` on the unit would be a claim
+    /// about where the rest of it lives. See `dwarf::Unit::span`.
+    scattered: bool,
     /// The innermost loop's continue and break labels, for `continue` and
     /// `break`. A switch pushes only a break label, which is why these are two
     /// stacks and not one.
@@ -221,7 +315,7 @@ fn alloca_in(s: &Stmt) -> bool {
 /// of the array is refused too.
 fn jumps_in(s: &Stmt) -> bool {
     match s {
-        Stmt::Goto(_) | Stmt::Switch(..) | Stmt::Case(..) | Stmt::Default(..) => true,
+        Stmt::Goto(..) | Stmt::Switch(..) | Stmt::Case(..) | Stmt::Default(..) => true,
         Stmt::Block(v) => v.iter().any(jumps_in),
         Stmt::If(_, a, b) => jumps_in(a) || b.as_deref().map(jumps_in).unwrap_or(false),
         Stmt::While(_, b) | Stmt::DoWhile(b, _) => jumps_in(b),
@@ -282,6 +376,466 @@ fn marks_needed(s: &Stmt) -> usize {
 /// See the comment at the call site. The answer is deliberately too large
 /// wherever it is unsure: an extra function in an object is bytes, and a
 /// missing one is a link failure.
+/// THE FIVE CALLEE-SAVED REGISTERS A LOCAL CAN LIVE IN, and the names of each
+/// width.
+///
+/// CALLEE-SAVED IS THE WHOLE DESIGN, not a detail. A local given a
+/// caller-saved register would have to be spilled round every call in the
+/// function, which needs liveness information this compiler does not compute;
+/// a local given a callee-saved one survives every call by the ABI's own
+/// promise, so one register for the whole function is correct with no analysis
+/// at all. The price is a push and a pop per register used and that it runs
+/// out after five - honest costs rather than wrong code.
+///
+/// NOTHING ELSE IN THIS FILE TOUCHES THEM. `asm` refuses the `b` constraint by
+/// name because %rbx is callee-saved, it allocates `r` operands from a pool of
+/// caller-saved registers, and `promote` refuses a function containing inline
+/// assembly outright - so nothing else can be holding one of these.
+const SAVED64: [&str; 5] = ["%rbx", "%r12", "%r13", "%r14", "%r15"];
+const SAVED32: [&str; 5] = ["%ebx", "%r12d", "%r13d", "%r14d", "%r15d"];
+const SAVED16: [&str; 5] = ["%bx", "%r12w", "%r13w", "%r14w", "%r15w"];
+const SAVED8: [&str; 5] = ["%bl", "%r12b", "%r13b", "%r14b", "%r15b"];
+
+/// Their DWARF numbers, for `-g`: rbx is 3 and r12 through r15 are 12 through
+/// 15. See `dwarf::OP_REG0`, which says why this is not the encoding order.
+const SAVED_DW: [u8; 5] = [3, 12, 13, 14, 15];
+
+/// One of the five at the width a type needs.
+fn saved_at(r: usize, size: u64) -> &'static str {
+    match size {
+        1 => SAVED8[r],
+        2 => SAVED16[r],
+        4 => SAVED32[r],
+        _ => SAVED64[r],
+    }
+}
+
+/// WHICH LOCALS GET A REGISTER INSTEAD OF A FRAME SLOT - G-17.
+///
+/// The row this closes read "no register allocator: every virtual register
+/// gets eight bytes in the frame and the machine registers are scratch - five
+/// frame references for a two-argument function". This is the allocator. It
+/// promotes rather than colours: no interference graph and no liveness,
+/// because a callee-saved register held for a whole function needs neither.
+///
+/// WHAT MAKES IT SOUND IS ONE LOCAL RULE. Every access to a local in this
+/// compiler goes through `addr`, which produces the local's ADDRESS, and a
+/// local in a register has no address. There are exactly three places where a
+/// `Local` node's parent consumes it WITHOUT needing that address, because
+/// `expr` has a register path for each: `Load(Local)`, the left side of
+/// `Assign(Local, _)`, and the place of `PostIncDec(Local, _)`. A `Local` in
+/// any other position - under `&`, as the base of a member access, bare as an
+/// array's value, as an `asm` operand, inside a `va_list` - reaches `addr`.
+/// So the rule is: A LOCAL IS PROMOTABLE WHEN EVERY ONE OF ITS NODES HAS ONE
+/// OF THOSE THREE PARENTS, and this walk marks every local that has a node
+/// anywhere else.
+///
+/// `addr` RETURNS AN ERROR if it is ever handed a promoted local, so the two
+/// halves cannot drift apart in silence: a shape this walk thinks safe and
+/// `expr` does not would refuse the program rather than miscompile it. That
+/// backstop is why the matches below are exhaustive with no wildcard: a new
+/// `ExprKind` breaks the build here instead of quietly becoming a position
+/// this walk has never heard of.
+///
+/// WHAT IS REFUSED FOR THE WHOLE FUNCTION, and why it is not per-local:
+///
+/// * INLINE ASSEMBLY anywhere in it. A clobber list can name `r12`, and a
+///   local held there would be destroyed by a statement that said so.
+/// * A `try` OR A `throw` anywhere in it. A landing pad is entered from the
+///   unwinder, which restores callee-saved registers by reading this frame's
+///   CFI - and the extra pushes would have to be described there first.
+///
+/// Neither hazard is tied to a particular name, so neither can be answered by
+/// marking one.
+fn promote(types: &Types, f: &Function, plan: &[Slot]) -> Vec<Option<usize>> {
+    let none = vec![None; f.locals.len()];
+    let (has_try, has_throw) = eh_in(&f.body);
+    if has_try || has_throw || f.body.iter().any(asm_in) {
+        return none;
+    }
+    // THE TYPE AND THE STORAGE FIRST. A register holds one scalar of one, two,
+    // four or eight bytes; a struct, an array, a float and a variable-length
+    // array each need memory for reasons of their own, and `_Alignas` past
+    // eight is a request about an address.
+    let mut ok: Vec<bool> = f
+        .locals
+        .iter()
+        .map(|l| {
+            l.vla_size.is_none()
+                && matches!(
+                    types.kind(l.ty),
+                    TyKind::Int(..) | TyKind::Ptr(_) | TyKind::Enum(_)
+                )
+                && matches!(types.size_of(l.ty), 1 | 2 | 4 | 8)
+                && l.align.unwrap_or(1) <= 8
+        })
+        .collect();
+    // A PARAMETER THAT ARRIVED ON THE STACK IS ALREADY WHERE IT IS. Its slot
+    // is the caller's, at a POSITIVE offset from %rbp, so promoting it would
+    // buy a load in the prologue and save nothing: the frame traffic this row
+    // is about is this compiler's own slots below %rbp.
+    for (i, s) in plan.iter().enumerate().take(f.params.min(plan.len())) {
+        if matches!(s, Slot::Stack(..)) {
+            ok[i] = false;
+        }
+    }
+    let mut m = Marks { ok, uses: vec![0; f.locals.len()] };
+    for s in &f.body {
+        mark_stmt(s, f, &mut m);
+    }
+    // THE MOST-USED FIRST, AND ONLY THE ONES THAT PAY - G-34. See
+    // [`USES_MIN`] for what a register costs and what it buys. Ties go to the
+    // lower index so that the choice is a function of the program and not of
+    // a sort's internals - two builds of one source have to agree.
+    let mut order: Vec<usize> =
+        (0..f.locals.len()).filter(|i| m.ok[*i] && m.uses[*i] >= USES_MIN).collect();
+    order.sort_by_key(|i| (std::cmp::Reverse(m.uses[*i]), *i));
+    let mut regs = none;
+    for (n, i) in order.into_iter().take(SAVED64.len()).enumerate() {
+        regs[i] = Some(n);
+    }
+    regs
+}
+
+/// Whether this statement, or anything inside it at any depth, is inline
+/// assembly - including an `asm` inside a statement expression inside an
+/// ordinary expression, which is how glibc's macros arrive.
+fn asm_in(s: &Stmt) -> bool {
+    let mut found = false;
+    walk_stmt(s, &mut |x| {
+        if matches!(x, Stmt::Asm(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Every statement in the tree rooted at `s`, `s` included, statement
+/// expressions inside expressions included.
+fn walk_stmt(s: &Stmt, visit: &mut impl FnMut(&Stmt)) {
+    visit(s);
+    match s {
+        Stmt::Expr(e) => walk_expr_stmts(e, visit),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                walk_expr_stmts(e, visit);
+            }
+        }
+        Stmt::Block(b) => {
+            for s in b {
+                walk_stmt(s, visit);
+            }
+        }
+        Stmt::If(c, a, b) => {
+            walk_expr_stmts(c, visit);
+            walk_stmt(a, visit);
+            if let Some(b) = b {
+                walk_stmt(b, visit);
+            }
+        }
+        Stmt::While(c, b) => {
+            walk_expr_stmts(c, visit);
+            walk_stmt(b, visit);
+        }
+        Stmt::DoWhile(b, c) => {
+            walk_stmt(b, visit);
+            walk_expr_stmts(c, visit);
+        }
+        Stmt::For(i, c, p, b) => {
+            if let Some(c) = c {
+                walk_expr_stmts(c, visit);
+            }
+            if let Some(p) = p {
+                walk_expr_stmts(p, visit);
+            }
+            if let Some(i) = i {
+                walk_stmt(i, visit);
+            }
+            walk_stmt(b, visit);
+        }
+        Stmt::Switch(c, b, _, _) => {
+            walk_expr_stmts(c, visit);
+            walk_stmt(b, visit);
+        }
+        Stmt::Case(_, b) | Stmt::Default(_, b) | Stmt::Label(_, b) => walk_stmt(b, visit),
+        Stmt::Asm(a) => {
+            for o in a.outputs.iter().chain(a.inputs.iter()) {
+                walk_expr_stmts(&o.expr, visit);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.body {
+                walk_stmt(s, visit);
+            }
+            for c in &t.catches {
+                for s in &c.body {
+                    walk_stmt(s, visit);
+                }
+            }
+        }
+        Stmt::Throw(t) => {
+            if let Some(e) = &t.value {
+                walk_expr_stmts(e, visit);
+            }
+        }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) => {}
+        Stmt::Zero(_) | Stmt::Alloca(_) | Stmt::Nothing => {}
+    }
+}
+
+/// The statements inside an expression, which is statement expressions and
+/// nothing else.
+fn walk_expr_stmts(e: &Expr, visit: &mut impl FnMut(&Stmt)) {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => {}
+        ExprKind::Local(_) | ExprKind::Global(_) => {}
+        ExprKind::Unary(_, a)
+        | ExprKind::Deref(a)
+        | ExprKind::Addr(a)
+        | ExprKind::Member(a, _)
+        | ExprKind::Cast(a)
+        | ExprKind::PostIncDec(a, _)
+        | ExprKind::Load(a)
+        | ExprKind::VaStart(a)
+        | ExprKind::VaArg(a) => walk_expr_stmts(a, visit),
+        ExprKind::Bin(_, a, b) | ExprKind::Assign(a, b) | ExprKind::Comma(a, b) => {
+            walk_expr_stmts(a, visit);
+            walk_expr_stmts(b, visit);
+        }
+        ExprKind::Cond(a, b, c) => {
+            walk_expr_stmts(a, visit);
+            walk_expr_stmts(b, visit);
+            walk_expr_stmts(c, visit);
+        }
+        ExprKind::Call(c, args) => {
+            walk_expr_stmts(c, visit);
+            for a in args {
+                walk_expr_stmts(a, visit);
+            }
+        }
+        ExprKind::StmtExpr(body, v) => {
+            for s in body {
+                walk_stmt(s, visit);
+            }
+            walk_expr_stmts(v, visit);
+        }
+        ExprKind::Atomic(_, a, b, c) => {
+            walk_expr_stmts(a, visit);
+            walk_expr_stmts(b, visit);
+            if let Some(c) = c {
+                walk_expr_stmts(c, visit);
+            }
+        }
+    }
+}
+
+/// Mark every local this statement needs the ADDRESS of.
+/// WHAT THE PROMOTION WALK COLLECTS: which locals may live in a register, and
+/// HOW OFTEN each one is touched - G-34.
+///
+/// The count is the second half of the question and it used to be missing.
+/// `promote` took the first five eligible locals IN DECLARATION ORDER, so a
+/// counter used once took a register that the index used fifty times, two
+/// declarations later, then did without. Measured on libuv's `fs.c`: 301
+/// registers handed out saved 336 `mov` against the control - 1.1 each,
+/// against a cost of a `push`, a `pop` and a `.cfi_offset` apiece.
+struct Marks {
+    /// False once a local has been seen anywhere that needs its address.
+    ok: Vec<bool>,
+    /// Every `Local` node, counted. For a local that is still promotable
+    /// after the walk, every one of those nodes is an ACCESS - because the
+    /// only positions that leave it promotable are the three `expr` has a
+    /// register path for.
+    uses: Vec<usize>,
+}
+
+/// HOW MANY ACCESSES PAY FOR A REGISTER - G-34.
+///
+/// A promoted local costs three lines that a frame slot does not: the
+/// `push` in the prologue, the `pop` in the epilogue, and the `.cfi_offset`
+/// that describes the save. What it buys is not the access itself - reading
+/// `%r12d` and reading `-8(%rbp)` are one `mov` each - but the FOLDS that a
+/// register makes possible and a slot does not: a register can be an operand
+/// (`add %r12d, %eax`), a frame slot deliberately cannot (see
+/// `direct_operand`), and `p->field` collapses to `104(%r12)` only when `p`
+/// is in one.
+///
+/// The threshold was then MEASURED rather than reasoned about, by emitting
+/// libuv's `src/unix/fs.c` at six values (the control emits 7,894 lines):
+///
+/// | USES_MIN | lines | instructions |
+/// |---|---|---|
+/// | 2 | 9,745 | 7,459 |
+/// | 4 | 9,463 | 7,400 |
+/// | 6 | 9,360 | 7,386 |
+/// | 8 | **9,309** | 7,394 |
+/// | 12 | 9,352 | 7,461 |
+/// | 20 | 10,665 | 8,875 |
+///
+/// Eight is the floor for lines, which is what the row asks about; six is the
+/// floor for instructions, by eight of them. The curve is shallow between
+/// four and twelve and then CLIMBS HARD at twenty, where almost nothing is
+/// promoted and every access becomes its own `mov` - which is the measurement
+/// that says promotion pays for itself and the question is only how often.
+const USES_MIN: usize = 8;
+
+fn mark_stmt(s: &Stmt, f: &Function, m: &mut Marks) {
+    match s {
+        // A BLOCK FILL AND A VARIABLE-LENGTH ALLOCATION name a local by index
+        // and emit a frame reference for it directly, outside any expression
+        // tree. `Alloca` also reads the local holding the byte count from its
+        // own slot.
+        Stmt::Zero(i) => m.ok[*i] = false,
+        Stmt::Alloca(i) => {
+            m.ok[*i] = false;
+            if let Some(n) = f.locals[*i].vla_size {
+                m.ok[n] = false;
+            }
+        }
+        Stmt::Expr(e) => mark(e, f, m),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                mark(e, f, m);
+            }
+        }
+        Stmt::Block(b) => {
+            for s in b {
+                mark_stmt(s, f, m);
+            }
+        }
+        Stmt::If(c, a, b) => {
+            mark(c, f, m);
+            mark_stmt(a, f, m);
+            if let Some(b) = b {
+                mark_stmt(b, f, m);
+            }
+        }
+        Stmt::While(c, b) => {
+            mark(c, f, m);
+            mark_stmt(b, f, m);
+        }
+        Stmt::DoWhile(b, c) => {
+            mark_stmt(b, f, m);
+            mark(c, f, m);
+        }
+        Stmt::For(i, c, p, b) => {
+            if let Some(i) = i {
+                mark_stmt(i, f, m);
+            }
+            if let Some(c) = c {
+                mark(c, f, m);
+            }
+            if let Some(p) = p {
+                mark(p, f, m);
+            }
+            mark_stmt(b, f, m);
+        }
+        Stmt::Switch(c, b, _, _) => {
+            mark(c, f, m);
+            mark_stmt(b, f, m);
+        }
+        Stmt::Case(_, b) | Stmt::Default(_, b) | Stmt::Label(_, b) => mark_stmt(b, f, m),
+        // NOT REACHED: `promote` returns before the walk when the function
+        // holds inline assembly, a `try` or a `throw`. Written out rather
+        // than wildcarded, so that lifting one of those refusals cannot leave
+        // this walk silently not looking inside them.
+        Stmt::Asm(a) => {
+            for o in a.outputs.iter().chain(a.inputs.iter()) {
+                mark(&o.expr, f, m);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.body {
+                mark_stmt(s, f, m);
+            }
+            for c in &t.catches {
+                if let Some(i) = c.slot {
+                    m.ok[i] = false;
+                }
+                for s in &c.body {
+                    mark_stmt(s, f, m);
+                }
+            }
+        }
+        Stmt::Throw(t) => {
+            if let Some(e) = &t.value {
+                mark(e, f, m);
+            }
+        }
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) | Stmt::Nothing => {}
+    }
+}
+
+/// Mark every local that needs an address in the tree rooted at `e`, where `e`
+/// ITSELF is in a position that would need one.
+fn mark(e: &Expr, f: &Function, m: &mut Marks) {
+    if let ExprKind::Local(i) = e.kind {
+        m.ok[i] = false;
+        m.uses[i] += 1;
+    }
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => {}
+        ExprKind::Local(_) | ExprKind::Global(_) => {}
+        // THE THREE SAFE PARENTS. A bare `Local` directly under one of them
+        // is read from or written to its register and never addressed, which
+        // is the whole of what makes promotion correct; anything else there
+        // is a place that has to be computed.
+        ExprKind::Load(a) | ExprKind::PostIncDec(a, _) => place(a, f, m),
+        ExprKind::Assign(a, b) => {
+            place(a, f, m);
+            mark(b, f, m);
+        }
+        ExprKind::Unary(_, a)
+        | ExprKind::Deref(a)
+        | ExprKind::Addr(a)
+        | ExprKind::Member(a, _)
+        | ExprKind::Cast(a)
+        | ExprKind::VaStart(a)
+        | ExprKind::VaArg(a) => mark(a, f, m),
+        ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => {
+            mark(a, f, m);
+            mark(b, f, m);
+        }
+        ExprKind::Cond(a, b, c) => {
+            mark(a, f, m);
+            mark(b, f, m);
+            mark(c, f, m);
+        }
+        ExprKind::Call(c, args) => {
+            mark(c, f, m);
+            for a in args {
+                mark(a, f, m);
+            }
+        }
+        ExprKind::StmtExpr(body, v) => {
+            for s in body {
+                mark_stmt(s, f, m);
+            }
+            mark(v, f, m);
+        }
+        ExprKind::Atomic(_, a, b, c) => {
+            mark(a, f, m);
+            mark(b, f, m);
+            if let Some(c) = c {
+                mark(c, f, m);
+            }
+        }
+    }
+}
+
+/// The place under one of the three safe parents: a bare local is the shape
+/// `expr` has a register path for, and everything else is an address again.
+fn place(e: &Expr, f: &Function, m: &mut Marks) {
+    if let ExprKind::Local(i) = e.kind {
+        // A READ, A WRITE OR A `++` OF A PROMOTABLE LOCAL. Counted here and
+        // not in `mark`, because `mark` is never reached for this shape - it
+        // is the shape that keeps the local promotable.
+        m.uses[i] += 1;
+        return;
+    }
+    mark(e, f, m)
+}
+
 fn reachable(unit: &Unit) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut want: Vec<String> = Vec::new();
@@ -327,6 +881,52 @@ fn reachable(unit: &Unit) -> std::collections::HashSet<String> {
     out
 }
 
+/// WHERE A STATEMENT WAS WRITTEN, for the `.loc` in front of its bytes.
+///
+/// A `Stmt` HAS NO LOCATION OF ITS OWN and almost always has an expression
+/// that does, which is why this is a function here rather than a field there:
+/// adding one to the node would be a field every arm of the parser has to
+/// fill and every other reader of the AST has to ignore. The three that have
+/// no expression - `break`, `continue` and `goto` - carry a `Loc`, which is
+/// what `ast::Stmt::Break`'s own note is about.
+///
+/// `None` is for the statements that are STRUCTURE rather than source: a
+/// block, which is its contents; `Nothing`, which a declaration with an
+/// initialiser leaves behind; and `Zero` and `Alloca`, which the compiler
+/// writes for itself and which a programmer never typed. Each of those is
+/// covered by the line of whatever surrounds it, and that is correct rather
+/// than approximate - there is no line of the program to put there.
+fn stmt_loc(s: &Stmt) -> Option<super::lex::Loc> {
+    match s {
+        Stmt::Expr(e) => Some(e.loc),
+        Stmt::Return(Some(e)) => Some(e.loc),
+        // A BARE `return;` HAS NO EXPRESSION AND SO NO LINE. The epilogue it
+        // jumps to is covered by the line before it, which is the same
+        // limitation as `break` had before `ast::Stmt::Break` carried a
+        // `Loc`, and the same fix would be the same one field.
+        Stmt::Return(None) => None,
+        Stmt::If(c, ..) => Some(c.loc),
+        Stmt::While(c, _) => Some(c.loc),
+        Stmt::DoWhile(_, c) => Some(c.loc),
+        // A `for`'s LINE IS ITS INITIALISER where it has one, and its
+        // condition otherwise: all three clauses are written on the same line
+        // in nearly every program, and the initialiser is the part that runs
+        // first and the one a breakpoint on the `for` should stop at.
+        Stmt::For(Some(init), cond, _, _) => {
+            stmt_loc(init).or_else(|| cond.as_ref().map(|c| c.loc))
+        }
+        Stmt::For(None, cond, _, _) => cond.as_ref().map(|c| c.loc),
+        Stmt::Switch(e, ..) => Some(e.loc),
+        Stmt::Case(_, body) | Stmt::Default(_, body) | Stmt::Label(_, body) => stmt_loc(body),
+        Stmt::Break(l) | Stmt::Continue(l) => Some(*l),
+        Stmt::Goto(_, l) => Some(*l),
+        Stmt::Asm(a) => Some(a.loc),
+        Stmt::Try(t) => Some(t.loc),
+        Stmt::Throw(t) => Some(t.loc),
+        Stmt::Block(_) | Stmt::Zero(_) | Stmt::Alloca(_) | Stmt::Nothing => None,
+    }
+}
+
 fn collect_init(init: &super::ast::Init, out: &mut Vec<String>) {
     match init {
         super::ast::Init::Addr(label, _) => out.push(label.clone()),
@@ -340,11 +940,84 @@ fn collect_init(init: &super::ast::Init, out: &mut Vec<String>) {
 }
 
 pub fn generate(unit: &Unit, types: &Types, src: &Sources) -> Result<String, Error> {
+    generate_with(unit, types, src, false)
+}
+
+/// The same, told whether `-g` was given.
+///
+/// A SECOND ENTRY POINT RATHER THAN A CHANGED SIGNATURE, because the three
+/// callers of `generate` are the C++ driver, the emitter table and this
+/// compiler's own driver, and only the last of them has a command line to
+/// read the flag from. A fourth argument on the shared one would have made
+/// the other two pass a constant they have no opinion about.
+pub fn generate_with(
+    unit: &Unit,
+    types: &Types,
+    src: &Sources,
+    dbg: bool,
+) -> Result<String, Error> {
+    generate_hardened(unit, types, src, dbg, Harden::default())
+}
+
+/// The same again, told which hardening flags were given - G-38.
+///
+/// A THIRD ENTRY POINT FOR THE SAME REASON AS THE SECOND. `-g` got its own
+/// because only the driver has a command line to read it from, and the
+/// hardening flags are in exactly that position: the C++ driver and the
+/// emitter table have no opinion about them and would be made to pass a
+/// constant. The default is "no hardening", which is what every caller that
+/// does not ask gets.
+pub fn generate_hardened(
+    unit: &Unit,
+    types: &Types,
+    src: &Sources,
+    dbg: bool,
+    harden: Harden,
+) -> Result<String, Error> {
+    generate_optimised(unit, types, src, dbg, harden, 0)
+}
+
+/// The same again, told what `-O` asked for - G-29.
+///
+/// A FOURTH ENTRY POINT FOR THE REASON THE SECOND AND THIRD EXIST, and the
+/// level belongs here rather than only in the driver's peephole call because
+/// VECTORISING IS NOT A PEEPHOLE. `cc::peephole` reads the finished assembly
+/// and shortens instruction pairs; a vector loop is a new block with its own
+/// branches and its own runtime test, and the aliasing question it turns on is
+/// a question about the TREE - which pointer came from which local - that no
+/// reader of the text can answer. So the decision is made here, while the
+/// types are still in hand, and the level has to reach here to make it.
+pub fn generate_optimised(
+    unit: &Unit,
+    types: &Types,
+    src: &Sources,
+    dbg: bool,
+    harden: Harden,
+    opt: u8,
+) -> Result<String, Error> {
+    let name = unit
+        .functions
+        .first()
+        .map(|f| src.name(f.loc.file).to_string())
+        .or_else(|| (!src.is_empty()).then(|| src.name(super::lex::FileId(0)).to_string()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let dir = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let producer = format!("librarian {}", env!("CARGO_PKG_VERSION"));
     let mut g = Gen {
         out: String::with_capacity(64 * 1024),
         types,
         src,
         label: 0,
+        dbg,
+        harden,
+        opt,
+        hardmsg: false,
+        dw: super::dwarf::Unit::new(&name, &dir, &producer),
+        files: Vec::new(),
+        funcs: 0,
+        scattered: false,
         loops: Vec::new(),
         breaks: Vec::new(),
         depth: 0,
@@ -394,6 +1067,45 @@ impl<'a> Gen<'a> {
     fn next_label(&mut self) -> usize {
         self.label += 1;
         self.label
+    }
+
+    /// The number a `.loc` uses for this file, declaring it the first time.
+    ///
+    /// DECLARED WHERE IT IS FIRST USED rather than all at once up front,
+    /// because `Sources` holds every file the PREPROCESSOR opened - dozens of
+    /// headers for one `#include <stdio.h>` - and almost none of them
+    /// contributes a line to this unit's code. A table of all of them is
+    /// bytes in every object for names no `.loc` ever names.
+    fn file_number(&mut self, f: super::lex::FileId) -> usize {
+        if let Some(i) = self.files.iter().position(|x| *x == f.0) {
+            return i + 1;
+        }
+        self.files.push(f.0);
+        let n = self.files.len();
+        let name = self.src.name(f).replace('\\', "/");
+        let d = format!("  .file {n} \"{name}\"");
+        self.raw(&d);
+        n
+    }
+
+    /// `.loc`, which is how the ASSEMBLER is told what line these bytes came
+    /// from. See `crate::cc::dwarf` for why the line table is its work and
+    /// not ours.
+    ///
+    /// A LINE OF ZERO IS NO LINE AND IS SKIPPED. A `Loc` with line 0 is one
+    /// nothing recorded - the C++ front end's `break` is the case - and
+    /// `.loc N 0` is a legal directive meaning "no source line here", which
+    /// tells a debugger to step over the instruction rather than to show the
+    /// statement before it. Skipping leaves the previous line covering those
+    /// bytes, which is a breakpoint one statement early rather than a
+    /// statement a debugger refuses to stop in at all.
+    fn loc(&mut self, l: super::lex::Loc) {
+        if !self.dbg || l.line == 0 {
+            return;
+        }
+        let n = self.file_number(l.file);
+        let d = format!("  .loc {n} {} {}", l.line, l.col);
+        self.raw(&d);
     }
 
     fn push(&mut self) {
@@ -549,13 +1261,11 @@ impl<'a> Gen<'a> {
         // then cleared the buffer, which left a directive that was written and
         // thrown away in the same breath.)
         self.raw("  .text");
-
-        for (label, bytes) in &unit.strings {
-            self.raw("  .section .rodata");
-            let l = format!("{label}:");
-            self.raw(&l);
-            let d = format!("  .byte {}", bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","));
-            self.raw(&d);
+        if self.dbg {
+            // THE START OF THIS UNIT'S CODE, for the unit DIE's
+            // `DW_AT_low_pc`. See `dwarf::Unit::span` for when it is used and
+            // when the pair is left out instead.
+            self.raw(".Ltext0:");
         }
 
         for g in &unit.globals {
@@ -563,6 +1273,29 @@ impl<'a> Gen<'a> {
                 continue;
             }
             self.global(g)?;
+        }
+
+        // THE STATIC INITIALISERS, as pointers the linker will gather.
+        //
+        // `.init_array` is a progbits section of function pointers.
+        // `__init_array_start` and `__init_array_end` are the LINKER's
+        // symbols, and the C runtime calls every entry between them before
+        // `main` - so emitting the pointer is the whole of the compiler's
+        // part. The section carries `@init_array` rather than `@progbits`
+        // because the two are not interchangeable to a linker deciding what
+        // to group: see `crate::elf`, which has been grouping these from
+        // other people's objects all along.
+        //
+        // In the order written, which is the order the standard gives for
+        // objects in one translation unit. Across units it is unspecified,
+        // and this emits nothing that would pretend otherwise.
+        if !unit.init_array.is_empty() {
+            self.raw("  .section .init_array,\"aw\",@init_array");
+            self.raw("  .align 8");
+            for sym in &unit.init_array {
+                let s = format!("  .quad {sym}");
+                self.raw(&s);
+            }
         }
 
         self.raw("  .text");
@@ -597,6 +1330,35 @@ impl<'a> Gen<'a> {
             self.function(f)?;
         }
 
+        // THE STRING POOL, after the code and in ONE SECTION - G-34.
+        //
+        // One `.section .rodata` for the lot rather than one per string. The
+        // directive is a line in the file and a switch to the section it is
+        // already in; libuv's `fs.c` had 157 of them where `cc -S` has ten in
+        // the whole unit.
+        //
+        // AND ONLY THE STRINGS SOMETHING NAMES. The parser makes a `__func__`
+        // for every function whether the body mentions it or not, so 89 of
+        // that file's strings were a label, a section and a row of bytes that
+        // nothing could reach - the object carried the name of every function
+        // in it twice. What names a string is known only once every body is
+        // generated, which is why this moved from the top of the unit to here.
+        let used: Vec<&(String, Vec<u8>)> =
+            unit.strings.iter().filter(|(label, _)| mentions(&self.out, label)).collect();
+        if !used.is_empty() {
+            self.raw("  .section .rodata");
+            for (label, bytes) in used {
+                let l = format!("{label}:");
+                self.raw(&l);
+                let d = format!(
+                    "  .byte {}",
+                    bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+                );
+                self.raw(&d);
+            }
+            self.raw("  .text");
+        }
+
         // The floating-point constant pool, after the code, because it is only
         // known once every function has been generated.
         if !self.fconsts.is_empty() {
@@ -629,6 +1391,21 @@ impl<'a> Gen<'a> {
         // - and a warning is all it would ever have been, while the program it
         // produced ran with a weaker memory protection than every other object
         // in the link asked for.
+        // THE RED ZONE MESSAGE, once per unit and only if a function
+        // referred to it - G-38.
+        if self.hardmsg {
+            self.raw("  .section .rodata");
+            self.raw(".Lhardmsg:");
+            let bytes = HARDMSG
+                .as_bytes()
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let m = format!("  .byte {bytes}");
+            self.raw(&m);
+            self.raw("  .text");
+        }
         let infos = std::mem::take(&mut self.unit_typeinfos);
         for t in &infos {
             self.typeinfo(t);
@@ -658,13 +1435,150 @@ impl<'a> Gen<'a> {
             let d = format!("  .quad {s}");
             self.raw(&d);
         }
+        if self.dbg && !self.dw.is_empty() {
+            // BACK TO `.text` FOR THE END LABEL, because the sections above
+            // left the output somewhere else and a label takes the section it
+            // is written in. `.Letext0` in `.rodata` would make the unit's
+            // code range a distance between two different sections, which the
+            // assembler reports rather than writes - and which would have
+            // been a build failure for every program with a string in it.
+            self.raw("  .text");
+            self.raw(".Letext0:");
+            if !self.scattered {
+                self.dw.span(".Ltext0", ".Letext0");
+            }
+            let text = self.dw.render();
+            self.out.push_str(&text);
+        }
         self.raw("  .section .note.GNU-stack,\"\",@progbits");
+        // AND TWO PASSES OVER WHAT WAS WRITTEN - G-34. Both answer a question
+        // that cannot be answered while the code is being generated: whether
+        // anything ended up jumping to a label, and whether a jump's target
+        // ended up being the next thing anyway.
+        self.prune_jumps();
+        self.prune_labels();
         Ok(())
+    }
+
+    /// DROP A JUMP TO THE NEXT INSTRUCTION - G-34.
+    ///
+    /// `if (c) { ... }` with no `else` ends with a jump to the end of the
+    /// statement, and the end of the statement is the next line. The
+    /// generator cannot tell: it writes the jump before it knows what follows
+    /// the body. libuv's `fs.c` had 260 of them - 260 instructions that
+    /// branch to where the processor was going anyway.
+    ///
+    /// ONLY OVER LABELS AND BLANK LINES. A directive between the jump and the
+    /// label is still allowed, because a directive is not code - but anything
+    /// else means an instruction stands between the two and the jump carries
+    /// the program past it.
+    fn prune_jumps(&mut self) {
+        let text = std::mem::take(&mut self.out);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut keep = vec![true; lines.len()];
+        for (i, l) in lines.iter().enumerate() {
+            let Some(target) = l.trim().strip_prefix("jmp ") else { continue };
+            let target = target.trim();
+            if !target.starts_with(".L") {
+                continue;
+            }
+            for next in &lines[i + 1..] {
+                let t = next.trim();
+                if let Some(name) = is_label_def(next) {
+                    if name == target {
+                        keep[i] = false;
+                    }
+                    // A FUNCTION'S OWN LABEL ENDS THE SEARCH. Scanning past
+                    // it would leave this function, and a jump that lands in
+                    // the next one is not a jump to the next instruction
+                    // however the labels are numbered.
+                    if !name.starts_with(".L") {
+                        break;
+                    }
+                    if keep[i] {
+                        continue;
+                    }
+                    break;
+                }
+                // Blank lines, and the two directives that describe code
+                // rather than placing any: a `.cfi` or a `.loc` between the
+                // jump and its target does not put an instruction there.
+                // ANYTHING ELSE STOPS THE SEARCH - including `.size`,
+                // `.type` and `.text`, which are where one function ends and
+                // the next begins.
+                if t.is_empty() || t.starts_with(".cfi") || t.starts_with(".loc") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        for (i, l) in lines.iter().enumerate() {
+            if keep[i] {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        self.out = out;
+    }
+
+    /// DROP A LOCAL LABEL NOTHING NAMES - G-34.
+    ///
+    /// Every `if`, every loop and every `return` gets a label when it is
+    /// generated, because whether anything will jump to it is not known until
+    /// the statement is finished - and for most of them nothing does. libuv's
+    /// `fs.c` carried 452 label definitions with no reference anywhere in the
+    /// file: 182 `.Lcont`, 176 `.Lend`, 89 `__func__` strings and one `.Lret`
+    /// for each function that falls off its own end.
+    ///
+    /// ONLY A LOCAL LABEL. A global symbol is the object's interface and
+    /// another unit may name it, so `.L` is the condition and not a
+    /// convenience - the assembler itself keeps `.L` names out of the symbol
+    /// table for the same reason.
+    ///
+    /// AND ONLY ONE WITH NOTHING AFTER IT BUT CODE. A label in front of a
+    /// data directive OWNS those bytes, and dropping it would leave them
+    /// anonymous in the middle of a pool with the next label's bytes - so a
+    /// label whose next line is data is kept whatever names it.
+    fn prune_labels(&mut self) {
+        let text = std::mem::take(&mut self.out);
+        let lines: Vec<&str> = text.lines().collect();
+        // THE REFERENCES ARE EVERY LINE THAT IS NOT ITSELF A DEFINITION, so a
+        // label mentioned only by its own definition counts as unnamed.
+        let mut body = String::with_capacity(text.len());
+        for l in &lines {
+            if is_label_def(l).is_none() {
+                body.push_str(l);
+                body.push('\n');
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        for (i, l) in lines.iter().enumerate() {
+            if let Some(name) = is_label_def(l) {
+                if name.starts_with(".L") && !mentions(&body, name) {
+                    let next = lines[i + 1..].iter().find(|n| !n.trim().is_empty());
+                    if !next.map(|n| is_data_directive(n)).unwrap_or(false) {
+                        continue;
+                    }
+                }
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+        self.out = out;
     }
 
     fn global(&mut self, g: &Global) -> Result<(), Error> {
         let size = self.types.size_of(g.ty).max(1);
-        let align = self.types.align_of(g.ty).max(1);
+        // `_Alignas` on an object with static storage, as a floor - see the
+        // frame layout in `function` for why it is a floor. There is no
+        // ceiling here: the assembler will align a `.data` object to any
+        // power of two asked for, so a global has none of the frame's limit.
+        let align = self
+            .types
+            .align_of(g.ty)
+            .max(1)
+            .max(g.align.unwrap_or(1));
         let zero = matches!(g.init, Init::None);
         if g.is_comdat {
             let sect = if zero { "bss" } else { "data" };
@@ -685,6 +1599,20 @@ impl<'a> Gen<'a> {
         }
         let a = format!("  .align {align}");
         self.raw(&a);
+        // WHAT THE SYMBOL IS AND HOW BIG IT IS, which gcc says of every
+        // object it defines and this said of none.
+        //
+        // MEASURED AGAINST THE CONTROL over eight globals: gcc writes
+        // `OBJECT` with the real size for all seven it defines, and we wrote
+        // `NOTYPE size=0` for all seven. A symbol with no type and no size is
+        // not a cosmetic difference - `nm -S`, a debugger asked what a
+        // variable is, a linker folding identical constants and `readelf -s`
+        // all read those two fields, and an object that leaves them blank is
+        // telling every one of them nothing.
+        let t = format!("  .type {}, @object", g.name);
+        self.raw(&t);
+        let z = format!("  .size {}, {size}", g.name);
+        self.raw(&z);
         let l = format!("{}:", g.name);
         self.raw(&l);
         if zero {
@@ -762,7 +1690,82 @@ impl<'a> Gen<'a> {
         // aligned to its own requirement, and the total rounded to 16.
         let mut offsets = vec![0i64; f.locals.len()];
         let mut off: i64 = 0;
+        // THE GUARD WORD GOES FIRST, which means closest to %rbp - G-38.
+        // Every other slot is laid out below it, so an overflow that walks
+        // up out of any local in this frame reaches the guard before it
+        // reaches the saved registers and the return address. That is the
+        // whole of what `-fstack-protector` promises and it is where gcc
+        // puts it too: -8(%rbp), read from %fs:40.
+        let mut guard_slot: i64 = 0;
+        if self.harden.guard {
+            off += 8;
+            guard_slot = -off;
+        }
+        // WHERE EVERY RED ZONE IS, for the prologue to fill and the epilogue
+        // to check. One per array local, each sixteen bytes directly ABOVE
+        // its array, because this frame grows downward and a write past the
+        // end of an array goes UP.
+        let mut zones: Vec<i64> = Vec::new();
+
+        // AN ALIGNMENT THIS FRAME CANNOT GIVE IS REFUSED BY NAME.
+        //
+        // %rbp is 16-aligned and no more: the call pushed eight bytes onto a
+        // 16-aligned stack and the prologue pushed eight more. So a slot at a
+        // multiple of 16 from %rbp is 16-aligned, and a slot at a multiple of
+        // 32 is 32-aligned only half the time - which is the worst kind of
+        // wrong, since it works in testing and faults in the field.
+        //
+        // Giving it would mean realigning the frame: `and $-32, %rsp` after
+        // the prologue, a second register to hold the old stack pointer, and
+        // every parameter offset recomputed against it. That is real work and
+        // it is not done, so the program is refused with the number it asked
+        // for in the message.
+        if let Some(l) = f.locals.iter().find(|l| l.align.unwrap_or(1) > 16) {
+            return Err(err(
+                f.loc,
+                format!(
+                    "`_Alignas({})` on the local `{}` is not implemented: this frame has \
+16-byte alignment and giving more would mean realigning the stack pointer, so the \
+alignment would be right only half the time",
+                    l.align.unwrap_or(1),
+                    l.name
+                ),
+            ));
+        }
+        // WHAT THIS FUNCTION'S TYPE SAYS, read before the frame is laid out
+        // because the allocator below needs it: where each parameter arrives
+        // decides which ones are worth promoting, and a parameter that came in
+        // on the stack already has a place.
+        let fty = self.types.as_func(f.ty);
+        let variadic = fty.map(|x| x.variadic).unwrap_or(false);
+        let ret_ty = fty.map(|x| x.ret).unwrap_or(VOID);
+        // A MEMORY-CLASS RETURN VALUE IS WRITTEN THROUGH A HIDDEN POINTER that
+        // the caller passes in %rdi. %rdi does not survive the body, so it is
+        // spilled to a frame slot of its own on entry, and the epilogue hands
+        // it back in %rax - which the ABI requires even of a caller that
+        // already knows where it told the callee to write.
+        let sret = matches!(self.types.kind(ret_ty), TyKind::Record(_))
+            && classify(self.types, ret_ty).is_none();
+        let ptys: Vec<TypeId> = f.locals[..f.params].iter().map(|l| l.ty).collect();
+        let (plan, _, _) = plan_args(self.types, &ptys, sret);
+        // WHICH LOCALS LIVE IN A REGISTER - G-17. See `promote`.
+        let regs = promote(self.types, f, &plan);
+        // THE REGISTERS THIS FUNCTION ACTUALLY USES, in the order they are
+        // handed out, which is the order they are pushed in.
+        let used: Vec<usize> = {
+            let mut v: Vec<usize> = regs.iter().flatten().copied().collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         for (i, l) in f.locals.iter().enumerate() {
+            // A LOCAL IN A REGISTER GETS NO FRAME SLOT AT ALL. Giving it one
+            // anyway would be eight bytes of frame nothing ever writes to,
+            // and `addr` refuses to hand its address out, so there would be
+            // no way to notice the waste.
+            if regs[i].is_some() {
+                continue;
+            }
             // A VARIABLE-LENGTH ARRAY'S SLOT HOLDS A POINTER. Its type says
             // nothing about its size - the length is a value the program
             // computes, not a property of the type - so asking `size_of` for
@@ -773,9 +1776,39 @@ impl<'a> Gen<'a> {
             } else {
                 (
                     self.types.size_of(l.ty).max(1) as i64,
-                    self.types.align_of(l.ty).max(1) as i64,
+                    // `_Alignas` IS A FLOOR AND NOT A CEILING. The larger of
+                    // what the program asked for and what the type requires,
+                    // because `_Alignas(1) double d;` cannot make a double
+                    // byte-aligned and C says so - 6.7.5p5, a weaker
+                    // alignment than the type's is ill-formed. Taking the max
+                    // honours the request where it is a request and ignores
+                    // it where it would break the type.
+                    //
+                    // This works because %rbp is 16-aligned on entry: the
+                    // call pushed eight bytes onto a 16-aligned stack and the
+                    // prologue's `push %rbp` pushed eight more, so a slot at a
+                    // multiple of 16 from %rbp really is 16-aligned. Past 16
+                    // that stops being true and the frame would have to be
+                    // realigned, which is why `function` refuses above it.
+                    self.types
+                        .align_of(l.ty)
+                        .max(1)
+                        .max(l.align.unwrap_or(1)) as i64,
                 )
             };
+            // SIXTEEN BYTES OF RED ZONE ABOVE AN ARRAY - G-38. Allocated
+            // BEFORE the array, which puts it at a smaller offset from %rbp
+            // and therefore at a HIGHER address: the direction an overflow
+            // goes. Only an array gets one, because an overflow is a write
+            // past a length and a scalar has none to pass; a struct is left
+            // out on purpose, since writing past one of its members lands in
+            // the next member and that is a question about the member rather
+            // than about the frame.
+            if self.harden.redzones && matches!(self.types.kind(l.ty), TyKind::Array(..)) {
+                off = (off + 15) / 16 * 16;
+                off += REDZONE;
+                zones.push(-off);
+            }
             off += size;
             off = (off + align - 1) / align * align;
             offsets[i] = -off;
@@ -820,16 +1853,6 @@ jump past it would leave the array pointing at whatever the frame held",
         // `va_arg` reads the arguments that arrived in registers from. It is
         // 16-byte aligned because the vector half is stored with `movaps`,
         // which faults on a misaligned address rather than being slow.
-        let fty = self.types.as_func(f.ty);
-        let variadic = fty.map(|x| x.variadic).unwrap_or(false);
-        let ret_ty = fty.map(|x| x.ret).unwrap_or(VOID);
-        // A MEMORY-CLASS RETURN VALUE IS WRITTEN THROUGH A HIDDEN POINTER that
-        // the caller passes in %rdi. %rdi does not survive the body, so it is
-        // spilled to a frame slot of its own on entry, and the epilogue hands
-        // it back in %rax - which the ABI requires even of a caller that
-        // already knows where it told the callee to write.
-        let sret = matches!(self.types.kind(ret_ty), TyKind::Record(_))
-            && classify(self.types, ret_ty).is_none();
         let mut sret_slot: i64 = 0;
         if sret {
             off += 8;
@@ -843,6 +1866,31 @@ jump past it would leave the array pointing at whatever the frame held",
             va_base = -off;
         }
         let frame = ((off + 15) / 16 * 16) as u64;
+        // EIGHT BYTES OF PAD WHEN THE NUMBER OF SAVES IS ODD, AND BEFORE
+        // THEM - so that %rbp itself stays 16-byte aligned.
+        //
+        // The stack pointer is eight past a multiple of sixteen when a
+        // function is entered: the call pushed a return address onto an
+        // aligned stack. `push %rbp` used to put that right on its own, and
+        // every slot in this frame is laid out on the strength of it - the
+        // refusal of `_Alignas` past 16 above says so in as many words, and
+        // a variadic function stores the vector half of its register save
+        // area with `movaps`, which FAULTS on a misaligned address rather
+        // than being slow.
+        //
+        // Each saved register is another eight bytes, so an odd number of
+        // them would leave %rbp eight past where the whole layout assumes it
+        // is. Padding the stack BEFORE the pushes fixes the frame pointer
+        // rather than only the stack pointer; adding eight to `frame`
+        // instead, which is what this did first, realigns the calls and
+        // leaves %rbp wrong - `va_mixed` in `check.sh` segfaulted in
+        // `movaps` and said so.
+        let pad: i64 = 8 * (used.len() as i64 % 2);
+        // HOW FAR THE CFA IS ABOVE %rbp, which is 16 when nothing is saved
+        // and a multiple of 16 always. Everything above %rbp is measured
+        // from it: the caller's stack arguments, a `va_list`'s overflow
+        // area, and every `DW_OP_fbreg` offset `-g` writes.
+        let cfa = 16 + pad + 8 * used.len() as i64;
 
         if f.is_comdat {
             // Its own section group, so the linker keeps one copy of the
@@ -865,6 +1913,22 @@ jump past it would leave the array pointing at whatever the frame held",
         self.raw(&t);
         let l = format!("{}:", f.name);
         self.raw(&l);
+        // THE LABELS `DW_AT_low_pc` AND `DW_AT_high_pc` ARE WRITTEN FROM, and
+        // one pair per function rather than one per unit, because the
+        // assembler is the only thing that knows where either address lands.
+        let body_at = self.funcs;
+        self.funcs += 1;
+        self.scattered |= f.is_comdat;
+        if self.dbg {
+            let b = format!(".LFB{body_at}:");
+            self.raw(&b);
+            // THE FUNCTION'S OWN LINE, IN FRONT OF THE PROLOGUE. gcc puts it
+            // exactly here, before `.cfi_startproc`, and a breakpoint set on
+            // a function by name lands on this entry - so without it a
+            // `break main` stops at whatever line the statement before the
+            // function was on.
+            self.loc(f.loc);
+        }
         // The other names for this code, in the same section group.
         for a in &f.aliases {
             let g = if f.is_comdat {
@@ -892,9 +1956,45 @@ jump past it would leave the array pointing at whatever the frame held",
             self.raw(&s);
             self.dwrefs.insert("__gxx_personality_v0".to_string());
         }
+        // THE CALLEE-SAVED REGISTERS GO ON BEFORE %rbp, NOT AFTER - G-17.
+        //
+        // After them the epilogue can be `mov %rbp, %rsp; pop %rbp` followed
+        // by the pops in reverse, which is three instructions and NO FRAME
+        // REFERENCE. Saving them after `mov %rsp, %rbp` instead would put
+        // them below the frame pointer, and getting back to them would need
+        // `lea -8k(%rbp), %rsp` - a reference to the frame in every function
+        // that promotes anything, which is the very traffic this row is
+        // about.
+        //
+        // The cost is that the CFA is further from %rbp, and every `.cfi_`
+        // directive and every DWARF variable location moves with it: see
+        // `dwarf::Sub::saved`, which is handed `used.len()` below.
+        // EACH PUSH IS DESCRIBED AS IT HAPPENS, not all of them at the end.
+        // An unwinder can be asked where the caller is from ANY instruction,
+        // the three in the middle of this prologue included - a signal, or a
+        // breakpoint on the function's entry line - and a CFA offset that is
+        // only right once the last push has run is wrong for every
+        // instruction before it. gcc interleaves them here too.
+        if pad > 0 {
+            let s = format!("sub ${pad}, %rsp");
+            self.emit(&s);
+            let o = format!("  .cfi_def_cfa_offset {}", 8 + pad);
+            self.raw(&o);
+        }
+        for (k, r) in used.iter().enumerate() {
+            let s = format!("push {}", SAVED64[*r]);
+            self.emit(&s);
+            let at = 16 + pad + 8 * k as i64;
+            let o = format!("  .cfi_def_cfa_offset {at}");
+            self.raw(&o);
+            let q = format!("  .cfi_offset {}, -{at}", SAVED64[*r]);
+            self.raw(&q);
+        }
         self.emit("push %rbp");
-        self.raw("  .cfi_def_cfa_offset 16");
-        self.raw("  .cfi_offset %rbp, -16");
+        let o = format!("  .cfi_def_cfa_offset {cfa}");
+        self.raw(&o);
+        let p = format!("  .cfi_offset %rbp, -{cfa}");
+        self.raw(&p);
         self.emit("mov %rsp, %rbp");
         self.raw("  .cfi_def_cfa_register %rbp");
         if frame > 0 {
@@ -937,8 +2037,6 @@ jump past it would leave the array pointing at whatever the frame held",
         // register files are counted separately, so a float parameter does not
         // consume an integer register or the other way round, and a struct may
         // consume one of each.
-        let ptys: Vec<TypeId> = f.locals[..f.params].iter().map(|l| l.ty).collect();
-        let (plan, _, _) = plan_args(self.types, &ptys, sret);
         for i in 0..f.params {
             let ty = ptys[i];
             match &plan[i] {
@@ -951,17 +2049,26 @@ jump past it would leave the array pointing at whatever the frame held",
                 // the low bytes of its eightbyte, which is what little-endian
                 // means, so reading one byte from the same address is right -
                 // and a MEMORY-class struct is simply laid out there already.
-                Slot::Stack(idx, _) => offsets[i] = 16 + 8 * *idx as i64,
+                Slot::Stack(idx, _) => offsets[i] = cfa + 8 * *idx as i64,
                 Slot::Flt(k) => {
                     let s = format!("mov{} {}, {}(%rbp)", self.fs(ty), ARGSF[*k], offsets[i]);
                     self.emit(&s);
                 }
                 Slot::Int(k) => {
+                    // A PROMOTED PARAMETER IS MOVED TO ITS REGISTER INSTEAD
+                    // OF TO A SLOT - G-17. The five it can land in are
+                    // disjoint from the six arguments arrive in, so no
+                    // argument still to be moved is ever overwritten and the
+                    // order of this loop does not matter.
+                    let dst = match regs[i] {
+                        Some(r) => saved_at(r, self.types.size_of(ty)).to_string(),
+                        None => format!("{}(%rbp)", offsets[i]),
+                    };
                     let s = match self.types.size_of(ty) {
-                        1 => format!("mov {}, {}(%rbp)", ARGS8[*k], offsets[i]),
-                        2 => format!("mov {}, {}(%rbp)", ARGS16[*k], offsets[i]),
-                        4 => format!("mov {}, {}(%rbp)", ARGS32[*k], offsets[i]),
-                        _ => format!("mov {}, {}(%rbp)", ARGS64[*k], offsets[i]),
+                        1 => format!("mov {}, {dst}", ARGS8[*k]),
+                        2 => format!("mov {}, {dst}", ARGS16[*k]),
+                        4 => format!("mov {}, {dst}", ARGS32[*k]),
+                        _ => format!("mov {}, {dst}", ARGS64[*k]),
                     };
                     self.emit(&s);
                 }
@@ -1023,6 +2130,14 @@ jump past it would leave the array pointing at whatever the frame held",
                 Slot::Stack(..) => {}
             }
         }
+        // WHICH LOCALS THE FUNCTION NEVER TAKES THE ADDRESS OF, asked once
+        // for every function - G-29 asked it first and G-34 gave it a second
+        // reader. It used to be computed only when `-O` had asked for
+        // something, because the vectoriser was the only caller; a frame slot
+        // named as an operand across a call rests on the same answer and is
+        // emitted at every level, so the walk is unconditional. It is one
+        // pass over the body.
+        let unaddr: Vec<bool> = super::vector::unaddressed(f);
         let fctx = Fn {
             locals: &f.locals,
             offsets: &offsets,
@@ -1034,20 +2149,88 @@ jump past it would leave the array pointing at whatever the frame held",
             named_fp,
             mark_base,
             marks,
+            regs: &regs,
+            unaddr: &unaddr,
+            cfa,
         };
         self.vla_level = 0;
         self.eh_slot = eh_slot;
         self.eh.clear();
         self.ehtypes.clear();
         self.actions.clear();
+        // THE HARDENING PROLOGUE - G-38. After the parameters are in place
+        // and before the body runs, because a parameter spill writes to the
+        // frame and the body is what may overflow it.
+        if self.harden.guard {
+            // %fs:40 IS WHERE THE GUARD LIVES, not a global this compiler
+            // defines. glibc puts it in the thread control block at that
+            // offset and gcc reads it from there, which matters for more
+            // than agreement: a guard in a global would be the same value
+            // in every thread and readable by anything that can read
+            // memory, and the point of it is that the program cannot say
+            // what it is.
+            self.emit("mov %fs:40, %r11");
+            let st = format!("mov %r11, {guard_slot}(%rbp)");
+            self.emit(&st);
+        }
+        for z in &zones {
+            // FOUR DOUBLE WORDS AND NOT ONE QUAD WORD, because a 64-bit
+            // immediate move needs the ten-byte `movabs` form and the
+            // pattern is four bytes repeated, so writing it in four-byte
+            // pieces costs no more instructions and uses a form the
+            // assembler already encodes byte-for-byte like the control.
+            for k in 0..(REDZONE / 4) {
+                let st = format!("movl ${}, {}(%rbp)", redzone_word(), z + k * 4);
+                self.emit(&st);
+            }
+        }
         for s in &f.body {
             self.stmt(s, &fctx)?;
         }
+
 
         // A function that runs off the end returns 0, which is what `main` is
         // allowed to do and what every other function gets for free.
         let e = format!(".Lret.{}:", f.name);
         self.raw(&e);
+        // THE HARDENING EPILOGUE - G-38, and it runs before the return value
+        // is loaded. Every `return` in this function jumps here, so one copy
+        // of the check covers all of them including the path that runs off
+        // the end.
+        //
+        // %r11 AND NOTHING ELSE. It is caller-saved, it is not an argument
+        // register and it is not a return register in any class, so reading
+        // the guard into it cannot tread on a value this function is about
+        // to hand back - which %rax would, and %rdx would for a two-register
+        // return.
+        let mut fail = String::new();
+        if !zones.is_empty() {
+            fail = format!(".Lhardfail.{}", f.name);
+            for z in &zones {
+                for k in 0..(REDZONE / 4) {
+                    let c = format!("cmpl ${}, {}(%rbp)", redzone_word(), z + k * 4);
+                    self.emit(&c);
+                    let j = format!("jne {fail}");
+                    self.emit(&j);
+                }
+            }
+        }
+        if self.harden.guard {
+            let ld = format!("mov {guard_slot}(%rbp), %r11");
+            self.emit(&ld);
+            self.emit("sub %fs:40, %r11");
+            let ok = self.next_label();
+            let j = format!("je .Lguard{ok}");
+            self.emit(&j);
+            // `__stack_chk_fail` IS LIBC'S AND DOES NOT RETURN. Calling it
+            // rather than writing our own report is the point: a program
+            // built with this flag by any compiler ends the same way, and
+            // the symbol in the object is what `nm` is asked for.
+            self.emit("call __stack_chk_fail");
+            let l = format!(".Lguard{ok}:");
+            self.raw(&l);
+        }
+
         if sret {
             // Every path out of a MEMORY-returning function returns the pointer
             // it was given, so it is loaded here once rather than at each
@@ -1055,14 +2238,134 @@ jump past it would leave the array pointing at whatever the frame held",
             let s = format!("mov {sret_slot}(%rbp), %rax");
             self.emit(&s);
         }
-        self.emit("mov %rbp, %rsp");
-        self.emit("pop %rbp");
+        // `leave` IS THOSE TWO INSTRUCTIONS - G-34. It is exactly `mov %rbp,
+        // %rsp` followed by `pop %rbp`, it is one byte, and it is what `cc
+        // -S` writes here: 88 of these in libuv's `fs.c` were two lines where
+        // the machine has one.
+        self.emit("leave");
+        // AND THE SAVES COME BACK IN REVERSE - G-17. They sit just above the
+        // saved %rbp, so once that is popped the stack pointer is already on
+        // them and three instructions put the caller's registers back without
+        // naming the frame once.
+        for r in used.iter().rev() {
+            let s = format!("pop {}", SAVED64[*r]);
+            self.emit(&s);
+        }
+        // AND THE PAD COMES OFF TOO. It was pushed below the return address
+        // and above the saves, so after the last `pop` the stack pointer is
+        // sitting on it and `ret` would take those eight bytes FOR the
+        // return address. That is what a hundred and twenty cases of
+        // `check.sh` segfaulted on - every program with an odd number of
+        // promoted locals, which is most of them.
+        if pad > 0 {
+            let s = format!("add ${pad}, %rsp");
+            self.emit(&s);
+        }
         self.emit("ret");
+        // THE RED ZONE REPORT, after the `ret` because nothing falls into it
+        // - G-38. It writes to file descriptor 2 with `write` rather than
+        // through stdio and then calls `abort`, for one reason: `abort` is
+        // not required to flush a buffered stream, so a message handed to
+        // `puts` can be lost exactly when it matters. `write` is a system
+        // call and the bytes are out before the next instruction.
+        //
+        // THE MESSAGE NAMES WHAT THIS IS AND WHAT IT IS NOT. It says
+        // AddressSanitizer and stack-buffer-overflow, because that is the
+        // flag that was given and that is the fault that happened, and it
+        // says `librarian red zone, checked on return` in the same line,
+        // because a reader who sees the first half will otherwise believe a
+        // shadow-memory sanitizer caught it at the store.
+        if !fail.is_empty() {
+            let l = format!("{fail}:");
+            self.raw(&l);
+            self.emit("mov $2, %edi");
+            self.emit("lea .Lhardmsg(%rip), %rsi");
+            let n = format!("mov ${}, %edx", HARDMSG.len());
+            self.emit(&n);
+            self.emit("call write");
+            self.emit("call abort");
+            self.hardmsg = true;
+        }
         self.raw("  .cfi_endproc");
+        if self.dbg {
+            let e = format!(".LFE{body_at}:");
+            self.raw(&e);
+            // WHICH LOCALS ARE DESCRIBED, AND BY PROVENANCE RATHER THAN BY
+            // SPELLING. `f.locals` holds the parameters, the variables the
+            // program declared and this compiler's own temporaries all in
+            // one list; a parameter is marked, a declaration has an entry in
+            // `declared_at`, and a temporary has neither. So the two kinds a
+            // debugger user typed are the two kinds taken, and `.Lrv7` is
+            // left out because nothing recorded it rather than because its
+            // name begins with a dot.
+            let file = self.file_number(f.loc.file) as u32;
+            let mut vars: Vec<super::dwarf::Var> = Vec::new();
+            let declared: std::collections::HashMap<usize, u32> = f
+                .declared_at
+                .iter()
+                .map(|(at, i)| (*i, at.line))
+                .collect();
+            for (i, l) in f.locals.iter().enumerate() {
+                // A VARIABLE-LENGTH ARRAY'S SLOT HOLDS A POINTER AND NOT THE
+                // ARRAY - see `ast::Local::vla_size` - so describing it as the
+                // array would have a debugger read the pointer's own eight
+                // bytes as the first elements. DWARF can say this with a
+                // location expression that dereferences; this does not write
+                // one, so the name is left out rather than described wrongly.
+                if l.vla_size.is_some() {
+                    continue;
+                }
+                // A PARAMETER'S LINE IS THE FUNCTION'S, which is where it was
+                // written, and a declaration's is its own.
+                let line = if l.is_param {
+                    f.loc.line
+                } else {
+                    match declared.get(&i) {
+                        Some(n) => *n,
+                        None => continue,
+                    }
+                };
+                vars.push(super::dwarf::Var {
+                    name: l.name.clone(),
+                    ty: l.ty,
+                    is_param: l.is_param,
+                    file,
+                    line,
+                    offset: offsets[i],
+                    // WHERE IT REALLY IS. A promoted local has no frame slot,
+                    // and `offsets[i]` is a zero nobody wrote to - so saying
+                    // the offset would have a debugger print whatever the top
+                    // of the frame holds under this variable's name. See
+                    // `dwarf::OP_REG0`.
+                    reg: regs[i].map(|r| SAVED_DW[r]),
+                });
+            }
+            let sub = super::dwarf::Sub {
+                name: f.name.clone(),
+                ret: ret_ty,
+                file,
+                line: f.loc.line,
+                begin: format!(".LFB{body_at}"),
+                end: format!(".LFE{body_at}"),
+                vars,
+                cfa_from_rbp: cfa,
+            };
+            let types = self.types;
+            self.dw.function(types, &sub);
+        }
         if has_try {
             self.lsda(lsda, &f.name);
         }
-        self.raw("");
+        // HOW LONG THE FUNCTION TURNED OUT TO BE, which is the one size no
+        // generator can write as a number: the code has not been encoded yet.
+        // `.-NAME` is the location counter minus the label, and it is what
+        // every assembler writes here for exactly that reason.
+        let z = format!("  .size {}, .-{}", f.name, f.name);
+        self.raw(&z);
+        // AND NOTHING AFTER IT - G-34. A blank line between functions was
+        // here to make the output readable, and 88 of them in libuv's `fs.c`
+        // are 88 lines of a file whose length is what this row measures. `cc
+        // -S` writes none.
         Ok(())
     }
 
@@ -1377,6 +2680,15 @@ jump past it would leave the array pointing at whatever the frame held",
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self, s: &Stmt, f: &Fn) -> Result<(), Error> {
+        // IN FRONT OF THE STATEMENT'S BYTES AND NOT AFTER THEM. A `.loc`
+        // names the line of the instructions that FOLLOW it, so one emitted
+        // after a statement attributes every statement to the one before it -
+        // off by exactly one and plausible in a stack trace. That is the first
+        // of the four wrong answers G-45 found doing this for the JVM, and it
+        // is the same mistake on this machine.
+        if let Some(l) = stmt_loc(s) {
+            self.loc(l);
+        }
         match s {
             Stmt::Try(t) => self.try_stmt(t, f),
             Stmt::Throw(t) => self.throw_stmt(t, f),
@@ -1446,10 +2758,8 @@ jump past it would leave the array pointing at whatever the frame held",
             }
             Stmt::If(c, then, els) => {
                 let n = self.next_label();
-                self.expr(c, f)?;
-                self.test_cond(c.ty);
-                let j = format!("je .Lelse{n}");
-                self.emit(&j);
+                let l = format!(".Lelse{n}");
+                self.cond_jump(c, f, &l, true)?;
                 self.stmt(then, f)?;
                 let j = format!("jmp .Lend{n}");
                 self.emit(&j);
@@ -1468,10 +2778,8 @@ jump past it would leave the array pointing at whatever the frame held",
                 let l = format!(".Lbegin{n}:");
                 self.raw(&l);
                 self.vla_restore(mark);
-                self.expr(c, f)?;
-                self.test_cond(c.ty);
-                let j = format!("je .Lend{n}");
-                self.emit(&j);
+                let l = format!(".Lend{n}");
+                self.cond_jump(c, f, &l, true)?;
                 self.loops.push((n, n));
                 self.breaks.push(n);
                 self.stmt(body, f)?;
@@ -1502,10 +2810,8 @@ jump past it would leave the array pointing at whatever the frame held",
                 self.breaks.pop();
                 let l = format!(".Lcont{n}:");
                 self.raw(&l);
-                self.expr(c, f)?;
-                self.test_cond(c.ty);
-                let j = format!("jne .Lbegin{n}");
-                self.emit(&j);
+                let l = format!(".Lbegin{n}");
+                self.cond_jump(c, f, &l, false)?;
                 let l = format!(".Lend{n}:");
                 self.raw(&l);
                 self.vla_restore(mark);
@@ -1517,6 +2823,11 @@ jump past it would leave the array pointing at whatever the frame held",
                 if let Some(i) = init {
                     self.stmt(i, f)?;
                 }
+                // G-29: THE VECTOR LOOP, IF THIS IS A LOOP THAT MAY HAVE
+                // ONE. Here and not lower down because it runs BEFORE the
+                // scalar loop and leaves the counter where it stopped - see
+                // `vector_prologue`, which is the whole argument.
+                self.vector_prologue(cond.as_ref(), step.as_ref(), body, f);
                 // AFTER THE INITIALISER, deliberately: an array the
                 // initialiser declared lives for the whole loop, so the mark
                 // has to be taken where the stack pointer already includes it.
@@ -1525,10 +2836,8 @@ jump past it would leave the array pointing at whatever the frame held",
                 self.raw(&l);
                 self.vla_restore(mark);
                 if let Some(c) = cond {
-                    self.expr(c, f)?;
-                    self.test_cond(c.ty);
-                    let j = format!("je .Lend{n}");
-                    self.emit(&j);
+                    let l = format!(".Lend{n}");
+                    self.cond_jump(c, f, &l, true)?;
                 }
                 self.loops.push((n, n));
                 self.breaks.push(n);
@@ -1586,7 +2895,7 @@ jump past it would leave the array pointing at whatever the frame held",
                 self.raw(&l);
                 self.stmt(body, f)
             }
-            Stmt::Break => match self.breaks.last() {
+            Stmt::Break(_) => match self.breaks.last() {
                 Some(n) => {
                     let j = format!("jmp .Lend{n}");
                     self.emit(&j);
@@ -1594,7 +2903,7 @@ jump past it would leave the array pointing at whatever the frame held",
                 }
                 None => Err(err(Loc::new(super::lex::FileId(0), 0, 0), "`break` outside a loop or switch")),
             },
-            Stmt::Continue => match self.loops.last() {
+            Stmt::Continue(_) => match self.loops.last() {
                 Some((n, _)) => {
                     let j = format!("jmp .Lcont{n}");
                     self.emit(&j);
@@ -1602,7 +2911,7 @@ jump past it would leave the array pointing at whatever the frame held",
                 }
                 None => Err(err(Loc::new(super::lex::FileId(0), 0, 0), "`continue` outside a loop")),
             },
-            Stmt::Goto(name) => {
+            Stmt::Goto(name, _) => {
                 let j = format!("jmp .Luser.{}.{}", f.name, name);
                 self.emit(&j);
                 Ok(())
@@ -1737,12 +3046,256 @@ jump past it would leave the array pointing at whatever the frame held",
         }
     }
 
+    /// Branch on a condition WITHOUT materialising it as a 0 or a 1 - G-34.
+    ///
+    /// `if (a < b)` used to emit the comparison, then `setl %al`, then
+    /// `movzbl %al, %eax`, then `cmp $0, %eax`, and only then the branch:
+    /// five instructions where two will do, and the two in the middle exist
+    /// only because the value was being computed for nobody. Measured on
+    /// libuv's `fs.c` the cost was 337 `setcc` against the control
+    /// compiler's 6 and 969 `cmp` against its 128.
+    ///
+    /// `&&` AND `||` ARE THE BIGGER HALF, and they are why this is a
+    /// recursion rather than a special case in `Stmt::If`. `if (a && b)`
+    /// used to run the whole of [`Gen::binary`]'s short-circuit path -
+    /// which branches, materialises 1, jumps over, materialises 0, and lands
+    /// on a label - and then tested the number it had just made. Asked for a
+    /// BRANCH instead, the same expression is two comparisons and two jumps,
+    /// with no value anywhere.
+    ///
+    /// `when_false` picks the sense: true means "jump to `label` when the
+    /// condition does not hold". Every caller has one or the other, and
+    /// giving the choice to the caller is what lets `!` cost nothing - it is
+    /// the same branch with the sense flipped.
+    ///
+    /// THE FALLBACK IS THE OLD CODE. Anything this does not recognise is
+    /// evaluated into %rax and tested against zero exactly as before, so a
+    /// condition shape that is not handled here is slower and never wrong.
+    fn cond_jump(
+        &mut self,
+        c: &Expr,
+        f: &Fn,
+        label: &str,
+        when_false: bool,
+    ) -> Result<(), Error> {
+        match &c.kind {
+            // A CAST OVER SOMETHING THAT IS ALREADY 0 OR 1 IS NOT A CAST THIS
+            // HAS TO HONOUR. `sema` writes the controlling expression of an
+            // `if` with a conversion on it, and without this the shapes below
+            // would be hidden behind that node for every condition in every
+            // program. The look-through is restricted to operands whose value
+            // C DEFINES as 0 or 1 - a comparison, a logical operator, a `!` -
+            // because for those no integral conversion can change whether the
+            // value is zero, and for anything else one can: a cast of 256 to
+            // `char` is a condition that was true and is false.
+            ExprKind::Cast(inner)
+                if !self.types.is_float(inner.ty)
+                    && !self.types.is_float(c.ty)
+                    && matches!(
+                        &inner.kind,
+                        ExprKind::Unary(UnOp::Not, _)
+                            | ExprKind::Bin(
+                                BinOp::Eq
+                                    | BinOp::Ne
+                                    | BinOp::Lt
+                                    | BinOp::Le
+                                    | BinOp::Gt
+                                    | BinOp::Ge
+                                    | BinOp::LogAnd
+                                    | BinOp::LogOr,
+                                _,
+                                _
+                            )
+                    ) =>
+            {
+                return self.cond_jump(inner, f, label, when_false);
+            }
+            // `!x` IS THE SAME BRANCH THE OTHER WAY ROUND. C says `!x` is 1
+            // or 0, but a branch does not need the number - and this is the
+            // one rewrite here that removes instructions without adding any.
+            ExprKind::Unary(UnOp::Not, inner) if !self.types.is_float(inner.ty) => {
+                return self.cond_jump(inner, f, label, !when_false);
+            }
+            ExprKind::Bin(BinOp::LogAnd, a, b) => {
+                if when_false {
+                    // Jump when EITHER side is false, which is two branches
+                    // to the same place and no label of our own.
+                    self.cond_jump(a, f, label, true)?;
+                    return self.cond_jump(b, f, label, true);
+                }
+                // Jump when BOTH hold. A false left side has to skip the
+                // second test as well as the branch, so this one needs a
+                // label to land on.
+                let n = self.next_label();
+                let over = format!(".Lcjmp{n}");
+                self.cond_jump(a, f, &over, true)?;
+                self.cond_jump(b, f, label, false)?;
+                let l = format!("{over}:");
+                self.raw(&l);
+                return Ok(());
+            }
+            ExprKind::Bin(BinOp::LogOr, a, b) => {
+                if !when_false {
+                    self.cond_jump(a, f, label, false)?;
+                    return self.cond_jump(b, f, label, false);
+                }
+                let n = self.next_label();
+                let over = format!(".Lcjmp{n}");
+                self.cond_jump(a, f, &over, false)?;
+                self.cond_jump(b, f, label, true)?;
+                let l = format!("{over}:");
+                self.raw(&l);
+                return Ok(());
+            }
+            ExprKind::Bin(op, a, b)
+                if matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                ) && !self.types.is_float(a.ty)
+                    && !self.types.is_float(b.ty) =>
+            {
+                let wide = self.types.size_of(a.ty).max(self.types.size_of(b.ty)) == 8
+                    || self.types.is_ptr(a.ty)
+                    || self.types.is_ptr(b.ty);
+                let (ax, di) = if wide { ("%rax", "%rdi") } else { ("%eax", "%edi") };
+                let signed = self.types.is_signed(a.ty) || self.types.is_ptr(a.ty);
+                // THE SAME EVALUATION ORDER AS `binary`, right then left, so
+                // that the left operand is the one in %rax. Changing it here
+                // would make `a < b` and the value of `a < b` disagree about
+                // which side runs first, which is observable the moment
+                // either side has an effect - and a right-hand side the
+                // machine can name has no code and so no order. See
+                // [`Gen::direct_operand`].
+                let direct = self
+                    .direct_operand(b, f, wide)
+                    .or_else(|| {
+                        // A FIELD OR A SLOT, when the left side cannot disturb
+                        // it - G-34. See [`Gen::no_effects`].
+                        self.no_effects(a)
+                            .then(|| self.memory_operand(b, f, wide))
+                            .flatten()
+                    })
+                    // AND A SLOT THE LEFT SIDE CANNOT REACH EVEN THROUGH A
+                    // CALL - G-34. See [`Gen::slot_operand`].
+                    .or_else(|| self.slot_operand(b, a, f, wide));
+                // AND HERE THE LEFT SIDE CAN STAY WHERE IT IS TOO - G-34.
+                //
+                // A comparison emitted for its VALUE has to leave that value
+                // in %rax, so the left operand has to be there. A comparison
+                // emitted for a BRANCH leaves nothing: the flags are the
+                // answer, and `cmp %r14d, %r15d` is the whole of `i < n` for
+                // two locals in registers. So this path, unlike
+                // [`Gen::binary`], can take both operands as they are.
+                //
+                // A REGISTER AND NOT AN IMMEDIATE, because `cmp` compares
+                // against a destination and an immediate is not one - and
+                // `direct_operand` answers for both kinds, so the kind is
+                // checked here rather than assumed.
+                let left = direct.as_ref().and_then(|_| self.direct_operand(a, f, wide));
+                let left = left.filter(|o| o.starts_with('%'));
+                let (di, ax) = match (&direct, &left) {
+                    (Some(o), Some(l)) => (o.as_str(), l.as_str()),
+                    (Some(o), None) => {
+                        self.expr(a, f)?;
+                        (o.as_str(), ax)
+                    }
+                    _ => {
+                        self.expr(b, f)?;
+                        self.push();
+                        self.expr(a, f)?;
+                        self.pop("%rdi");
+                        (di, ax)
+                    }
+                };
+                let s = format!("cmp {di}, {ax}");
+                self.emit(&s);
+                // THE UNSIGNED CONDITIONS ARE DIFFERENT INSTRUCTIONS, not a
+                // different reading of the same ones - the same point
+                // `binary` makes about `setcc` - and the inverse of each is
+                // written out rather than computed, because `jnbe` and `ja`
+                // are the same instruction and a table that derived one from
+                // the other would be a table of spellings.
+                let cc = match (op, signed, when_false) {
+                    (BinOp::Eq, _, false) => "e",
+                    (BinOp::Eq, _, true) => "ne",
+                    (BinOp::Ne, _, false) => "ne",
+                    (BinOp::Ne, _, true) => "e",
+                    (BinOp::Lt, true, false) => "l",
+                    (BinOp::Lt, true, true) => "ge",
+                    (BinOp::Le, true, false) => "le",
+                    (BinOp::Le, true, true) => "g",
+                    (BinOp::Gt, true, false) => "g",
+                    (BinOp::Gt, true, true) => "le",
+                    (BinOp::Ge, true, false) => "ge",
+                    (BinOp::Ge, true, true) => "l",
+                    (BinOp::Lt, false, false) => "b",
+                    (BinOp::Lt, false, true) => "ae",
+                    (BinOp::Le, false, false) => "be",
+                    (BinOp::Le, false, true) => "a",
+                    (BinOp::Gt, false, false) => "a",
+                    (BinOp::Gt, false, true) => "be",
+                    (BinOp::Ge, false, false) => "ae",
+                    (BinOp::Ge, false, true) => "b",
+                    // Not reachable: the guard above selected a comparison.
+                    // Written out so that a new comparison in `BinOp` fails
+                    // to compile here rather than branching on "above".
+                    (other, _, _) => {
+                        return Err(err(
+                            c.loc,
+                            format!(
+                                "{other:?} is not a comparison but reached the branch path"
+                            ),
+                        ))
+                    }
+                };
+                let j = format!("j{cc} {label}");
+                self.emit(&j);
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.expr(c, f)?;
+        self.test_cond(c.ty);
+        let j = if when_false {
+            format!("je {label}")
+        } else {
+            format!("jne {label}")
+        };
+        self.emit(&j);
+        Ok(())
+    }
+
     // ----------------------------------------------------------- expressions
 
     /// The ADDRESS of a place, in %rax.
     fn addr(&mut self, e: &Expr, f: &Fn) -> Result<(), Error> {
         match &e.kind {
             ExprKind::Local(i) => {
+                // A PROMOTED LOCAL HAS NO ADDRESS, and this says so rather
+                // than handing back a frame slot nothing writes to.
+                //
+                // THIS IS THE BACKSTOP THAT MAKES `promote` SAFE. That
+                // function marks a local unpromotable the moment one of its
+                // nodes appears anywhere but under the three parents `expr`
+                // has a register path for. If the two ever disagree about a
+                // tree's shape, the program is REFUSED here with the name in
+                // the message - rather than compiled into reads of a slot
+                // whose value is whatever the frame happened to hold, which
+                // is the kind of wrong nothing downstream could notice.
+                if let Some(r) = f.regs[*i] {
+                    return Err(err(
+                        e.loc,
+                        format!(
+                            "the local `{}` was given {} and then its address was asked for, which is this compiler's own bug: `cc::x86::promote` and `cc::x86::expr` disagree about the shape of this expression",
+                            f.locals[*i].name, SAVED64[r]
+                        ),
+                    ));
+                }
                 // A VARIABLE-LENGTH ARRAY'S ADDRESS IS A LOAD, not an offset
                 // from the frame pointer: its storage is somewhere below the
                 // frame, wherever the stack pointer had reached when the
@@ -1797,9 +3350,24 @@ jump past it would leave the array pointing at whatever the frame held",
                 };
                 let fld = &self.types.records[r].fields[*idx];
                 if fld.bit_width.is_some() {
+                    // A BIT-FIELD SHOULD NEVER ARRIVE HERE, and this says so
+                    // rather than naming a feature.
+                    //
+                    // It used to read "taking the address of, or assigning to,
+                    // a bit-field is not implemented", which was two different
+                    // things in one message: taking the address is illegal C
+                    // and the parser refuses it by name, and assigning is
+                    // ordinary C and the parser lowers it into a
+                    // read-modify-write. Neither reaches `addr`. So this is a
+                    // backstop on this compiler's own invariant - not a gap,
+                    // which is why it no longer says "is not implemented" and
+                    // no longer has an entry in `mod.rs`'s register: no
+                    // program can produce it, so no case could test it.
                     return Err(err(
                         e.loc,
-                        "taking the address of, or assigning to, a bit-field is not implemented",
+                        "a bit-field reached code generation as a place, which is this \
+compiler's own bug: `parse::bitfield_read` and `parse::bitfield_assign` are the only \
+paths to one",
                     ));
                 }
                 let off = fld.offset;
@@ -1811,6 +3379,128 @@ jump past it would leave the array pointing at whatever the frame held",
             }
             _ => Err(err(e.loc, "this expression has no address")),
         }
+    }
+
+    /// READ A PROMOTED LOCAL INTO %rax, widened exactly as `load` widens the
+    /// same type out of a frame slot - G-17.
+    ///
+    /// The narrow forms matter: a `short` in %r12 has whatever the last write
+    /// left in its upper bits, and `movswl %r12w, %eax` is what makes
+    /// `(int)s` the same number it would have been read from memory. A
+    /// four-byte read writes %eax, which clears the top half on its own -
+    /// that is the one widening the hardware does for free, and it is why the
+    /// frame-slot path can use a plain `movl` too.
+    /// The operand text for a right-hand side that needs NO CODE at all, or
+    /// `None` - G-34.
+    ///
+    /// WHAT THIS BUYS. Every binary operation in this compiler used to be
+    /// four instructions before the operation itself: evaluate the right
+    /// side, push it, evaluate the left side, pop it into %rdi. For a right
+    /// side that is a constant or a local living in a register, all four are
+    /// unnecessary - the machine can name it as an operand. Measured on
+    /// libuv's `fs.c` at `-O2` there were 1,263 moves of a promoted local
+    /// into %rax and 1,787 pushes, against the control compiler's 134.
+    ///
+    /// THE TWO CASES AND WHY THERE ARE ONLY TWO.
+    ///
+    /// A constant, when it fits in the four bytes an x86 immediate carries.
+    /// A wider one has no immediate form for these instructions and would
+    /// have to be loaded, which is the path it already takes.
+    ///
+    /// A local that `promote` put in a register, when its width is EXACTLY
+    /// the width of the operation. That condition is the whole of the
+    /// soundness here and it is not a convenience: [`Gen::read_saved`] reads
+    /// a one- or two-byte local with `movsbl` or `movzwl`, which means the
+    /// register's upper bytes are NOT part of the value, so naming the
+    /// register as a 32-bit operand would read bits the program never wrote.
+    /// A four-byte local in a 64-bit operation has the same problem the other
+    /// way round - it would need sign-extending first - so both are left to
+    /// the general path.
+    ///
+    /// A FRAME SLOT IS DELIBERATELY NOT HERE. `add -8(%rbp), %eax` is a form
+    /// the machine has, and it is sound only when nothing between the two
+    /// evaluations writes memory; the left side is evaluated after this
+    /// operand is chosen and may contain a call. The register cases have no
+    /// such hazard, because a callee-saved register is exactly what survives
+    /// a call.
+    fn direct_operand(&self, e: &Expr, f: &Fn, wide: bool) -> Option<String> {
+        let want = if wide { 8 } else { 4 };
+        match &e.kind {
+            ExprKind::Int(v) => {
+                let fits = *v >= i32::MIN as i64 && *v <= i32::MAX as i64;
+                fits.then(|| format!("${v}"))
+            }
+            ExprKind::Load(inner) => {
+                let ExprKind::Local(i) = inner.kind else { return None };
+                let r = f.regs[i]?;
+                if self.types.size_of(e.ty) as usize != want {
+                    return None;
+                }
+                Some(if wide { SAVED64[r] } else { SAVED32[r] }.to_string())
+            }
+            // A CONVERTED CONSTANT IS STILL AN IMMEDIATE - G-34, and the
+            // width is not a condition for the same reason it is not one for
+            // a literal: [`Gen::const_cast`] has already made the value the
+            // one the target type holds, so naming it at either width reads
+            // no bits the program did not write.
+            ExprKind::Cast(inner) => {
+                let v = self.const_cast(inner, e.ty)?;
+                Some(format!("${v}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// THE VALUE OF A CONSTANT AFTER A CONVERSION, or `None` - G-34.
+    ///
+    /// Computed rather than emitted: the target's width decides which bits
+    /// survive and the target's SIGN decides what the top one means, which is
+    /// exactly what `movsx` and `movzx` do at run time to a number this
+    /// compiler is holding in its hand.
+    ///
+    /// ONLY WHEN THE ANSWER FITS AN IMMEDIATE. `mov $imm, %rax` carries four
+    /// bytes, so a constant that needs more has to be loaded whatever this
+    /// says - and `0x8000_0000` as an `unsigned` is one of them, which is why
+    /// the test is on the RESULT and not on the source.
+    ///
+    /// AND ONLY FROM A LITERAL. A `Load` is a memory read and a `Cast` over
+    /// one has a value this function cannot know; looking through either
+    /// would fold a variable into a number.
+    fn const_cast(&self, inner: &Expr, to: TypeId) -> Option<i64> {
+        let ExprKind::Int(v) = inner.kind else { return None };
+        if self.types.is_float(inner.ty) || self.types.is_float(to) {
+            return None;
+        }
+        if !(self.types.is_integer(to) || self.types.is_ptr(to)) {
+            return None;
+        }
+        let n = self.types.size_of(to);
+        if n != 4 && n != 8 {
+            return None;
+        }
+        let w = 8 * n as u32;
+        let keep = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let bits = (v as u64) & keep;
+        let signed = self.types.is_signed(to) || self.types.is_ptr(to);
+        let out = if signed && w < 64 && (bits >> (w - 1)) & 1 == 1 {
+            (bits | !keep) as i64
+        } else {
+            bits as i64
+        };
+        (out >= i64::from(i32::MIN) && out <= i64::from(i32::MAX)).then_some(out)
+    }
+
+    fn read_saved(&mut self, r: usize, ty: TypeId) {
+        let signed = self.types.is_signed(ty);
+        let s = match (self.types.size_of(ty), signed) {
+            (1, true) => format!("movsbl {}, %eax", SAVED8[r]),
+            (1, false) => format!("movzbl {}, %eax", SAVED8[r]),
+            (2, true) => format!("movswl {}, %eax", SAVED16[r]),
+            (2, false) => format!("movzwl {}, %eax", SAVED16[r]),
+            (4, _) => format!("mov {}, %eax", SAVED32[r]),
+            _ => format!("mov {}, %rax", SAVED64[r]),
+        };
+        self.emit(&s);
     }
 
     fn load(&mut self, ty: TypeId, _loc: Loc) -> Result<(), Error> {
@@ -1850,6 +3540,528 @@ jump past it would leave the array pointing at whatever the frame held",
         };
         self.emit(s);
         Ok(())
+    }
+
+    /// A DESTINATION THE MACHINE CAN NAME, or `None` - G-34.
+    ///
+    /// An assignment used to cost four instructions around the value: take
+    /// the destination's address, push it, evaluate the right-hand side, pop
+    /// the address into %rdi and store through it. For a local in a frame
+    /// slot the address is a constant offset from %rbp, so all four are
+    /// unnecessary - `mov %eax, -40(%rbp)` is the whole statement. Measured
+    /// on libuv's `fs.c` at `-O2` there were 630 of those round trips.
+    ///
+    /// A VARIABLE-LENGTH ARRAY IS NOT ONE. Its slot holds a POINTER to
+    /// storage taken off the stack where the declaration ran, so its address
+    /// is a load and not an offset - which is the same distinction `addr`
+    /// makes, in as many words.
+    ///
+    /// A STRUCT IS NOT ONE EITHER. `store` copies a record with `rep movsb`,
+    /// which wants the destination in %rdi and advances it; naming a frame
+    /// slot would mean a `lea` into %rdi here and the saving would be the
+    /// `push` alone. It is left out rather than done for half the benefit and
+    /// twice the code.
+    ///
+    /// AND A PROMOTED LOCAL IS NOT ONE, because it has no slot at all: that
+    /// case is handled above this one and answered with a register move.
+    /// Whether evaluating this expression can be observed - G-34.
+    ///
+    /// WHAT THE QUESTION IS FOR. A memory operand like `104(%r12)` can stand
+    /// in for the right-hand side of an operation only if evaluating the LEFT
+    /// side cannot change what is at that address, because the left side runs
+    /// first and the operand is read last. A call can change anything; a
+    /// store through a pointer can change the very slot; an assignment and a
+    /// `++` are stores.
+    ///
+    /// A WHITELIST AND NOT A BLACKLIST, with no wildcard arm. Every shape
+    /// that is safe is named, so a new `ExprKind` fails to compile here
+    /// rather than being treated as harmless by default - which is the same
+    /// discipline `promote` uses for the same reason, and for the same
+    /// consequence if it is got wrong.
+    fn no_effects(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => true,
+            ExprKind::Local(_) | ExprKind::Global(_) => true,
+            ExprKind::Load(a) | ExprKind::Cast(a) | ExprKind::Addr(a) | ExprKind::Deref(a) => {
+                self.no_effects(a)
+            }
+            ExprKind::Member(a, _) => self.no_effects(a),
+            ExprKind::Unary(_, a) => self.no_effects(a),
+            ExprKind::Bin(_, a, b) => self.no_effects(a) && self.no_effects(b),
+            ExprKind::Cond(a, b, c) => {
+                self.no_effects(a) && self.no_effects(b) && self.no_effects(c)
+            }
+            ExprKind::Comma(a, b) => self.no_effects(a) && self.no_effects(b),
+            // A store, a call, or something whose effect is the point.
+            ExprKind::Assign(..)
+            | ExprKind::Call(..)
+            | ExprKind::PostIncDec(..)
+            | ExprKind::StmtExpr(..)
+            | ExprKind::VaStart(_)
+            | ExprKind::VaArg(_)
+            | ExprKind::Atomic(..) => false,
+        }
+    }
+
+    /// The MEMORY operand for a right-hand side that is a place the machine
+    /// can name, or `None` - G-34. The caller must have checked
+    /// [`Gen::no_effects`] on the other side first.
+    ///
+    /// THE WIDTH HAS TO MATCH EXACTLY, for the reason
+    /// [`Gen::direct_operand`] gives about registers: a one-byte field read
+    /// into a 32-bit operation goes through `movsbl`, and naming the byte as
+    /// a 32-bit operand would read three bytes of the next field.
+    fn memory_operand(&self, e: &Expr, f: &Fn, wide: bool) -> Option<String> {
+        let ExprKind::Load(inner) = &e.kind else { return None };
+        if self.types.is_float(e.ty) || matches!(self.types.kind(e.ty), TyKind::Record(_)) {
+            return None;
+        }
+        let want = if wide { 8 } else { 4 };
+        if self.types.size_of(e.ty) as usize != want {
+            return None;
+        }
+        let at = self.direct_place(inner, f)?;
+        Some(Self::place_text(at))
+    }
+
+    /// A FRAME SLOT THE OTHER SIDE CANNOT REACH, EVEN THROUGH A CALL - G-34.
+    ///
+    /// [`Gen::memory_operand`] needs [`Gen::no_effects`] on the other side,
+    /// because the other side is evaluated FIRST and a store anywhere in it
+    /// could be a store to the address this operand names. That guard refuses
+    /// every call, and a call is the common case: `n + len(p)` pushed `n`,
+    /// called, and popped it back, three instructions for a value the machine
+    /// could have named.
+    ///
+    /// FOR A LOCAL WHOSE ADDRESS THE FUNCTION NEVER TAKES, A CALL CANNOT
+    /// REACH IT. A conforming program gets a pointer to a local only by
+    /// writing `&` - which is the whole of `cc::vector::unaddressed`'s
+    /// question, and `f.unaddr` is its answer. So the only thing that can
+    /// write the slot is this function's own code for that local, and the
+    /// only such code in an expression is an assignment or a `++` naming it:
+    /// [`Gen::writes_local`] refuses those by index.
+    ///
+    /// WHAT IS STILL REFUSED, AND WHY EACH ONE.
+    ///
+    /// * A local that is not a plain scalar of exactly the operation's width,
+    ///   for the reason `memory_operand` gives: a narrower read goes through
+    ///   `movsbl` and naming the byte would read the bytes beside it.
+    /// * A FIELD OR A GLOBAL, which `memory_operand` still answers for under
+    ///   the old guard. A call can write either, and there is no walk that
+    ///   says it cannot.
+    ///
+    /// AND ONE THING THIS COMPILER DOES NOT KNOW, written down rather than
+    /// assumed away: `volatile` is parsed and DISCARDED by `cc::parse`, so
+    /// nothing here can tell a volatile local from an ordinary one. Reading
+    /// one after a call rather than before it is observable, and so is
+    /// `promote` holding one in a register for a whole function, which this
+    /// compiler has done since G-17. The hole is the qualifier being dropped
+    /// at the front end and not this operand.
+    fn slot_operand(&self, e: &Expr, other: &Expr, f: &Fn, wide: bool) -> Option<String> {
+        let ExprKind::Load(inner) = &e.kind else { return None };
+        let ExprKind::Local(i) = inner.kind else { return None };
+        if !f.unaddr.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        if Self::writes_local(other, i) {
+            return None;
+        }
+        self.memory_operand(e, f, wide)
+    }
+
+    /// Whether this expression, anywhere inside it, could WRITE the local at
+    /// `i` - G-34.
+    ///
+    /// A CALL IS NOT ONE OF THE WAYS, which is the whole point of the walk:
+    /// the caller has already established that nothing holds the local's
+    /// address, so a callee has no way to name it. What a call CAN carry is
+    /// an argument that assigns to it - `f(n = 3) + n` - so the walk goes
+    /// through the arguments.
+    ///
+    /// A STATEMENT EXPRESSION IS REFUSED WHOLE. `({ n = 3; n; })` is
+    /// statements, and walking them here would be a second copy of
+    /// `walk_stmt` kept in step with the first; one `true` costs a memory
+    /// operand in a shape glibc's macros write and nothing else.
+    fn writes_local(e: &Expr, i: usize) -> bool {
+        let names = |x: &Expr| matches!(x.kind, ExprKind::Local(j) if j == i);
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => false,
+            ExprKind::Local(_) | ExprKind::Global(_) => false,
+            ExprKind::Load(a) | ExprKind::Cast(a) | ExprKind::Addr(a) | ExprKind::Deref(a) => {
+                Self::writes_local(a, i)
+            }
+            ExprKind::Member(a, _) | ExprKind::Unary(_, a) => Self::writes_local(a, i),
+            ExprKind::Bin(_, a, b) | ExprKind::Comma(a, b) => {
+                Self::writes_local(a, i) || Self::writes_local(b, i)
+            }
+            ExprKind::Cond(a, b, c) => {
+                Self::writes_local(a, i) || Self::writes_local(b, i) || Self::writes_local(c, i)
+            }
+            ExprKind::Assign(a, b) => names(a) || Self::writes_local(a, i) || Self::writes_local(b, i),
+            ExprKind::PostIncDec(a, _) => names(a) || Self::writes_local(a, i),
+            ExprKind::Call(callee, args) => {
+                Self::writes_local(callee, i) || args.iter().any(|a| Self::writes_local(a, i))
+            }
+            // EVERYTHING WHOSE REACH THIS WALK CANNOT SEE.
+            ExprKind::StmtExpr(..)
+            | ExprKind::VaStart(_)
+            | ExprKind::VaArg(_)
+            | ExprKind::Atomic(..) => true,
+        }
+    }
+
+    /// A CHAIN OF FIELDS AND THE CONSTANT IT COMES TO - G-34, or `None`.
+    ///
+    /// `a.b.c` is one address and two constants, and the constants are known
+    /// here. What comes back is the object whose address has to be COMPUTED
+    /// and the total offset to fold into whatever reads it.
+    ///
+    /// `None` FOR THE THREE KINDS A LOAD REFUSES - an array, a function and a
+    /// record - because for those the value IS the address and the caller
+    /// wants `lea`, not a load with an offset. Answering with an offset would
+    /// make the caller emit the address twice, and the second one would be
+    /// the wrong answer rather than a slower one.
+    ///
+    /// A BIT-FIELD IS NOT A FIELD HERE, the same way it is not a place in
+    /// [`Gen::direct_place`]: the parser lowers one into a read-modify-write
+    /// and never hands it over as an address.
+    fn member_chain<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, i64)> {
+        let mut off = 0i64;
+        let mut at = e;
+        let mut depth = 0usize;
+        while let ExprKind::Member(base, idx) = &at.kind {
+            let TyKind::Record(r) = *self.types.kind(base.ty) else { return None };
+            let fld = &self.types.records[r].fields[*idx];
+            if fld.bit_width.is_some() {
+                return None;
+            }
+            off += fld.offset as i64;
+            at = base;
+            depth += 1;
+        }
+        if depth == 0 {
+            return None;
+        }
+        if matches!(
+            self.types.kind(e.ty),
+            TyKind::Array(..) | TyKind::Func(_) | TyKind::Record(_)
+        ) {
+            return None;
+        }
+        Some((at, off))
+    }
+
+    fn direct_place(&self, e: &Expr, f: &Fn) -> Option<(i64, &'static str)> {
+        match &e.kind {
+            ExprKind::Local(i) => {
+                if f.regs[*i].is_some() || f.locals[*i].vla_size.is_some() {
+                    return None;
+                }
+                Some((f.offsets[*i], "%rbp"))
+            }
+            // `*p` WHERE p IS A POINTER IN A REGISTER, which is what every
+            // `p->field` in a real C file is once `promote` has had the
+            // pointer parameter. The register case and no other: a pointer in
+            // a FRAME slot has to be loaded before it can be followed, and a
+            // load is code.
+            ExprKind::Deref(inner) => {
+                let ExprKind::Load(l) = &inner.kind else { return None };
+                let ExprKind::Local(i) = l.kind else { return None };
+                let r = f.regs[i]?;
+                if self.types.size_of(l.ty) != 8 {
+                    return None;
+                }
+                Some((0, SAVED64[r]))
+            }
+            // A FIELD IS A CONSTANT AWAY FROM ITS OBJECT, so a place plus a
+            // field is still a place. This is what collapses `p->flags` from
+            // three instructions to one.
+            ExprKind::Member(base, idx) => {
+                let (d, b) = self.direct_place(base, f)?;
+                let TyKind::Record(r) = *self.types.kind(base.ty) else {
+                    return None;
+                };
+                let fld = &self.types.records[r].fields[*idx];
+                // A BIT-FIELD IS NOT A PLACE. `parse` lowers one into a
+                // read-modify-write and never hands it here as an address;
+                // this is the backstop that keeps it that way.
+                if fld.bit_width.is_some() {
+                    return None;
+                }
+                Some((d + fld.offset as i64, b))
+            }
+            _ => None,
+        }
+    }
+
+    /// Where a scalar local lives, as an eight-byte operand.
+    fn local64(&self, i: usize, f: &Fn) -> String {
+        match f.regs[i] {
+            Some(r) => SAVED64[r].to_string(),
+            None => format!("{}(%rbp)", f.offsets[i]),
+        }
+    }
+
+    /// The same, as a four-byte operand.
+    fn local32(&self, i: usize, f: &Fn) -> String {
+        match f.regs[i] {
+            Some(r) => SAVED32[r].to_string(),
+            None => format!("{}(%rbp)", f.offsets[i]),
+        }
+    }
+
+    /// Put a vectorised loop's base address into `reg` - G-29.
+    ///
+    /// AN ARRAY IS AN `lea` AND NOT A LOAD, which is the whole difference
+    /// between the two kinds of base: a pointer local HOLDS the address and a
+    /// local array IS at the address, so loading the array's first eight bytes
+    /// would take two of its elements for a pointer.
+    fn vector_base(&mut self, b: super::vector::Base, reg: &str, f: &Fn) {
+        let s = match b {
+            super::vector::Base::Ptr(p) => format!("mov {}, {reg}", self.local64(p, f)),
+            super::vector::Base::Array(p) => format!("lea {}(%rbp), {reg}", f.offsets[p]),
+        };
+        self.emit(&s);
+    }
+
+    /// G-29: A VECTOR LOOP IN FRONT OF THE SCALAR ONE.
+    ///
+    /// WHAT THIS DOES NOT DO IS REPLACE THE LOOP, and that is the whole
+    /// design. The scalar loop is generated exactly as it would have been;
+    /// this runs before it, four or two elements at a time, for as long as a
+    /// whole vector fits before the bound, and leaves the counter where it
+    /// stopped. The scalar loop then finishes the remainder because it reads
+    /// the counter from the same place it always did.
+    ///
+    /// Three things follow from that, and all three are the reason it is done
+    /// this way:
+    ///
+    /// - **There is no epilogue to get wrong.** A trip count that is not a
+    ///   multiple of the lane count needs no special case, because the code
+    ///   that handles the odd tail is the code that handled the whole loop
+    ///   yesterday.
+    /// - **Giving up is free.** Every test below that cannot be satisfied
+    ///   jumps to one label past the end of this block, and what runs then is
+    ///   the program that was already correct.
+    /// - **The 424 cases of `check.sh` are still testing the scalar path**,
+    ///   at `-O0`, where none of this is emitted - so a defect in here shows
+    ///   as the two levels disagreeing rather than as both being wrong.
+    ///
+    /// THE ALIASING CHECK IS AT RUN TIME because it cannot be anywhere else.
+    /// `void add(int *a, const int *b, int n)` says nothing about whether `a`
+    /// and `b` overlap - `const` is a promise about what this function
+    /// writes, not about what else points there - and C's answer for the loop
+    /// is the scalar answer whether they overlap or not. Four lanes at a time
+    /// give that same answer exactly when no lane's store is read by a later
+    /// lane's load, which for unit stride means the two spans must not
+    /// overlap. Both spans start at the same element and have the same
+    /// length, so they are disjoint exactly when the distance between the two
+    /// base pointers is at least the span in bytes: ONE SUBTRACT, ONE
+    /// ABSOLUTE VALUE AND ONE UNSIGNED COMPARE, outside the loop. A source
+    /// that is the same pointer local as the destination needs no check,
+    /// because then the spans are identical rather than overlapping and every
+    /// lane reads only the element it writes - which is what `a[i] += b[i]`
+    /// does to `a`, and checking it would mean `+=` never vectorised at all.
+    ///
+    /// THE REGISTERS ARE ALL CALLER-SAVED AND THAT IS SAFE HERE because this
+    /// block makes no call. `%r8` holds the destination, `%r9` and `%r10` the
+    /// sources, `%rax` the counter sign-extended to 64 bits, `%rdx` the bound
+    /// the same way, `%rsi` the span, and `%rcx` the one scratch the check
+    /// needs. G-17's allocator only ever uses the five callee-saved
+    /// registers, so none of these can be holding a local.
+    ///
+    /// Returns whether anything was emitted.
+    fn vector_prologue(
+        &mut self,
+        cond: Option<&Expr>,
+        step: Option<&Expr>,
+        body: &Stmt,
+        f: &Fn,
+    ) -> bool {
+        use super::vector::{Base, Bound, Op, Source};
+        if self.opt == 0 || f.unaddr.is_empty() {
+            return false;
+        }
+        let Some(v) =
+            super::vector::recognise(cond, step, body, f.locals, f.unaddr, self.types)
+        else {
+            return false;
+        };
+        let k = self.next_label();
+        let (elem, lanes) = (v.elem as i64, v.lanes as i64);
+        let reads = v.reads();
+        let skip = format!(".Lvskip{k}");
+
+        // ---- every base read ONCE, before anything can move
+        self.vector_base(v.dst, "%r8", f);
+        let names: Vec<&str> = ["%r9", "%r10"].into_iter().take(reads.len()).collect();
+        for ((b, _), r) in reads.iter().zip(names.iter()) {
+            self.vector_base(*b, r, f);
+        }
+
+        // ---- the counter and the bound, both widened to 64 bits
+        //
+        // WIDENED BECAUSE `i + 4` MUST NOT OVERFLOW. Both are `int`; adding
+        // the lane count to a counter near `INT_MAX` is undefined in C and
+        // wraps in the machine, and a wrapped compare would run the vector
+        // loop when it should have stopped. In 64 bits the sum of two
+        // sign-extended 32-bit values cannot overflow at all.
+        match v.bound {
+            Bound::Const(n) => {
+                let s = format!("mov ${n}, %rdx");
+                self.emit(&s);
+            }
+            Bound::Local(n) => {
+                let s = format!("mov {}, %edx", self.local32(n, f));
+                self.emit(&s);
+                self.emit("movsx %edx, %rdx");
+            }
+        }
+        let s = format!("mov {}, %eax", self.local32(v.iv, f));
+        self.emit(&s);
+        self.emit("movsx %eax, %rax");
+
+        // ---- the span, in bytes: (n - i) * element size
+        self.emit("mov %rdx, %rsi");
+        self.emit("sub %rax, %rsi");
+        let s = format!("shl ${}, %rsi", elem.trailing_zeros());
+        self.emit(&s);
+
+        // ---- and the disjointness check, once per source that needs one
+        for (j, ((_, needed), r)) in reads.iter().zip(names.iter()).enumerate() {
+            if !needed {
+                continue;
+            }
+            self.emit("mov %r8, %rcx");
+            let s = format!("sub {r}, %rcx");
+            self.emit(&s);
+            let b = format!("jns .Lvpos{k}_{j}");
+            self.emit(&b);
+            self.emit("neg %rcx");
+            let l = format!(".Lvpos{k}_{j}:");
+            self.raw(&l);
+            // UNSIGNED, which is what makes one compare enough: a span longer
+            // than the distance is an overlap, and a span that came out
+            // negative because the loop runs no iterations reads as enormous
+            // and sends us to the scalar path, which then does nothing.
+            self.emit("cmp %rsi, %rcx");
+            let j = format!("jb {skip}");
+            self.emit(&j);
+        }
+
+        // ---- a constant operand becomes sixteen bytes in `.rodata`
+        let mut load = |g: &mut Self, src: &Source, reg: &str| match src {
+            Source::Elem(b) => {
+                let r = reads
+                    .iter()
+                    .zip(names.iter())
+                    .find(|((q, _), _)| q == b)
+                    .map(|(_, r)| *r)
+                    .unwrap_or("%r9");
+                let s = format!("movdqu ({r},%rax,{elem}), {reg}");
+                g.emit(&s);
+            }
+            Source::Imm(bytes) => {
+                let wide: Vec<u8> =
+                    bytes.iter().cycle().take(16).copied().collect();
+                let label = g.fconst(wide);
+                let s = format!("movdqu {label}(%rip), {reg}");
+                g.emit(&s);
+            }
+        };
+
+        let l = format!(".Lvbegin{k}:");
+        self.raw(&l);
+        let s = format!("lea {lanes}(%rax), %rcx");
+        self.emit(&s);
+        self.emit("cmp %rdx, %rcx");
+        let j = format!("jg .Lvend{k}");
+        self.emit(&j);
+        load(self, &v.lhs, "%xmm0");
+        if let Some(rhs) = &v.rhs {
+            load(self, rhs, "%xmm1");
+            let mn = v.mnemonic().expect("recognise refuses an operation with no packed form");
+            let s = format!("{mn} %xmm1, %xmm0");
+            self.emit(&s);
+        } else {
+            debug_assert_eq!(v.op, Op::Copy, "no second operand and not a copy");
+        }
+        let s = format!("movdqu %xmm0, (%r8,%rax,{elem})");
+        self.emit(&s);
+        let s = format!("add ${lanes}, %rax");
+        self.emit(&s);
+        let j = format!("jmp .Lvbegin{k}");
+        self.emit(&j);
+        let l = format!(".Lvend{k}:");
+        self.raw(&l);
+        // THE COUNTER GOES BACK WHERE THE SCALAR LOOP READS IT, and this
+        // store is the join between the two loops. Thirty-two bits because
+        // the counter is an `int` and never grew past its bound.
+        let s = format!("mov %eax, {}", self.local32(v.iv, f));
+        self.emit(&s);
+        let l = format!("{skip}:");
+        self.raw(&l);
+        true
+    }
+
+    /// `-40(%rbp)` or `104(%r12)`, from what `direct_place` answered.
+    fn place_text(at: (i64, &str)) -> String {
+        format!("{}({})", at.0, at.1)
+    }
+
+    /// Read a place into %rax, widened exactly as [`Gen::load`] widens the
+    /// same type through a pointer - G-34. The two must agree, or a `short`
+    /// read from a named slot and one read through an address would be
+    /// different numbers.
+    ///
+    /// AN ARRAY, A FUNCTION AND A RECORD ARE REFUSED rather than loaded. For
+    /// all three the VALUE is the address, which means the caller wanted
+    /// `lea` and not a load, and answering with the first eight bytes of the
+    /// object would be a wrong answer rather than a slower one.
+    fn load_from(&mut self, at: (i64, &str), ty: TypeId) -> bool {
+        if matches!(
+            self.types.kind(ty),
+            TyKind::Array(..) | TyKind::Func(_) | TyKind::Record(_)
+        ) {
+            return false;
+        }
+        let place = Self::place_text(at);
+        if self.types.is_float(ty) {
+            let s = format!("mov{} {place}, %xmm0", self.fs(ty));
+            self.emit(&s);
+            return true;
+        }
+        let signed = self.types.is_signed(ty);
+        let s = match (self.types.size_of(ty), signed) {
+            (1, true) => format!("movsbl {place}, %eax"),
+            (1, false) => format!("movzbl {place}, %eax"),
+            (2, true) => format!("movswl {place}, %eax"),
+            (2, false) => format!("movzwl {place}, %eax"),
+            (4, _) => format!("movl {place}, %eax"),
+            _ => format!("mov {place}, %rax"),
+        };
+        self.emit(&s);
+        true
+    }
+
+    /// Store what an expression just produced into a place `direct_place`
+    /// named. The value stays where it was, because the value of an
+    /// assignment is the value assigned.
+    fn store_at(&mut self, at: (i64, &str), ty: TypeId) {
+        let place = Self::place_text(at);
+        if self.types.is_float(ty) {
+            let s = format!("mov{} %xmm0, {place}", self.fs(ty));
+            self.emit(&s);
+            return;
+        }
+        let v = match self.types.size_of(ty) {
+            1 => "%al",
+            2 => "%ax",
+            4 => "%eax",
+            _ => "%rax",
+        };
+        let s = format!("mov {v}, {place}");
+        self.emit(&s);
     }
 
     fn store(&mut self, ty: TypeId, loc: Loc) -> Result<(), Error> {
@@ -1908,6 +4120,47 @@ jump past it would leave the array pointing at whatever the frame held",
                 self.addr(e, f)
             }
             ExprKind::Load(inner) => {
+                // READING A PROMOTED LOCAL IS A REGISTER MOVE - G-17. The
+                // widening is the same widening `load` does from memory, so
+                // that a `signed char` in a register and one in a frame slot
+                // produce the same value in %eax and nothing downstream has
+                // to know which it was.
+                if let ExprKind::Local(i) = inner.kind {
+                    if let Some(r) = f.regs[i] {
+                        self.read_saved(r, e.ty);
+                        return Ok(());
+                    }
+                }
+                // AND A PLACE THE MACHINE CAN NAME IS ONE INSTRUCTION - G-34.
+                // `p->flags` was the address of `p`, then the field's offset
+                // added, then a load through the result; the machine has an
+                // addressing mode that does all three. See
+                // [`Gen::direct_place`].
+                if let Some(at) = self.direct_place(inner, f) {
+                    if self.load_from(at, e.ty) {
+                        return Ok(());
+                    }
+                }
+                // AND WHEN THE BASE HAS TO BE COMPUTED, THE OFFSET STILL
+                // BELONGS IN THE LOAD - G-34. `direct_place` above folds the
+                // whole place, and only when the base is the frame or a
+                // register. This folds the FIELD OFFSET for every other base:
+                // the address of the object into %rax, and then `mov
+                // 8(%rax), %rax` rather than `add $8, %rax` and a load
+                // through the result.
+                if let Some((base, off)) = self.member_chain(inner) {
+                    self.addr(base, f)?;
+                    if self.load_from((off, "%rax"), e.ty) {
+                        return Ok(());
+                    }
+                    // NOT REACHED: `member_chain` answers `None` for the
+                    // three kinds `load_from` refuses, so that this cannot
+                    // emit the address twice. The load is written out anyway
+                    // rather than left to fall through, because falling
+                    // through would emit `addr` a second time and the fault
+                    // would be a wrong program.
+                    return self.load(e.ty, e.loc);
+                }
                 self.addr(inner, f)?;
                 self.load(e.ty, e.loc)
             }
@@ -1932,6 +4185,35 @@ jump past it would leave the array pointing at whatever the frame held",
                         return self.assign_call(lhs, callee, args, rhs, f);
                     }
                 }
+                // ASSIGNING TO A PROMOTED LOCAL IS A REGISTER MOVE - G-17,
+                // and no push, because there is no address to keep while the
+                // right side is evaluated. The VALUE of the expression stays
+                // the whole of %rax, which is exactly what the frame-slot
+                // path leaves there too.
+                if let ExprKind::Local(i) = lhs.kind {
+                    if let Some(r) = f.regs[i] {
+                        self.expr(rhs, f)?;
+                        let w = self.types.size_of(lhs.ty);
+                        let v = match w {
+                            1 => "%al",
+                            2 => "%ax",
+                            4 => "%eax",
+                            _ => "%rax",
+                        };
+                        let m = format!("mov {}, {}", v, saved_at(r, w));
+                        self.emit(&m);
+                        return Ok(());
+                    }
+                }
+                // A FRAME SLOT NEEDS NO ADDRESS KEPT EITHER - G-34. See
+                // [`Gen::direct_place`].
+                if !matches!(self.types.kind(lhs.ty), TyKind::Record(_)) {
+                    if let Some(at) = self.direct_place(lhs, f) {
+                        self.expr(rhs, f)?;
+                        self.store_at(at, lhs.ty);
+                        return Ok(());
+                    }
+                }
                 self.addr(lhs, f)?;
                 self.push();
                 // A struct right-hand side leaves its ADDRESS in %rax, which is
@@ -1946,10 +4228,54 @@ jump past it would leave the array pointing at whatever the frame held",
                 self.expr(b, f)
             }
             ExprKind::Cast(inner) => {
+                // A CONSTANT WIDENED IS STILL A CONSTANT - G-34. `(long) 2047`
+                // was two instructions, `mov $2047, %rax` and then `movsx
+                // %eax, %rax` to sign-extend a value whose sign was known
+                // when it was written. 462 of the 488 sign-extensions in
+                // libuv's `fs.c` were that, because the usual arithmetic
+                // conversions put a cast over every integer literal that
+                // meets a `long`.
+                if let Some(v) = self.const_cast(inner, e.ty) {
+                    let s = format!("mov ${v}, %rax");
+                    self.emit(&s);
+                    return Ok(());
+                }
                 self.expr(inner, f)?;
                 self.cast(inner.ty, e.ty, e.loc)
             }
             ExprKind::Unary(op, a) => {
+                // A NEGATED CONSTANT IS A CONSTANT - G-34. `-1` was `mov $1,
+                // %rax` and then `neg %eax`: 49 of the 57 negations in
+                // libuv's `fs.c` were a literal with a minus sign in front of
+                // it, which the parser keeps as an operator because that is
+                // what the grammar says it is.
+                //
+                // THE COMPLEMENT AND THE LOGICAL NOT TOO, for the same reason
+                // and with the same care about width: the value is computed
+                // the way the machine would compute it, at the type's width,
+                // by [`Gen::const_cast`] - which is the one place in this
+                // file that knows which bits a type keeps and what its top
+                // one means.
+                if let ExprKind::Int(v) = a.kind {
+                    if !self.types.is_float(a.ty) && !self.types.is_float(e.ty) {
+                        let folded = match op {
+                            UnOp::Neg => Some(v.wrapping_neg()),
+                            UnOp::BitNot => Some(!v),
+                            UnOp::Not => Some(i64::from(v == 0)),
+                        };
+                        // The result's type is the one the value has to fit:
+                        // `!x` is an `int` whatever `x` was, and a negation
+                        // keeps the operand's type after promotion.
+                        if let Some(n) = folded {
+                            let as_int = Expr { kind: ExprKind::Int(n), ..a.as_ref().clone() };
+                            if let Some(w) = self.const_cast(&as_int, e.ty) {
+                                let m = format!("mov ${w}, %rax");
+                                self.emit(&m);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 self.expr(a, f)?;
                 // Keyed on the OPERAND's type and not the result's: `!d` is an
                 // int, so `e.ty` says nothing about which registers hold the
@@ -2041,6 +4367,27 @@ jump past it would leave the array pointing at whatever the frame held",
                     }
                     _ => *delta,
                 };
+                // `x++` ON A PROMOTED LOCAL - G-17. The old value is the
+                // result and it is already in %rax after the read, so the new
+                // one is computed in %r11 and written back from there.
+                if let ExprKind::Local(i) = place.kind {
+                    if let Some(r) = f.regs[i] {
+                        self.read_saved(r, place.ty);
+                        self.emit("mov %rax, %r11");
+                        let a = format!("add ${step}, %r11");
+                        self.emit(&a);
+                        let w = self.types.size_of(place.ty);
+                        let v = match w {
+                            1 => "%r11b",
+                            2 => "%r11w",
+                            4 => "%r11d",
+                            _ => "%r11",
+                        };
+                        let m = format!("mov {}, {}", v, saved_at(r, w));
+                        self.emit(&m);
+                        return Ok(());
+                    }
+                }
                 self.addr(place, f)?;
                 self.push();
                 self.addr(place, f)?;
@@ -2064,10 +4411,8 @@ jump past it would leave the array pointing at whatever the frame held",
             }
             ExprKind::Cond(c, a, b) => {
                 let n = self.next_label();
-                self.expr(c, f)?;
-                self.test_cond(c.ty);
-                let j = format!("je .Lcelse{n}");
-                self.emit(&j);
+                let l = format!(".Lcelse{n}");
+                self.cond_jump(c, f, &l, true)?;
                 self.expr(a, f)?;
                 let j = format!("jmp .Lcend{n}");
                 self.emit(&j);
@@ -2100,8 +4445,11 @@ jump past it would leave the array pointing at whatever the frame held",
                 let s = format!("movl ${fp}, 4(%rax)");
                 self.emit(&s);
                 // The arguments that did not fit in registers start just above
-                // the saved %rbp and the return address.
-                self.emit("lea 16(%rbp), %rdi");
+                // the saved %rbp, the registers saved before it and the return
+                // address. See `Fn::saved`.
+                let at = f.cfa;
+                let o = format!("lea {at}(%rbp), %rdi");
+                self.emit(&o);
                 self.emit("mov %rdi, 8(%rax)");
                 let s = format!("lea {}(%rbp), %rdi", f.va_base);
                 self.emit(&s);
@@ -2395,18 +4743,199 @@ jump past it would leave the array pointing at whatever the frame held",
             return self.fbinary(op, a, b, e, f);
         }
 
-        // Right first, then left, so the left ends up in %rax where the
-        // division and shift instructions need it.
-        self.expr(b, f)?;
-        self.push();
-        self.expr(a, f)?;
-        self.pop("%rdi");
-
+        // THE WIDTH AND THE SIGN COME FROM THE TYPES ALONE, so they are read
+        // before anything is emitted - which is what lets the right-hand side
+        // be chosen as an operand rather than evaluated. See
+        // [`Gen::direct_operand`].
         let wide = self.types.size_of(a.ty).max(self.types.size_of(b.ty)) == 8
             || self.types.is_ptr(a.ty)
             || self.types.is_ptr(b.ty);
         let (ax, di) = if wide { ("%rax", "%rdi") } else { ("%eax", "%edi") };
         let signed = self.types.is_signed(a.ty) || self.types.is_ptr(a.ty);
+
+        // A RIGHT-HAND SIDE THE MACHINE CAN NAME COSTS NOTHING TO EVALUATE -
+        // G-34. The order below is still right side first and left side
+        // second where there is anything to evaluate; a direct operand has no
+        // code and no effect, so there is no order for it to be in.
+        //
+        // THE DIVIDE AND THE SHIFTS STILL WANT A REGISTER. `idiv` takes one
+        // operand and it may not be an immediate, and a shift counts in %cl.
+        // Those three cases MATERIALISE the operand into %rdi instead, which
+        // is still two instructions saved out of three.
+        let needs_reg = matches!(
+            op,
+            BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr
+        );
+        // AND WHEN THE OPERATION IS COMMUTATIVE, EITHER SIDE WILL DO - G-34.
+        //
+        // This is where the win is, and it is not the obvious half. Every
+        // array index in this compiler is emitted as `base + i * width`, with
+        // the base - a pointer parameter, which `promote` puts in a register -
+        // as the LEFT operand and the scaled index as the right. So the
+        // right-hand side is a computation and the left is a register, which
+        // is exactly the wrong way round for the fold above: `b[i]` cost a
+        // push, a move and a pop to fetch a base that the machine could have
+        // named.
+        //
+        // SWAPPING IS SOUND BECAUSE A DIRECT OPERAND HAS NO CODE AND NO
+        // EFFECT. C leaves the order of evaluation of the two sides of `+`
+        // unspecified, but that is not what makes this safe - what makes it
+        // safe is that the side being moved is a constant or a register read,
+        // so there is no evaluation to reorder. A side with a call or an
+        // assignment in it is never a direct operand and is never swapped.
+        //
+        // ONLY THE OPERATIONS THAT REALLY COMMUTE. `add`, `imul`, `and`,
+        // `or`, `xor` and the two equalities give the same answer either way
+        // round. `sub` does not, and the four orderings do not: `a < b` would
+        // have to become `b > a`, which is a second table of conditions and
+        // is left for the day it is measured to be worth one.
+        let commutes = matches!(
+            op,
+            BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Eq | BinOp::Ne
+        );
+        let mut direct = self.direct_operand(b, f, wide);
+        let mut other = b;
+        if direct.is_none() && commutes && !needs_reg {
+            if let Some(o) = self.direct_operand(a, f, wide) {
+                direct = Some(o);
+                other = a;
+            }
+        }
+        // AND A FIELD OR A SLOT IS A MEMORY OPERAND - G-34, with the one
+        // condition a register operand does not need: the other side runs
+        // first and must not be able to change what is at that address. See
+        // [`Gen::no_effects`].
+        if direct.is_none() && !needs_reg {
+            if self.no_effects(a) {
+                if let Some(o) = self.memory_operand(b, f, wide) {
+                    direct = Some(o);
+                    other = b;
+                }
+            }
+            // AND A SLOT THE OTHER SIDE CANNOT REACH EVEN THROUGH A CALL -
+            // G-34. `n + len(p)` used to push `n`, call, and pop it back; the
+            // slot is an operand because nothing holds its address. See
+            // [`Gen::slot_operand`].
+            if direct.is_none() {
+                if let Some(o) = self.slot_operand(b, a, f, wide) {
+                    direct = Some(o);
+                    other = b;
+                }
+            }
+            if direct.is_none() && commutes {
+                if let Some(o) = self.slot_operand(a, b, f, wide) {
+                    direct = Some(o);
+                    other = a;
+                }
+            }
+            if direct.is_none() && commutes && self.no_effects(b) {
+                if let Some(o) = self.memory_operand(a, f, wide) {
+                    direct = Some(o);
+                    other = a;
+                }
+            }
+        }
+        let di = match &direct {
+            Some(o) if !needs_reg => {
+                self.expr(if std::ptr::eq(other, b) { a } else { b }, f)?;
+                o.as_str()
+            }
+            Some(o) => {
+                self.expr(a, f)?;
+                let m = format!("mov {o}, {}", if wide { "%rdi" } else { "%edi" });
+                self.emit(&m);
+                di
+            }
+            None => {
+                // THE RIGHT-HAND SIDE IN A REGISTER RATHER THAN ON THE STACK -
+                // G-34, and this is what is left of the expression stack once
+                // the operands the machine can name are named. The pair was
+                // `push %rax` then `pop %rdi` around the left side's
+                // evaluation: two instructions and a round trip through
+                // memory to keep one value alive. One `mov` does it when
+                // there is a register nothing between here and the operation
+                // can touch.
+                //
+                // %r11 AND NOT A CALLEE-SAVED ONE. %r11 is caller-saved and
+                // is not an argument register, so it costs no prologue and no
+                // CFI - and `promote` has already spent every callee-saved
+                // register it could on locals, which is a whole function's
+                // worth of value against one expression's.
+                //
+                // THE CONDITION IS THAT THE LEFT SIDE CANNOT OBSERVE OR
+                // DISTURB ANYTHING, which [`Gen::no_effects`] already
+                // decides for the memory-operand fold above. It excludes
+                // every shape that writes %r11 or loses it: a CALL destroys
+                // it, `PostIncDec` uses it as its own temporary, and a
+                // statement expression can contain either. So the predicate
+                // is not "no side effects" for its own sake here - it is the
+                // list of things that would take this register away.
+                //
+                // AND A SECOND PATH THAT PARKED THE RIGHT SIDE IN %r11
+                // BEFORE THE LEFT SIDE RAN WAS WRONG AND IS GONE - measured
+                // 2026-12-06, and it is worth the space to say why, because
+                // the argument for it reads convincingly. It was guarded by
+                // [`Gen::no_effects`] on the left side, on the grounds that
+                // the predicate "excludes every shape that writes %r11 or
+                // loses it". IT DOES NOT. A WIDE BIT-FIELD READ WRITES %r11
+                // AND HAS NO SIDE EFFECTS: a mask too big for an immediate is
+                // loaded into %r11 and then `and`ed, which is this file
+                // reaching for the same scratch from two directions.
+                // `bitfield_wide` in `check.sh` - a 40-bit field - returned
+                // the MASK where it should have returned the value, because
+                // `add %r11d, %eax` added what the mask load had left there.
+                // The path was measured at SEVENTEEN instructions on libuv's
+                // `fs.c`, so what it bought was nothing and what it cost was
+                // a silently wrong program. The lesson is the predicate:
+                // "has no side effects" is not "does not touch this
+                // register", and writing the second as the first is how an
+                // allocator with no liveness goes wrong.
+                //
+                // THE THREE OPERATIONS THAT NAME %rdi THEMSELVES ARE OUT.
+                // `idiv` and the shifts are in `needs_reg` and reach this arm
+                // with their operand expected in %rdi - `shl` copies it to
+                // %cl by name - so handing them %r11 would shift by whatever
+                // %rdi held.
+                // THE LEFT SIDE FIRST, AND THE RIGHT SIDE IN ONE INSTRUCTION
+                // AFTER IT - G-34, and this is the half that reaches the
+                // expressions a call is in.
+                //
+                // The memory-operand fold above needs `no_effects(a)`,
+                // because its operand is read by the operation itself and so
+                // after the left side has run. This needs nothing of the
+                // kind, and that is not a relaxation - it is the same
+                // argument the standard makes twice. If the left side's
+                // effect is a CALL, C11 6.5.2.2p10 makes the call and this
+                // read indeterminately sequenced: one runs entirely before
+                // the other and which is unspecified, so after is a legal
+                // choice. If its effect is a STORE to the object being read
+                // here, the two are UNSEQUENCED, which 6.5p2 makes undefined
+                // outright - `(x = 1) + x` is not a program with two
+                // possible answers. Either way the order is ours to pick.
+                //
+                // AND NOTHING IS KEPT ALIVE ACROSS ANYTHING, which is the
+                // whole of why this one is sound where the parking path was
+                // not: the register is written AFTER the left side has
+                // finished and is read by the very next instruction, so there
+                // is no window for anything to take it.
+                let late = if needs_reg { None } else { self.value_into(b, f, "%r11", "%r11d", Some(if wide { 8 } else { 4 })) };
+                if let Some(ins) = late {
+                    self.expr(a, f)?;
+                    self.emit(&ins);
+                    if wide {
+                        "%r11"
+                    } else {
+                        "%r11d"
+                    }
+                } else {
+                    self.expr(b, f)?;
+                    self.push();
+                    self.expr(a, f)?;
+                    self.pop("%rdi");
+                    di
+                }
+            }
+        };
 
         match op {
             BinOp::Add => {
@@ -3214,6 +5743,148 @@ sharing it would operate on the wrong value",
         Ok(())
     }
 
+    /// AN ARGUMENT THE MACHINE CAN PUT STRAIGHT IN ITS REGISTER - G-34.
+    ///
+    /// Every argument used to be evaluated into %rax, pushed, and popped back
+    /// into its register once they were all on the stack - three instructions
+    /// for `memcpy(dst, src, 8)`'s `8`, where `mov $8, %rdx` is the whole of
+    /// it. libuv's `fs.c` had about 430 of those round trips.
+    ///
+    /// WHY THE PUSH IS THERE AT ALL, and why this does not remove it: the
+    /// next argument's own evaluation may contain a call, and a call destroys
+    /// every argument register. So an argument can only go straight to its
+    /// register if it is emitted AFTER every other argument is already done -
+    /// which is what the caller does with what this returns - and only if
+    /// putting it there is ONE instruction that touches nothing else.
+    ///
+    /// AND THE ORDER THAT MOVES IS A LEGAL ORDER. C11 6.5.2.2p10 makes every
+    /// evaluation in the calling function indeterminately sequenced with
+    /// respect to the body of a called one: one runs entirely before the
+    /// other and WHICH is unspecified. So reading a frame slot after a
+    /// sibling argument's call rather than before it is a choice the standard
+    /// leaves open, not a race - and a constant or an address has no reading
+    /// to reorder in the first place.
+    ///
+    /// THE WIDENING HAS TO MATCH [`Gen::load_from`] EXACTLY, for the reason
+    /// that function gives: a `signed char` argument read into a register one
+    /// way here and another way there would be two different numbers.
+    fn arg_direct(&self, e: &Expr, f: &Fn, k: usize) -> Option<String> {
+        self.value_into(e, f, ARGS64[k], ARGS32[k], None)
+    }
+
+    /// ONE INSTRUCTION THAT PUTS AN EXPRESSION'S VALUE IN A NAMED REGISTER,
+    /// or `None` - G-34. `arg_direct` and the operand fold in
+    /// [`Gen::binary`] are the same question asked about two different
+    /// destinations, so they are one function.
+    ///
+    /// `want` is the WIDTH THE CALLER WILL USE the register at, when the
+    /// caller has one: an operand of a 64-bit operation has to be 64 bits
+    /// wide, and a value of another width would need a second instruction to
+    /// extend it - which is not this function's contract. `None` means the
+    /// caller takes the value at its own type's width, widened exactly as
+    /// [`Gen::load_from`] widens it, which is what an argument wants.
+    ///
+    /// EVERY SHAPE HERE IS ONE THE MACHINE CAN REACH WITHOUT A TEMPORARY: a
+    /// literal, a literal a conversion has been folded into, the address of
+    /// something with a name, and a read of a place `direct_place` can name.
+    /// Nothing here calls, stores, or touches a register other than the
+    /// destination.
+    fn value_into(
+        &self,
+        e: &Expr,
+        f: &Fn,
+        dst64: &str,
+        dst32: &str,
+        want: Option<u64>,
+    ) -> Option<String> {
+        if self.types.is_float(e.ty) || matches!(self.types.kind(e.ty), TyKind::Record(_)) {
+            return None;
+        }
+        if let ExprKind::Int(v) = e.kind {
+            return Some(format!("mov ${v}, {dst64}"));
+        }
+        if let ExprKind::Cast(inner) = &e.kind {
+            let v = self.const_cast(inner, e.ty)?;
+            return Some(format!("mov ${v}, {dst64}"));
+        }
+        // AN ADDRESS IS EIGHT BYTES and nothing else, so a caller that is
+        // going to read the register as 32 bits is asking for half a pointer.
+        let address = matches!(
+            &e.kind,
+            ExprKind::Addr(_) | ExprKind::Local(_) | ExprKind::Global(_)
+        );
+        if address && want == Some(4) {
+            return None;
+        }
+        if let ExprKind::Addr(inner) = &e.kind {
+            return self.addr_text(inner, f, dst64);
+        }
+        // A place used as a VALUE is an array or a function, whose value is
+        // its address - which is the one case `expr` sends to `addr`.
+        if matches!(e.kind, ExprKind::Local(_) | ExprKind::Global(_)) {
+            return self.addr_text(e, f, dst64);
+        }
+        let ExprKind::Load(inner) = &e.kind else { return None };
+        if matches!(self.types.kind(e.ty), TyKind::Array(..) | TyKind::Func(_)) {
+            return None;
+        }
+        let sz = self.types.size_of(e.ty);
+        if let Some(w) = want {
+            if sz != w {
+                return None;
+            }
+        }
+        let signed = self.types.is_signed(e.ty);
+        if let ExprKind::Local(i) = inner.kind {
+            if let Some(r) = f.regs[i] {
+                return Some(match (sz, signed) {
+                    (1, true) => format!("movsbl {}, {dst32}", SAVED8[r]),
+                    (1, false) => format!("movzbl {}, {dst32}", SAVED8[r]),
+                    (2, true) => format!("movswl {}, {dst32}", SAVED16[r]),
+                    (2, false) => format!("movzwl {}, {dst32}", SAVED16[r]),
+                    (4, _) => format!("mov {}, {dst32}", SAVED32[r]),
+                    _ => format!("mov {}, {dst64}", SAVED64[r]),
+                });
+            }
+        }
+        let at = self.direct_place(inner, f)?;
+        let place = Self::place_text(at);
+        Some(match (sz, signed) {
+            (1, true) => format!("movsbl {place}, {dst32}"),
+            (1, false) => format!("movzbl {place}, {dst32}"),
+            (2, true) => format!("movswl {place}, {dst32}"),
+            (2, false) => format!("movzwl {place}, {dst32}"),
+            (4, _) => format!("movl {place}, {dst32}"),
+            _ => format!("mov {place}, {dst64}"),
+        })
+    }
+
+    /// The ONE instruction that puts the address of a named place in a
+    /// register, or `None` where [`Gen::addr`] would need more than one. The
+    /// two forms a global can take are that function's, not a simplification
+    /// of them: a symbol this unit does not define is not at a link-time
+    /// offset and has to come through the GOT.
+    fn addr_text(&self, e: &Expr, f: &Fn, reg: &str) -> Option<String> {
+        match &e.kind {
+            ExprKind::Local(i) => {
+                // A promoted local has NO address - `addr` answers that with a
+                // refusal naming this compiler's own bug, and this must not
+                // answer it with a frame slot nothing writes to. A VLA's
+                // address is a load rather than an offset.
+                if f.regs[*i].is_some() || f.locals[*i].vla_size.is_some() {
+                    return None;
+                }
+                Some(format!("lea {}(%rbp), {reg}", f.offsets[*i]))
+            }
+            ExprKind::Global(name) => Some(if self.defined.contains(name) {
+                format!("lea {name}(%rip), {reg}")
+            } else {
+                format!("mov {name}@GOTPCREL(%rip), {reg}")
+            }),
+            _ => None,
+        }
+    }
+
     fn call(
         &mut self,
         callee: &Expr,
@@ -3318,7 +5989,50 @@ sharing it would operate on the wrong value",
                 self.push();
             }
         }
+        // WHICH ARGUMENTS NEED NO STACK AT ALL - G-34. Decided before any of
+        // them is emitted, so that the ones that do need the stack are still
+        // pushed in the same right-to-left order they always were.
+        let mut straight: Vec<(usize, String)> = Vec::new();
+        for i in 0..args.len() {
+            let Slot::Int(k) = &plan[i] else { continue };
+            if let Some(ins) = self.arg_direct(&args[i], f, *k) {
+                straight.push((i, ins));
+            }
+        }
+        // AND THE LAST ONE PUSHED IS THE FIRST ONE POPPED - G-34, so for that
+        // one the stack is a round trip with nothing in between. The pushes
+        // run right to left and the pops left to right, which means the
+        // LEFTMOST register argument is pushed last and popped first: `push
+        // %rax` then `pop %rdi`, two instructions where `mov %rax, %rdi` is
+        // the whole of it. 152 of them in libuv's `fs.c`.
+        //
+        // NOT WHEN A HIDDEN RETURN POINTER COMES BETWEEN THEM. `addr` for the
+        // destination is emitted after the last push and before the first
+        // pop, and it is code - so the two are no longer adjacent and the
+        // value has to be on the stack.
+        //
+        // ONLY AN INTEGER SLOT. A float goes through `pushf`, and a struct's
+        // eightbytes are several pushes whose first pop is not the last of
+        // them.
+        let mut moved = None;
+        if !(sret && dest.is_some()) {
+            for i in 0..args.len() {
+                if straight.iter().any(|(j, _)| *j == i) {
+                    continue;
+                }
+                if matches!(&plan[i], Slot::Stack(..)) {
+                    continue;
+                }
+                if matches!(&plan[i], Slot::Int(_)) {
+                    moved = Some(i);
+                }
+                break;
+            }
+        }
         for i in (0..args.len()).rev() {
+            if straight.iter().any(|(j, _)| *j == i) || moved == Some(i) {
+                continue;
+            }
             match &plan[i] {
                 Slot::Stack(..) => continue,
                 Slot::Parts(parts) => {
@@ -3348,6 +6062,18 @@ sharing it would operate on the wrong value",
                 }
             }
         }
+        // The one argument that needs no stack because its pop was the next
+        // instruction - G-34. Emitted exactly where its push was, so every
+        // other argument's evaluation is in the same order it always was.
+        if let Some(i) = moved {
+            let Slot::Int(k) = &plan[i] else {
+                return Err(err(e.loc, "an argument chosen for the register path is not in one"));
+            };
+            let k = *k;
+            self.expr(&args[i], f)?;
+            let m = format!("mov %rax, {}", ARGS64[k]);
+            self.emit(&m);
+        }
         // THE HIDDEN RETURN POINTER, when there is a destination to use. It is
         // computed after every argument is already on the stack, so that
         // whatever `addr` does on the way cannot disturb one - and before the
@@ -3361,6 +6087,9 @@ sharing it would operate on the wrong value",
             }
         }
         for i in 0..args.len() {
+            if straight.iter().any(|(j, _)| *j == i) || moved == Some(i) {
+                continue;
+            }
             match &plan[i] {
                 Slot::Int(k) => self.pop(ARGS64[*k]),
                 Slot::Flt(k) => self.popf(ARGSF[*k]),
@@ -3374,6 +6103,14 @@ sharing it would operate on the wrong value",
                 }
                 Slot::Stack(..) => {}
             }
+        }
+        // AND THE REST STRAIGHT INTO THEIR REGISTERS, LAST - G-34. After
+        // every other argument is in place, so nothing left to evaluate can
+        // clobber one; each instruction writes its own argument register and
+        // reads only %rbp, %rip or a callee-saved register, so they cannot
+        // clobber each other either.
+        for (_, ins) in &straight {
+            self.emit(ins);
         }
         // The scratch buffer's address, now that the stack above it is exactly
         // the argument block, the padding and the callee slot. A `lea` touches
@@ -3389,8 +6126,31 @@ sharing it would operate on the wrong value",
         // %al is the number of vector registers used, which a variadic callee
         // reads to know how much of its register save area holds arguments.
         // `printf("%f", 1.0)` with this left at zero prints garbage.
-        let s = format!("mov ${nf}, %al");
-        self.emit(&s);
+        //
+        // AND A CALLEE THAT CANNOT BE VARIADIC DOES NOT READ IT - G-34. This
+        // used to be emitted before every call: 354 instructions in libuv's
+        // `fs.c` against the control compiler's 5, one per call, every one of
+        // them setting a register nothing goes on to read. The rule is the
+        // ABI's and it is exact rather than a guess: %al is part of the
+        // variadic calling convention, so a callee whose prototype is KNOWN
+        // and says it takes a fixed number of arguments never looks at it.
+        //
+        // `has_proto` IS THE OTHER HALF OF THE CONDITION AND NOT AN EXTRA.
+        // `int f();` in C is a function with an unspecified parameter list,
+        // which `FuncTy::has_proto` keeps apart from `int f(void);` for
+        // exactly this kind of question - and a call to one of those may
+        // reach a definition that is variadic, so %al still has to be right.
+        let known_fixed = self
+            .types
+            .target(callee.ty)
+            .and_then(|t| self.types.as_func(t))
+            .or_else(|| self.types.as_func(callee.ty))
+            .map(|ft| ft.has_proto && !ft.variadic)
+            .unwrap_or(false);
+        if !known_fixed {
+            let s = format!("mov ${nf}, %al");
+            self.emit(&s);
+        }
 
         if indirect {
             // Just above the stack-argument block AND the padding. %r11 is
@@ -3442,6 +6202,60 @@ sharing it would operate on the wrong value",
         }
         Ok(())
     }
+}
+
+/// Does this assembly text name `label`, as a whole symbol - G-34.
+///
+/// A plain `contains` would find `.Lstr1` inside `.Lstr10` and keep a string
+/// nothing reads - or worse, keep a label alive because a longer name happens
+/// to start with it. The test is for a character that could CONTINUE an
+/// identifier on either side, which is the same rule the assembler's own
+/// lexer uses to decide where a symbol ends.
+fn mentions(text: &str, label: &str) -> bool {
+    fn cont(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')
+    }
+    let b = text.as_bytes();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(label) {
+        let s = from + i;
+        let e = s + label.len();
+        if (s == 0 || !cont(b[s - 1])) && (e >= b.len() || !cont(b[e])) {
+            return true;
+        }
+        from = s + 1;
+    }
+    false
+}
+
+/// The name a line defines, when the line is NOTHING BUT a label.
+///
+/// A leading space means an instruction or a directive, so the test for one
+/// is the first character and not the last: `  jmp .Lx` ends in no colon but
+/// `  .size f, .-f` could, and neither defines anything.
+fn is_label_def(l: &str) -> Option<&str> {
+    let t = l.trim_end();
+    if t.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let name = t.strip_suffix(':')?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '@'))
+        .then_some(name)
+}
+
+/// Does this line place BYTES rather than code? The directives that do, by
+/// name: a label in front of one of them owns what it writes.
+fn is_data_directive(l: &str) -> bool {
+    const DATA: [&str; 16] = [
+        ".byte", ".word", ".short", ".long", ".int", ".quad", ".zero", ".space", ".fill",
+        ".ascii", ".asciz", ".string", ".align", ".p2align", ".uleb128", ".sleb128",
+    ];
+    let t = l.trim_start();
+    DATA.iter().any(|d| t == *d || t.starts_with(&format!("{d} ")))
 }
 
 /// Does a clobber string name this register, in any of its spellings?
@@ -3831,12 +6645,154 @@ struct Fn<'a> {
     /// variable-length array inside a loop.
     mark_base: i64,
     marks: usize,
+    /// WHICH OF THE FIVE CALLEE-SAVED REGISTERS EACH LOCAL LIVES IN, or
+    /// `None` for one that lives in the frame. See `promote`, which is G-17.
+    regs: &'a [Option<usize>],
+    /// WHICH LOCALS THE FUNCTION NEVER TAKES THE ADDRESS OF - G-29.
+    ///
+    /// Computed once per function rather than per loop, and empty when `-O`
+    /// asked for nothing, because the only reader is the vectoriser. See
+    /// `cc::vector::unaddressed` for why a vector loop may not rest on a
+    /// local something could hold a pointer to.
+    unaddr: &'a [bool],
+    /// HOW FAR THE CFA IS ABOVE %rbp: 16 when the prologue is just
+    /// `push %rbp`, and eight more for each register saved before it.
+    ///
+    /// EVERYTHING ABOVE %rbp MOVES WITH IT. The caller's
+    /// stack arguments sit just past the return address, and the frame
+    /// pointer is now that much further below them - so the arguments that
+    /// did not fit in registers, and the `overflow_arg_area` a `va_list`
+    /// points at, are both at `16 + 8 * saved` rather than at a constant 16.
+    /// Getting this wrong is not a crash: the callee reads the word next to
+    /// the one it wanted and the program returns a plausible wrong number,
+    /// which is what fifteen cases of `check.sh` caught.
+    cfa: i64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cc::ast::{Field, Types};
+
+    /// Compile one source through the driver and hand back the assembly - the
+    /// same route `peephole`'s own shape test uses, and for the same reason:
+    /// a test that built a `Unit` by hand would assert about a shape the
+    /// front end might never produce.
+    fn asm_of(name: &str, source: &str, flags: &[&str]) -> String {
+        let dir = std::env::temp_dir().join(format!("librarian-harden-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = dir.join("t.c");
+        let out = dir.join("t.s");
+        std::fs::write(&c, source).unwrap();
+        let mut args: Vec<String> = vec!["-S".to_string()];
+        args.extend(flags.iter().map(|f| f.to_string()));
+        args.push(c.display().to_string());
+        args.push("-o".to_string());
+        args.push(out.display().to_string());
+        crate::cc::driver::run(&args).expect("our compiler should accept this");
+        let asm = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        asm
+    }
+
+    const OVERFLOWS: &str =
+        "int f(void) { char b[8]; for (int i = 0; i < 9; i++) { b[i] = (char)i; } return b[7]; }
+";
+
+    /// G-38. WITHOUT THE FLAGS NOTHING IS ADDED, which is the half of this
+    /// that a test can forget: hardening that cannot be turned off is a cost
+    /// every program pays, and the row was about a flag that did nothing
+    /// rather than about a compiler that always hardens.
+    #[test]
+    fn no_hardening_flag_means_no_guard_and_no_red_zone() {
+        let asm = asm_of("off", OVERFLOWS, &[]);
+        assert!(!asm.contains("%fs:40"), "a guard was read with no flag asking for one:
+{asm}");
+        assert!(
+            !asm.contains("__stack_chk_fail"),
+            "a guard check was emitted with no flag asking for one:
+{asm}"
+        );
+        assert!(
+            !asm.contains(".Lhardmsg"),
+            "a red zone report was emitted with no flag asking for one:
+{asm}"
+        );
+    }
+
+    /// G-38. The guard is read from `%fs:40`, stored, read back and compared,
+    /// and the failure path calls libc's own `__stack_chk_fail` - which is
+    /// the symbol `nm` is asked for and the reason this is that call and not
+    /// a message of ours.
+    #[test]
+    fn the_stack_protector_reads_the_guard_and_calls_the_libc_handler() {
+        let asm = asm_of("guard", OVERFLOWS, &["-fstack-protector-all"]);
+        assert_eq!(
+            asm.matches("%fs:40").count(),
+            2,
+            "the guard is read twice - once into the frame and once to compare:
+{asm}"
+        );
+        assert!(asm.contains("call __stack_chk_fail"), "no handler call:
+{asm}");
+        // THE GUARD IS AT THE TOP OF THE FRAME. Every other slot is below it,
+        // so an overflow out of any local reaches it before the saved
+        // registers. gcc puts it at -8(%rbp) too.
+        assert!(
+            asm.contains("mov %r11, -8(%rbp)"),
+            "the guard is not the first slot in the frame:
+{asm}"
+        );
+    }
+
+    /// G-38. A red zone above the array, filled on the way in and checked on
+    /// the way out, and the report names what found it.
+    #[test]
+    fn the_address_sanitizer_flag_puts_a_red_zone_above_an_array() {
+        let asm = asm_of("asan", OVERFLOWS, &["-fsanitize=address"]);
+        let word = redzone_word();
+        let fill = format!("movl ${word}, ");
+        assert_eq!(
+            asm.matches(&fill).count(),
+            (REDZONE / 4) as usize,
+            "the red zone is not filled in four-byte pieces:
+{asm}"
+        );
+        let check = format!("cmpl ${word}, ");
+        assert_eq!(
+            asm.matches(&check).count(),
+            (REDZONE / 4) as usize,
+            "the red zone is not checked piece for piece:
+{asm}"
+        );
+        assert!(asm.contains("call write"), "the report does not reach a file descriptor:
+{asm}");
+        assert!(asm.contains("call abort"), "the report does not stop the program:
+{asm}");
+        assert!(asm.contains(".Lhardmsg:"), "the message is not in the object:
+{asm}");
+        // AND IT IS ABOVE THE ARRAY AND NOT BELOW IT. This frame grows
+        // downward, so a write past the end of an array goes UP: a red zone
+        // at a more negative offset than the array would never be touched.
+        let zone: i64 = asm
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&fill)?.strip_suffix("(%rbp)")?.parse().ok())
+            .expect("a fill of the red zone");
+        assert!(zone > -24, "the red zone is below the array rather than above it: {zone}");
+    }
+
+    /// G-38. A function with no array gets no red zone, because an overflow
+    /// is a write past a length and a scalar has none to pass.
+    #[test]
+    fn a_function_with_no_array_gets_no_red_zone() {
+        let asm = asm_of("scalar", "int f(int a) { int b = a + 1; return b; }
+", &["-fsanitize=address"]);
+        assert!(
+            !asm.contains(".Lhardmsg"),
+            "a scalar frame was given a red zone:
+{asm}"
+        );
+    }
 
     /// SYSTEM V: AN AGGREGATE WITH AN UNALIGNED FIELD IS MEMORY CLASS.
     ///

@@ -147,6 +147,42 @@ UNIX_SRC=$(printf '%s' "$SRC" | sed 's|^/\([a-z]\)/|/mnt/\1/|')
 # hold, over the share WSL publishes - slower, and complete. So this list
 # stays what a COMPILE opens, which is where a local copy earns its disk.
 SYSROOT=${SYSROOT:-$SRC/target/wsl-sysroot}
+
+# AND WHETHER THAT BINARY IS NATIVE TO THE SHELL THIS IS RUNNING IN, which is
+# a different question from whether a POSIX toolchain is here - and the one
+# combination the check below used to get wrong.
+#
+# MEASURED on 2026-12-05, running this file from inside the distro: `as` and
+# `cc` are both there, so every POSIX suite took the host route and was handed
+# `L=target/release/librarian.exe`. That binary RUNS in the distro, through
+# binfmt, and it is still a Windows program: a path the distro spells
+# /mnt/c/x is C:/x to it, so every single case failed as
+# `/mnt/c/.../return_constant.c: not a file`. The C suite read 405 of 423
+# failed where the same binary standalone reads 423 of 423, libuv swept 45 of
+# 62, and four suites asked none of their questions - sixteen red suites that
+# look exactly like a compiler regression and are a runner fault.
+#
+# THE WRAPPER IS THE ANSWER AND IT ALREADY EXISTED. tools/librarian-via-windows.sh
+# translates the arguments, redirects an absolute /usr path into the sysroot
+# copy, and hands the assembler and linker back to the distro; it is a
+# drop-in for the binary, so every route below gets it by name without
+# knowing anything about it.
+NATIVE=yes
+case "$BIN" in
+  *.exe) [ "$(uname -s 2>/dev/null)" = Linux ] && NATIVE=no ;;
+esac
+if [ "$NATIVE" = no ]; then
+  [ -d "$SYSROOT/usr/include" ] || {
+    echo "the binary is $BIN, a Windows program, and this shell is the distro."
+    echo "That crossing needs target/wsl-sysroot, which is not there - run this"
+    echo "from Git Bash on the Windows side, where the runner makes it."
+    exit 1
+  }
+  printf 'note: %s is a Windows binary and this shell is the distro, so every suite reaches it through tools/librarian-via-windows.sh\n' \
+    "${BIN#"$SRC"/}"
+  export WIN_BIN=$BIN
+  BIN=$HERE/librarian-via-windows.sh
+fi
 make_sysroot() {
   # BOTH HALVES. This asked about the headers alone, so every machine that
   # already had the include-only copy from before would have skipped the

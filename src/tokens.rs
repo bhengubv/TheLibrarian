@@ -22,8 +22,34 @@ pub enum Token {
     Word(String),
     /// A string literal, with its escapes already resolved.
     Str(String),
+    /// A one-character literal, with its escape already resolved.
+    ///
+    /// A TOKEN OF ITS OWN AND NOT A [`Token::Str`] OF LENGTH ONE, because the
+    /// two are different types in every language that has both: `'a'` is a
+    /// `char` in Rust, a `rune` in Go and a `char` in Java and Kotlin, and
+    /// `"a"` is a string in all four. A parser handed a one-character string
+    /// could not tell which had been written, so the binder would have to
+    /// guess at the type of a literal - and guessing turns `'a' + 1` from 98
+    /// into a type error or the other way about, depending which way it
+    /// guessed.
+    ///
+    /// WHAT OPENS ONE IS A PARAMETER: see [`Quotes`]. Python and ArkTS spell
+    /// an ordinary string with the same quote.
+    Char(char),
     /// An integer literal.
     Int(i32),
+    /// A floating-point literal.
+    ///
+    /// A SECOND TOKEN AND NOT A FLAG ON THE ONE ABOVE, because the two are
+    /// different programs from the lexer onwards: `7 / 5` is 1 in every
+    /// language here that has integer division and 1.4 in every one of them
+    /// written `7.0 / 5.0`, so a parser that could not tell the two literals
+    /// apart would have to ask the binder which it had read.
+    ///
+    /// NOTHING HERE READS AN EXPONENT OR A SUFFIX. `1e9`, `1.5f` and `0x1p3`
+    /// are refused by the character that follows the digits rather than read
+    /// as something else - the lexer's own rule, and the reason it has one.
+    Float(f64),
     /// A punctuation character the caller declared.
     Punct(char),
     /// The end of a logical line. Only [`Layout::Indentation`] emits one.
@@ -74,6 +100,96 @@ pub enum Comments {
     Hash,
 }
 
+/// What a SINGLE QUOTE opens in a language.
+///
+/// A PARAMETER FOR THE SAME REASON [`Comments`] IS, and a sharper one: the
+/// three answers are not degrees of the same thing. `'a'` is a character in
+/// Go, a string in Python and NOT VALID AT ALL in Swift, where `swiftc`
+/// refuses it and says to use double quotes. A lexer that picked one answer
+/// for all three would read `'a'` as a string in Go - where it is a `rune`,
+/// an integer - or accept a Swift file no Swift compiler takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quotes {
+    /// `'` is not read at all, and is refused by name like any other
+    /// character the language did not declare. Swift.
+    None,
+    /// `'a'` is one character: a [`Token::Char`]. Go, Rust, Java, Kotlin, C.
+    Char,
+    /// `'a'` is a string, exactly as `"a"` is: a [`Token::Str`]. Python and
+    /// ArkTS, where the two quotes are interchangeable.
+    Str,
+}
+
+/// Everything about a language the shared lexer has to be told.
+///
+/// FIVE PARAMETERS AND NOT FIVE LEXERS. Each field is somewhere two of these
+/// ten languages DISAGREE rather than somewhere one of them has more than
+/// another, and each disagreement is silent if guessed: `//` divides in one
+/// and comments in nine, a column opens a block in one and nothing in nine,
+/// `'` opens three different things, and an escape this language does not
+/// have must be refused rather than read as the nearest one.
+///
+/// IT CAME IN AS A STRUCT RATHER THAN MORE ARGUMENTS. The function had four
+/// positional parameters before the escapes and the quotes were needed, and
+/// six positional parameters of which three are small enums is a call nobody
+/// can read - `lex(src, PUNCT, ESC, Quotes::Char, Comments::Slashes,
+/// Layout::Braces)` says nothing about which is which.
+#[derive(Clone, Copy, Debug)]
+pub struct Dialect<'a> {
+    /// The punctuation characters this language has. Anything else is
+    /// refused by name.
+    pub punct: &'a str,
+    /// THE LETTERS THAT MAY FOLLOW A BACKSLASH inside a literal, as the
+    /// letters themselves: `n` for a newline, `t` for a tab, and so on.
+    ///
+    /// SPELLED PER LANGUAGE BECAUSE THE SETS DIFFER AND THE DIFFERENCE IS
+    /// SILENT. `\v` is a vertical tab in C, Java, Python and Go and is NOT AN
+    /// ESCAPE IN RUST, where `rustc` refuses it; `\U` is Python's and nobody
+    /// else's here. A lexer generous enough for all of them would compile a
+    /// Rust file `rustc` rejects, which is the same fault as skipping a
+    /// character - the file would build here and nowhere else.
+    ///
+    /// FIVE OF THEM TAKE DIGITS AFTER THE LETTER and are read here rather
+    /// than declared separately: `x` two hex digits, `u` four (or `u{...}`
+    /// where the language has that form, which is Rust's), `U` eight, and
+    /// `0` is the null character with no digits, as every language here
+    /// spells it.
+    ///
+    /// AND A LINE BREAK IS ONE OF THEM. An escapes string containing an
+    /// actual newline says that a backslash at the end of a line INSIDE a
+    /// literal joins it to the next one and contributes nothing - C and
+    /// Python both have that, and Go does not.
+    pub escapes: &'a str,
+    /// What `'` opens.
+    pub quotes: Quotes,
+    /// Which comment syntax.
+    pub comments: Comments,
+    /// How blocks are marked.
+    pub layout: Layout,
+}
+
+/// The escapes the five original front ends read, and the only ones they did.
+///
+/// KEPT AS A CONSTANT SO THE OLD ENTRY POINTS CHANGE NOTHING. [`lex`],
+/// [`lex_with`], [`lex_all`] and [`lex_located`] all still mean exactly what
+/// they meant before [`Dialect`] existed, which is what makes this an
+/// addition rather than a rewrite of six parsers' input.
+pub const PLAIN_ESCAPES: &str = "ntr\\\"0";
+
+impl<'a> Dialect<'a> {
+    /// A brace language with the plain escapes and no character literal:
+    /// what every caller of [`lex`] gets.
+    pub fn plain(punct: &'a str) -> Self {
+        Dialect {
+            punct,
+            escapes: PLAIN_ESCAPES,
+            quotes: Quotes::None,
+            comments: Comments::Slashes,
+            layout: Layout::Braces,
+        }
+    }
+}
+
 /// Turn source into tokens, accepting only the punctuation named.
 ///
 /// Both C-shaped comment forms are read past, because a program with a
@@ -101,9 +217,223 @@ pub fn lex_all(
     comments: Comments,
     layout: Layout,
 ) -> Result<Vec<Token>, String> {
+    lex_located(src, punct, comments, layout).map(|(t, _)| t)
+}
+
+/// As [`lex_all`], and the LINE each token was written on beside it.
+///
+/// ONE LINE PER TOKEN, in a second list rather than inside [`Token`]. A line
+/// number is not part of what a token IS - every parser in this tree matches
+/// on the token and none of them wants a field it has to ignore in every arm
+/// - so the positions ride alongside, indexed by the same cursor the parser
+/// already keeps.
+///
+/// WHY THEY EXIST AT ALL. A `LineNumberTable` is what puts `T.java:2` in a
+/// JVM stack trace, and the attribute is four bytes an entry; the SOURCE
+/// LINES were the whole of what was missing. A table written without them
+/// would be invented, and an invented line number sends a reader to the
+/// wrong line with the authority of a real one - worse than no table.
+///
+/// THE POSITION IS WHERE THE TOKEN'S ITERATION BEGAN, not where it ended, so
+/// a word or a number is reported at its first character. A string that runs
+/// over a line break is reported at its opening quote, which is what every
+/// compiler here does too.
+pub fn lex_located(
+    src: &str,
+    punct: &str,
+    comments: Comments,
+    layout: Layout,
+) -> Result<(Vec<Token>, Vec<u32>), String> {
+    lex_dialect(
+        src,
+        &Dialect {
+            punct,
+            escapes: PLAIN_ESCAPES,
+            quotes: Quotes::None,
+            comments,
+            layout,
+        },
+    )
+}
+
+/// Read the escape that starts at the backslash `b[j]`.
+///
+/// Hands back the character it stands for and the index just after it, and
+/// `None` for a backslash-newline, which stands for NOTHING - the two lines
+/// are one string and the break is not part of it.
+///
+/// WHICH ESCAPES EXIST IS THE CALLER'S, and this refuses the rest BY NAME.
+/// The alternative is what a generous lexer does: read `\v` in Rust as a
+/// vertical tab, where `rustc` refuses the program outright, and build a
+/// file that builds nowhere else.
+fn escape_at(b: &[char], j: usize, escapes: &str) -> Result<(Option<char>, usize), String> {
+    let e = *b.get(j + 1).ok_or("a literal ends inside an escape")?;
+    // A LINE BREAK AFTER THE BACKSLASH, which is the one escape that is not a
+    // character. `\\r\n` is read too, because a file written on Windows has
+    // its line breaks spelled that way and the backslash is still the last
+    // thing on the line.
+    if e == '\n' || (e == '\r' && b.get(j + 2) == Some(&'\n')) {
+        if !escapes.contains('\n') {
+            return Err("a backslash at the end of a line inside a literal is not \
+a continuation in this language, and reading it as one would join two lines \
+that the compiler keeps apart"
+                .into());
+        }
+        return Ok((None, if e == '\n' { j + 2 } else { j + 3 }));
+    }
+    if !escapes.contains(e) {
+        return Err(format!(
+            "`\\{e}` is not an escape this reads. Guessing at one would put a \
+different string in the program than the one on the page"
+        ));
+    }
+    let one = |c: char| Ok((Some(c), j + 2));
+    match e {
+        'n' => one('\n'),
+        't' => one('\t'),
+        'r' => one('\r'),
+        '0' => one('\0'),
+        'a' => one('\u{7}'),
+        'b' => one('\u{8}'),
+        'f' => one('\u{c}'),
+        'v' => one('\u{b}'),
+        'e' => one('\u{1b}'),
+        'x' | 'u' | 'U' => {
+            // HOW MANY HEX DIGITS, and the one form that counts its own.
+            // `\u{1F600}` is Rust's and Swift's spelling and takes as many as
+            // are inside the braces; `\uXXXX` is Java's, Kotlin's, Python's
+            // and ArkTS's and takes exactly four. A lexer that read four of
+            // `\u{41}` would consume the closing brace as a digit and refuse
+            // a correct program.
+            let (start, want) = if e == 'u' && b.get(j + 2) == Some(&'{') {
+                (j + 3, 0usize)
+            } else {
+                (
+                    j + 2,
+                    match e {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    },
+                )
+            };
+            let mut v = 0u32;
+            let mut k = start;
+            let mut digits = 0usize;
+            while k < b.len() && (want == 0 || digits < want) {
+                let Some(h) = b[k].to_digit(16) else { break };
+                v = v * 16 + h;
+                digits += 1;
+                k += 1;
+            }
+            if digits == 0 || (want != 0 && digits != want) {
+                return Err(format!(
+                    "`\\{e}` needs {} hex digits after it and has {digits}",
+                    if want == 0 {
+                        "at least one".to_string()
+                    } else {
+                        want.to_string()
+                    }
+                ));
+            }
+            if want == 0 {
+                if b.get(k) != Some(&'}') {
+                    return Err("`\\u{` is not closed by `}`".into());
+                }
+                k += 1;
+            }
+            // A LONE SURROGATE IS REFUSED RATHER THAN REPLACED. `\uD83D` on its
+            // own names half of a character, and the two halves are written as
+            // two escapes in Java and ArkTS - so the pair is read here as one
+            // character and a half on its own is an error, not U+FFFD.
+            if (0xD800..=0xDBFF).contains(&v) {
+                let (lo, after) = low_surrogate(b, k)?;
+                v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                k = after;
+            }
+            let c = char::from_u32(v)
+                .ok_or_else(|| format!("`\\{e}` names {v:#x}, which is not a character"))?;
+            Ok((Some(c), k))
+        }
+        // `\\`, `\\"` and `\'` stand for themselves, and so does anything else
+        // the language declared: an escape nobody has to translate.
+        other => one(other),
+    }
+}
+
+/// The SECOND HALF of a surrogate pair, at `k`, which has to be there.
+fn low_surrogate(b: &[char], k: usize) -> Result<(u32, usize), String> {
+    let bad = || {
+        "a `\\u` escape names the first half of a character and the second half \
+does not follow it. Java and ArkTS write such a character as two escapes, and \
+half of one is not a character"
+            .to_string()
+    };
+    if b.get(k) != Some(&'\\') || b.get(k + 1) != Some(&'u') {
+        return Err(bad());
+    }
+    let mut v = 0u32;
+    for d in 0..4 {
+        let h = b.get(k + 2 + d).and_then(|c| c.to_digit(16)).ok_or_else(bad)?;
+        v = v * 16 + h;
+    }
+    if !(0xDC00..=0xDFFF).contains(&v) {
+        return Err(bad());
+    }
+    Ok((v, k + 6))
+}
+
+/// Read a literal that opens at `b[i]` and closes at the next unescaped
+/// `close`, resolving its escapes. Hands back the text and the index just
+/// after the closing quote.
+///
+/// ONE READER FOR BOTH QUOTES. A string and a character literal differ in
+/// what they MEAN and not in how they are read - both end at an unescaped
+/// quote of the kind that opened them, and both resolve the same escapes -
+/// so the difference belongs where the token is made and not here.
+fn quoted(
+    b: &[char],
+    i: usize,
+    close: char,
+    escapes: &str,
+    what: &str,
+) -> Result<(String, usize), String> {
+    let mut s = String::new();
+    let mut j = i + 1;
+    loop {
+        if j >= b.len() {
+            return Err(format!("{what} is opened and never closed"));
+        }
+        if b[j] == close {
+            return Ok((s, j + 1));
+        }
+        if b[j] == '\\' {
+            let (ch, next) = escape_at(b, j, escapes)?;
+            if let Some(ch) = ch {
+                s.push(ch);
+            }
+            j = next;
+            continue;
+        }
+        s.push(b[j]);
+        j += 1;
+    }
+}
+
+/// As [`lex_located`], for a language that needs more than
+/// [`Dialect::plain`] gives it.
+pub fn lex_dialect(src: &str, d: &Dialect) -> Result<(Vec<Token>, Vec<u32>), String> {
+    let (punct, comments, layout) = (d.punct, d.comments, d.layout);
     let b: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     let mut out = Vec::new();
+    // WHERE EACH TOKEN'S ITERATION STARTED, one per token, filled in at the
+    // top of the next round. Every arm of the loop below ends in `continue`,
+    // so there is no single place after a push to record it - and padding at
+    // the top covers however many tokens one round produced, which for a
+    // dedent out of three blocks is three.
+    let mut spots: Vec<usize> = Vec::new();
+    let mut began = 0usize;
     // THE COLUMNS OF THE BLOCKS WE ARE INSIDE, outermost first, and 0 is
     // always at the bottom: a line back at column 0 has left every block.
     let mut columns: Vec<usize> = vec![0];
@@ -114,6 +444,10 @@ pub fn lex_all(
     // arguments.
     let mut brackets = 0i32;
     while i < b.len() {
+        while spots.len() < out.len() {
+            spots.push(began);
+        }
+        began = i;
         if at_line_start {
             // THE COLUMN THIS LINE STARTS IN. A tab counts as eight, which is
             // what Python's own tokenizer does for a file that mixes them -
@@ -207,39 +541,38 @@ guessing which block it meant would run the line in the wrong one"
             continue;
         }
         if c == '"' {
-            let mut s = String::new();
-            let mut j = i + 1;
-            loop {
-                if j >= b.len() {
-                    return Err("a string literal is opened and never closed".into());
-                }
-                match b[j] {
-                    '"' => break,
-                    '\\' => {
-                        j += 1;
-                        let e = *b.get(j).ok_or("a string ends inside an escape")?;
-                        s.push(match e {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            '\\' => '\\',
-                            '"' => '"',
-                            '0' => '\0',
-                            other => {
-                                return Err(format!(
-                                    "`\\{other}` is not an escape this reads. \
-Guessing at one would put a different string in the program than the one on \
-the page"
-                                ))
-                            }
-                        });
-                    }
-                    other => s.push(other),
-                }
-                j += 1;
-            }
+            let (s, j) = quoted(&b, i, '"', d.escapes, "a string literal")?;
             out.push(Token::Str(s));
-            i = j + 1;
+            i = j;
+            continue;
+        }
+        // A SINGLE QUOTE OPENS THREE DIFFERENT THINGS, so [`Quotes`] says
+        // which - and `Quotes::None` falls through to the punctuation check
+        // below, where an undeclared `'` is refused by name. Swift wants
+        // exactly that: `'a'` is not Swift and `swiftc` says so.
+        if c == '\'' && d.quotes != Quotes::None {
+            let what = if d.quotes == Quotes::Str {
+                "a string literal"
+            } else {
+                "a character literal"
+            };
+            let (s, j) = quoted(&b, i, '\'', d.escapes, what)?;
+            i = j;
+            if d.quotes == Quotes::Str {
+                out.push(Token::Str(s));
+                continue;
+            }
+            let mut it = s.chars();
+            let only = it
+                .next()
+                .ok_or("`''` is a character literal with no character in it")?;
+            if it.next().is_some() {
+                return Err(format!(
+                    "`'{s}'` holds more than one character. A character \
+literal holds one, and a string is written with double quotes"
+                ));
+            }
+            out.push(Token::Char(only));
             continue;
         }
         if c.is_ascii_digit() {
@@ -250,6 +583,42 @@ the page"
                     return Err("an integer literal larger than an `int` holds".into());
                 }
                 i += 1;
+            }
+            // A FRACTIONAL PART MAKES IT A DIFFERENT TOKEN, and the DIGIT
+            // AFTER THE DOT is what decides rather than the dot itself. Every
+            // language here writes a member access with a dot too - `d.toInt()`
+            // in Kotlin, `x.len()` in Rust - so a lexer that took `.` as the
+            // start of a fraction would read `n.toInt()` as the number `n`
+            // followed by an identifier and refuse a correct program.
+            //
+            // AND `7.` IS NOT READ EITHER, for the same reason from the other
+            // side: C accepts it, and none of the seven languages this lexer
+            // serves does. One of them - ArkTS - would read `7.` as a member
+            // access with a missing name.
+            if i + 1 < b.len() && b[i] == '.' && b[i + 1].is_ascii_digit() {
+                let mut frac = String::new();
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    frac.push(b[j]);
+                    j += 1;
+                }
+                // AN EXPONENT OR A SUFFIX IS REFUSED BY NAME rather than read
+                // past: `1.5e3` read as `1.5` then `e3` is a number followed
+                // by an identifier, which parses as something in more than one
+                // of these languages and means a thousand times less.
+                if j < b.len() && (b[j] == 'e' || b[j] == 'E' || b[j].is_alphabetic()) {
+                    return Err(format!(
+                        "`{}` follows a floating-point literal. An exponent or a type suffix is not something this reads, and reading the literal without it would put a different number in the program than the one on the page",
+                        b[j]
+                    ));
+                }
+                let text = format!("{n}.{frac}");
+                let v: f64 = text
+                    .parse()
+                    .map_err(|_| format!("`{text}` is not a number this reads"))?;
+                out.push(Token::Float(v));
+                i = j;
+                continue;
             }
             out.push(Token::Int(n as i32));
             continue;
@@ -329,7 +698,28 @@ on it; `{}` follows it. Python refuses that too",
             out.push(Token::Dedent);
         }
     }
-    Ok(out)
+    while spots.len() < out.len() {
+        spots.push(began);
+    }
+    // THE CHARACTER INDEX TURNED INTO A LINE, counted once over the file
+    // rather than tracked through the loop. Four places above read past a
+    // line break - a comment, a blank line, a continuation and the ordinary
+    // newline - and a counter bumped at each of them is four chances to miss
+    // one. A scan cannot miss one.
+    let mut line_at: Vec<u32> = Vec::with_capacity(b.len() + 1);
+    let mut line = 1u32;
+    for c in &b {
+        line_at.push(line);
+        if *c == '\n' {
+            line += 1;
+        }
+    }
+    line_at.push(line);
+    let lines = spots
+        .iter()
+        .map(|s| *line_at.get(*s).unwrap_or(&line))
+        .collect();
+    Ok((out, lines))
 }
 
 /// Name a token for an error message.
@@ -338,7 +728,9 @@ pub fn describe(t: Option<&Token>) -> String {
         None => "the end of the program".into(),
         Some(Token::Word(w)) => format!("`{w}`"),
         Some(Token::Str(s)) => format!("the string {s:?}"),
+        Some(Token::Char(c)) => format!("`'{c}'`"),
         Some(Token::Int(v)) => format!("`{v}`"),
+        Some(Token::Float(v)) => format!("`{v}`"),
         Some(Token::Punct(c)) => format!("`{c}`"),
         Some(Token::Newline) => "the end of the line".into(),
         Some(Token::Indent) => "an indented block".into(),

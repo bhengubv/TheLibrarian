@@ -99,7 +99,61 @@ impl MachineCode {
         types: &crate::cc::ast::Types,
         src: &crate::cc::lex::Sources,
     ) -> Result<String, crate::cc::x86::Error> {
-        crate::cc::x86::generate(unit, types, src)
+        self.generate_with(unit, types, src, false)
+    }
+
+    /// The same, told whether `-g` was given.
+    ///
+    /// THE LAYER CARRIES THE FLAG RATHER THAN READING IT. Debug information
+    /// is a property of the compile, so the driver that parsed the command
+    /// line hands it down; this class has no command line and must not guess
+    /// from an environment variable, which is the ambient state G-24 was
+    /// about.
+    pub fn generate_with(
+        &self,
+        unit: &crate::cc::ast::Unit,
+        types: &crate::cc::ast::Types,
+        src: &crate::cc::lex::Sources,
+        debug: bool,
+    ) -> Result<String, crate::cc::x86::Error> {
+        crate::cc::x86::generate_hardened(unit, types, src, debug, Default::default())
+    }
+
+    /// The same again, told which hardening flags were given - G-38.
+    ///
+    /// THE LAYER CARRIES THIS ONE TOO, for the reason it carries `-g`:
+    /// `-fstack-protector-all` and `-fsanitize=address` change the code this
+    /// class emits, the driver is the only thing with a command line to read
+    /// them from, and a class that guessed from the environment would be the
+    /// ambient state G-24 is about.
+    pub fn generate_hardened(
+        &self,
+        unit: &crate::cc::ast::Unit,
+        types: &crate::cc::ast::Types,
+        src: &crate::cc::lex::Sources,
+        debug: bool,
+        harden: crate::cc::x86::Harden,
+    ) -> Result<String, crate::cc::x86::Error> {
+        crate::cc::x86::generate_hardened(unit, types, src, debug, harden)
+    }
+
+    /// The same again, told what `-O` asked for - G-29.
+    ///
+    /// THE LAYER CARRIES THIS ONE TOO, for the reason it carries `-g` and the
+    /// hardening flags. The level reaches the generator rather than only the
+    /// peephole pass because vectorising a loop is a decision about the tree
+    /// and its types - which pointer came from which local - and the pass that
+    /// reads the finished assembly cannot see any of that.
+    pub fn generate_optimised(
+        &self,
+        unit: &crate::cc::ast::Unit,
+        types: &crate::cc::ast::Types,
+        src: &crate::cc::lex::Sources,
+        debug: bool,
+        harden: crate::cc::x86::Harden,
+        opt: u8,
+    ) -> Result<String, crate::cc::x86::Error> {
+        crate::cc::x86::generate_optimised(unit, types, src, debug, harden, opt)
     }
 }
 
@@ -304,7 +358,11 @@ fn emit_machine_code(
     // DECLARED RATHER THAN ASSUMED, which is what `cc::driver` next door has
     // always done with the same two programs.
     let (as_tool, as_flags) = crate::linker::platform_assembler();
-    let assembled = crate::linker::assemble(&as_tool, &as_flags, &s, &o);
+    // ELF, because this path is the ASSESSMENT harness and the host it runs
+    // on is Linux or Windows. A Mach-O here would be an object nothing on
+    // this bench can link - see G-43 and `cc::driver::our_target`.
+    let assembled =
+        crate::linker::assemble(&as_tool, &as_flags, &s, &o, crate::asm::Format::Elf);
     let _ = std::fs::remove_file(&s);
     assembled?;
 
@@ -318,6 +376,8 @@ fn emit_machine_code(
         output: out.to_path_buf(),
         tool: cc_tool,
         flags: cc_flags,
+        pie: false,
+        shared: false,
     };
     // OURS WHERE OURS CAN DO IT, the same split `cc::driver` makes.
     let linked = if cfg!(target_os = "linux") {
@@ -402,17 +462,55 @@ pub fn emit_cmd(
     out: &std::path::Path,
     source: Option<&str>,
 ) -> Result<(), String> {
+    emit_cmd_with(language, out, source, &[])
+}
+
+/// The same, with flags to hand the front end.
+///
+/// THE INCLUDE PATH IS THE WHOLE REASON THIS EXISTS, and it is G-15. `emit`
+/// used to call the C-family drivers with the source and `-o` and nothing
+/// else, so every flag a caller gave it was dropped - and the first thing a
+/// real C or C++ file needs is somewhere to find `<stdio.h>`. Through this
+/// entry point, the one the ten-language gate calls, every real file died on
+/// line 1 with `stdio.h: no such file on the include path`, while
+/// `librarian cc` with the same flags compiled it.
+///
+/// IT IS FORWARDED AND NOT GUESSED. `src/cc/sysinclude.sh` says why at
+/// length: a distribution puts the multiarch headers in one place and gcc's
+/// own `stddef.h` inside the gcc installation, which moves with every
+/// release, so the list is read from the toolchain standing next to us and
+/// handed over as declared facts on a command line. Never from the
+/// environment - `crate::identity`'s rule is that a toolchain path which
+/// affects the result is a fact in the key rather than ambient state, and a
+/// compiler that went looking for `/usr/include` by itself would be reading
+/// ambient state and keying nothing.
+/// The word after `name` in a flag list, for the two-word flags.
+fn flag_after<'a>(extra: &'a [&'a str], name: &str) -> Option<&'a str> {
+    extra
+        .iter()
+        .position(|f| *f == name)
+        .and_then(|i| extra.get(i + 1))
+        .copied()
+}
+
+pub fn emit_cmd_with(
+    language: &str,
+    out: &std::path::Path,
+    source: Option<&str>,
+    flags: &[String],
+) -> Result<(), String> {
+    let extra: Vec<&str> = flags.iter().map(String::as_str).collect();
     match language {
-        "c" => through(source.unwrap_or(C_SOURCE), "c", out, crate::cc::driver::run, &[]),
+        "c" => through(source.unwrap_or(C_SOURCE), "c", out, crate::cc::driver::run, &extra),
         "c++" | "cpp" | "cxx" => through(
             source.unwrap_or(CXX_SOURCE),
             "cpp",
             out,
             crate::cxx::driver::run,
-            &[],
+            &extra,
         ),
         "c#" | "cs" => {
-            through(source.unwrap_or(CS_SOURCE), "cs", out, crate::cs::driver::run, &[])
+            through(source.unwrap_or(CS_SOURCE), "cs", out, crate::cs::driver::run, &extra)
         }
         // A ROW HAS TO TELL ITS LANGUAGE FROM THE ONE BESIDE IT.
         //
@@ -428,6 +526,49 @@ pub fn emit_cmd(
         "go" => {
             let text = source.unwrap_or(crate::go::DEMO);
             let program = crate::go::compile(text)?;
+            // A `.a` IS AN ARCHIVE AND NOT AN EXECUTABLE - G-48. `go tool
+            // compile -o x.a` writes Go's own object format inside an `ar`
+            // archive, and the extension is how that is asked for here too:
+            // the same program, through the same front end, to the container
+            // a `go build` reads rather than to a binary of its own.
+            if out.extension().is_some_and(|e| e == "a") {
+                // THE TOOLCHAIN'S OWN HEADER STRING, which `cmd/link`
+                // compares as text. See crate::gowrite::HEADER.
+                // THE TARGET'S OPERATING SYSTEM IS A FLAG, not the host's
+                // and not the environment's. This binary runs on Windows and
+                // the suite that links what it writes runs in the distro, so
+                // the one word the two linkers disagree about has to be
+                // sayable: `--go-os linux`. `--go-header` replaces the whole
+                // line, which is what another toolchain version needs.
+                let header = match flag_after(&extra, "--go-header") {
+                    Some(h) => h.to_string(),
+                    None => crate::gowrite::header(
+                        flag_after(&extra, "--go-os").unwrap_or(crate::gowrite::host_os()),
+                    ),
+                };
+                // The file the line table names. The front end requires
+                // `package main`, so the package is not a question.
+                let file = flag_after(&extra, "--go-file")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}.go",
+                            out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                        )
+                    });
+                let (bytes, symbols) =
+                    crate::gowrite::archive_for(&program, "main", &file, &header)?;
+                std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+                println!(
+                    "wrote {} - {} bytes, a Go archive whose `_go_.o` defines {} symbol(s), {} operation(s) from {} line(s) of Go",
+                    out.display(),
+                    bytes.len(),
+                    symbols,
+                    program.ops.len(),
+                    text.lines().count()
+                );
+                return Ok(());
+            }
             emit_machine_code(&program, out)?;
             println!(
                 "wrote {} - {} operation(s) from {} line(s) of Go",
@@ -520,13 +661,36 @@ pub fn emit_cmd(
             let _ = &name;
             let text = source.unwrap_or(crate::python::DEMO);
             let program = crate::python::compile(text)?;
-            let code = crate::pycode::encode(&program)?;
+            // G-47: WHICH INTERPRETER THIS FILE IS FOR, asked for by name and
+            // 3.12 when nothing asks. The version decides three things at
+            // once - the opcodes, the code-object layout and the magic - and
+            // they have to agree: a 3.10 magic over a 3.11-shaped code object
+            // is loaded by the interpreter and then crashes it.
+            let mut py = crate::pycode::Py::V312;
+            let mut it = extra.iter();
+            while let Some(a) = it.next() {
+                if *a == "--python" {
+                    let v = it.next().ok_or(
+                        "`--python` needs a version after it, such as \
+`--python 3.10`",
+                    )?;
+                    py = crate::pycode::Py::from_name(v)?;
+                }
+            }
+            let code = crate::pycode::encode_for(&program, py)?;
+            // THE OTHER HALF OF THE SAME QUESTION, asked from the container's
+            // side: the encoder refuses what it cannot write for a version,
+            // and this refuses a code object whose FIELDS the layout has
+            // nowhere to put. Both, because the two are written by different
+            // code and a file that passes one and not the other is the
+            // accepted-and-broken failure this register is about.
+            crate::pyc::fits(&code, py.layout())?;
             // THE SOURCE THIS CLAIMS TO BE THE COMPILATION OF. A hash-based
             // `.pyc` keys on it, and a file naming a source it is not the
             // compilation of makes the one field nothing can check by
             // reading into a lie.
             let bytes = crate::pyc::write(
-                crate::pyc::MAGIC_312,
+                py.magic(),
                 crate::pyc::Invalidation::Hash {
                     check_source: false,
                 },
@@ -535,15 +699,16 @@ pub fn emit_cmd(
                 // encoder to stand in for the program nobody could read.
                 text.as_bytes(),
                 &code,
-                crate::pyc::Layout::Py311To313,
+                py.layout(),
             );
             std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
             println!(
-                "wrote {} - {} bytes, {} operation(s) from Python, stack \
+                "wrote {} - {} bytes, {} operation(s) from Python for CPython {}, stack \
 {} deep",
                 out.display(),
                 bytes.len(),
                 program.ops.len(),
+                py.named(),
                 code.stacksize
             );
             Ok(())
@@ -561,11 +726,12 @@ pub fn emit_cmd(
             std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
             println!(
                 "wrote {} - {} bytes, {} operation(s) from ArkTS, {} \
-string(s) in the region index",
+method(s), {} entr(y/ies) in the region index",
                 out.display(),
                 bytes.len(),
                 program.ops.len(),
-                file.string_literals.len()
+                file.records.iter().map(|r| r.methods.len()).sum::<usize>(),
+                file.region.len()
             );
             Ok(())
         }

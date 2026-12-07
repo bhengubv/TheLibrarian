@@ -128,6 +128,56 @@ pub enum ExprKind {
     Braced(Vec<Expr>),
     /// `throw e`, or a bare `throw` inside a catch.
     Throw(Option<Box<Expr>>),
+    /// `[captures](params) mutable -> R { body }`.
+    ///
+    /// BOXED because it carries a whole function. An `ExprKind` is cloned
+    /// everywhere - every template instantiation copies the syntax it
+    /// substitutes into - and putting a parameter list, a return type and a
+    /// statement list inline would make the enum as large as its largest
+    /// member for every expression in the tree.
+    Lambda(Box<Lambda>),
+}
+
+/// WHAT ONE CAPTURE NAMES AND HOW IT IS HELD.
+///
+/// A by-copy capture becomes a data member of the closure's own type; a
+/// by-reference capture becomes a member of reference type, which this
+/// compiler already stores as a pointer and reads through - see
+/// `exprs::field_place`. That is why a lambda needs no new kind of storage:
+/// the closure is a class, and a class is a thing this compiler has.
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub name: String,
+    pub by_ref: bool,
+    /// `[this]`, which captures the enclosing object rather than a variable.
+    pub is_this: bool,
+    pub loc: Loc,
+}
+
+/// THE DEFAULT THE INTRODUCER OPENED WITH: `[=]` or `[&]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureDefault {
+    Copy,
+    Ref,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lambda {
+    /// The captures written by name, in the order written.
+    pub captures: Vec<Capture>,
+    /// `=` or `&` at the head of the introducer, which captures whatever the
+    /// body names and the enclosing function owns.
+    pub default: Option<CaptureDefault>,
+    pub params: Vec<Param>,
+    pub variadic: bool,
+    /// The trailing `-> R`. `None` means the type is deduced from the body's
+    /// first `return`.
+    pub ret: Option<TypeExpr>,
+    pub body: Vec<Stmt>,
+    /// `mutable`, which drops the `const` from the closure's `operator()` so
+    /// a by-copy capture can be written.
+    pub mutable: bool,
+    pub loc: Loc,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +212,18 @@ pub enum Stmt {
     Switch { on: Expr, body: Box<Stmt> },
     Case(Option<Expr>, Box<Stmt>),
     Block(Vec<Stmt>),
+    /// ONE DECLARATION STATEMENT WITH SEVERAL DECLARATORS: `int p = 10, q =
+    /// 20;`. A LIST, AND NOT A SCOPE.
+    ///
+    /// It was a `Block`, and a block is a scope - so every name a
+    /// multi-declarator declaration introduced died at the semicolon that
+    /// ended it. `int p = 10, q = 20;` followed by a use of `p` reported `p`
+    /// as undeclared, two lines from a declaration that was plainly there,
+    /// and the one-declarator form of the same line worked. Destructors were
+    /// the worse half: `Tracked a, b;` ran both at the semicolon, so the
+    /// objects were dead for the whole function that went on to use them, and
+    /// nothing said so.
+    Decls(Vec<Stmt>),
     Break,
     Continue,
     Goto(String),
@@ -210,8 +272,23 @@ pub enum Member {
     Enum(EnumDecl),
     /// `typedef` and `using X = Y;`
     Alias { name: String, ty: TypeExpr },
-    /// `public:` and friends, which change nothing this compiler emits.
-    Access,
+    /// `public:`, `private:` or `protected:`, carrying WHICH.
+    ///
+    /// It used to carry nothing, on the grounds that access control changes
+    /// nothing this compiler emits. That is true of what it ACCEPTS - this
+    /// compiler does not enforce access - and false of LAYOUT: a class with a
+    /// private or protected non-static data member is not a POD for the
+    /// purpose of layout, and a non-POD base's tail padding is reusable by
+    /// the class that derives from it. So the keyword decides a size, and
+    /// dropping it made every such size differ from every other compiler's.
+    Access(Access),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    Public,
+    Protected,
+    Private,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +339,9 @@ pub struct Param {
 pub struct ClassDecl {
     pub name: String,
     pub is_union: bool,
+    /// Written `class` rather than `struct`, which is the DEFAULT ACCESS of
+    /// its members and so, through the POD rule, part of its layout.
+    pub is_class: bool,
     pub bases: Vec<TypeExpr>,
     pub members: Vec<Member>,
     pub tparams: Vec<TParam>,

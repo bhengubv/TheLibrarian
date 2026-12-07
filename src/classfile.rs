@@ -29,13 +29,16 @@
 //! ## What is bounded here
 //!
 //! Enough of the format to write a class a JVM will load and run: the pool
-//! entries a method body needs, fields, methods, `Code`, and the
-//! `SourceFile` attribute. Generics, annotations, inner classes, stack map
-//! frames and the module system are not written. A `StackMapTable`'s absence
-//! matters for class files at version 50 and above, so the version written
-//! here is **49**, where the verifier infers frames instead of demanding them
-//! - which is a real limit and the reason it is a constant with a comment
-//! rather than a parameter.
+//! entries a method body needs, fields, methods, `Code`, `SourceFile` and
+//! `StackMapTable`. Generics, annotations, inner classes, the module system
+//! and `LineNumberTable` are not written, the last of those for a reason
+//! given beside [`Code`] rather than here.
+//!
+//! The version is **52**, and it was 49 until the frames existed: from 50 the
+//! verifier type-checks instead of inferring, so every instruction two paths
+//! can reach has to have its state written down. The frames come from
+//! [`crate::jvm`], which knows them as it writes the bytes, rather than from a
+//! second abstract interpretation of the finished code.
 
 /// A constant pool entry, in the shapes a method body actually needs.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -43,6 +46,15 @@ enum Entry {
     Utf8(String),
     Integer(i32),
     Long(i64),
+    /// A double, HELD AS ITS BITS rather than as an `f64`.
+    ///
+    /// SO THAT TWO EQUAL ENTRIES ARE THE SAME ENTRY AND NO OTHERS ARE. The
+    /// pool deduplicates by equality, and `f64` equality is not what a pool
+    /// wants in either direction: `0.0 == -0.0` is true and they are
+    /// different constants, and `NaN != NaN` so every NaN would get a slot of
+    /// its own. The bits answer both, and they are what goes in the file
+    /// anyway.
+    Double(u64),
     Class(u16),
     String(u16),
     FieldRef { class: u16, nt: u16 },
@@ -57,6 +69,7 @@ impl Entry {
             Entry::Utf8(_) => 1,
             Entry::Integer(_) => 3,
             Entry::Long(_) => 5,
+            Entry::Double(_) => 6,
             Entry::Class(_) => 7,
             Entry::String(_) => 8,
             Entry::FieldRef { .. } => 9,
@@ -69,7 +82,7 @@ impl Entry {
     /// that is the format's oldest trap.
     fn slots(&self) -> u16 {
         match self {
-            Entry::Long(_) => 2,
+            Entry::Long(_) | Entry::Double(_) => 2,
             _ => 1,
         }
     }
@@ -121,6 +134,11 @@ impl Pool {
 
     pub fn long(&mut self, v: i64) -> u16 {
         self.add(Entry::Long(v))
+    }
+
+    /// A double. Two slots, like a long, and reached with `ldc2_w`.
+    pub fn double(&mut self, v: f64) -> u16 {
+        self.add(Entry::Double(v.to_bits()))
     }
 
     /// A class, named with slashes: `java/lang/Object`.
@@ -180,6 +198,10 @@ impl Pool {
                 }
                 Entry::Integer(v) => out.extend(v.to_be_bytes()),
                 Entry::Long(v) => out.extend(v.to_be_bytes()),
+                // BIG-ENDIAN IEEE 754, the high four bytes first, which is
+                // what the format calls `high_bytes` and `low_bytes` and what
+                // `to_be_bytes` on the bit pattern already is.
+                Entry::Double(bits) => out.extend(bits.to_be_bytes()),
                 Entry::Class(n) => out.extend(n.to_be_bytes()),
                 Entry::String(n) => out.extend(n.to_be_bytes()),
                 Entry::FieldRef { class, nt } | Entry::MethodRef { class, nt } => {
@@ -217,12 +239,109 @@ fn jvm_utf8(s: &str) -> Vec<u8> {
     out
 }
 
+/// One entry of a verification type, as a stack map frame names it.
+///
+/// Only the two kinds anything in this tree puts on a stack. A `long` or a
+/// `double` would take one entry here and two local SLOTS, which is the
+/// asymmetry that makes a frame hard to write by hand; neither occurs, and
+/// both are absent rather than guessed at.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VType {
+    /// A local that holds nothing yet. The verifier calls it `top`, and a
+    /// frame that claims a type for an unassigned local is refused.
+    Top,
+    Int,
+    /// A double. ONE ENTRY IN A FRAME AND TWO LOCAL SLOTS.
+    ///
+    /// THE FORMAT'S OWN ASYMMETRY, and the one thing about a frame holding a
+    /// double that is easy to get wrong: JVMS 4.7.4 says that where
+    /// `locals[M]` is a `Double_variable_info`, `locals[M+1]` describes local
+    /// variable N+2 rather than N+1 - so the high half of a double gets NO
+    /// entry of its own, while `max_locals` still has to count it. A frame
+    /// that wrote a `top` for the high half would describe a method with one
+    /// local more than it has, and every entry after it would be about the
+    /// wrong slot.
+    Double,
+    /// A reference, by the class name the constant pool will hold.
+    Object(String),
+}
+
+impl VType {
+    /// How many words of the frame or of the operand stack this occupies.
+    pub fn words(&self) -> usize {
+        match self {
+            VType::Double => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// The state of the operand stack and the locals at one offset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub locals: Vec<VType>,
+    pub stack: Vec<VType>,
+}
+
+/// One entry of a method's `exception_table`.
+///
+/// THE RANGE IS HALF-OPEN AND THE SPECIFICATION INSISTS ON IT: `start_pc` is
+/// covered and `end_pc` is not, and `start_pc` must be strictly less than
+/// `end_pc`. An encoder that wrote the last guarded instruction's own offset
+/// as `end_pc` would leave that instruction unguarded - which for a one-line
+/// `try` is the whole body, and the program would propagate the exception
+/// instead of handling it. JVMS 4.7.3.
+#[derive(Debug, Clone)]
+pub struct Handler {
+    pub start_pc: u16,
+    /// One past the last guarded instruction. See the note above.
+    pub end_pc: u16,
+    /// Where the handler begins. The operand stack is CLEARED and the
+    /// exception pushed before the instruction at this offset runs, which is
+    /// why a `StackMapTable` frame here has exactly one entry on its stack.
+    pub handler_pc: u16,
+    /// Which class this catches. `None` catches everything - the attribute
+    /// writes a zero index, which is how a `finally` is expressed and how a
+    /// language with an untyped `catch` is served.
+    pub catch_type: Option<String>,
+}
+
 /// A method's body.
 #[derive(Debug)]
 pub struct Code {
     pub max_stack: u16,
     pub max_locals: u16,
     pub bytecode: Vec<u8>,
+    /// One frame per branch TARGET, in offset order.
+    ///
+    /// From class version 50 the verifier type-checks rather than infers, and
+    /// it will not work a frame out for itself: every instruction two paths
+    /// can reach needs the state written down. These come from the encoder,
+    /// which knows them exactly, rather than from a second walk over the
+    /// bytes it just wrote.
+    pub frames: Vec<(u16, Frame)>,
+    /// `(bytecode offset, source line)`, in offset order. What puts
+    /// `T.java:3` in a stack trace instead of `T.java`.
+    ///
+    /// EMPTY IS ALLOWED AND MEANS NO ATTRIBUTE. A front end that carries no
+    /// positions - and some here do not - hands over an empty list, and no
+    /// `LineNumberTable` is written at all. That is the honest shape: an
+    /// attribute present but wrong sends a reader to a line with the same
+    /// authority a right one has, and an attribute absent sends them to the
+    /// method, which is where they already were.
+    pub lines: Vec<(u16, u16)>,
+    /// The `exception_table`, in the order the JVM tries its entries.
+    ///
+    /// ORDER IS MEANING HERE AND NOT TIDINESS: the machine walks the table
+    /// from the top and takes the FIRST entry whose range covers the throwing
+    /// instruction and whose class matches, so a catch-all written in front of
+    /// a specific one swallows everything behind it. That is also how nested
+    /// handlers are expressed - the inner `try`'s entry comes first - and it
+    /// is why this is a list rather than a set.
+    ///
+    /// EMPTY IS THE NORMAL CASE and writes a zero count, which is what this
+    /// attribute held for every method in this tree until G-21.
+    pub handlers: Vec<Handler>,
 }
 
 /// One method.
@@ -263,14 +382,20 @@ pub const ACC_STATIC: u16 = 0x0008;
 pub const ACC_FINAL: u16 = 0x0010;
 pub const ACC_SUPER: u16 = 0x0020;
 
-/// VERSION 49, DELIBERATELY, AND THIS IS A REAL LIMIT RATHER THAN A DEFAULT.
+/// VERSION 52 - JAVA 8 - AND 52 RATHER THAN 50 ON PURPOSE.
 ///
-/// From version 50 the verifier requires a `StackMapTable` on every method
-/// with branches, and computing one means a dataflow analysis over the
-/// bytecode. This module does not write them, so it writes a version where
-/// the verifier infers frames itself. A class at 49 loads on every JVM since
-/// Java 5; what it cannot do is use anything added after it.
-const MAJOR: u16 = 49;
+/// From version 50 the verifier type-checks instead of inferring, and it
+/// will not work a frame out for itself: every instruction reachable by two
+/// paths needs a `StackMapTable` entry. Those are written now, by the encoder
+/// that knows the states rather than by a second walk over the finished
+/// bytes.
+///
+/// **50 would have been the weaker claim.** At exactly 50 a JVM that fails
+/// the type-checking pass FALLS BACK to the old inference verifier, so a
+/// class with a wrong stack map still loads - and this row would have closed
+/// on a table nothing checked. From 51 there is no fallback: the frames are
+/// either right or the class does not load.
+const MAJOR: u16 = 52;
 const MINOR: u16 = 0;
 
 impl ClassFile {
@@ -313,6 +438,55 @@ impl ClassFile {
             .collect();
 
         let code_attr = pool.utf8("Code");
+        // The two sub-attributes' names and every class a frame mentions have
+        // to be in the pool BEFORE the count is written, which is why the
+        // frames are encoded here rather than where they are emitted.
+        let wants_maps = self.methods.iter().any(|m| {
+            m.code.as_ref().is_some_and(|c| !c.frames.is_empty())
+        });
+        let smt_attr = if wants_maps {
+            Some(pool.utf8("StackMapTable"))
+        } else {
+            None
+        };
+        let wants_lines = self.methods.iter().any(|m| {
+            m.code.as_ref().is_some_and(|c| !c.lines.is_empty())
+        });
+        let lnt_attr = if wants_lines {
+            Some(pool.utf8("LineNumberTable"))
+        } else {
+            None
+        };
+        // EVERY CATCH CLASS IS INTERNED HERE, for the reason the frames are:
+        // the exception table carries a POOL INDEX, and the pool is written
+        // ahead of the method bytes - so a class first named while the table
+        // was being written would be an index into a pool that had already
+        // gone out. A zero means "catch everything" and needs no entry, which
+        // is why this is an index rather than an Option by the time it is
+        // written.
+        let catches: Vec<Vec<u16>> = self
+            .methods
+            .iter()
+            .map(|m| match &m.code {
+                Some(c) => c
+                    .handlers
+                    .iter()
+                    .map(|h| match &h.catch_type {
+                        Some(n) => pool.class(n),
+                        None => 0,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            })
+            .collect();
+        let maps: Vec<Vec<u8>> = self
+            .methods
+            .iter()
+            .map(|m| match &m.code {
+                Some(c) if !c.frames.is_empty() => stack_map_table(&c.frames, &mut pool),
+                _ => Vec::new(),
+            })
+            .collect();
         let methods: Vec<(u16, u16, u16, &Option<Code>)> = self
             .methods
             .iter()
@@ -354,27 +528,68 @@ impl ClassFile {
         }
 
         out.extend((methods.len() as u16).to_be_bytes());
-        for (access, name, desc, code) in &methods {
+        for (i, (access, name, desc, code)) in methods.iter().enumerate() {
             out.extend(access.to_be_bytes());
             out.extend(name.to_be_bytes());
             out.extend(desc.to_be_bytes());
             match code {
                 None => out.extend(0u16.to_be_bytes()),
                 Some(c) => {
+                    // The Code attribute's own sub-attributes, each built
+                    // whole so that its length is a measurement rather than
+                    // a sum worked out by hand.
+                    let mut subs: Vec<(u16, Vec<u8>)> = Vec::new();
+                    if !maps[i].is_empty() {
+                        subs.push((smt_attr.expect("a frame means the name is in the pool"), maps[i].clone()));
+                    }
+                    // THE LINE TABLE IS TWO BYTES A FIELD AND FOUR BYTES AN
+                    // ENTRY: `u2 line_number_table_length`, then `u2
+                    // start_pc` and `u2 line_number` for each. JVMS section
+                    // 4.7.12, and the shortest attribute in the file.
+                    if !c.lines.is_empty() {
+                        let mut t = Vec::new();
+                        t.extend((c.lines.len() as u16).to_be_bytes());
+                        for (at, line) in &c.lines {
+                            t.extend(at.to_be_bytes());
+                            t.extend(line.to_be_bytes());
+                        }
+                        subs.push((
+                            lnt_attr.expect("a line means the name is in the pool"),
+                            t,
+                        ));
+                    }
                     out.extend(1u16.to_be_bytes());
                     out.extend(code_attr.to_be_bytes());
                     // The attribute's length counts everything after it, and
                     // getting it wrong is the commonest way a hand-written
                     // class file fails to load: 2 + 2 + 4 for the three
-                    // counts, the code, then 2 + 2 for the two empty tables.
-                    let len = 2 + 2 + 4 + c.bytecode.len() + 2 + 2;
+                    // counts, the code, 2 plus eight an entry for the exception table, 2
+                    // for the sub-attribute count, then each sub-attribute's
+                    // own 2 + 4 + its bytes.
+                    let subs_len: usize = subs.iter().map(|(_, b)| 6 + b.len()).sum();
+                    // EIGHT BYTES AN ENTRY - four `u2` fields - and the two
+                    // for the count whether there are any or not.
+                    let table = 8 * c.handlers.len();
+                    let len =
+                        2 + 2 + 4 + c.bytecode.len() + 2 + table + 2 + subs_len;
                     out.extend((len as u32).to_be_bytes());
                     out.extend(c.max_stack.to_be_bytes());
                     out.extend(c.max_locals.to_be_bytes());
                     out.extend((c.bytecode.len() as u32).to_be_bytes());
                     out.extend(&c.bytecode);
-                    out.extend(0u16.to_be_bytes()); // exception table
-                    out.extend(0u16.to_be_bytes()); // attributes
+                    out.extend((c.handlers.len() as u16).to_be_bytes());
+                    for (j, h) in c.handlers.iter().enumerate() {
+                        out.extend(h.start_pc.to_be_bytes());
+                        out.extend(h.end_pc.to_be_bytes());
+                        out.extend(h.handler_pc.to_be_bytes());
+                        out.extend(catches[i][j].to_be_bytes());
+                    }
+                    out.extend((subs.len() as u16).to_be_bytes());
+                    for (n, b) in &subs {
+                        out.extend(n.to_be_bytes());
+                        out.extend((b.len() as u32).to_be_bytes());
+                        out.extend(b);
+                    }
                 }
             }
         }
@@ -389,6 +604,82 @@ impl ClassFile {
             }
         }
         out
+    }
+}
+
+/// A `StackMapTable`'s body: the entry count and the frames.
+///
+/// EVERY ENTRY IS A `full_frame`, and that is a decision rather than
+/// laziness. The format has seven shapes, six of which say "the same as last
+/// time except..." - and each one encodes a DIFFERENT delta against a
+/// different part of the previous frame, so a mistake in one of them produces
+/// a table that is well formed, loads, and describes the wrong state. The
+/// full form repeats everything and cannot be wrong about what it does not
+/// say. It costs a few bytes a branch.
+///
+/// `offset_delta` is the one piece of arithmetic left: the FIRST frame's is
+/// its own offset, and every later one is the gap MINUS ONE, because two
+/// frames cannot describe the same instruction and the format spends that
+/// redundancy on reach.
+fn stack_map_table(frames: &[(u16, Frame)], pool: &mut Pool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend((frames.len() as u16).to_be_bytes());
+    let mut prev: Option<u16> = None;
+    for (at, f) in frames {
+        let delta = match prev {
+            None => *at,
+            Some(p) => at - p - 1,
+        };
+        prev = Some(*at);
+        out.push(255); // full_frame
+        out.extend(delta.to_be_bytes());
+        // Trailing `top` locals are left off: the count says how many are
+        // described and the rest are undefined by omission.
+        //
+        // AND A DOUBLE'S HIGH HALF IS DROPPED BEFORE ANY OF THAT. The frame
+        // arrives indexed BY SLOT, because that is what the encoder's `Store`
+        // and `Load` arms work in, and the attribute is indexed by ENTRY with
+        // a double counting for two slots. So the entry after a `Double` is
+        // its partner and is removed here - the one place that conversion
+        // belongs, since getting it wrong shifts every local after the double
+        // by one and the verifier then reports a type error about the wrong
+        // name.
+        let mut locals: Vec<VType> = Vec::with_capacity(f.locals.len());
+        let mut i = 0usize;
+        while i < f.locals.len() {
+            locals.push(f.locals[i].clone());
+            i += f.locals[i].words();
+        }
+        while matches!(locals.last(), Some(VType::Top)) {
+            locals.pop();
+        }
+        out.extend((locals.len() as u16).to_be_bytes());
+        for l in &locals {
+            vtype(l, pool, &mut out);
+        }
+        out.extend((f.stack.len() as u16).to_be_bytes());
+        for v in &f.stack {
+            vtype(v, pool, &mut out);
+        }
+    }
+    out
+}
+
+/// One `verification_type_info`.
+fn vtype(v: &VType, pool: &mut Pool, out: &mut Vec<u8>) {
+    match v {
+        VType::Top => out.push(0),
+        VType::Int => out.push(1),
+        // 3, AND IT IS NOT NEXT TO 1. The tags are Top 0, Integer 1, Float 2,
+        // Double 3, Long 4, Null 5 - so a reader going by the order these
+        // variants are written in would put a double where a float goes, and
+        // the class would load and fail on the arithmetic.
+        VType::Double => out.push(3),
+        VType::Object(name) => {
+            let c = pool.class(name);
+            out.push(7);
+            out.extend(c.to_be_bytes());
+        }
     }
 }
 
@@ -457,6 +748,13 @@ pub fn printing_class(class_name: &str, text: &str) -> (ClassFile, Pool) {
                 // One slot, for `args`.
                 max_locals: 1,
                 bytecode: body,
+                // Straight-line: nothing is reachable two ways.
+                frames: Vec::new(),
+                // Hand-written here rather than compiled from source, so
+                // there is no line for an offset to have come from.
+                lines: Vec::new(),
+                // Nothing raises and nothing is guarded.
+                handlers: Vec::new(),
             }),
         }],
         source_file: Some(format!("{class_name}.java")),
@@ -509,6 +807,9 @@ mod tests {
                     max_locals: 1,
                     // return
                     bytecode: vec![0xb1],
+                    frames: Vec::new(),
+                    lines: Vec::new(),
+                    handlers: Vec::new(),
                 }),
             }],
             source_file: Some("Demo.java".into()),
@@ -525,7 +826,81 @@ mod tests {
         assert_eq!(&b[0..4], &[0xCA, 0xFE, 0xBA, 0xBE]);
         assert_eq!(u16::from_be_bytes([b[4], b[5]]), MINOR);
         assert_eq!(u16::from_be_bytes([b[6], b[7]]), MAJOR);
-        assert_eq!(MAJOR, 49, "50 and above require a StackMapTable we do not write");
+        assert!(
+            MAJOR >= 51,
+            "50 exactly lets a JVM fall back to the inference verifier, so a wrong              stack map would still load and this row would close on nothing"
+        );
+    }
+
+    #[test]
+    fn a_full_frames_offset_delta_is_the_gap_minus_one_after_the_first() {
+        // THE ONE PIECE OF ARITHMETIC IN THE FORMAT, and it is off by one on
+        // purpose: two frames cannot describe the same instruction, so the
+        // gap after the first spends that redundancy on reach. Getting it
+        // wrong moves every later frame by one byte, into the middle of an
+        // instruction, and the verifier reports a bad offset.
+        let mut p = Pool::new();
+        let f = |stack: Vec<VType>| Frame { locals: vec![VType::Int], stack };
+        let t = stack_map_table(
+            &[(9u16, f(Vec::new())), (20u16, f(vec![VType::Int]))],
+            &mut p,
+        );
+        assert_eq!(u16::from_be_bytes([t[0], t[1]]), 2, "two entries");
+        assert_eq!(t[2], 255, "a full frame");
+        assert_eq!(u16::from_be_bytes([t[3], t[4]]), 9, "the first is its own offset");
+        // 2 for the count, then 1 + 2 + 2 + 1 for the tag, delta, local count
+        // and the one local, then 2 for the empty stack count.
+        let second = 2 + 1 + 2 + 2 + 1 + 2;
+        assert_eq!(t[second], 255);
+        assert_eq!(
+            u16::from_be_bytes([t[second + 1], t[second + 2]]),
+            20 - 9 - 1,
+            "and every later one is the gap minus one"
+        );
+    }
+
+    #[test]
+    fn a_trailing_undefined_local_is_left_off_rather_than_written() {
+        // A frame describes as many locals as it says and no more. Claiming
+        // a type for a slot that holds nothing is refused at load; writing
+        // `top` for it is legal and longer, and omitting it says the same
+        // thing.
+        let mut p = Pool::new();
+        let t = stack_map_table(
+            &[(
+                4u16,
+                Frame {
+                    locals: vec![VType::Int, VType::Top, VType::Top],
+                    stack: Vec::new(),
+                },
+            )],
+            &mut p,
+        );
+        assert_eq!(u16::from_be_bytes([t[5], t[6]]), 1, "one local described");
+    }
+
+    #[test]
+    fn a_reference_in_a_frame_names_a_class_in_the_pool() {
+        let mut p = Pool::new();
+        let want = p.class("java/lang/String");
+        let t = stack_map_table(
+            &[(
+                1u16,
+                Frame {
+                    locals: Vec::new(),
+                    stack: vec![VType::Object("java/lang/String".into())],
+                },
+            )],
+            &mut p,
+        );
+        // tag, delta, 0 locals, 1 stack item, then the Object tag and index.
+        let at = 2 + 1 + 2 + 2 + 2;
+        assert_eq!(t[at], 7, "Object");
+        assert_eq!(
+            u16::from_be_bytes([t[at + 1], t[at + 2]]),
+            want,
+            "and the SAME pool entry the class already had"
+        );
     }
 
     #[test]

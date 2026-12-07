@@ -121,6 +121,14 @@ pub enum Stmt {
     For { init: Vec<Stmt>, cond: Option<Expr>, step: Vec<Expr>, body: Box<Stmt> },
     ForEach { ty: TypeRef, name: String, over: Expr, body: Box<Stmt> },
     Block(Vec<Stmt>),
+    /// ONE DECLARATION STATEMENT WITH SEVERAL DECLARATORS. A LIST, AND NOT A
+    /// SCOPE.
+    ///
+    /// `int p = 3, q = 4;` was returned as a `Block`, and a block is a
+    /// scope: both locals were declared inside it and neither existed at the
+    /// semicolon, so the next line read `p` as undeclared. The declarators
+    /// have to stay in the scope the statement is written in.
+    Decls(Vec<Stmt>),
     Break,
     Continue,
     Throw(Option<Expr>),

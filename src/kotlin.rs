@@ -42,7 +42,7 @@
 //! where EXPR is string and integer literals joined by `+`, with
 //! parentheses. Anything else is refused by name.
 
-use crate::lowering::{Op, StackProgram};
+use crate::lowering::{Caught, Op, StackProgram};
 use crate::tokens::{describe, Token};
 
 /// The punctuation a Kotlin program in this subset uses. No `[`, `]` or `;`
@@ -54,11 +54,47 @@ use crate::tokens::{describe, Token};
 /// program CAN leave it out - and real Kotlin writes it anyway, on the
 /// declarations where it matters and on plenty where it does not, which is
 /// why the lexer stopping on it stopped most files.
-pub const PUNCT: &str = "{}();.+-*/,=!:<&";
+/// `[` AND `]` ARRIVED WITH THE ARRAY, and ONLY FOR THE INDEX. Kotlin has
+/// no bracket literal at all - `intArrayOf(3, 4)` is a function call, which
+/// is the one language among the seven where making an array and reading one
+/// share no syntax. G-11 of the register stopped on the opening bracket.
+/// EVERY CHARACTER THE LANGUAGE HAS, added 2026-12-06, and the reason the set
+/// grew from the handful above. The gap register's rows G-01 to G-07 ask that
+/// each front end READ A REAL FILE out of somebody else's tree, and a real
+/// file uses the whole punctuation of its language on its first few lines: a
+/// generic's angle brackets, a ternary's `?`, a bitwise `^`, a `;` nobody
+/// needed in a four-line test. Each of those stopped a file dead at the
+/// lexer, which is the least informative place to stop.
+///
+/// THIS IS NOT THE GENEROSITY THE MODULE HEADER WARNS ABOUT. Every character
+/// here is this language's own - the set is still per-language, and a `#` is
+/// still Rust's and not Java's. What a PARSER does with a character it has no
+/// production for is refuse it by name, which is a message naming the
+/// construct instead of a message naming a byte.
+pub const PUNCT: &str = "{}()[]+-*/%&|^<>=!:;,.@?";
+
+/// THE ESCAPES Kotlin HAS, and no others.
+///
+/// Kotlin's set, and the one language here with `\$` in it: a bare `$` opens a
+/// template in a Kotlin string, so the escape is how a program writes the
+/// character itself. NO `\0`, NO `\f`, NO `\x`: `kotlinc` refuses all three,
+/// and Java - the language it compiles alongside - has the first two.
+pub const ESCAPES: &str = "tbnr'\"\\$u";
+
+/// Kotlin's dialect.
+fn dialect() -> crate::tokens::Dialect<'static> {
+    crate::tokens::Dialect {
+        punct: PUNCT,
+        escapes: ESCAPES,
+        quotes: crate::tokens::Quotes::Char,
+        comments: crate::tokens::Comments::Slashes,
+        layout: crate::tokens::Layout::Braces,
+    }
+}
 
 /// Turn Kotlin source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    crate::tokens::lex(src, PUNCT)
+    crate::tokens::lex_dialect(src, &dialect()).map(|(t, _)| t)
 }
 
 /// What an expression evaluates to. The same two as Java's, for the same
@@ -67,11 +103,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
 enum Ty {
     Int,
     Str,
+    /// A `Double`.
+    Float,
 }
 
 /// What a type is called in a message.
 fn name_of(t: Ty) -> &'static str {
     match t {
+        Ty::Float => "Double",
         Ty::Int => "number",
         Ty::Str => "string",
     }
@@ -79,6 +118,12 @@ fn name_of(t: Ty) -> &'static str {
 
 struct Reader<'a> {
     t: &'a [Token],
+    /// The source line each of `t` was written on, same index, same length.
+    ///
+    /// THE SAME SHAPE THE JAVA FRONT END USES, and for the same reason: both
+    /// feed [`crate::jvm`], which writes a `LineNumberTable` from the
+    /// [`Op::Line`] markers a statement puts in front of its operations.
+    lines: &'a [u32],
     at: usize,
     ops: Vec<Op>,
     /// What each `val` holds.
@@ -86,11 +131,47 @@ struct Reader<'a> {
     /// Which of them a `var` made, so a `val` can be refused by name when
     /// something assigns to it.
     mutable: std::collections::BTreeSet<String>,
+    /// Every function this file declares, with its parameter names and types
+    /// and what it hands back.
+    ///
+    /// COLLECTED BEFORE ANY BODY IS READ. Kotlin puts no order on top-level
+    /// declarations, so a one-pass reader would be inventing a rule the
+    /// language has not got.
+    funcs: std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>,
+    /// HOW LONG EACH ARRAY IS, by the name bound to it.
+    ///
+    /// AN `IntArray` CARRIES ITS SIZE AT RUN TIME and this one does not,
+    /// which is the narrowing G-11 leaves in place: `xs.size`, `IntArray(n)`,
+    /// `for (v in xs)` and a variable index are all refused by name. The
+    /// length is kept here so a constant index can be checked where it is
+    /// written - Kotlin throws `ArrayIndexOutOfBoundsException` at run time,
+    /// and there is no run time here to throw in.
+    ///
+    /// SEPARATE FROM `vars` AND NOT A `Ty`, for the reason [`crate::java`]
+    /// gives: the kind comes from the stack form, and the length is the one
+    /// thing it does not keep by name.
+    arrays: std::collections::BTreeMap<String, usize>,
+}
+
+/// The type a Kotlin type name means here, or nothing for one outside the
+/// set.
+fn type_named(w: &str) -> Option<Ty> {
+    match w {
+        "Int" => Some(Ty::Int),
+        "Double" => Some(Ty::Float),
+        "String" => Some(Ty::Str),
+        _ => None,
+    }
 }
 
 impl<'a> Reader<'a> {
     fn peek(&self) -> Option<&Token> {
         self.t.get(self.at)
+    }
+
+    /// The source line the next token was written on, or 0 past the end.
+    fn line(&self) -> u32 {
+        self.lines.get(self.at).copied().unwrap_or(0)
     }
 
     fn word(&mut self, want: &str) -> Result<(), String> {
@@ -111,6 +192,85 @@ impl<'a> Reader<'a> {
             }
             other => Err(format!("expected `{want}`, found {}", describe(other))),
         }
+    }
+
+    /// The constant inside `xs[...]`, checked against the length.
+    fn index(&mut self, name: &str) -> Result<usize, String> {
+        let at = match self.peek().cloned() {
+            Some(Token::Int(v)) if v >= 0 => {
+                self.at += 1;
+                v as usize
+            }
+            other => {
+                return Err(format!(
+                    "`{name}[` wants a number this compiler can read now, and found {}. \
+Kotlin throws `ArrayIndexOutOfBoundsException` at run time; this form has \
+nothing to throw with, so the index has to be one that can be checked here",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        let len = self.arrays[name];
+        if at >= len {
+            return Err(format!(
+                "`{name}[{at}]` and `{name}` holds {len}. Kotlin would throw \
+`ArrayIndexOutOfBoundsException` here; this is the same answer, earlier"
+            ));
+        }
+        Ok(at)
+    }
+
+    /// `intArrayOf(3, 4)` - the elements, each stored into the array by its
+    /// index. The name is already read; the `intArrayOf` is not.
+    ///
+    /// THE ARRAY IS MADE AND STORED FIRST and the elements written into it
+    /// afterwards, which is what the stack form can express - see
+    /// [`crate::java`], which builds its literal the same way for the same
+    /// reason.
+    fn array_literal(&mut self, name: &str) -> Result<usize, String> {
+        self.punct('(')?;
+        let mut items: Vec<Vec<Op>> = Vec::new();
+        loop {
+            if matches!(self.peek(), Some(Token::Punct(')'))) {
+                break;
+            }
+            if !items.is_empty() {
+                self.punct(',')?;
+                if matches!(self.peek(), Some(Token::Punct(')'))) {
+                    // A TRAILING COMMA IS KOTLIN'S OWN, and newer than most
+                    // of this language: the compiler took it in 1.4.
+                    break;
+                }
+            }
+            let mark = self.ops.len();
+            let t = self.expr()?;
+            if t != Ty::Int {
+                return Err(format!(
+                    "`intArrayOf` is given a {} for `{name}`, and it takes \
+`Int`",
+                    name_of(t)
+                ));
+            }
+            items.push(self.ops.split_off(mark));
+        }
+        self.punct(')')?;
+        if items.is_empty() {
+            return Err(format!(
+                "`val {name} = intArrayOf()`. Kotlin takes an array of \
+nothing and this form has no length to give it"
+            ));
+        }
+        let len = items.len();
+        self.ops.push(Op::NewArray { len });
+        self.ops.push(Op::Store(name.to_string()));
+        for (at, ops) in items.into_iter().enumerate() {
+            self.ops.extend(ops);
+            self.ops.push(Op::SetIndexOf {
+                name: name.to_string(),
+                at,
+            });
+        }
+        Ok(len)
     }
 
     fn primary(&mut self) -> Result<Ty, String> {
@@ -140,11 +300,80 @@ impl<'a> Reader<'a> {
             self.ops.push(Op::ReadStr);
             return Ok(Ty::Str);
         }
+        // A CALL ON A FUNCTION THIS FILE DECLARES.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if let Some((want, ret)) = self.funcs.get(&w).cloned() {
+                self.at += 1;
+                self.punct('(')?;
+                let mut given = 0usize;
+                while !matches!(self.peek(), Some(Token::Punct(')'))) {
+                    if given > 0 {
+                        self.punct(',')?;
+                    }
+                    let ty = self.expr()?;
+                    match want.get(given) {
+                        Some((_, k)) if *k == ty => {}
+                        Some((pname, k)) => {
+                            return Err(format!(
+                                "`{w}`'s parameter `{pname}` wants {} and is \
+given {}",
+                                name_of(*k),
+                                name_of(ty)
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "`{w}` takes {} argument(s) and is given more",
+                                want.len()
+                            ))
+                        }
+                    }
+                    given += 1;
+                }
+                self.punct(')')?;
+                if given != want.len() {
+                    return Err(format!(
+                        "`{w}` takes {} argument(s) and is given {given}",
+                        want.len()
+                    ));
+                }
+                self.ops.push(Op::CallHere {
+                    name: w,
+                    args: given,
+                });
+                return Ok(ret);
+            }
+        }
+        // `xs[0]`, AND `xs` ON ITS OWN REFUSED. An array's name is not in
+        // `vars`, so neither reaches the plain load below; what this arm adds
+        // is the message, since `xs` alone would otherwise be read as a name
+        // the program never declared.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.arrays.contains_key(&w) {
+                if !matches!(self.t.get(self.at + 1), Some(Token::Punct('['))) {
+                    return Err(format!(
+                        "`{w}` is an array and this subset has nothing that takes a whole \
+one - no `{w}.size`, no `joinToString`, no `for (v in {w})`. Index it: `{w}[0]`"
+                    ));
+                }
+                self.at += 2;
+                let at = self.index(&w)?;
+                self.punct(']')?;
+                self.ops.push(Op::IndexOf { name: w, at });
+                return Ok(Ty::Int);
+            }
+        }
         if let Some(Token::Word(w)) = self.peek().cloned() {
             if let Some(ty) = self.vars.get(&w).copied() {
                 self.at += 1;
                 self.ops.push(Op::Load(w));
-                return Ok(ty);
+                // `d.toInt()` AND `n.toDouble()`, WHICH ARE METHODS AND NOT
+                // CASTS. Kotlin has no cast syntax for numbers at all - there
+                // is no `(int) d` there, and no implicit conversion either, so
+                // the conversion functions on `Number` are the ONLY way the
+                // language writes this. Two languages over one encoder, and
+                // this is where they look least alike.
+                return self.conversion(ty);
             }
         }
         match self.peek().cloned() {
@@ -152,6 +381,11 @@ impl<'a> Reader<'a> {
                 self.at += 1;
                 self.ops.push(Op::Int(v));
                 Ok(Ty::Int)
+            }
+            Some(Token::Float(v)) => {
+                self.at += 1;
+                self.ops.push(Op::Float(v));
+                self.conversion(Ty::Float)
             }
             Some(Token::Str(s)) => {
                 self.at += 1;
@@ -172,6 +406,102 @@ literals and `+` and nothing else",
         }
     }
 
+    /// `.toInt()` or `.toDouble()` on the value just produced, if one
+    /// follows.
+    ///
+    /// A LOOP, because `n.toDouble().toInt()` is two calls and Kotlin reads
+    /// them left to right - and a single `if` would leave the second `.`
+    /// where an operator is expected, with an error about a dot rather than
+    /// about a method.
+    ///
+    /// ONLY THESE TWO NAMES. `toLong`, `toFloat`, `toByte` and the rest are
+    /// real methods on `Number` and this form has no kind for any of them, so
+    /// they are refused BY NAME rather than read as the nearest one: reading
+    /// `toFloat` as `toDouble` would change the precision of every arithmetic
+    /// operation after it, which no output of these programs would show.
+    fn conversion(&mut self, mut ty: Ty) -> Result<Ty, String> {
+        while matches!(self.peek(), Some(Token::Punct('.'))) {
+            // A METHOD ON A STRING IS LEFT WHERE IT WAS. `op.equals("+")` is
+            // Java's spelling of `==` and the equality rung refuses it by
+            // name and says what to write instead; a loop that consumed the
+            // `.` here would answer that program with a sentence about
+            // numeric conversions, which is true of nothing the programmer
+            // typed. The two conversions this reads are both on numbers, so
+            // nothing is lost by stopping.
+            if ty == Ty::Str {
+                break;
+            }
+            let name = match self.t.get(self.at + 1) {
+                Some(Token::Word(m)) if m == "toInt" => Ty::Int,
+                Some(Token::Word(m)) if m == "toDouble" => Ty::Float,
+                Some(Token::Word(m)) => {
+                    return Err(format!(
+                        "`.{m}` is not a method this reads. `toInt` and `toDouble` are the \
+two conversions this subset has, and reading another as the nearest of them would change the \
+number"
+                    ))
+                }
+                other => return Err(format!("expected a method name after `.`, found {}", describe(other))),
+            };
+            self.at += 2;
+            self.punct('(')?;
+            self.punct(')')?;
+            ty = match (ty, name) {
+                (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => ty,
+                (Ty::Float, Ty::Int) => {
+                    self.ops.push(Op::FloatToInt);
+                    Ty::Int
+                }
+                (Ty::Int, Ty::Float) => {
+                    self.ops.push(Op::IntToFloat);
+                    Ty::Float
+                }
+                // A STRING NEVER REACHES HERE any more - the loop above
+                // stops on one - and `String.toInt()` in Kotlin PARSES
+                // rather than converts, which is a different operation and
+                // one this subset has nothing for. Kept as the refusal it
+                // was rather than deleted, because the loop's `break` is
+                // what makes it dead and a narrower `break` would wake it.
+                (Ty::Str, want) => {
+                    return Err(format!(
+                        "`.{}` is called on a string. Kotlin's `String.toInt()` PARSES, \
+which is a different operation from a conversion between numbers, and this subset has no \
+parse",
+                        if want == Ty::Int { "toInt" } else { "toDouble" }
+                    ))
+                }
+                (_, Ty::Str) => unreachable!("only two method names are read"),
+            };
+        }
+        Ok(ty)
+    }
+
+    /// Make both operands Doubles when one of them is.
+    ///
+    /// KOTLIN PROMOTES IN AN EXPRESSION AND NOWHERE ELSE, which is the
+    /// difference from Java worth setting down: `3 + 3.5` compiles there -
+    /// `Int.plus(Double)` is a real overload returning Double - and
+    /// `val d: Double = 7` does NOT, because Kotlin has no implicit widening
+    /// in an assignment. So this is called from the arithmetic and not from
+    /// the declaration, where Java calls it from both.
+    fn promote(&mut self, left: Ty, right: Ty, mark: usize) -> Option<Ty> {
+        match (left, right) {
+            (Ty::Float, Ty::Float) => Some(Ty::Float),
+            (Ty::Float, Ty::Int) => {
+                self.ops.push(Op::IntToFloat);
+                Some(Ty::Float)
+            }
+            // THE OPERAND UNDERNEATH CANNOT BE CONVERTED WHERE IT LIES, so
+            // the conversion goes back to where it was produced - the same
+            // trap the string concatenation below has, and the same answer.
+            (Ty::Int, Ty::Float) => {
+                self.ops.insert(mark, Op::IntToFloat);
+                Some(Ty::Float)
+            }
+            _ => None,
+        }
+    }
+
     /// `*` and `/`, which bind tighter than `+` and `-`.
     ///
     /// Integers only. Kotlin's `/` on two Ints is integer division, the same
@@ -186,7 +516,13 @@ literals and `+` and nothing else",
                 _ => break,
             };
             self.at += 1;
+            let mark = self.ops.len();
             let right = self.primary()?;
+            if let Some(Ty::Float) = self.promote(left, right, mark) {
+                self.ops.push(if star { Op::MulFloat } else { Op::DivFloat });
+                left = Ty::Float;
+                continue;
+            }
             if left != Ty::Int || right != Ty::Int {
                 return Err("`*` or `/` is given something that is not an \
 integer. Kotlin overloads `+` for strings and neither of these"
@@ -224,6 +560,11 @@ integer. Kotlin overloads `+` for strings and neither of these"
             let mark = self.ops.len();
             let right = self.term()?;
             if !plus {
+                if let Some(Ty::Float) = self.promote(left, right, mark) {
+                    self.ops.push(Op::SubFloat);
+                    left = Ty::Float;
+                    continue;
+                }
                 if left != Ty::Int || right != Ty::Int {
                     return Err("`-` is given something that is not an \
 integer. Kotlin does not subtract strings"
@@ -237,6 +578,27 @@ integer. Kotlin does not subtract strings"
                 (Ty::Int, Ty::Int) => {
                     self.ops.push(Op::AddInt);
                     Ty::Int
+                }
+                (Ty::Float, Ty::Float) | (Ty::Float, Ty::Int) | (Ty::Int, Ty::Float) => {
+                    self.promote(left, right, mark)
+                        .expect("one of the two is a Double");
+                    self.ops.push(Op::AddFloat);
+                    Ty::Float
+                }
+                // `"x" + d` IS `"x7.0"` IN KOTLIN, the same text Java gives,
+                // because both go through `String.valueOf(double)` on the
+                // platform underneath. The Ark machine prints `7` for the
+                // same value, which is why the operation promises this
+                // machine's text rather than one spelling.
+                (Ty::Str, Ty::Float) => {
+                    self.ops.push(Op::FloatToStr);
+                    self.ops.push(Op::Concat);
+                    Ty::Str
+                }
+                (Ty::Float, Ty::Str) => {
+                    self.ops.insert(mark, Op::FloatToStr);
+                    self.ops.push(Op::Concat);
+                    Ty::Str
                 }
                 (Ty::Str, Ty::Int) => {
                     self.ops.push(Op::IntToStr);
@@ -496,9 +858,182 @@ Kotlin refuses this too - there is no conversion from a String to one",
         Ok(())
     }
 
+    /// `try { ... } catch (NAME: CLASS) { ... }`.
+    ///
+    /// THE NAME COMES FIRST HERE AND THE CLASS SECOND, which is the only
+    /// difference from Java's clause and the reason this is not the same
+    /// method: Kotlin writes every binding name-then-type, parameters and
+    /// catch clauses included. A front end that read Java's order would
+    /// refuse `catch (e: ArithmeticException)` and accept
+    /// `catch (ArithmeticException e)` - which is not Kotlin at all.
+    ///
+    /// AND `try` IS AN EXPRESSION IN KOTLIN, which this does not read. `val n
+    /// = try { 7 / 0 } catch (e: ArithmeticException) { 7 }` is legal there
+    /// and the value of the whole thing is the last expression of whichever
+    /// block ran - which is a THIRD stack rule, on top of the two
+    /// [`crate::lowering::Op::Try`] already holds: both lists would have to
+    /// leave exactly one value instead of none. It is refused by the ordinary
+    /// path - a `try` is only read where a statement is expected - and named
+    /// in the row.
+    ///
+    /// The two classes and the dropped binding are Java's, for Java's
+    /// reasons: see that front end's own note. `catch (e: Exception)` is
+    /// refused there and here, because `Exception` is a sibling of `Error`
+    /// and writing it as the catch-all would handle more than the Kotlin
+    /// program does.
+    fn try_statement(&mut self) -> Result<(), String> {
+        self.word("try")?;
+        let body = self.block()?;
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "finally") {
+            return Err("a `finally` runs on the path that threw AND on the \
+path that did not, so it is a third list of operations and not a second \
+handler. The stack form carries a body and one handler"
+                .into());
+        }
+        self.word("catch")?;
+        self.punct('(')?;
+        let bound = match self.peek().cloned() {
+            Some(Token::Word(n)) => {
+                self.at += 1;
+                n
+            }
+            other => {
+                return Err(format!(
+                    "`catch` wants a name for the exception, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        let _ = bound;
+        self.punct(':')?;
+        let class = match self.peek().cloned() {
+            Some(Token::Word(n)) => {
+                self.at += 1;
+                n
+            }
+            other => {
+                return Err(format!(
+                    "`catch` wants an exception class after the name, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        let caught = match class.as_str() {
+            "ArithmeticException" => Caught::DivideByZero,
+            "Throwable" => Caught::Any,
+            other => {
+                return Err(format!(
+                    "`catch (... : {other})` is not one of the two things \
+this form can express. It carries a KIND and not a class name, because the \
+three machines underneath share no exception hierarchy - so the kinds are \
+the ones all of them have: the arithmetic fault a division by zero raises, \
+which is `ArithmeticException` on this machine, and everything, which is \
+`Throwable`. `Exception` looks like the second and is not - it is a sibling \
+of `Error`"
+                ))
+            }
+        };
+        self.punct(')')?;
+        let handler = self.block()?;
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "catch") {
+            return Err("a second `catch` is a second exception table entry, \
+tried after the first. The stack form carries one handler per `try`"
+                .into());
+        }
+        self.ops.push(Op::Try { body, caught, handler });
+        Ok(())
+    }
+
+    /// `throw RuntimeException(EXPR)`.
+    ///
+    /// NO `new`, WHICH IS THE WHOLE DIFFERENCE FROM JAVA'S FORM: Kotlin has
+    /// no `new` keyword at all - a constructor is called like a function - so
+    /// reading one here would refuse the Kotlin spelling and accept a Java
+    /// one. The semicolon is optional, as it is everywhere else here.
+    fn throw_statement(&mut self) -> Result<(), String> {
+        self.word("throw")?;
+        self.word("RuntimeException").map_err(|e| {
+            format!(
+                "`throw` wants `RuntimeException`, {e}. Kotlin has no checked \
+exceptions at all, so any class would do as far as the language goes - this \
+front end builds the one the JVM's own unchecked root is, which is what the \
+three encoders can each make out of a message"
+            )
+        })?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if t != Ty::Str {
+            return Err(format!(
+                "`RuntimeException` is given a {} and the constructor this \
+calls takes a string message",
+                name_of(t)
+            ));
+        }
+        self.punct(')')?;
+        if matches!(self.peek(), Some(Token::Punct(';'))) {
+            self.at += 1;
+        }
+        self.ops.push(Op::Throw);
+        Ok(())
+    }
+
     /// One statement: a `val`, a `var`, an `if`, a `while`, an assignment or
     /// a `println`.
+    /// The body of a function that hands a value back.
+    ///
+    /// `return EXPR` IS REQUIRED HERE, AND KOTLIN HAS A SECOND SPELLING:
+    /// `fun seven(): Int = 3 + 4` is an expression body, which this does not
+    /// read. Said out loud rather than hidden - telling the two apart is one
+    /// token after the parameter list, and no program in this subset uses
+    /// the second form.
+    fn func_body(&mut self, ret: Ty) -> Result<(), String> {
+        self.punct('{')?;
+        loop {
+            match self.peek() {
+                None => return Err("the program ends inside a function".into()),
+                Some(Token::Punct('}')) => {
+                    return Err("a function declaring a result ends without \
+handing one back. Kotlin refuses that too - `a 'return' expression required`"
+                        .into())
+                }
+                Some(Token::Word(w)) if w == "return" => {
+                    let line = self.lines.get(self.at).copied().unwrap_or(1);
+                    self.at += 1;
+                    let mark = self.ops.len();
+                    let ty = self.expr()?;
+                    if ty != ret {
+                        return Err(format!(
+                            "this function hands back {} and declares {}",
+                            name_of(ty),
+                            name_of(ret)
+                        ));
+                    }
+                    self.ops.insert(mark, Op::Line(line));
+                    self.ops.push(Op::ReturnValue);
+                    self.punct('}')?;
+                    return Ok(());
+                }
+                _ => self.statement()?,
+            }
+        }
+    }
+
     fn statement(&mut self) -> Result<(), String> {
+        let line = self.line();
+        let mark = self.ops.len();
+        self.one_statement()?;
+        // IN FRONT OF WHAT THE STATEMENT EMITTED, and only if it emitted
+        // something - the same rule the Java front end follows, and for the
+        // same reason: a marker in front of nothing attributes the next
+        // statement's bytes to this line.
+        if self.ops.len() > mark && line > 0 {
+            self.ops.insert(mark, Op::Line(line));
+        }
+        Ok(())
+    }
+
+    /// One statement, without the position in front of it.
+    fn one_statement(&mut self) -> Result<(), String> {
         // `val NAME = EXPR` and `var NAME = EXPR`, which is how a Kotlin
         // local comes into being. BOTH KEYWORDS, AND THE DIFFERENCE IS KEPT:
         // a `val` is immutable and assigning to one is an error Kotlin gives
@@ -563,6 +1098,35 @@ found {}. Those are the two types this subset has",
             // frame held, so the value comes from the program rather than from
             // luck.
             self.punct('=')?;
+            // `val xs = intArrayOf(3, 4)`, WHICH BINDS A LENGTH. The call is
+            // recognised by name here rather than in `primary`, because what
+            // it produces is an array and the expression grammar above has
+            // nowhere to put one.
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "intArrayOf") {
+                if let Some(want) = declared {
+                    return Err(format!(
+                        "`{name}` is declared {} and given an `IntArray`. The \
+annotation this form reads is `Int` or `String`, and neither is an array",
+                        name_of(want)
+                    ));
+                }
+                self.at += 1;
+                if self.vars.contains_key(&name) || self.arrays.contains_key(&name) {
+                    return Err(format!(
+                        "`{name}` is declared a second time. Kotlin refuses \
+that by name - `conflicting declarations`"
+                    ));
+                }
+                let len = self.array_literal(&name)?;
+                if matches!(self.peek(), Some(Token::Punct(';'))) {
+                    self.at += 1;
+                }
+                if is_var {
+                    self.mutable.insert(name.clone());
+                }
+                self.arrays.insert(name, len);
+                return Ok(());
+            }
             let ty = self.expr()?;
             if let Some(want) = declared {
                 if ty != want {
@@ -589,6 +1153,12 @@ refuses that too - the annotation and the initialiser have to agree",
         }
         if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
             return self.while_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "try") {
+            return self.try_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "throw") {
+            return self.throw_statement();
         }
         // `NAME = EXPR` - AN ASSIGNMENT, which writes the local's slot again.
         // The semicolon is optional here as it is everywhere else in Kotlin.
@@ -639,6 +1209,123 @@ This front end has one overload and does not choose between them"
     }
 }
 
+/// Every `fun` the file declares, with its parameters and its result.
+///
+/// A PASS OVER THE TOKENS BEFORE ANY BODY IS READ, for the reason
+/// [`crate::rustfe::signatures`] gives.
+fn signatures(
+    t: &[Token],
+) -> Result<std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < t.len() {
+        match &t[i] {
+            Token::Punct('{') => depth += 1,
+            Token::Punct('}') => depth -= 1,
+            Token::Word(w) if w == "fun" && depth == 0 => {
+                let name = match t.get(i + 1) {
+                    Some(Token::Word(n)) => n.clone(),
+                    other => {
+                        return Err(format!("`fun` wants a name, found {}", describe(other)))
+                    }
+                };
+                i += 2;
+                if !matches!(t.get(i), Some(Token::Punct('('))) {
+                    return Err(format!(
+                        "`fun {name}` wants `(`, found {}",
+                        describe(t.get(i))
+                    ));
+                }
+                i += 1;
+                let mut params: Vec<(String, Ty)> = Vec::new();
+                while !matches!(t.get(i), Some(Token::Punct(')'))) {
+                    if i >= t.len() {
+                        return Err(format!("`{name}`'s parameters are never closed"));
+                    }
+                    if !params.is_empty() {
+                        if !matches!(t.get(i), Some(Token::Punct(','))) {
+                            return Err(format!(
+                                "`fun {name}`'s parameters want `,`, found {}",
+                                describe(t.get(i))
+                            ));
+                        }
+                        i += 1;
+                    }
+                    let pname = match t.get(i) {
+                        Some(Token::Word(w)) => w.clone(),
+                        other => {
+                            return Err(format!(
+                                "`fun {name}`'s parameter wants a name, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    if !matches!(t.get(i), Some(Token::Punct(':'))) {
+                        return Err(format!(
+                            "`fun {name}`'s parameter wants `:` and its type, found {}",
+                            describe(t.get(i))
+                        ));
+                    }
+                    i += 1;
+                    let ty = match t.get(i) {
+                        Some(Token::Word(w)) => type_named(w).ok_or_else(|| {
+                            format!(
+                                "`{w}` is not a type this reads. `Int`, `Double` \
+and `String` are, and the rest are refused by name rather than read as the \
+nearest one"
+                            )
+                        })?,
+                        other => {
+                            return Err(format!(
+                                "`fun {name}`'s parameter wants a type, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    params.push((pname, ty));
+                }
+                i += 1;
+                // `: TYPE`, AND ITS ABSENCE MEANS `Unit` - Kotlin's name for
+                // handing nothing back, which this subset has no kind for and
+                // nowhere to call from.
+                let ret = if matches!(t.get(i), Some(Token::Punct(':'))) {
+                    i += 1;
+                    let ty = match t.get(i) {
+                        Some(Token::Word(w)) => type_named(w)
+                            .ok_or_else(|| format!("`{w}` is not a type this reads"))?,
+                        other => {
+                            return Err(format!(
+                                "`fun {name}:` wants a type, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    ty
+                } else if name == "main" {
+                    Ty::Int
+                } else {
+                    return Err(format!(
+                        "`fun {name}` declares no result. A function handing \
+back `Unit` cannot be called from an expression, and an expression is the only \
+place a program in this subset calls anything"
+                    ));
+                };
+                if name != "main" && out.insert(name.clone(), (params, ret)).is_some() {
+                    return Err(format!("`{name}` is declared twice"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Read a Kotlin program and produce the stack form.
 ///
 /// `name` is what the entry point's class will be called. Kotlin's own
@@ -646,50 +1333,127 @@ This front end has one overload and does not choose between them"
 /// a top-level function has no class of its own and the JVM requires one.
 /// Here the caller says, for the same reason: the name belongs to the
 /// container rather than to the program.
+///
+/// AS MANY TOP-LEVEL `fun`s AS THE FILE DECLARES, IN ANY ORDER. What used to
+/// be here read `fun main` and nothing else, which is the whole of what G-10
+/// of the register was about - and all of them land in the one class Kotlin
+/// gives a file's top-level functions, which is why a call between them is an
+/// `invokestatic` on that class.
 pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
-    let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
-        ops: Vec::new(),
-        vars: std::collections::BTreeMap::new(),
-        mutable: std::collections::BTreeSet::new(),
-    };
+    let (tokens, lines) = crate::tokens::lex_dialect(src, &dialect())?;
+    let funcs = signatures(&tokens)?;
+    let mut at = 0usize;
+    let mut entry: Option<(Vec<Op>, usize)> = None;
+    let mut others: Vec<crate::lowering::StackFunc> = Vec::new();
 
-    // fun main() {
-    r.word("fun")?;
-    r.word("main")?;
-    r.punct('(')?;
-    r.punct(')')?;
-    r.punct('{')?;
-
-    let mut statements = 0usize;
-    while !matches!(r.peek(), Some(Token::Punct('}'))) {
-        if r.peek().is_none() {
-            return Err("the program ends inside `main`".into());
+    while at < tokens.len() {
+        let mut r = reader(&tokens, &lines, at, &funcs);
+        r.word("fun")?;
+        let member = match r.peek().cloned() {
+            Some(Token::Word(w)) => {
+                r.at += 1;
+                w
+            }
+            other => {
+                return Err(format!(
+                    "`fun` wants a name, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        if member == "main" {
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct('{')?;
+            let mut statements = 0usize;
+            while !matches!(r.peek(), Some(Token::Punct('}'))) {
+                if r.peek().is_none() {
+                    return Err("the program ends inside `main`".into());
+                }
+                r.statement()?;
+                statements += 1;
+            }
+            r.punct('}')?;
+            at = r.at;
+            let mut ops = r.ops;
+            ops.push(Op::Return);
+            if entry.replace((ops, statements)).is_some() {
+                return Err("`main` is declared twice".into());
+            }
+            continue;
         }
-        r.statement()?;
-        statements += 1;
+
+        let (want, ret) = funcs
+            .get(&member)
+            .cloned()
+            .ok_or_else(|| format!("`{member}` was not collected by the first pass"))?;
+        r.punct('(')?;
+        for (i, (pname, k)) in want.iter().enumerate() {
+            if i > 0 {
+                r.punct(',')?;
+            }
+            r.at += 3; // the name, its colon and its type, read by the first pass
+            if r.vars.insert(pname.clone(), *k).is_some() {
+                return Err(format!(
+                    "`{member}` declares two parameters called `{pname}`"
+                ));
+            }
+        }
+        r.punct(')')?;
+        r.at += 2; // `: TYPE`, read by the first pass
+        r.func_body(ret)?;
+        at = r.at;
+        others.push(crate::lowering::StackFunc {
+            name: member,
+            params: want.iter().map(|(n, k)| (n.clone(), kind_of(*k))).collect(),
+            returns: Some(kind_of(ret)),
+            ops: r.ops,
+        });
     }
-    r.punct('}')?;
-    if r.at != tokens.len() {
-        return Err(format!(
-            "{} token(s) after `main` closes",
-            tokens.len() - r.at
-        ));
-    }
+
+    let (ops, statements) = entry.ok_or(
+        "this file declares no `fun main`, so there is nothing for a runtime \
+to start",
+    )?;
     if statements == 0 {
         return Err("`main` is empty, so the program prints nothing and the \
 row it would satisfy asks what it printed"
             .into());
     }
 
-    let mut ops = r.ops;
-    ops.push(Op::Return);
     Ok(StackProgram {
         name: name.to_string(),
         ops,
+        functions: others,
     })
+}
+
+/// What the stack form calls a value of this type.
+fn kind_of(t: Ty) -> crate::lowering::Kind {
+    match t {
+        Ty::Int => crate::lowering::Kind::Int,
+        Ty::Str => crate::lowering::Kind::Str,
+        Ty::Float => crate::lowering::Kind::Float,
+    }
+}
+
+/// A reader over `t` from `at`.
+fn reader<'a>(
+    t: &'a [Token],
+    lines: &'a [u32],
+    at: usize,
+    funcs: &std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>,
+) -> Reader<'a> {
+    Reader {
+        t,
+        lines,
+        at,
+        ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
+        mutable: std::collections::BTreeSet::new(),
+        funcs: funcs.clone(),
+        arrays: std::collections::BTreeMap::new(),
+    }
 }
 
 /// The program the Kotlin row of `tools/emitter.sh` compiles.
@@ -751,6 +1515,9 @@ mod tests {
         assert_eq!(
             p.ops,
             vec![
+                // The demo's `println` is on line 2, where Java's is on 3:
+                // Kotlin needs no class around the function.
+                Op::Line(2),
                 Op::Str("librarian ".into()),
                 Op::Int(3),
                 Op::Int(4),
@@ -774,9 +1541,26 @@ mod tests {
 
         // And both reach the same lowering, which is what lets one encoder
         // serve them.
+        //
+        // THE POSITIONS ARE TAKEN OUT BEFORE THEY ARE COMPARED, and that is
+        // the point rather than a concession: a line number is not part of
+        // what the program DOES. The two demos say the same thing on
+        // different lines - Kotlin's on 2, Java's on 3, because Java needs a
+        // class around it - so a comparison that kept the markers would
+        // report two languages as two programs.
+        let strip = |p: &StackProgram| -> Vec<Op> {
+            p.ops
+                .iter()
+                .filter(|o| !matches!(o, Op::Line(_)))
+                .cloned()
+                .collect()
+        };
         let j = crate::java::compile(&crate::java::demo("Demo")).expect("java");
         let k = compile(DEMO, "Demo").expect("kotlin");
-        assert_eq!(j.ops, k.ops, "one encoder, two languages");
+        assert_eq!(strip(&j), strip(&k), "one encoder, two languages");
+        // AND THE MARKERS REALLY DO DIFFER, so the filter above is hiding a
+        // difference that exists rather than one that never did.
+        assert_ne!(j.ops, k.ops, "the two demos are on the same line?");
     }
 
     /// Kotlin does not require a semicolon, and this is where the subset can
@@ -846,16 +1630,28 @@ println(\"yes\") }\n}",
             p.ops
         );
 
+        // THIS REFUSAL CHANGED WHEN G-10 CLOSED, and the change is the row.
+        // A file is now a LIST of declarations, so `fun other()` is read as a
+        // declaration rather than as the wrong name for `main` - and what is
+        // wrong with it is that it hands nothing back, which is the only
+        // place this subset could call it from. The file is still refused and
+        // the reason is now the true one.
         let e = compile("fun other() { println(\"x\") }", "T").expect_err("not `main`");
-        assert!(e.contains("expected `main`"), "{e}");
+        assert!(e.contains("declares no result"), "{e}");
+        let e = compile("fun seven(): Int { return 3 + 4 }", "T").expect_err("no main");
+        assert!(e.contains("declares no `fun main`"), "{e}");
 
         let e = compile("fun main() { println(1 + 2) }", "T")
             .expect_err("println of an int picks an overload");
         assert!(e.contains("does not choose between them"), "{e}");
 
+        // AND SO DID THIS ONE, for the same reason: what follows a closing
+        // brace is read as the next declaration, so trailing junk is now
+        // "expected `fun`" rather than "after `main` closes". Still refused,
+        // and the message points at what a file may hold.
         let e = compile("fun main() { println(\"x\") } extra", "T")
             .expect_err("trailing tokens");
-        assert!(e.contains("after `main` closes"), "{e}");
+        assert!(e.contains("expected `fun`"), "{e}");
     }
 
     #[test]
@@ -932,4 +1728,54 @@ println(\"yes\") }\n}",
             .expect_err("a `val` cannot be reassigned");
         assert!(e.contains("cannot be reassigned"), "{e}");
     }
+
+    /// THE NAME COMES FIRST AND THE CLASS SECOND, which is the only
+    /// difference from Java's clause and enough to need its own reader:
+    /// Kotlin writes every binding name-then-type. A front end that took
+    /// Java's order would refuse `catch (e: ArithmeticException)` and accept
+    /// a clause nobody can write in Kotlin.
+    #[test]
+    fn a_catch_clause_is_a_name_then_a_class_the_way_kotlin_writes_a_binding() {
+        use crate::lowering::{Caught, Op};
+        let p = compile(
+            "fun main() {\n    var n = 0\n    try { n = 7 / 0 } catch (e: \
+ArithmeticException) { n = 3 + 4 }\n    println(\"librarian \" + n)\n}\n",
+            "GK",
+        )
+        .expect("the arithmetic clause compiles");
+        assert!(
+            p.ops
+                .iter()
+                .any(|o| matches!(o, Op::Try { caught: Caught::DivideByZero, .. })),
+            "no try for the arithmetic kind: {:?}",
+            p.ops
+        );
+        // AND NO `new`, WHICH IS WHERE A JAVA READER WOULD HAVE STOPPED.
+        let t = compile(
+            "fun main() {\n    var n = 0\n    try { throw RuntimeException(\"x\") } \
+catch (t: Throwable) { n = 7 }\n    println(\"librarian \" + n)\n}\n",
+            "GK",
+        )
+        .expect("a Kotlin throw has no `new` in front of it");
+        assert!(t.every().iter().any(|o| matches!(o, Op::Throw)));
+        let why = compile(
+            "fun main() {\n    try { val n = 1 } catch (ArithmeticException e) { }\n}\n",
+            "GK",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            why.contains("found") || why.contains("wants"),
+            "Java's clause order was accepted: {why:?}"
+        );
+        let why =
+            compile("fun main() {\n    try { val n = 1 } catch (e: Exception) { }\n}\n", "GK")
+                .err()
+                .unwrap_or_default();
+        assert!(
+            why.contains("sibling of `Error`"),
+            "`Exception` was read as the catch-all: {why:?}"
+        );
+    }
+
 }

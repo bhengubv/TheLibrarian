@@ -49,7 +49,15 @@ use super::*;
 /// stub nor the hardest file in the tree.
 fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
     fn walk(dir: &Path, ext: &str, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
-        if depth > 6 {
+        // TWELVE AND NOT SIX, so that this agrees with the shell suite - G-08.
+        // `real_file` in `tools/gaps.sh` uses `find`, which has no bound at
+        // all, and AOSP's Dialer puts its sources at
+        // `java/com/android/dialer/calllog/ui/menu/...` - seven directories
+        // down before the first file. A bound that stops above the code reads
+        // as "no tree for java" here while the shell finds 1,168 files, and
+        // two answers to one question is the thing this module exists to
+        // prevent.
+        if depth > 12 {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -82,11 +90,71 @@ fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
             break;
         }
     }
+    // AND THE REAL TREES THAT ARE NOT IN THE CORPUS - G-08. The same three
+    // roots `outside_roots` names in `tools/gaps.sh`, for the same reason and
+    // in the same order: the corpus answers first, so a language it covers
+    // never reaches these.
+    if found.is_empty() {
+        for d in outside_roots(ext) {
+            if d.is_dir() {
+                walk(&d, ext, 0, &mut found);
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+    }
     if found.is_empty() {
         return None;
     }
     found.sort();
     Some(found[found.len() / 2].1.clone())
+}
+
+/// WHERE REAL CODE OF A LANGUAGE LIVES OUTSIDE THE CORPUS - G-08.
+///
+/// FIVE ROOTS, and four of them were already on this disk - read where they
+/// lie, never written to and never copied into the corpus: the Go standard
+/// library that ships with the Go toolchain, AOSP's Dialer for Java, the
+/// ArkTS SDK's own `.d.ets`, and scriban in the NuGet cache for C#. THE
+/// FIFTH WAS FETCHED on 2026-12-06 - kotlin-stdlib's sources - because the
+/// machine had no human-written Kotlin on it at all, which is a fact about
+/// this disk rather than a defect a probe could fix. The long form of why
+/// each one is here, and why Circle OS's own 4,110 Java files are NOT, is in
+/// `outside_roots` in `tools/gaps.sh`, which this must stay in step with.
+fn outside_roots(ext: &str) -> Vec<PathBuf> {
+    // FORWARD SLASHES ON WINDOWS TOO. Both `Path` and the Win32 calls under
+    // it take them, and a path written with backslashes in a Rust string is a
+    // row of escapes waiting to be got wrong - this function was written with
+    // them once, and the escape for a tab ate the "t" of `toolchains`.
+    let candidates: &[&str] = match ext {
+        "go" => &["C:/Development/toolchains/go/src", "/mnt/c/Development/toolchains/go/src"],
+        "java" => &[
+            "C:/Development/repos/CircleOS_packages_apps_Dialer",
+            "/mnt/c/Development/repos/CircleOS_packages_apps_Dialer",
+        ],
+        "ets" => &["C:/Development/toolchains/arkts", "/mnt/c/Development/toolchains/arkts"],
+        // C# FROM THE NUGET CACHE - added 2026-12-06. Scriban 7.2.4 by
+        // Alexandre Mutel, BSD-2-Clause: 170 files, 2,170-byte median, a
+        // lexer and a parser and a runtime. Somebody else's C#, which is what
+        // the row asks for - this project's own is in `circle-concierge` and
+        // `CircleAI` and proves nothing about reading other people's code.
+        "cs" => &[
+            "C:/Users/user/.nuget/packages/scriban/7.2.4/src",
+            "/mnt/c/Users/user/.nuget/packages/scriban/7.2.4/src",
+        ],
+        // KOTLIN - fetched 2026-12-06 and the only root here that was not
+        // already on the disk. kotlin-stdlib 2.2.21's own sources, 374 `.kt`
+        // files with a 2,902-byte median, JetBrains, Apache-2.0, at the
+        // version this machine's Gradle cache already carries. The search
+        // that came first is in `tools/gaps.sh`.
+        "kt" => &[
+            "C:/Development/toolchains/kotlin/stdlib-2.2.21-sources",
+            "/mnt/c/Development/toolchains/kotlin/stdlib-2.2.21-sources",
+        ],
+        _ => &[],
+    };
+    candidates.iter().map(PathBuf::from).collect()
 }
 
 /// The row's own question: a real file of this language, read whole.
@@ -241,7 +309,13 @@ fn g_08_the_corpus_holds_a_real_tree_for_every_one_of_the_ten() {
     ];
     let mut missing = Vec::new();
     for (language, ext) in want {
-        if !has_a_file_with(&root, ext, 0) {
+        // The corpus, and then the three roots outside it that this machine
+        // already carries - G-08. `median_real_file` is the same walk the
+        // rows above take, so this row cannot say a tree is there that they
+        // cannot find, or the other way round.
+        if !has_a_file_with(&root, ext, 0)
+            && median_real_file(&root, ext, &["."]).is_none()
+        {
             missing.push(language);
         }
     }
@@ -516,11 +590,24 @@ fn g_13_the_cxx_front_end_reads_an_unnamed_template_parameter() {
 
 #[test]
 fn g_14_the_cs_front_end_reads_an_event_declaration() {
-    let e = front_end(
+    // BOTH FORMS, because they are two different things in the parser and this
+    // test had only the first: the field form is a delegate FIELD, and the
+    // accessor form is a PAIR OF METHODS named `add_E` and `remove_E`, which
+    // are the names the runtime looks for.
+    let field = front_end(
         "c#",
         "class T {\n    public delegate void H();\n    public event H E;\n    static int Main() { return 0; }\n}\n",
     );
-    assert!(e.is_ok(), "G-14: {}", first_line(&e.unwrap_err()));
+    assert!(field.is_ok(), "G-14, the field form: {}", first_line(&field.unwrap_err()));
+    let accessors = front_end(
+        "c#",
+        "class T {\n    public delegate void H();\n    H inner;\n    public event H E { add { inner = value; } remove { inner = null; } }\n    public event H A, B;\n    static int Main() { return 0; }\n}\n",
+    );
+    assert!(
+        accessors.is_ok(),
+        "G-14, the accessor form: {}",
+        first_line(&accessors.unwrap_err())
+    );
 }
 
 /// `emit` IS THE ENTRY POINT THE TEN-LANGUAGE GATE CALLS, and it passes no
@@ -539,12 +626,13 @@ fn g_15_emit_passes_an_include_path_so_a_real_include_resolves() {
         Ok(()) => return,
         Err(e) => e,
     };
-    // On a host with no assembler the same call fails later and for another
-    // reason, which is G-40's row and not this one.
+    // On a host whose linker is across the WSL boundary the same call fails
+    // later and for another reason, which is not this row. The assembler is
+    // ours as of 2026-12-05, so what is left to spawn here is `cc`.
     assert!(
         !e.contains("could not run"),
-        "G-15 UNASKED here: emit reached the assembler before the include path could be \
-judged, which is G-40 on this host: {}",
+        "G-15 UNASKED here: emit reached the LINKER before the include path could be \
+judged, and an ELF link from this host cannot open the platform's startup files: {}",
         first_line(&e)
     );
     panic!("G-15: {}", first_line(&e));

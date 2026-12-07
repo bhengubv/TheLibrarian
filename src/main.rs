@@ -20,11 +20,15 @@ use std::process::Command;
 // list depends on, because it is where the chain meets the machine. The
 // other modules here are alphabetical; these eight are not a set anybody
 // can reorder without saying why.
+mod asm;
 mod elf;
 mod ehframe;
 mod x64;
 mod coff;
+mod macho;
 mod goobj;
+mod gowrite;
+mod gox64;
 mod gobuiltins;
 mod gopcln;
 mod golink;
@@ -80,6 +84,9 @@ mod pyc;
 mod pycode;
 mod report;
 mod scan;
+mod cost;
+mod memory;
+mod query;
 mod schedule;
 mod surface;
 mod units;
@@ -166,11 +173,17 @@ librarian unit <source.c>... [--scheme closure|preprocessed|declarations|both]
 
 librarian build-c <source.c|source.cpp>... [--root <dir>] [--catalogue <dir>] [--jobs N]
                   [--policy eager|deferred|published|compile] [--per-unit]
-                  [--derive ast-json|own-parse|libclang] [--jobs auto|<n>] [--key-isystem <dir>]...
+                  [--derive own-parse|ast-json|libclang] [--jobs auto|<n>] [--key-isystem <dir>]...
                   [--key-assembler <tool>] [--key-assembler-flag <flag>]...
                   [--share-headers] -- <cc> [flags...]
 
   Build C or C++ translation units, recognising whatever is already held.
+
+  --derive defaults to own-parse, which is principle 9: it costs 7.4% of a
+  compile where the ast-json route costs 74.8%, and a route that cheap has to
+  be the wired one or the principle is a slogan. Every build on it says so, and
+  says what is thinner about its evidence. `--derive ast-json` asks for the
+  other one.
   Reports the wall time to the last object separately from the bookkeeping that
   follows it, because principle 8 is about the build somebody waits for and
   gate 3 will not let only one of the two numbers be quoted.
@@ -233,6 +246,55 @@ librarian cc [-E|-S|-c|-fsyntax-only] [-I dir] [-isystem dir]
       default links an executable. The assembler and linker stay separate
       programs, as they are for gcc: emitting assembly is where a compiler's
       own work ends, and `as` is not a second parse of the same source.
+
+librarian cost <unit>... [--verify] [flags...]
+
+  What a unit will cost on THIS machine, before it is compiled. G-25: the
+  machine was measured and nothing consumed the measurement, so there was no
+  cost model for a measurement to correct.
+
+  The rate is MEASURED rather than written down. The first unit named is
+  compiled for real and its time divided by the bytes its preprocessor
+  produced; that rate predicts the rest, and it is printed with every answer so
+  a reader can see what the prediction rests on.
+
+  Predicted from PREPROCESSED bytes and not source bytes, because a 200-line
+  file that includes <stdio.h> is 30,000 lines by the time the parser sees it,
+  and a parser's work is in what it parses.
+
+  --verify  compile the others too and print the error on each prediction,
+            which is the correction principle 2 asks for, performed rather
+            than promised.
+
+librarian schedule [<unit>...] [--units N] [--jobs N|auto] [--path <dir>]...
+
+  How many compilers to run on this machine, and what that was decided from.
+  Physical cores rather than logical ones, because an SMT sibling shares a
+  cache rather than adding one - `crate::schedule` has the measurement.
+
+  Also what the work costs in memory, per job and in total, taken from this
+  process's own peak. A figure with its provenance on it rather than a
+  prediction.
+
+  Name the units and it counts them, and asks about the directory they are in
+  - which is part of the machine. `--units N` still works and wins where both
+  are given, because a caller who types a number means it.
+
+  --jobs auto  you decide. A number says a person decided, and the plan is
+               printed beside it as an opinion.
+
+librarian query <file> --at <line>[:<col>]
+
+  One question about one position in one file: which declaration covers it,
+  that declaration's own key, whether it is published, and what it mentions.
+  G-55 - the architecture says this path is primary and every batch command a
+  caller of it, and nothing here could be asked about a position.
+
+  The extent is taken to run from a declaration's own line to the line before
+  the next one, because a surface row carries a start and no end; the answer
+  prints that extent so a reader sees what was assumed. A column is reported
+  and not used to narrow the answer, since nothing in a surface is finer than
+  a line.
 
 librarian assess [--catalogue <dir>] [--path <dir>]...
 
@@ -503,7 +565,39 @@ struct Args {
     catalogue: Option<PathBuf>,
 }
 
+/// HOW MUCH STACK THE COMPILER RUNS ON, AND WHY IT IS NOT THE DEFAULT.
+///
+/// G-58: a recursive-descent parser's depth is the input's nesting depth, and
+/// this one died on 180 nested parentheses with `thread 'main' has overflowed
+/// its stack` - no file, no line, nothing an author can act on - where the
+/// control compiled 1,600. Windows gives a main thread one megabyte, and
+/// MEASURED against that: 160 levels survived and 180 did not, so a level of
+/// nesting costs this parser something near six kilobytes of frame.
+///
+/// There are two halves to not crashing, and a limit alone is the wrong one.
+/// `crate::cc::parse` refuses past a stated depth, so the process always
+/// answers - but a limit low enough for one megabyte would be around 150, and
+/// a compiler that refuses what every other compiler takes is a worse
+/// compiler. So the work runs on a thread with room for the limit that is
+/// actually wanted: 64 MiB against a 1,000-level ceiling is a factor of ten
+/// of headroom over the measured cost.
+const STACK: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // The whole of it, on a stack this program chose rather than one the
+    // operating system picked for it. `join` hands back a panic, so a real
+    // bug still aborts the process exactly as it did before.
+    let worker = std::thread::Builder::new()
+        .name("librarian".into())
+        .stack_size(STACK)
+        .spawn(dispatch)
+        .expect("a thread for the compiler");
+    if worker.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn dispatch() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print!("{USAGE}");
@@ -633,6 +727,169 @@ fn main() {
             }
             return;
         }
+        // THE PLAN OVER THE WORK, WHICH IS PRINCIPLE 5 ASKED OUT LOUD.
+        //
+        // G-26 said no scheduler exists. That had stopped being true -
+        // `crate::schedule` decides the job count from physical cores rather
+        // than logical ones, and `cc-batch --jobs auto` has been using it -
+        // but nothing could be ASKED for a plan, and a decision no command
+        // reports is a decision nobody can check. So this is the engine that
+        // was already there, given a door.
+        //
+        // IT MEASURES THE MACHINE RATHER THAN READING A SAVED FILE, because
+        // `crate::assessments` is the module that decides what is measured
+        // and what is read, and a plan from a description saved on another day
+        // is a plan about another machine.
+        //
+        // AND IT CARRIES THE MEMORY FIGURE, which is the half of this row that
+        // was genuinely missing: "an action's memory footprint is represented
+        // nowhere". `crate::memory` reports this process's own peak, which is
+        // a compiler's own footprint measured by the compiler - and the plan
+        // says what that is per job so a person can see the product against
+        // what the machine has.
+        "schedule" => {
+            // ZERO MEANS "NOT SAID", and `crate::schedule::plan` then does
+            // not clamp the job count to the amount of work. Defaulting this
+            // to 1 made `schedule --jobs auto` answer `jobs=1` on a
+            // four-core machine, which is a true answer to a question nobody
+            // asked - there is one unit, so one compiler - dressed as the
+            // machine's capacity.
+            let mut units = 0usize;
+            let mut asked: Option<usize> = None;
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let mut named: Vec<PathBuf> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--units" => {
+                        match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                            Some(n) => units = n,
+                            None => {
+                                eprintln!("error: --units needs a number");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    // `auto` IS THE QUESTION AND A NUMBER IS AN ANSWER.
+                    // `--jobs auto` means "you decide", which is what this
+                    // command is for; `--jobs 4` says a person decided, and
+                    // the plan is then printed as an opinion beside it, which
+                    // is what `Plan::overridden` is.
+                    "--jobs" => {
+                        match args.get(i + 1).map(|s| s.as_str()) {
+                            Some("auto") => asked = None,
+                            Some(v) => match v.parse::<usize>() {
+                                Ok(n) => asked = Some(n),
+                                Err(_) => {
+                                    eprintln!("error: --jobs takes a number or `auto`");
+                                    std::process::exit(2);
+                                }
+                            },
+                            None => {
+                                eprintln!("error: --jobs takes a number or `auto`");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--path" => {
+                        match args.get(i + 1) {
+                            Some(v) => paths.push(PathBuf::from(v)),
+                            None => {
+                                eprintln!("error: --path needs a value");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    // A COMMAND THAT PLANS OVER WORK TAKES THE WORK.
+                    //
+                    // It used to refuse a bare path with "`schedule` does not
+                    // take <file>", so the only way to say how much there was
+                    // to do was `--units N` - a count, hand-typed, of files
+                    // the caller already had in hand. Naming the units is both
+                    // shorter and the thing a build system actually has, and
+                    // their directory is the directory the work is in, which
+                    // is what `assess_for` wants to be asked about: 039
+                    // compiled the same unit nine times slower on a 9p mount.
+                    //
+                    // `--units N` still works and still wins where both are
+                    // given, because a caller who says a number means it.
+                    other if !other.starts_with("--") => {
+                        named.push(PathBuf::from(other));
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("error: `schedule` does not take {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            if units == 0 {
+                units = named.len();
+            }
+            for u in &named {
+                if let Some(d) = u.parent() {
+                    let d = if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() };
+                    if !paths.contains(&d) {
+                        paths.push(d);
+                    }
+                }
+            }
+            let described = if paths.is_empty() {
+                assessments::assess_for(&[PathBuf::from(".")])
+            } else {
+                assessments::assess_for(&paths)
+            };
+            let plan = schedule::plan(&described, units, asked);
+            println!("{}", plan.line());
+            // AND NO PER-JOB FOOTPRINT FROM THIS PROCESS'S OWN PEAK, which is
+            // what the first version of this printed and which was a wrong
+            // number wearing a measurement.
+            //
+            // MEASURED: it read 530,264 KiB. This process had just measured
+            // the machine, and measuring memory copy bandwidth means
+            // allocating buffers to copy - so the high-water mark it reported
+            // was the ASSESSMENT's, not a compiler's. A high-water mark only
+            // grows, so there is no way to take the assessment back out of it
+            // from in here.
+            //
+            // The figure a scheduler wants is what ONE COMPILE costs, and the
+            // process that knows it is the one that did nothing else:
+            // `librarian cc` reports its own peak, which is G-59. So this
+            // points at that rather than inventing a figure.
+            println!(
+                "footprint	per_job_kib=unmeasured	why=this process measured the machine first and a peak only grows, so ask `librarian cc` for a compile's own"
+            );
+            for p in &plan.proposals {
+                println!("propose  {p}");
+            }
+            return;
+        }
+        // WHAT A UNIT WILL COST, BEFORE IT IS COMPILED.
+        //
+        // G-25: the machine Description was measured and nothing consumed it,
+        // so there was no cost model for a measurement to correct. `crate::cost`
+        // says why the rate is measured rather than written down, and why the
+        // figure it predicts from is PREPROCESSED bytes.
+        "cost" => {
+            if let Err(e) = cost::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // ONE QUESTION ABOUT ONE POSITION, which G-55 says is the primary
+        // path and which nothing here could be asked. `crate::query` says what
+        // it answers and what the extent between neighbours assumes.
+        "query" => {
+            if let Err(e) = query::run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         "access" => {
             if let Err(e) = access::access_cmd(&args[1..]) {
                 eprintln!("error: {e}");
@@ -697,11 +954,41 @@ fn main() {
             // is not the language and not part of `-o` is the program to
             // compile; with none, each front end falls back to the snippet
             // written beside it, which is what tools/emitter.sh asks for.
+            //
+            // AND THE FLAGS THE FRONT END NEEDS ARE FORWARDED. `-I`,
+            // `-isystem` and `-D` are how a C or C++ file is told where its
+            // headers are; dropping them here was G-15, which made every
+            // real file fail on its first `#include` through this entry
+            // point while `librarian cc` compiled the same file.
             let mut src: Option<String> = None;
+            let mut flags: Vec<String> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 if args[i] == "-o" {
                     i += 2;
+                    continue;
+                }
+                // The two-word forms, which must not be split up: `-isystem
+                // /usr/include` is one fact and half of it is nonsense.
+                // `--python 3.10` IS TWO WORDS TOO - G-47. It picks which
+                // interpreter the `.pyc` is for, and half of it says nothing.
+                if args[i] == "-isystem"
+                    || args[i] == "-include"
+                    || args[i] == "--python"
+                    || args[i] == "--go-file"
+                    || args[i] == "--go-header"
+                    || args[i] == "--go-os"
+                {
+                    flags.push(args[i].clone());
+                    if let Some(v) = args.get(i + 1) {
+                        flags.push(v.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if args[i].starts_with("-I") || args[i].starts_with("-D") {
+                    flags.push(args[i].clone());
+                    i += 1;
                     continue;
                 }
                 src = Some(args[i].clone());
@@ -717,7 +1004,18 @@ fn main() {
                 },
                 None => None,
             };
-            if let Err(e) = emitter::emit_cmd(lang, &out, text.as_deref()) {
+            // THE SOURCE'S OWN PATH, for the one container that records it.
+            // A Go object carries a file list and its line table indexes it,
+            // so a traceback through what we wrote names the file the
+            // program was in - and the only place that path is known is
+            // here, where the file was read.
+            if let (Some(p), false) = (&src, flags.iter().any(|f| f == "--go-file")) {
+                if lang == "go" {
+                    flags.push("--go-file".into());
+                    flags.push(p.clone());
+                }
+            }
+            if let Err(e) = emitter::emit_cmd_with(lang, &out, text.as_deref(), &flags) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -850,6 +1148,35 @@ fn main() {
         }
         "harnesses" => {
             if let Err(e) = harnesses::harnesses_cmd(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        "as" => {
+            // THE ASSEMBLER, ASKED OF THE BINARY DIRECTLY.
+            //
+            // `librarian as in.s -o out.o`. This is the same entry the
+            // driver uses, exposed so the assembly we emit can be diffed
+            // against a control assembler's bytes without a compile in the
+            // way.
+            let mut source: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                if a == "-o" {
+                    out = rest.next().cloned();
+                } else {
+                    source = Some(a.clone());
+                }
+            }
+            let (Some(source), Some(out)) = (source, out) else {
+                eprintln!("error: as needs a source file and -o <object>");
+                std::process::exit(1);
+            };
+            if let Err(e) =
+                asm::assemble_file(std::path::Path::new(&source), std::path::Path::new(&out))
+            {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -2889,8 +3216,43 @@ fn cmd_cc_batch(args: &[String]) -> Result<(), String> {
     if let Some(r) = &rows {
         std::fs::create_dir_all(r).map_err(|e| format!("{}: {e}", r.display()))?;
     }
+    // G-28: THE SHELF IS READ FROM THE ROW DIRECTORY BEFORE ANYTHING IS
+    // COMPILED, and written back to it afterwards. `--rows` is the directory
+    // two processes share in this command, so it is where state that outlives
+    // a process belongs; with no `--rows` the shelf is this process's own and
+    // the row stays exactly as it was.
+    //
+    // WHAT IS PRINTED IS WHAT HAPPENED. A shelf read is three numbers - held,
+    // kept and stale - and the third is the one that matters: an entry whose
+    // headers have changed since is DROPPED, by content and not by timestamp,
+    // which is `crate::cc::shelf` writing down why.
+    let shelf_file = rows.as_ref().map(|r| r.join("headers.shelf"));
     if share {
-        cc::pp::share_headers(budget);
+        match &shelf_file {
+            None => cc::pp::share_headers(budget),
+            Some(f) => match cc::pp::load_shelf(f, budget) {
+                Ok(l) => {
+                    if l.held > 0 {
+                        println!(
+                            "shelf	reused={}	stale={}	of={}	tokens={}	from={}",
+                            l.kept,
+                            l.stale,
+                            l.held,
+                            l.tokens,
+                            f.display()
+                        );
+                    }
+                }
+                Err(why) => {
+                    // A SHELF THAT CANNOT BE READ IS REPORTED AND NOT FATAL.
+                    // The answer to a corrupt cache is to preprocess again,
+                    // which is what `load_shelf` has already left set up -
+                    // but a cache that is silently never used is a
+                    // performance bug nobody can see.
+                    println!("shelf	unusable	{}	{why}", f.display());
+                }
+            },
+        }
     }
 
     let started = std::time::Instant::now();
@@ -2929,6 +3291,19 @@ fn cmd_cc_batch(args: &[String]) -> Result<(), String> {
             r.hits, r.misses, r.entries, r.kept, r.refused, r.held_tokens
         );
     }
+    if let Some(f) = &shelf_file {
+        match cc::pp::save_shelf(f) {
+            Ok(w) if w.entries > 0 => println!(
+                "shelf	saved={}	tokens={}	bytes={}	to={}",
+                w.entries,
+                w.tokens,
+                w.bytes,
+                f.display()
+            ),
+            Ok(_) => {}
+            Err(why) => println!("shelf	not saved	{}	{why}", f.display()),
+        }
+    }
     Ok(())
 }
 
@@ -2957,7 +3332,27 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     // caller finds it, and it reads the list out of the toolchain standing next
     // to us rather than guessing /usr/include.
     let mut ours = interface::Ours::default();
-    let mut route = native::Route::AstJson;
+    // G-24, AND THE REASON IT WAS NOT THIS BEFORE IS GONE.
+    //
+    // Principle 9 says the cheap route has to be the WIRED one, and this
+    // command defaulted to the route measured at 74.8% of a compile while the
+    // cheap one - a function call in this binary rather than a compiler
+    // process reading back tens of megabytes of AST JSON - sat behind a flag
+    // at 7.4%.
+    //
+    // What kept it behind the flag was a known missed change: a `static
+    // inline` body in a header was said not to be in the published key, so an
+    // edit to one moved every includer's object and no includer's key.
+    // MEASURED 2026-12-05, four builds in a row: cold compiles, unchanged
+    // recognises, a changed `static inline` BODY compiles, and it recognises
+    // again after. `publish::render_row` carries a digest of the body, so the
+    // surface moves when the body does. That was the whole of the objection.
+    //
+    // WHAT IS STILL TRUE IS SAID OUT LOUD on every build that uses it: this
+    // route has been through 8 commits of libuv, not the 100 the ast-json
+    // route has, and a unit our compiler cannot describe falls back to
+    // ast-json and is reported as `fellback`. `--derive ast-json` is one flag.
+    let mut route = native::Route::OwnParse;
     let mut share_headers = false;
     let mut i = 0;
     while i < mine.len() {
@@ -3048,8 +3443,32 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
     if (policy == native::Policy::Published || route == native::Route::OwnParse)
         && ours.sysinclude.is_empty()
     {
-        return Err("--policy published derives the key with our own compiler, which needs the system include path: pass --key-isystem <dir> for each directory `src/cc/sysinclude.sh` prints. Guessing it would put a wrong fact in every key."
-            .into());
+        // ASK THE TOOLCHAIN BEFORE REFUSING, because own-parse is now the
+        // default and a default that refuses until the caller runs a shell
+        // script by hand is a default in name only. `Ours::asked_of` puts
+        // `src/cc/sysinclude.sh`'s own question to the compiler named after
+        // `--` on this command line - it is not a guess and not the
+        // environment, it is that compiler's answer about itself.
+        //
+        // And it is PRINTED, every time, because it is a fact in the key. A
+        // key fact nobody is shown is ambient state wearing a declaration's
+        // clothes, which is the whole thing identity.rs forbids.
+        let cxx = sources.iter().any(|s| interface::is_cxx(s));
+        ours.sysinclude = interface::Ours::asked_of(&toolchain.cc, cxx);
+        if ours.sysinclude.is_empty() {
+            return Err("deriving the key with our own compiler needs the system include path, and asking the toolchain for it produced nothing: pass --key-isystem <dir> for each directory `src/cc/sysinclude.sh` prints, or ask for the other route with --derive ast-json. Guessing it would put a wrong fact in every key."
+                .into());
+        }
+        println!(
+            "asked     {} for its {} include path: {}",
+            toolchain.cc,
+            if cxx { "c++" } else { "c" },
+            ours.sysinclude
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
     }
     if share_headers {
         cc::pp::share_headers(0);
@@ -3089,20 +3508,24 @@ fn cmd_build_c(args: &[String]) -> Result<(), String> {
         );
     }
     if route == native::Route::OwnParse {
-        // Loud, specific, and in front of every result this route produces.
-        // 038 measured 4 units served from the shelf whose objects had moved,
-        // on the commit that edits `src/queue.h` - ten `static inline`
-        // functions, whose BODIES are not in the published key because
-        // `publish::render_row` renders a declaration's storage and type and
-        // nothing else. A route with a known missed change is not a route
-        // anybody should reach for without being told.
+        // Still loud, and now it is the DEFAULT being declared rather than a
+        // flag being warned about. 038 measured 4 units served from the shelf
+        // whose objects had moved, on the commit that edits `src/queue.h` -
+        // ten `static inline` functions whose bodies were said not to be in
+        // the published key. That is fixed and measured: `publish::render_row`
+        // carries a digest of each body, and four builds in a row on
+        // 2026-12-05 compiled cold, recognised unchanged, COMPILED after only
+        // a `static inline` body moved, and recognised again after. What is
+        // left to say is the evidence that is thinner, which is this.
         eprintln!(
-            "NOTE: --derive own-parse keys a unit with our own compiler. Both of \
-020's gates pass over 8 commits of libuv - 233 units served from the shelf, all \
-byte-identical, nothing rebuilt that the timestamp rule would have skipped - \
-and that is 8 commits, not the 100 the ast-json route is measured over. A unit \
-our compiler cannot describe is keyed by the ast-json route instead and \
-reported as `fellback`; libuv needs that for 3 of its 35. See \
+            "NOTE: this build keyed its units with our own compiler, which is \
+the default because it costs 7.4% of a compile against the ast-json route's \
+74.8% - principle 9. Both of 020's gates pass over 8 commits of libuv - 233 \
+units served from the shelf, all byte-identical, nothing rebuilt that the \
+timestamp rule would have skipped - and that is 8 commits, not the 100 the \
+ast-json route is measured over. A unit our compiler cannot describe is keyed \
+by the ast-json route instead and reported as `fellback`; libuv needs that for \
+3 of its 35. `--derive ast-json` asks for the other one. See \
 experiments/038-wiring-the-own-parse-key/RESULT.md."
         );
     }

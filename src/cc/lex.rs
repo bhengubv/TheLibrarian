@@ -180,7 +180,10 @@ pub enum Dialect {
     Cxx,
 }
 
-#[derive(Debug)]
+// Clone, because G-39 keeps a LIST of these: an error that stops the parse is
+// also the error already in the list, and handing it back costs a copy of a
+// string rather than a lifetime on the parser.
+#[derive(Clone, Debug)]
 pub struct Error {
     pub loc: Loc,
     pub message: String,
@@ -229,6 +232,60 @@ impl<'a> Lexer<'a> {
             self.col += 1;
         }
         c
+    }
+
+    /// ONE CHARACTER OF SOURCE, NOT ONE BYTE - and the difference corrupted
+    /// every string literal with a non-ASCII byte in it.
+    ///
+    /// A token's text is a Rust `String`, so `text.push(byte as char)` makes
+    /// a Unicode scalar out of the byte's VALUE and the string then encodes
+    /// it as UTF-8 on the way out. For `0xC3` that is two bytes, `c3 83`. So
+    /// a nine-character, ten-byte `"stra<U+00DF>e.de"` came out thirteen
+    /// bytes, `73 74 72 61 c3 83 c2 9f 65 2e 64 65 00`, where gcc gives
+    /// `73 74 72 61 c3 9f 65 2e 64 65 00`. Every byte above 0x7F was written
+    /// twice - mojibake - and a program printing such a string printed
+    /// rubbish while compiling without a word.
+    ///
+    /// LIBUV'S OWN TEST SUITE IS WHAT FOUND IT, which is the argument for
+    /// running somebody else's suite in one sentence. `idna_toascii` asked
+    /// for that domain encoded and got a 19-byte answer where 17 is right;
+    /// `wtf8` measured a UTF-16 length of 34 for a buffer of 32. Both were
+    /// this doubling, two code points deep inside somebody else's library,
+    /// and no program in this tree had ever put a non-ASCII byte in a
+    /// literal.
+    ///
+    /// A BYTE THAT IS NO PART OF A CHARACTER IS CARRIED, NOT REFUSED. Source
+    /// that is not valid UTF-8 exists, and this lexer tokenises the WHOLE
+    /// file before any `#if` runs - see the note on `$` below - so a literal
+    /// in a branch the program never takes would otherwise stop the compile.
+    /// Such a byte becomes `U+E0xx` in the private use area, which
+    /// `cc::parse::string_bytes` turns back into the one byte it came from.
+    /// Nothing else in C can produce a private-use character, so the mapping
+    /// is unambiguous; it is a convention between those two functions and
+    /// nowhere else.
+    fn bump_char(&mut self) -> char {
+        let b = self.peek();
+        if b < 0x80 {
+            return self.bump() as char;
+        }
+        let n = match b {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        if n > 1 && self.i + n <= self.src.len() {
+            if let Ok(t) = std::str::from_utf8(&self.src[self.i..self.i + n]) {
+                if let Some(c) = t.chars().next() {
+                    for _ in 0..n {
+                        self.bump();
+                    }
+                    return c;
+                }
+            }
+        }
+        self.bump();
+        char::from_u32(0xe000 + u32::from(b)).unwrap_or(b as char)
     }
 
     fn starts_with(&self, s: &str) -> bool {
@@ -366,7 +423,7 @@ impl<'a> Lexer<'a> {
                     if !is_ident_cont(self.peek()) {
                         continue;
                     }
-                    text.push(self.bump() as char);
+                    text.push(self.bump_char());
                 }
                 out.push(self.make(Kind::Ident, text, loc, had_space, was_bol));
                 continue;
@@ -525,12 +582,12 @@ impl<'a> Lexer<'a> {
             if self.i >= self.src.len() || self.peek() == b'\n' {
                 return Ok(text);
             }
-            let c = self.bump();
-            text.push(c as char);
+            let c = self.peek();
+            text.push(self.bump_char());
             if c == b'\\' {
                 self.splice();
                 if self.i < self.src.len() {
-                    text.push(self.bump() as char);
+                    text.push(self.bump_char());
                 }
                 continue;
             }

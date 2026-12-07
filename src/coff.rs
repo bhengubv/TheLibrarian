@@ -30,23 +30,32 @@
 //! with a value of 1,188,355,586 - which is `.text`'s auxiliary record read as
 //! a name and a value.
 //!
-//! ## Why this executable needs no imports
+//! ## Why the first executable needed no imports, and why the next one did
 //!
 //! A Windows process's entry point is called by the loader's thread thunk,
 //! which treats the value the entry returns as the thread's exit status and
 //! ends the process with it. So a freestanding program that returns 7 exits
-//! with 7 and never mentions `ExitProcess`. That is the same first milestone
-//! [`crate::elf`] was held to - a freestanding object, linked by us, exiting
-//! with a number nobody else could have produced - and it is reached without
-//! an import directory, which is a whole section of the format this does not
-//! write yet.
+//! with 7 and never mentions `ExitProcess`. That was the first milestone -
+//! the same one [`crate::elf`] was held to, a freestanding object linked by
+//! us exiting with a number nobody else could have produced - and it is
+//! reached without an import directory.
+//!
+//! Nothing else is. A name like `WriteFile` is in no file on the link line:
+//! it is in `kernel32.dll` at run time, and what says so is the import
+//! library, whose whole content is **which DLL each name lives in**. So
+//! [`imports`] reads one, [`link`] writes an `.idata` section, and a program
+//! that calls into a DLL links here and runs. See [`Import`] for the member
+//! format and [`build_idata`] for the one ordering rule it has.
 //!
 //! ## What this does NOT do
 //!
-//! No import directory, so nothing that calls into a DLL - which is to say
-//! nothing that uses the C library. No base relocations, so the image is
-//! fixed at its base rather than relocatable. No exception directory, so no
-//! unwinding. Those are named in the register rather than left to be found.
+//! No base relocations, so the image is fixed at its base rather than
+//! relocatable - and `DllCharacteristics` is zero accordingly, because
+//! claiming `DYNAMIC_BASE` without a `.reloc` section is how an image gets
+//! loaded somewhere its own addresses do not point. No exception directory,
+//! so no unwinding. No delay-loaded imports and no exports, so this writes
+//! programs and not DLLs. Those are named in the register rather than left
+//! to be found.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -97,6 +106,98 @@ pub mod reloc {
     pub const SECTION: u16 = 10;
     /// An offset within a section.
     pub const SECREL: u16 = 11;
+}
+
+/// One name a DLL exports, as a Windows import library records it.
+///
+/// ## Why this is read from the real library and not tabulated
+///
+/// A linker has to know which DLL a name comes from, and the only source for
+/// that which cannot go stale is the import library the platform ships.
+/// `kernel32.lib` from the Windows SDK on this machine is an `ar` archive of
+/// **1401 members**: two symbol-index members, a long-name member, three
+/// ordinary AMD64 objects, and **1396 short-import members**, one per
+/// exported name. A short import is twenty bytes of header and then two
+/// NUL-terminated strings, the symbol and the DLL:
+///
+/// ```text
+/// 0000 ffff 0000 6486 e21e45ff 1a000000 0303 0400   GetStdHandle\0KERNEL32.dll\0
+/// ^^^^ Sig1, zero: the machine field of something that is not an object
+///      ^^^^ Sig2, 0xffff: what actually says "short import"
+///                ^^^^ machine, 0x8664
+///                               ^^^^^^^^ size of the two strings, 26
+///                                        ^^^^ hint, 771
+///                                             ^^^^ type 0 (code), name type 1
+/// ```
+///
+/// The first reader written against these bytes tested the leading sixteen
+/// bits for 0xffff and found **no short imports at all** - it reported 1397
+/// members "of an unknown kind" and would have left every name in the library
+/// unresolved. Sig1 is the zero; Sig2 is the marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    /// The name an object refers to, without any `__imp_` prefix.
+    pub symbol: String,
+    /// The DLL that exports it, spelled the way the library spells it.
+    pub dll: String,
+    /// The export table's hint, or the ordinal when `by_ordinal`.
+    pub hint: u16,
+    /// Whether the loader is asked for it by ordinal rather than by name.
+    pub by_ordinal: bool,
+    /// Whether it is code. A variable has no thunk to call.
+    pub is_code: bool,
+}
+
+/// Every import an import library records, in the order its members come.
+///
+/// Members that are not short imports are skipped rather than refused: a real
+/// library holds its symbol index, its long names, and a few whole objects
+/// beside the short imports, and none of those three say which DLL a name
+/// lives in.
+pub fn imports(name: &str, bytes: &[u8]) -> Result<Vec<Import>, String> {
+    let mut out = Vec::new();
+    for (member, body) in crate::elf::ar_members(name, bytes)? {
+        if body.len() < 20 {
+            continue;
+        }
+        if u16_at(&body, 0)? != 0 || u16_at(&body, 2)? != 0xffff {
+            continue;
+        }
+        let machine = u16_at(&body, 6)?;
+        if machine != MACHINE_AMD64 {
+            return Err(format!(
+                "{name}: the member `{member}` is an import for machine \
+{machine:#06x}, and this writes x86-64 images only"
+            ));
+        }
+        let size = u32_at(&body, 12)? as usize;
+        let hint = u16_at(&body, 16)?;
+        let flags = u16_at(&body, 18)?;
+        let strings = body.get(20..20 + size).ok_or_else(|| {
+            format!(
+                "{name}: the member `{member}` says its names are {size} bytes and \
+it holds {} after the header",
+                body.len().saturating_sub(20)
+            )
+        })?;
+        let mut parts = strings.split(|b| *b == 0);
+        let symbol = String::from_utf8_lossy(parts.next().unwrap_or(&[])).to_string();
+        let dll = String::from_utf8_lossy(parts.next().unwrap_or(&[])).to_string();
+        if symbol.is_empty() || dll.is_empty() {
+            return Err(format!(
+                "{name}: the member `{member}` is a short import with no symbol or \
+no DLL after its header"
+            ));
+        }
+        out.push(Import {
+            symbol,
+            dll,
+            hint,
+            by_ordinal: (flags >> 2) & 7 == 0,
+            is_code: flags & 3 == 0,
+        });
+    }
+    Ok(out)
 }
 
 /// One section of an object.
@@ -386,19 +487,120 @@ fn align(v: u32, to: u32) -> u32 {
 ///
 /// `entry` names the symbol the loader should call. Its return value becomes
 /// the process's exit status, which is what makes a freestanding program
-/// checkable without an import directory.
+/// checkable without an import directory at all - which is how far this got
+/// first, and the register said so.
+///
+/// ## An input that is an archive is an import library
+///
+/// A name like `WriteFile` is not in any object: it is in a DLL, and what
+/// says *which* DLL is the import library the platform ships. So an input
+/// that is an `ar` archive is read by [`imports`] and contributes no code -
+/// the same asymmetry [`crate::elf::link`] draws between an object and an
+/// archive, for a different reason.
+///
+/// ## The three things an import costs the image
+///
+/// 1. An **`.idata` section**: one twenty-byte directory entry per DLL and a
+///    zero entry to end them, a lookup table and an address table per DLL,
+///    a hint-and-name blob per name, and the DLL names.
+/// 2. **Data directory 1** pointing at that directory and **12** at the
+///    address tables, which is how the loader finds them.
+/// 3. A **thunk in `.text`** for every name an object calls directly rather
+///    than through `__imp_`. `jmp qword [rip+disp]` is six bytes and the
+///    displacement reaches the name's slot in the address table, which the
+///    loader has overwritten with the real function by then. A compiler told
+///    `__declspec(dllimport)` emits the indirection itself and needs no
+///    thunk; one that was only given a prototype calls the name, and without
+///    a thunk there is nothing for that call to reach.
 pub fn link(objects: &[PathBuf], output: &Path, entry: &str) -> Result<(), String> {
     if objects.is_empty() {
         return Err("nothing to link: no objects were given".into());
     }
     let mut objs: Vec<Object> = Vec::new();
+    let mut known: BTreeMap<String, Import> = BTreeMap::new();
+    let mut libraries = 0usize;
     for p in objects {
-        objs.push(read(p)?);
+        let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if crate::elf::is_archive(&bytes) {
+            libraries += 1;
+            for i in imports(&p.display().to_string(), &bytes)? {
+                // The first library to name a symbol owns it, so the order the
+                // libraries are given in decides a tie rather than the order
+                // their members happen to come in.
+                known.entry(i.symbol.clone()).or_insert(i);
+            }
+            continue;
+        }
+        objs.push(parse(p, &bytes)?);
+    }
+    if objs.is_empty() {
+        return Err(format!(
+            "nothing to link: {libraries} input(s) were given and every one is \
+an import library. A library says which DLL a name lives in; it is not code"
+        ));
+    }
+
+    // ---- which names no object defines, which is what an import answers
+    //
+    // This is settled BEFORE anything is laid out, because a thunk is code
+    // and code has to be placed with the rest of it.
+    let mut defined: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for o in &objs {
+        for s in o.symbols.iter().flatten() {
+            if s.defined() && s.class == 2 {
+                defined.insert(s.name.clone());
+            }
+        }
+    }
+    let mut wanted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for o in &objs {
+        for si in 0..o.sections.len() {
+            if !o.sections[si].placed() {
+                continue;
+            }
+            for r in &o.sections[si].relocs {
+                if let Some(Some(s)) = o.symbols.get(r.sym as usize) {
+                    if !s.defined() && !s.name.is_empty() && !defined.contains(&s.name) {
+                        wanted.insert(s.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    // A name wanted as `__imp_X` wants the address-table slot for `X`; a name
+    // wanted as `X` wants a thunk that jumps through that slot.
+    let mut by_dll: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut needs_thunk: Vec<String> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for name in &wanted {
+        let bare = name.strip_prefix("__imp_").unwrap_or(name);
+        match known.get(bare) {
+            Some(i) => {
+                by_dll
+                    .entry(i.dll.clone())
+                    .or_default()
+                    .insert(bare.to_string());
+                if name == bare {
+                    if !i.is_code {
+                        return Err(format!(
+                            "`{bare}` is imported from {} as data, and an object \
+refers to it by its own name rather than through `__imp_{bare}`. A thunk can \
+jump to a function; there is nothing to jump to for a variable",
+                            i.dll
+                        ));
+                    }
+                    needs_thunk.push(bare.to_string());
+                }
+            }
+            None => unresolved.push(name.clone()),
+        }
     }
 
     // ---- lay the placed sections out, code first then data
+    let sections = if by_dll.is_empty() { 2 } else { 3 };
     let headers_size = align(
-        (0x40 + 0x40 + 4 + 20 + OPTIONAL_HEADER_SIZE as usize + 2 * SECTION_HEADER_SIZE) as u32,
+        (0x40 + 0x40 + 4 + 20 + OPTIONAL_HEADER_SIZE as usize
+            + sections * SECTION_HEADER_SIZE) as u32,
         FILE_ALIGNMENT,
     );
     let text_rva = SECTION_ALIGNMENT;
@@ -419,6 +621,18 @@ pub fn link(objects: &[PathBuf], output: &Path, entry: &str) -> Result<(), Strin
             text.extend(&data);
             cursor += data.len() as u32;
         }
+    }
+    // The thunks go at the end of the code, each at an even address so a
+    // disassembler lines them up, and each one's bytes are written once the
+    // address table has somewhere to be.
+    let mut thunk_at: BTreeMap<String, u32> = BTreeMap::new();
+    for name in &needs_thunk {
+        let pad = align(cursor, 8) - cursor;
+        text.extend(std::iter::repeat(0u8).take(pad as usize));
+        cursor += pad;
+        thunk_at.insert(name.clone(), cursor);
+        text.extend([0u8; THUNK_SIZE as usize]);
+        cursor += THUNK_SIZE;
     }
     let text_size = cursor - text_rva;
 
@@ -448,6 +662,10 @@ pub fn link(objects: &[PathBuf], output: &Path, entry: &str) -> Result<(), Strin
     }
     let data_size = dcursor - data_rva;
 
+    // ---- the import section
+    let idata_rva = align(data_rva + data_size.max(1), SECTION_ALIGNMENT);
+    let idata = build_idata(idata_rva, &by_dll, &known)?;
+
     // ---- resolve every defined symbol to an address in the image
     let mut addr: BTreeMap<String, u32> = BTreeMap::new();
     for o in &objs {
@@ -475,6 +693,50 @@ pub fn link(objects: &[PathBuf], output: &Path, entry: &str) -> Result<(), Strin
                 addr.insert(s.name.clone(), sec.placed_at + s.value);
             }
         }
+    }
+    // An imported name resolves to its slot in the address table; the plain
+    // name resolves to the thunk, if any object asked for one.
+    for (name, slot) in &idata.slots {
+        addr.insert(format!("__imp_{name}"), *slot);
+    }
+    for (name, at) in &thunk_at {
+        let slot = *idata.slots.get(name).ok_or_else(|| {
+            format!("`{name}` has a thunk and no slot in the address table")
+        })?;
+        // jmp qword [rip + disp32], the displacement being from the byte after
+        // the instruction.
+        let disp = slot as i64 - (*at as i64 + THUNK_SIZE as i64);
+        let off = (*at - text_rva) as usize;
+        text[off] = 0xff;
+        text[off + 1] = 0x25;
+        text[off + 2..off + 6]
+            .copy_from_slice(&i32::try_from(disp).map_err(|_| {
+                format!("`{name}`'s thunk is {disp} bytes from its slot, which does \
+not fit the displacement")
+            })?.to_le_bytes());
+        addr.insert(name.clone(), *at);
+    }
+    if !unresolved.is_empty() {
+        let mut names: Vec<&str> = unresolved.iter().map(|s| s.as_str()).collect();
+        names.sort_unstable();
+        return Err(format!(
+            "{}: nothing defines `{}`{}",
+            objs[0].from.display(),
+            names[0],
+            if libraries == 0 {
+                format!(
+                    ". {} name(s) are undefined and no import library was given, so \
+a name that lives in a DLL cannot be found: pass the library that exports it",
+                    names.len()
+                )
+            } else {
+                format!(
+                    ". {} name(s) are undefined and the {libraries} library(ies) \
+given export none of them",
+                    names.len()
+                )
+            }
+        ));
     }
 
     // ---- apply the relocations
@@ -589,7 +851,14 @@ part of the format this does not emit",
     let text_raw = align(text.len() as u32, FILE_ALIGNMENT);
     let data_file_off = text_file_off + text_raw;
     let data_raw = align(data.len() as u32, FILE_ALIGNMENT);
-    let image_size = align(data_rva + data_size.max(1), SECTION_ALIGNMENT);
+    let idata_file_off = data_file_off + data_raw;
+    let idata_raw = align(idata.bytes.len() as u32, FILE_ALIGNMENT);
+    let last_rva = if idata.bytes.is_empty() {
+        data_rva + data_size.max(1)
+    } else {
+        idata_rva + idata.bytes.len() as u32
+    };
+    let image_size = align(last_rva, SECTION_ALIGNMENT);
 
     let mut out: Vec<u8> = Vec::new();
     // DOS header: the signature, and at 0x3c the offset of the PE header. The
@@ -602,7 +871,7 @@ part of the format this does not emit",
     }
     out.extend(b"PE\0\0");
     out.extend(MACHINE_AMD64.to_le_bytes());
-    out.extend(2u16.to_le_bytes()); // two sections
+    out.extend((sections as u16).to_le_bytes());
     out.extend(0u32.to_le_bytes()); // timestamp: zero, so the output is the
                                     // same bytes every time
     out.extend(0u32.to_le_bytes()); // no symbol table
@@ -616,7 +885,7 @@ part of the format this does not emit",
     out.push(14); // linker version, major
     out.push(0);
     out.extend(text_size.to_le_bytes());
-    out.extend(data_size.to_le_bytes());
+    out.extend((data_size + idata.bytes.len() as u32).to_le_bytes());
     out.extend(0u32.to_le_bytes()); // uninitialised data, counted in `.data`
     out.extend(entry_rva.to_le_bytes());
     out.extend(text_rva.to_le_bytes());
@@ -641,9 +910,17 @@ part of the format this does not emit",
     out.extend(0x1000u64.to_le_bytes()); // heap commit
     out.extend(0u32.to_le_bytes()); // loader flags
     out.extend(16u32.to_le_bytes()); // data directories
-    for _ in 0..16 {
-        out.extend(0u32.to_le_bytes());
-        out.extend(0u32.to_le_bytes());
+    let mut dirs = [[0u32; 2]; 16];
+    if !idata.bytes.is_empty() {
+        // 1 is the import directory and 12 the import address tables. The
+        // loader needs both: the first to know what to load, the second to
+        // know which pages to make writable while it fills them in.
+        dirs[1] = [idata_rva, idata.directory_size];
+        dirs[12] = [idata.iat_rva, idata.iat_size];
+    }
+    for d in dirs {
+        out.extend(d[0].to_le_bytes());
+        out.extend(d[1].to_le_bytes());
     }
 
     // ---- section headers
@@ -679,6 +956,19 @@ part of the format this does not emit",
         data_file_off,
         flags::INITIALIZED_DATA | flags::MEM_READ | flags::MEM_WRITE,
     );
+    if !idata.bytes.is_empty() {
+        // WRITABLE, because the loader overwrites the address table in place
+        // with the addresses it resolved. A read-only `.idata` is the shape
+        // that looks right and faults as the process starts.
+        header(
+            ".idata",
+            idata.bytes.len() as u32,
+            idata_rva,
+            idata_raw,
+            idata_file_off,
+            flags::INITIALIZED_DATA | flags::MEM_READ | flags::MEM_WRITE,
+        );
+    }
 
     while out.len() < headers_size as usize {
         out.push(0);
@@ -691,20 +981,164 @@ part of the format this does not emit",
     while out.len() < (data_file_off + data_raw) as usize {
         out.push(0);
     }
+    if !idata.bytes.is_empty() {
+        out.extend(&idata.bytes);
+        while out.len() < (idata_file_off + idata_raw) as usize {
+            out.push(0);
+        }
+    }
 
     std::fs::write(output, &out).map_err(|e| format!("{}: {e}", output.display()))?;
     println!(
         "linked {} object(s) into {} - {} bytes, entry `{entry}` at {:#x}, \
-text {} bytes, data {} bytes",
+text {} bytes, data {} bytes, {} import(s) from {} DLL(s) in {} bytes, {} thunk(s)",
         objs.len(),
         output.display(),
         out.len(),
         IMAGE_BASE + u64::from(entry_rva),
         text_size,
-        data_size
+        data_size,
+        idata.slots.len(),
+        by_dll.len(),
+        idata.bytes.len(),
+        thunk_at.len()
     );
     Ok(())
 }
+
+/// How many bytes one `jmp qword [rip+disp32]` takes.
+const THUNK_SIZE: u32 = 6;
+
+/// The import section, laid out.
+struct Idata {
+    /// Its bytes, to be placed at the RVA they were built for.
+    bytes: Vec<u8>,
+    /// Where each imported name's address-table slot is, as an RVA.
+    slots: BTreeMap<String, u32>,
+    /// The length of the directory table, for data directory 1.
+    directory_size: u32,
+    /// Where the address tables start and how long they are, for directory 12.
+    iat_rva: u32,
+    iat_size: u32,
+}
+
+/// Build `.idata` for a set of names, grouped by the DLL that exports them.
+///
+/// ## The one ordering rule the format has
+///
+/// The lookup table and the address table hold the SAME entries in the SAME
+/// order, and the loader walks them in step: it reads a name out of the
+/// lookup table and writes the function's address over the matching slot of
+/// the address table. Two tables built from two different traversals of a
+/// hash map are the bug that gives you a program which calls `WriteFile` and
+/// reaches `GetStdHandle`. Both tables here are built from one sorted set.
+fn build_idata(
+    base: u32,
+    by_dll: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    known: &BTreeMap<String, Import>,
+) -> Result<Idata, String> {
+    if by_dll.is_empty() {
+        return Ok(Idata {
+            bytes: Vec::new(),
+            slots: BTreeMap::new(),
+            directory_size: 0,
+            iat_rva: 0,
+            iat_size: 0,
+        });
+    }
+    let dlls: Vec<&String> = by_dll.keys().collect();
+    let directory_size = 20 * (dlls.len() as u32 + 1);
+
+    // First pass: where everything goes, as an offset from `base`.
+    let mut at = directory_size;
+    let mut lookup_at: Vec<u32> = Vec::new();
+    for d in &dlls {
+        lookup_at.push(at);
+        at += 8 * (by_dll[*d].len() as u32 + 1);
+    }
+    let iat_start = at;
+    let mut iat_at: Vec<u32> = Vec::new();
+    for d in &dlls {
+        iat_at.push(at);
+        at += 8 * (by_dll[*d].len() as u32 + 1);
+    }
+    let iat_size = at - iat_start;
+    let mut hint_at: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for d in &dlls {
+        for name in &by_dll[*d] {
+            at = align(at, 2);
+            hint_at.insert(((*d).clone(), name.clone()), at);
+            at += 2 + name.len() as u32 + 1;
+        }
+    }
+    let mut dll_at: Vec<u32> = Vec::new();
+    for d in &dlls {
+        at = align(at, 2);
+        dll_at.push(at);
+        at += d.len() as u32 + 1;
+    }
+    let total = at as usize;
+
+    // Second pass: the bytes.
+    let mut b = vec![0u8; total];
+    let put32 = |b: &mut Vec<u8>, off: u32, v: u32| {
+        let off = off as usize;
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put64 = |b: &mut Vec<u8>, off: u32, v: u64| {
+        let off = off as usize;
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let mut slots: BTreeMap<String, u32> = BTreeMap::new();
+    for (di, d) in dlls.iter().enumerate() {
+        let entry = 20 * di as u32;
+        put32(&mut b, entry, base + lookup_at[di]);
+        put32(&mut b, entry + 4, 0); // timestamp, which the loader rewrites
+        put32(&mut b, entry + 8, 0); // forwarder chain
+        put32(&mut b, entry + 12, base + dll_at[di]);
+        put32(&mut b, entry + 16, base + iat_at[di]);
+        for (ni, name) in by_dll[*d].iter().enumerate() {
+            let i = known.get(name).ok_or_else(|| {
+                format!("`{name}` is grouped under {d} and no library records it")
+            })?;
+            let cell: u64 = if i.by_ordinal {
+                // The top bit says "this is an ordinal, not a name", and the
+                // ordinal sits in the low sixteen.
+                0x8000_0000_0000_0000 | u64::from(i.hint)
+            } else {
+                let h = base + hint_at[&((*d).clone(), name.clone())];
+                b[(hint_at[&((*d).clone(), name.clone())]) as usize
+                    ..(hint_at[&((*d).clone(), name.clone())]) as usize + 2]
+                    .copy_from_slice(&i.hint.to_le_bytes());
+                let noff = hint_at[&((*d).clone(), name.clone())] as usize + 2;
+                b[noff..noff + name.len()].copy_from_slice(name.as_bytes());
+                u64::from(h)
+            };
+            let off = 8 * ni as u32;
+            put64(&mut b, lookup_at[di] + off, cell);
+            put64(&mut b, iat_at[di] + off, cell);
+            slots.insert(name.clone(), base + iat_at[di] + off);
+        }
+        let n = by_dll[*d].len();
+        b[dll_at[di] as usize..dll_at[di] as usize + d.len()]
+            .copy_from_slice(d.as_bytes());
+        // The zero cell that ends each table is already zero, and it is only
+        // worth saying so because the tables are sized to hold it.
+        debug_assert_eq!(
+            b[(lookup_at[di] + 8 * n as u32) as usize
+                ..(lookup_at[di] + 8 * n as u32) as usize + 8],
+            [0u8; 8]
+        );
+    }
+    Ok(Idata {
+        bytes: b,
+        slots,
+        directory_size,
+        iat_rva: base + iat_start,
+        iat_size,
+    })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -780,5 +1214,410 @@ mod tests {
         assert_eq!(actual, 472);
         assert_eq!(align(actual as u32, FILE_ALIGNMENT), 0x200);
         assert_eq!(OPTIONAL_HEADER_SIZE, 240, "PE32+ with sixteen directories");
+        // AND WITH `.idata` THERE ARE THREE, which is 512 bytes - EXACTLY one
+        // block, with nothing to spare. A fourth section would need two, and
+        // the figure is computed from the count for that reason rather than
+        // written down.
+        let three = 0x40 + 0x40 + 4 + 20 + OPTIONAL_HEADER_SIZE as usize + 3 * SECTION_HEADER_SIZE;
+        assert_eq!(three, 512);
+        assert_eq!(align(three as u32, FILE_ALIGNMENT), 0x200);
+        assert_eq!(
+            align((three + SECTION_HEADER_SIZE) as u32, FILE_ALIGNMENT),
+            0x400,
+            "a fourth section does not fit the first block"
+        );
+    }
+
+    /// A short-import member, as a Windows import library holds one.
+    fn short_import(sym: &str, dll: &str, hint: u16, kind: u16, nametype: u16) -> Vec<u8> {
+        let mut strings = Vec::new();
+        strings.extend(sym.as_bytes());
+        strings.push(0);
+        strings.extend(dll.as_bytes());
+        strings.push(0);
+        let mut b = Vec::new();
+        b.extend(0u16.to_le_bytes()); // Sig1: zero
+        b.extend(0xffffu16.to_le_bytes()); // Sig2: the marker
+        b.extend(0u16.to_le_bytes()); // version
+        b.extend(MACHINE_AMD64.to_le_bytes());
+        b.extend(0u32.to_le_bytes()); // timestamp
+        b.extend((strings.len() as u32).to_le_bytes());
+        b.extend(hint.to_le_bytes());
+        b.extend((kind | (nametype << 2)).to_le_bytes());
+        b.extend(strings);
+        b
+    }
+
+    /// An `ar` archive of the given members, which is what a `.lib` is.
+    fn archive(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut b = b"!<arch>\n".to_vec();
+        for (name, body) in members {
+            let mut hdr = vec![b' '; 60];
+            let put = |h: &mut Vec<u8>, at: usize, s: &str| {
+                h[at..at + s.len()].copy_from_slice(s.as_bytes());
+            };
+            put(&mut hdr, 0, name);
+            put(&mut hdr, 16, "0");
+            put(&mut hdr, 28, "0");
+            put(&mut hdr, 34, "0");
+            put(&mut hdr, 40, "0");
+            put(&mut hdr, 48, &body.len().to_string());
+            hdr[58] = b'`';
+            hdr[59] = b'\n';
+            b.extend(hdr);
+            b.extend(body);
+            if body.len() % 2 == 1 {
+                b.push(b'\n');
+            }
+        }
+        b
+    }
+
+    /// An object with one code section that calls one undefined name.
+    ///
+    /// `defines` is the name it defines at the start of that section, so a
+    /// link has an entry point; `calls` is the one it does not.
+    fn object_calling(defines: &str, calls: &str) -> Vec<u8> {
+        let code: [u8; 7] = [0xe8, 0, 0, 0, 0, 0xc3, 0x90]; // call rel32; ret
+        let mut strings: Vec<u8> = vec![0, 0, 0, 0];
+        let call_off = strings.len();
+        strings.extend(calls.as_bytes());
+        strings.push(0);
+        let len = strings.len() as u32;
+        strings[0..4].copy_from_slice(&len.to_le_bytes());
+
+        let header = 20usize;
+        let sec = SECTION_HEADER_SIZE;
+        let data_at = header + sec;
+        let rel_at = data_at + code.len();
+        let sym_at = rel_at + 10;
+
+        let mut b = Vec::new();
+        b.extend(MACHINE_AMD64.to_le_bytes());
+        b.extend(1u16.to_le_bytes()); // one section
+        b.extend(0u32.to_le_bytes()); // timestamp
+        b.extend((sym_at as u32).to_le_bytes());
+        b.extend(2u32.to_le_bytes()); // two symbols
+        b.extend(0u16.to_le_bytes()); // no optional header
+        b.extend(0u16.to_le_bytes()); // characteristics
+        let mut name = [0u8; 8];
+        name[..5].copy_from_slice(b".text");
+        b.extend(name);
+        b.extend(0u32.to_le_bytes()); // virtual size
+        b.extend(0u32.to_le_bytes()); // virtual address
+        b.extend((code.len() as u32).to_le_bytes());
+        b.extend((data_at as u32).to_le_bytes());
+        b.extend((rel_at as u32).to_le_bytes());
+        b.extend(0u32.to_le_bytes()); // line numbers
+        b.extend(1u16.to_le_bytes()); // one relocation
+        b.extend(0u16.to_le_bytes());
+        b.extend((flags::CODE | flags::MEM_EXECUTE | flags::MEM_READ).to_le_bytes());
+        b.extend(code);
+        // The relocation: the displacement of the call, naming symbol 1.
+        b.extend(1u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend(reloc::REL32.to_le_bytes());
+        // Symbol 0: what this object defines, at the top of `.text`.
+        let mut n0 = [0u8; 8];
+        n0[..defines.len().min(8)].copy_from_slice(&defines.as_bytes()[..defines.len().min(8)]);
+        b.extend(n0);
+        b.extend(0u32.to_le_bytes()); // value
+        b.extend(1i16.to_le_bytes()); // section one
+        b.extend(0x20u16.to_le_bytes()); // a function
+        b.push(2); // external
+        b.push(0); // no auxiliary records
+        // Symbol 1: the name it calls and nothing defines, out of the strings.
+        let mut n1 = [0u8; 8];
+        let r = format!("/{call_off}");
+        n1[..r.len()].copy_from_slice(r.as_bytes());
+        b.extend(n1);
+        b.extend(0u32.to_le_bytes());
+        b.extend(0i16.to_le_bytes()); // undefined
+        b.extend(0x20u16.to_le_bytes());
+        b.push(2);
+        b.push(0);
+        b.extend(strings);
+        b
+    }
+
+    /// THE BUG THIS TEST EXISTS FOR. The marker that says "this member is an
+    /// import and not an object" is the SECOND sixteen-bit word, not the
+    /// first: Sig1 is a machine field holding zero and Sig2 is `0xffff`. A
+    /// reader that tested the first word found no imports at all in a library
+    /// of 1,396 of them and would have left every name unresolved.
+    #[test]
+    fn the_marker_a_short_import_carries_is_the_second_word_and_not_the_first() {
+        let lib = archive(&[(
+            "KERNEL32.dll/",
+            short_import("WriteFile", "KERNEL32.dll", 1632, 0, 1),
+        )]);
+        let got = imports("kernel32.lib", &lib).expect("a library");
+        assert_eq!(
+            got,
+            vec![Import {
+                symbol: "WriteFile".into(),
+                dll: "KERNEL32.dll".into(),
+                hint: 1632,
+                by_ordinal: false,
+                is_code: true,
+            }]
+        );
+        // The same member with the words the other way round is NOT an
+        // import, and is skipped rather than misread.
+        let mut swapped = short_import("WriteFile", "KERNEL32.dll", 1632, 0, 1);
+        swapped[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        swapped[2..4].copy_from_slice(&0u16.to_le_bytes());
+        let none = imports("kernel32.lib", &archive(&[("KERNEL32.dll/", swapped)]))
+            .expect("still readable");
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// Two things a real library records that a table of names would lose: a
+    /// name reached by ordinal with no name in the image at all, and a name
+    /// that is a variable rather than a function.
+    #[test]
+    fn an_ordinal_import_and_a_data_import_are_both_read_as_what_they_are() {
+        let lib = archive(&[
+            ("ACLUI.dll/", short_import("EditSecurity", "ACLUI.dll", 2, 0, 0)),
+            ("DNSAPI.dll/", short_import("DnsGlobals", "DNSAPI.dll", 131, 1, 1)),
+        ]);
+        let got = imports("x.lib", &lib).expect("a library");
+        assert_eq!(got.len(), 2);
+        assert!(got[0].by_ordinal && got[0].is_code, "{:?}", got[0]);
+        assert_eq!(got[0].hint, 2);
+        assert!(!got[1].by_ordinal && !got[1].is_code, "{:?}", got[1]);
+        // A member too short to hold a header is skipped: a real library's
+        // symbol index and long-name members are exactly that.
+        let short = imports("x.lib", &archive(&[("/", vec![0u8; 4])])).expect("read");
+        assert!(short.is_empty());
+    }
+
+    /// The lookup table and the address table hold the SAME cells in the SAME
+    /// order, because the loader walks them in step. Two tables built from two
+    /// traversals is the bug that calls one function and reaches another.
+    #[test]
+    fn the_lookup_table_and_the_address_table_are_built_from_one_order() {
+        let mut known = BTreeMap::new();
+        for (s, d, h) in [
+            ("WriteFile", "KERNEL32.dll", 1632u16),
+            ("GetStdHandle", "KERNEL32.dll", 771),
+            ("CharUpperBuffA", "USER32.dll", 62),
+        ] {
+            known.insert(
+                s.to_string(),
+                Import {
+                    symbol: s.into(),
+                    dll: d.into(),
+                    hint: h,
+                    by_ordinal: false,
+                    is_code: true,
+                },
+            );
+        }
+        let mut by_dll: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for (_, i) in known.iter() {
+            by_dll.entry(i.dll.clone()).or_default().insert(i.symbol.clone());
+        }
+        let base = 0x3000u32;
+        let idata = build_idata(base, &by_dll, &known).expect("a layout");
+        // Two DLLs plus the zero entry that ends the directory.
+        assert_eq!(idata.directory_size, 20 * 3);
+        assert_eq!(idata.iat_size, 8 * (2 + 1) + 8 * (1 + 1));
+        // The two tables of each DLL are the same bytes.
+        for di in 0..2 {
+            let dir = 20 * di;
+            let ilt = u32::from_le_bytes(idata.bytes[dir..dir + 4].try_into().unwrap()) - base;
+            let iat =
+                u32::from_le_bytes(idata.bytes[dir + 16..dir + 20].try_into().unwrap()) - base;
+            let n = if di == 0 { 2 } else { 1 };
+            let span = 8 * (n + 1);
+            assert_eq!(
+                idata.bytes[ilt as usize..ilt as usize + span],
+                idata.bytes[iat as usize..iat as usize + span],
+                "DLL {di}'s two tables differ"
+            );
+            // And each ends in the zero cell the loader stops at.
+            assert_eq!(
+                idata.bytes[iat as usize + 8 * n..iat as usize + span],
+                [0u8; 8]
+            );
+        }
+        // Every name has a slot, and the hint is written in front of the name.
+        assert_eq!(idata.slots.len(), 3);
+        let slot = idata.slots["WriteFile"];
+        let cell = u64::from_le_bytes(
+            idata.bytes[(slot - base) as usize..(slot - base) as usize + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let hint_at = (cell as u32 - base) as usize;
+        assert_eq!(
+            u16::from_le_bytes(idata.bytes[hint_at..hint_at + 2].try_into().unwrap()),
+            1632
+        );
+        assert_eq!(&idata.bytes[hint_at + 2..hint_at + 11], b"WriteFile");
+    }
+
+    /// An ordinal cell is not a pointer: the top bit says so and the ordinal
+    /// sits in the low sixteen. A linker that wrote it as an address would
+    /// have the loader read a name out of whatever is at that RVA.
+    #[test]
+    fn an_ordinal_cell_has_the_top_bit_set_and_no_name_in_the_image() {
+        let mut known = BTreeMap::new();
+        known.insert(
+            "EditSecurity".to_string(),
+            Import {
+                symbol: "EditSecurity".into(),
+                dll: "ACLUI.dll".into(),
+                hint: 2,
+                by_ordinal: true,
+                is_code: true,
+            },
+        );
+        let mut by_dll: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        by_dll
+            .entry("ACLUI.dll".into())
+            .or_default()
+            .insert("EditSecurity".into());
+        let idata = build_idata(0x3000, &by_dll, &known).expect("a layout");
+        let slot = idata.slots["EditSecurity"] - 0x3000;
+        let cell = u64::from_le_bytes(
+            idata.bytes[slot as usize..slot as usize + 8].try_into().unwrap(),
+        );
+        assert_eq!(cell, 0x8000_0000_0000_0002);
+        assert!(
+            !idata.bytes.windows(12).any(|w| w == b"EditSecurity"),
+            "an ordinal import puts no name in the image"
+        );
+    }
+
+    /// The whole of it, in process: an object that calls a name no object
+    /// defines, an import library that says which DLL it lives in, and a PE
+    /// with a third section, two data directories and a six-byte thunk.
+    #[test]
+    fn an_object_that_calls_into_a_dll_gets_a_directory_and_a_thunk() {
+        let dir = std::env::temp_dir().join(format!("librarian-coff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let obj = dir.join("one.obj");
+        let lib = dir.join("kernel32.lib");
+        let exe = dir.join("one.exe");
+        std::fs::write(&obj, object_calling("main", "WriteFile")).expect("the object");
+        std::fs::write(
+            &lib,
+            archive(&[(
+                "KERNEL32.dll/",
+                short_import("WriteFile", "KERNEL32.dll", 1632, 0, 1),
+            )]),
+        )
+        .expect("the library");
+
+        // THE CONTROL: without the library the name is undefined, and the
+        // message says what is missing rather than naming a symbol only.
+        let e = link(&[obj.clone()], &exe, "main").expect_err("no library");
+        assert!(e.contains("WriteFile"), "{e}");
+        assert!(e.contains("no import library was given"), "{e}");
+
+        link(&[obj.clone(), lib.clone()], &exe, "main").expect("the link");
+        let pe = std::fs::read(&exe).expect("the image");
+        // Three sections, the third being `.idata`.
+        assert_eq!(u16::from_le_bytes([pe[0x86], pe[0x87]]), 3);
+        // The DOS header is 0x80, the PE signature four bytes and the COFF
+        // header twenty, so the optional header starts at 0x98 - and its
+        // sixteen data directories begin 112 bytes into it.
+        let opt = 0x98;
+        let dirs = opt + 112;
+        let d = |i: usize| {
+            (
+                u32::from_le_bytes(pe[dirs + 8 * i..dirs + 8 * i + 4].try_into().unwrap()),
+                u32::from_le_bytes(pe[dirs + 8 * i + 4..dirs + 8 * i + 8].try_into().unwrap()),
+            )
+        };
+        let (import_rva, import_len) = d(1);
+        let (iat_rva, iat_len) = d(12);
+        assert_eq!(import_len, 40, "one DLL and the zero entry");
+        assert_eq!(iat_len, 16, "one name and the zero cell");
+        assert!(import_rva > 0 && iat_rva > import_rva, "{import_rva} {iat_rva}");
+        // The thunk: `jmp qword [rip+disp32]`, the displacement reaching the
+        // slot from the byte after the instruction.
+        let headers = u32::from_le_bytes(pe[opt + 60..opt + 64].try_into().unwrap()) as usize;
+        let text_rva = u32::from_le_bytes(pe[opt + 20..opt + 24].try_into().unwrap());
+        // The object's own seven bytes are first; the thunk is at the next
+        // eight-byte boundary after them.
+        let thunk_rva = (text_rva + 7 + 7) & !7;
+        let at = headers + (thunk_rva - text_rva) as usize;
+        assert_eq!(&pe[at..at + 2], &[0xff, 0x25], "a jmp through memory");
+        let disp = i32::from_le_bytes(pe[at + 2..at + 6].try_into().unwrap());
+        assert_eq!(
+            (thunk_rva as i64 + 6 + disp as i64) as u32,
+            iat_rva,
+            "the thunk has to reach the address table"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A variable in a DLL has no thunk, because there is nothing to jump to.
+    /// Said by name rather than by writing six bytes that jump to data.
+    #[test]
+    fn a_data_import_called_by_its_own_name_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("librarian-coff-d-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let obj = dir.join("d.obj");
+        let lib = dir.join("dnsapi.lib");
+        std::fs::write(&obj, object_calling("main", "DnsGlobals")).expect("the object");
+        std::fs::write(
+            &lib,
+            archive(&[("DNSAPI.dll/", short_import("DnsGlobals", "DNSAPI.dll", 131, 1, 1))]),
+        )
+        .expect("the library");
+        let e = link(&[obj, lib], &dir.join("d.exe"), "main").expect_err("data");
+        assert!(e.contains("as data"), "{e}");
+        assert!(e.contains("__imp_DnsGlobals"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PE names the symbol the loader calls, and there is no default that
+    /// can be right, so nothing is guessed.
+    #[test]
+    fn an_entry_point_is_read_out_of_the_objects_and_never_guessed() {
+        let dir = std::env::temp_dir().join(format!("librarian-coff-e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let crt = dir.join("crt.obj");
+        let plain = dir.join("plain.obj");
+        std::fs::write(&crt, object_calling("mainCRTS", "WriteFile")).expect("obj");
+        std::fs::write(&plain, object_calling("main", "WriteFile")).expect("obj");
+        // Eight characters is all an inline name holds, so the test object's
+        // `mainCRTStartup` is the truncation the format itself imposes; what
+        // matters here is which of the two names is preferred and that a
+        // third is refused.
+        assert_eq!(
+            crate::linker::pe_entry(&[plain.clone()]).expect("main"),
+            "main"
+        );
+        let other = dir.join("other.obj");
+        std::fs::write(&other, object_calling("start", "WriteFile")).expect("obj");
+        let e = crate::linker::pe_entry(&[other]).expect_err("neither");
+        assert!(e.contains("mainCRTStartup"), "{e}");
+        assert!(e.contains("no default that can be right"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a library on the line is not a link, and saying "nothing defines
+    /// `main`" would point at the wrong thing.
+    #[test]
+    fn a_line_of_nothing_but_import_libraries_is_refused_as_such() {
+        let dir = std::env::temp_dir().join(format!("librarian-coff-l-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let lib = dir.join("kernel32.lib");
+        std::fs::write(
+            &lib,
+            archive(&[(
+                "KERNEL32.dll/",
+                short_import("WriteFile", "KERNEL32.dll", 1632, 0, 1),
+            )]),
+        )
+        .expect("the library");
+        let e = link(&[lib], &dir.join("x.exe"), "main").expect_err("no code");
+        assert!(e.contains("it is not code"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

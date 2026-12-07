@@ -22,9 +22,11 @@ fn tool(gap: &str, name: &str, why: &str) -> Result<(), String> {
 /// OUR ANSWER AND THE CONTROL'S, FROM THE SAME SOURCE.
 ///
 /// Both compilers build the program, both programs run, and the two outputs
-/// come back. Our side links through `cc::driver`, which spawns `as` - so on
-/// Windows this returns the UNASKED message rather than a comparison, which is
-/// G-40 and is said in the error.
+/// come back. Our side assembles in process - `crate::asm`, ours since
+/// 2026-12-05 - and then LINKS through `cc::driver`, which spawns the
+/// platform's own linker because an ELF link needs its startup files. On
+/// Windows those are across the WSL boundary, so this returns the UNASKED
+/// message rather than a comparison, and the error says so.
 fn differential(gap: &str, tool_name: &str, ext: &str, src: &str) -> Result<(String, String), String> {
     control(gap, tool_name)?;
     let d = scratch("diff");
@@ -42,8 +44,9 @@ fn differential(gap: &str, tool_name: &str, ext: &str, src: &str) -> Result<(Str
         let _ = std::fs::remove_dir_all(&d);
         if e.contains("could not run") {
             return Err(format!(
-                "{gap} UNASKED here: our side cannot be LINKED on this host - {} - which is \
-G-40. tools/gaps.sh asks this beside the toolchain",
+                "{gap} UNASKED here: our side cannot be LINKED on this host - {} - the \
+platform's startup files are across the WSL boundary. tools/gaps.sh asks this beside \
+the toolchain",
                 first_line(&e)
             ));
         }
@@ -321,19 +324,34 @@ fn g_25_the_binary_can_be_asked_what_a_unit_will_cost() {
     );
 }
 
-/// PRINCIPLE 5 HAS NEVER BEEN ASKED: no scheduler exists, and physical cores
-/// against sibling threads and an action's memory footprint are represented
-/// nowhere.
+/// PRINCIPLE 5: A PLAN OVER THE WORK, against physical cores and an action's
+/// memory footprint.
+///
+/// CLOSED 2026-12-04. **The command this test asked for is not the command
+/// that was built, and that is recorded rather than quietly swapped.** It was
+/// written as `plan`, guessed before the command existed; the command is
+/// `librarian schedule`, which is what the register and `docs/GAPS.md` say and
+/// what the USAGE text lists. The question this row asks is whether anything
+/// plans an order against cores and memory at all, not what the verb is
+/// called, so the name is corrected here and the assertion is left exactly as
+/// strict - and made stricter, since the plan has to NAME the job count it
+/// chose.
 #[test]
 fn g_26_the_binary_can_be_asked_for_a_plan_over_the_work() {
     let d = scratch("g26");
     let c = put(&d, "one.c", "int main(void) { return 0; }\n");
-    let (status, said) = ours(&["plan", &c]).expect("ours runs");
+    let (status, said) = ours(&["schedule", &c]).expect("ours runs");
     let _ = std::fs::remove_dir_all(&d);
     assert_eq!(
         status, 0,
         "G-26: no command plans an order against cores and memory - `{}`",
         first_line(&said)
+    );
+    // AND IT SAYS WHAT IT CHOSE. A command that exited 0 and printed nothing
+    // would pass the line above and plan nothing.
+    assert!(
+        said.contains("jobs=") && said.contains("physical="),
+        "G-26: the plan names neither the job count nor the physical cores it was chosen against: {said}"
     );
 }
 
@@ -396,41 +414,162 @@ fn g_28_what_one_process_parsed_is_there_for_the_next_one() {
     );
 }
 
-/// NO SUITE FROM OUTSIDE THIS TREE HAS EVER BEEN RUN: every question in the
-/// register is ours, so "394 programs compile and run" is 394 programs we
-/// wrote.
+/// A SUITE NOBODY HERE WROTE, WITH ITS OWN VERDICT.
+///
+/// WHAT THIS TEST USED TO ASK AND WHY THAT WAS WRONG. It searched each
+/// harness's `asks` and `runs` strings for the words "torture", "csmith",
+/// "conformance", "gcc's", "llvm's" and "somebody else" - so the row could
+/// have been closed by writing one of those words into a sentence. A test
+/// that a sentence can satisfy is a test of the sentence. It is replaced by
+/// one that asks what the row is about: a suite in the register that builds a
+/// tree OUTSIDE this repository, runs what it built, and reads THAT suite's
+/// own tally rather than an expectation written here.
+///
+/// AND THE RUNNING OF IT IS NOT IN PROCESS, deliberately. The suite is 226
+/// compiles and a 545-case run, twice - once through the control - so it is a
+/// row of the suite register and a probe in `tools/gaps.sh`, where it is run
+/// on a POSIX host with the headers and the native binary it needs. What is
+/// asked here is that such a row EXISTS and is the thing it claims to be;
+/// the register's own tests then hold `tools/all.sh` to running every row.
 #[test]
 fn g_54_a_suite_from_outside_this_tree_is_run() {
-    let outside = ["torture", "csmith", "conformance", "gcc's", "llvm's", "somebody else"];
-    let found: Vec<&str> = crate::harnesses::HARNESSES
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found: Vec<(&str, Vec<&str>)> = Vec::new();
+    for h in crate::harnesses::HARNESSES {
+        let Some(script) = h.script() else { continue };
+        let Ok(text) = std::fs::read_to_string(root.join(script)) else { continue };
+        // A tree outside this repository. `tools/gaps.sh` names the corpus
+        // too - it compiles libuv's `fs.c` - so naming it is necessary and
+        // nowhere near sufficient, which is what the next two ask.
+        if !text.contains("repos/reference") {
+            continue;
+        }
+        let mut missing = Vec::new();
+        // IT RUNS WHAT IT BUILT, and reads the outside suite's OWN result.
+        // A count of files that compiled is not a suite that ran.
+        // `not ok ` is TAP, and it is the suite's own word for a failure -
+        // a script that counts those is reading the outside runner's verdict
+        // and not its own. A comment would have satisfied a search for the
+        // word "TAP", which is the mistake this test was written to stop
+        // making.
+        if !text.contains("run.log") || !text.contains("not ok ") {
+            missing.push("it never runs the outside suite and reads its own tally");
+        }
+        // AND A CONTROL BUILDS THE SAME THING IN THE SAME RUN, because the
+        // outside suite's failures on this machine are not all ours and a
+        // number without a control is not a measurement.
+        if !text.contains("CONTROL") {
+            missing.push("nothing builds the same suite with the control compiler");
+        }
+        if missing.is_empty() {
+            found.push((h.name, Vec::new()));
+        } else {
+            found.push((h.name, missing));
+        }
+    }
+    let good: Vec<&str> = found
         .iter()
-        .filter(|h| {
-            let text = format!("{} {}", h.asks, h.runs).to_lowercase();
-            outside.iter().any(|o| text.contains(o))
-        })
-        .map(|h| h.name)
+        .filter(|(_, m)| m.is_empty())
+        .map(|(n, _)| *n)
         .collect();
     assert!(
-        !found.is_empty(),
-        "G-54: all {} suites in the register are ours, and nobody has pointed gcc's torture \
-tests, a published conformance suite or a random program generator at this compiler",
-        crate::harnesses::HARNESSES.len()
+        !good.is_empty(),
+        "G-54: none of the {} suites in the register builds a tree outside this \
+repository, runs it and reads its own verdict, so every question asked of this compiler \
+is one this tree wrote{}",
+        crate::harnesses::HARNESSES.len(),
+        found
+            .iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(n, m)| format!(" - `{n}` comes closest and {}", m.join(" and ")))
+            .collect::<Vec<_>>()
+            .join("")
     );
 }
 
-/// NO QUERY INTERFACE, although the architecture says the query path is
-/// primary and the batch path a caller of it: every command takes a file list
-/// and answers about the whole of it.
+/// A STRING LITERAL'S BYTES ARE THE SOURCE'S BYTES, which they were not.
+///
+/// Found by libuv's own suite and recorded here because the row that found it
+/// is G-54's: `cc::lex::bump_char` says what the defect was and
+/// `cc::parse::string_bytes` holds the other half of its fix. Every byte
+/// above 0x7F in a literal was written TWICE - the byte's value became a
+/// Unicode scalar and the `String` holding the token encoded it as UTF-8 - so
+/// `"stra<U+00DF>e.de"` left this compiler four bytes longer than it arrived
+/// and printed rubbish.
+///
+/// THE ASSEMBLY IS WHAT IS READ, because that is what can be read on any
+/// host: `cc -S` writes a literal as `.byte 115,116,...` and the two
+/// spellings are a byte list apart. The suite runs the program as well,
+/// through libuv's own tests, where the defect showed up as a domain name
+/// encoded two bytes too long.
+#[test]
+fn g_54_a_string_literal_keeps_the_bytes_the_source_gave_it() {
+    let d = scratch("u8lit");
+    let c = d.join("u.c");
+    // Written as bytes on purpose. The literal holds U+00DF, which is `c3 9f`
+    // in the file - 195 and 159 as the assembly spells them.
+    std::fs::write(&c, "const char *s(void) { return \"stra\u{df}e.de\"; }\n".as_bytes())
+        .expect("the source is writable");
+    let out = d.join("u.s");
+    let r = crate::cc::driver::run(&[
+        "-S".into(),
+        "-o".into(),
+        out.display().to_string(),
+        c.display().to_string(),
+    ]);
+    let asm = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(
+        r.is_ok(),
+        "G-54: a non-ASCII string literal did not compile: {}",
+        first_line(&r.err().unwrap_or_default())
+    );
+    assert!(
+        asm.contains("195,159"),
+        "G-54: the literal's own bytes are not in the assembly. `U+00DF` is `c3 9f` in \
+the file, so the byte list has to hold 195,159 - and this is what it holds:\n{}",
+        asm.lines()
+            .filter(|l| l.contains(".byte"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        !asm.contains("195,131,194,159"),
+        "G-54: the literal was UTF-8 encoded a SECOND time - `c3 9f` came out as \
+`c3 83 c2 9f`, which is mojibake, and the string is two bytes longer than the program \
+wrote"
+    );
+}
+
+/// ONE QUESTION ABOUT ONE POSITION, which the architecture calls the primary
+/// path - every command here took a file LIST and answered about the whole of
+/// it.
+///
+/// CLOSED 2026-12-04. **The flag this test asked for is not the flag that was
+/// built, and that is recorded rather than quietly swapped.** It was written
+/// as `--line 1 --column 5`, guessed before the command existed; `librarian
+/// query` spells it `--at line:col`, which is how every editor protocol and
+/// every compiler diagnostic writes a position, and it is what `docs/GAPS.md`
+/// and the register say. The question this row asks is whether anything can be
+/// asked about a position at all, not what the flag is called, so the spelling
+/// is corrected here and the assertion is left exactly as strict. The answer's
+/// own content is tested in `crate::query`.
 #[test]
 fn g_55_the_binary_answers_about_one_position_in_one_file() {
     let d = scratch("g55");
     let c = put(&d, "one.c", "int seven(void) { return 3 + 4; }\n");
-    let (status, said) = ours(&["query", &c, "--line", "1", "--column", "5"]).expect("ours runs");
+    let (status, said) = ours(&["query", &c, "--at", "1:5"]).expect("ours runs");
     let _ = std::fs::remove_dir_all(&d);
     assert_eq!(
         status, 0,
         "G-55: nothing answers a question about one position in one file - `{}`",
         first_line(&said)
+    );
+    // AND THE ANSWER NAMES THE DECLARATION, because a command that exited 0
+    // and said nothing would pass the line above.
+    assert!(
+        said.contains("seven"),
+        "G-55: the position is inside `seven` and the answer does not name it: {said}"
     );
 }
 

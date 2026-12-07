@@ -140,6 +140,23 @@ pub fn emit(
     let mut em = Emitter::new(&mut a, corlib);
     em.method_token = vec![0; binder.methods.len()];
     em.field_token = vec![0; binder.fields.len()];
+    // WHICH OF THIS MODULE'S TYPES ARE VALUE TYPES, before any signature is
+    // written. See `Emitter::def_is_struct`: without it every `struct`
+    // declared here was written as a class, which was half of G-53.
+    //
+    // STRUCTS ONLY, AND AN ENUM IS ALSO A VALUE TYPE - that is a defect this
+    // row found and did not fix, recorded here rather than left to be met
+    // again. A CLR enum extends `System.Enum` and carries an instance field
+    // called `value__` that holds the value; this compiler emits neither, so
+    // an enum here is a class with static literal fields that happens to
+    // work for the uses it has had. Writing `VALUETYPE` in its signatures
+    // without those two would break it rather than fix it, and doing it
+    // properly is its own piece of work.
+    em.def_is_struct = binder
+        .types
+        .iter()
+        .map(|t| matches!(t.kind, crate::cs::ast::TypeKind::Struct))
+        .collect();
 
     // ---- `<Module>`, which every assembly must have as TypeDef row 1 ----
     let module_type = em.a.strings.add(b"<Module>");
@@ -192,6 +209,13 @@ pub fn emit(
             if m.static_ {
                 flags |= 0x0010;
             }
+            // AN INTERFACE'S OWN MEMBERS ARE VIRTUAL, AND SAYING SO IS NOT
+            // DECORATION: an abstract method that is not virtual has no slot
+            // for an implementation to fill, and the runtime refuses to load
+            // the type rather than report a missing method.
+            if binder.types[ti].kind == super::ast::TypeKind::Interface && !m.static_ {
+                flags |= 0x0040 | 0x0100 | 0x0400; // virtual newslot abstract
+            }
             // A body the runtime writes and a body nobody writes look the
             // same here - `None` either way - and they are different things
             // in metadata: one is `runtime managed`, the other is abstract.
@@ -201,11 +225,18 @@ pub fn emit(
             if m.runtime && !m.is_ctor {
                 flags |= 0x0040 | 0x0100; // virtual newslot
             }
-            // The runtime matches an interface member only against a method
-            // that is virtual. `final` says nothing else may override it,
-            // which is what a generated member wants.
+            // Three separate bits, because they say three different things:
+            // `virtual` gives the method a slot, `newslot` makes it a NEW one
+            // rather than the base's, and `final` stops anything overriding
+            // it. An override written newslot dispatches to the base.
             if m.virtual_ {
-                flags |= 0x0040 | 0x0100 | 0x0020; // virtual newslot final
+                flags |= 0x0040;
+            }
+            if m.newslot {
+                flags |= 0x0100;
+            }
+            if m.final_ {
+                flags |= 0x0020;
             }
             let impl_flags: u16 = if m.runtime { 0x0003 } else { 0 };
             if m.is_ctor {
@@ -250,20 +281,51 @@ pub fn emit(
         let ns = em.a.strings.add(t.namespace.as_bytes());
         // Public | AutoLayout | Class | BeforeFieldInit
         let mut flags: u32 = 0x00100001;
+        if t.kind == super::ast::TypeKind::Interface {
+            // Public | Interface | Abstract. No BeforeFieldInit and no
+            // extends row: an interface has neither, and declaring one as a
+            // class with no base is a TypeDef the runtime rejects.
+            flags = 0x0001 | 0x0020 | 0x0080;
+        }
+        if t.kind == super::ast::TypeKind::Struct {
+            // Public | SequentialLayout | Sealed | BeforeFieldInit.
+            //
+            // SEALED IS NOT DECORATION: a value type cannot be derived from,
+            // and the runtime checks it against the signature's `VALUETYPE`.
+            // Sequential layout is what csc emits and what a struct passed
+            // to anything outside this assembly needs to agree about.
+            flags = 0x00100001 | 0x0008 | 0x0100;
+        }
         if t.kind == super::ast::TypeKind::Delegate {
             // Public | Sealed, and no BeforeFieldInit: a delegate has no
             // static fields to initialise.
             flags = 0x0001 | 0x0100;
         }
-        let base = match t.kind {
+        // WHAT THE SOURCE SAID IT DERIVES FROM, WHERE IT SAID SO. Before
+        // this the base list was parsed and dropped, so every class extended
+        // `System.Object` whatever it was written to extend.
+        let base = if let Some(b) = t.base.clone() {
+            em.type_def_or_ref_index(&b)
+        } else {
+            match t.kind {
             super::ast::TypeKind::Interface => 0,
             super::ast::TypeKind::Delegate => {
                 let r = em.type_ref("System", "MulticastDelegate");
                 (r << 2) | 1
             }
+            // A STRUCT EXTENDS `System.ValueType`, AND THAT IS WHAT MAKES
+            // IT ONE. Extending `System.Object` while the signature says
+            // `VALUETYPE` is the error the runtime reports as "could not load
+            // type `P` due to value type mismatch" - the two have to agree,
+            // and before this row they agreed on the wrong answer.
+            super::ast::TypeKind::Struct => {
+                let r = em.type_ref("System", "ValueType");
+                (r << 2) | 1
+            }
             _ => {
                 let r = em.type_ref("System", "Object");
                 (r << 2) | 1
+            }
             }
         };
         let mut r = RowBuilder::new(em.a);
@@ -356,7 +418,9 @@ pub fn limits() -> &'static [&'static str] {
         "foreach needs an array, a string or a sequence named in the table",
         "yield inside try, using, lock or foreach",
         "a lambda argument needs one candidate method, not an overload set",
-        "no ref or out parameters, no operator overloading, no events",
+        "no ref or out parameters and no operator overloading",
+        "a LINQ selector's result type is not inferred, so Select is refused",
+        "the field form of an event synthesises no add_/remove_ pair",
     ]
 }
 
@@ -409,6 +473,139 @@ mod tests {
     fn a_missing_main_is_refused_rather_than_written() {
         let e = compile("class P { static void Other() { } }").unwrap_err();
         assert!(e.contains("no static Main"), "{e}");
+    }
+
+    /// Bind without emitting, for the cases whose answer is in the symbols.
+    fn bound(src: &str) -> Result<Binder, String> {
+        let u = parse::unit(src)?;
+        let mut b = Binder::new();
+        b.declare(&u);
+        let _ = b.bind_all();
+        if !b.errors.is_empty() {
+            return Err(b.errors.join("; "));
+        }
+        Ok(b)
+    }
+
+    #[test]
+    fn an_interface_call_compiles_and_carries_the_interfaceimpl_row() {
+        let b = bound(
+            "using System; interface I { int V(); } class C : I { public int V() { return 7; } }              class P { static void Main() { I i = new C(); Console.WriteLine(i.V()); } }",
+        )
+        .unwrap();
+        let c = b.types.iter().position(|t| t.name == "C").unwrap();
+        assert_eq!(b.types[c].interfaces.len(), 1, "the base list reached the symbol");
+        let v = b.types[c]
+            .methods
+            .iter()
+            .copied()
+            .find(|m| b.methods[*m].name == "V")
+            .unwrap();
+        assert!(
+            b.methods[v].virtual_ && b.methods[v].newslot && b.methods[v].final_,
+            "the runtime matches an interface member only against virtual newslot final"
+        );
+    }
+
+    #[test]
+    fn a_base_class_is_recorded_rather_than_dropped() {
+        let b = bound(
+            "class B { public int n; } class D : B { public int Twice() { return n * 2; } }              class P { static void Main() { D d = new D(); d.n = 1; d.Twice(); } }",
+        )
+        .unwrap();
+        let d = b.types.iter().position(|t| t.name == "D").unwrap();
+        assert!(b.types[d].base.is_some(), "D derives from B");
+        assert!(b.types[d].interfaces.is_empty(), "and B is not an interface");
+    }
+
+    #[test]
+    fn an_override_reuses_the_bases_slot_rather_than_taking_a_new_one() {
+        let b = bound(
+            "class B { public virtual int V() { return 1; } }              class D : B { public override int V() { return 7; } }              class P { static void Main() { B x = new D(); x.V(); } }",
+        )
+        .unwrap();
+        let pick = |ty: &str| {
+            let t = b.types.iter().position(|x| x.name == ty).unwrap();
+            *b.types[t]
+                .methods
+                .iter()
+                .find(|m| b.methods[**m].name == "V")
+                .unwrap()
+        };
+        let base = pick("B");
+        let over = pick("D");
+        assert!(b.methods[base].virtual_ && b.methods[base].newslot, "B::V introduces the slot");
+        assert!(
+            b.methods[over].virtual_ && !b.methods[over].newslot,
+            "D::V must REUSE it - newslot here dispatches to B and prints the older answer"
+        );
+    }
+
+    #[test]
+    fn a_declaration_with_two_declarators_declares_both() {
+        compile(
+            "using System; class P { static void Main() { int p = 3, q = 4;              Console.WriteLine(p + q); } }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_brace_initialiser_without_an_array_type_is_refused_by_name() {
+        let e = compile("class P { static void Main() { var xs = { 3, 4 }; } }").unwrap_err();
+        assert!(e.contains("brace initialiser needs an array type"), "{e}");
+    }
+
+    #[test]
+    fn an_array_initialiser_in_a_declaration_compiles() {
+        compile(
+            "using System; class P { static void Main() { int[] xs = { 3, 4 };              Console.WriteLine(xs[0] + xs[1]); } }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_linq_method_without_the_using_names_the_using() {
+        let e = compile(
+            "using System; class P { static void Main() { int[] xs = { 3, 4 };              Console.WriteLine(xs.Sum()); } }",
+        )
+        .unwrap_err();
+        assert!(e.contains("using System.Linq;"), "{e}");
+    }
+
+    #[test]
+    fn a_linq_selector_is_refused_by_name() {
+        let e = compile(
+            "using System; using System.Linq; class P { static void Main() {              int[] xs = { 3, 4 }; Console.WriteLine(xs.Select(x => x + 1).Sum()); } }",
+        )
+        .unwrap_err();
+        assert!(e.contains("Enumerable.Select takes a selector"), "{e}");
+    }
+
+    #[test]
+    fn a_linq_predicate_compiles() {
+        compile(
+            "using System; using System.Linq; class P { static void Main() {              int[] xs = { 3, 4 }; Console.WriteLine(xs.Where(x => x > 3).Sum()); } }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_async_main_gets_an_entry_point_of_its_own() {
+        let b = bound(
+            "using System; using System.Threading.Tasks; class P {              static async Task Main() { await Task.Yield(); Console.WriteLine(7); } }",
+        )
+        .unwrap();
+        let w = b.async_entry.expect("an async Main cannot be the entry point itself");
+        assert_eq!(b.methods[w].name, "<Main>");
+        assert_eq!(b.methods[w].ret, crate::cs::bind::Ty::Void);
+        assert_eq!(b.entry_point(), Some(w));
+    }
+
+    #[test]
+    fn two_base_classes_are_refused() {
+        let e = compile("class A { } class B { } class C : A, B { }              class P { static void Main() { } }")
+            .unwrap_err();
+        assert!(e.contains("only one base class"), "{e}");
     }
 
     #[test]

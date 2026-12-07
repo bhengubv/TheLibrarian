@@ -124,6 +124,12 @@ pub struct Types {
     /// and `ty == ty` is a useful question.
     simple: HashMap<String, TypeId>,
     ptrs: HashMap<TypeId, TypeId>,
+    /// Which records are complex numbers, and of what part. A complex type IS
+    /// a record here - see `complex` - so this is the only thing that tells
+    /// `_Complex double` from a struct of two doubles somebody wrote out, and
+    /// the difference matters for exactly one thing: `+` means something on
+    /// one of them.
+    complexes: HashMap<TypeId, TypeId>,
 }
 
 pub const VOID: TypeId = TypeId(0);
@@ -136,6 +142,7 @@ impl Types {
             enums: Vec::new(),
             simple: HashMap::new(),
             ptrs: HashMap::new(),
+            complexes: HashMap::new(),
         };
         t.simple.insert("void".into(), VOID);
         t
@@ -206,6 +213,68 @@ impl Types {
             complete: false,
         });
         self.records.len() - 1
+    }
+
+    /// `T _Complex` - C11 6.2.5p11, as ONE RECORD OF TWO PARTS.
+    ///
+    /// AND THAT IS THE REPRESENTATION RATHER THAN A STAND-IN FOR IT. The
+    /// x86-64 psABI says a `_Complex float`, `_Complex double` or
+    /// `_Complex long double` is classified exactly as a struct of two of its
+    /// part type, and glibc's `creal` and `cimag` are compiled against that
+    /// rule. So building it as a record is not a shortcut around the ABI: it
+    /// IS the ABI, and every piece of machinery this compiler already has for
+    /// records - size, alignment, classification, passing, returning,
+    /// assignment, member access - is right for a complex number without one
+    /// new line.
+    ///
+    /// What is NOT free is the arithmetic: `a + b` on two records means
+    /// nothing, so `make_binary` lowers every complex operator into
+    /// operations on the parts. That is where complex support actually lives.
+    ///
+    /// Interned on the part type, so `_Complex double` is one id everywhere
+    /// and `compatible` answers by identity like every other type here.
+    pub fn complex(&mut self, part: TypeId) -> TypeId {
+        let key = format!("cx{}", part.0);
+        if let Some(id) = self.simple.get(&key) {
+            return *id;
+        }
+        let size = self.size_of(part);
+        let align = self.align_of(part);
+        let r = self.new_record(Some(format!("_Complex {}", self.name_of(part))), false);
+        self.records[r].fields = vec![
+            Field {
+                // THE NAMES ARE WHAT GCC CALLS THEM, so `__real__ z` and
+                // `__imag__ z` have something to resolve to and a diagnostic
+                // about one reads the way the program is written.
+                name: "__real".into(),
+                ty: part,
+                offset: 0,
+                bit_width: None,
+                bit_offset: 0,
+                align: None,
+            },
+            Field {
+                name: "__imag".into(),
+                ty: part,
+                offset: size,
+                bit_width: None,
+                bit_offset: 0,
+                align: None,
+            },
+        ];
+        self.records[r].size = size * 2;
+        self.records[r].align = align;
+        self.records[r].complete = true;
+        let id = self.add(TyKind::Record(r));
+        self.simple.insert(key, id);
+        self.complexes.insert(id, part);
+        id
+    }
+
+    /// The part type, if this is a complex type. `None` for everything else,
+    /// which is what lets every arithmetic site ask cheaply.
+    pub fn complex_part(&self, id: TypeId) -> Option<TypeId> {
+        self.complexes.get(&id).copied()
     }
 
     pub fn new_enum(&mut self, name: Option<String>) -> usize {
@@ -689,9 +758,18 @@ pub enum Stmt {
     Switch(Expr, Box<Stmt>, Vec<(i64, usize)>, Option<usize>),
     Case(usize, Box<Stmt>),
     Default(usize, Box<Stmt>),
-    Break,
-    Continue,
-    Goto(String),
+    /// `break`, `continue` and `goto`, each with the line it was written on.
+    ///
+    /// THE LOCATION IS HERE BECAUSE THESE THREE ARE THE ONLY STATEMENTS THAT
+    /// HAVE NO EXPRESSION. Everywhere else a statement's line is the line of
+    /// the expression inside it, which is where `x86::stmt_loc` gets it from -
+    /// and a `break;` with no line of its own puts a debugger's breakpoint on
+    /// the line BEFORE it, because the last `.loc` emitted is the one that
+    /// covers the jump's bytes. That is the off-by-one-statement G-45 found
+    /// in the JVM line table, in the other back end.
+    Break(Loc),
+    Continue(Loc),
+    Goto(String, Loc),
     Label(String, Box<Stmt>),
     /// Inline assembly. The template is emitted into the output with its
     /// operands substituted; see `x86::asm`.
@@ -786,6 +864,23 @@ pub struct Throw {
 pub struct Local {
     pub name: String,
     pub ty: TypeId,
+    /// DECLARED `volatile`, so every read and every write has to happen.
+    ///
+    /// Carried here from 2026-12-06. Before that `cc::parse` dropped the
+    /// qualifier with `const` and `restrict`, and the two places that would
+    /// have asked - the register promoter and the peephole's store-to-load
+    /// rule - could not tell a volatile local from an ordinary one. See the
+    /// note on `Specs::is_volatile`.
+    pub is_volatile: bool,
+    /// WHETHER ANYTHING EVER READ OR WROTE THIS NAME.
+    ///
+    /// G-37: `-Wall -Wextra` over a declared-and-never-used local produced
+    /// nothing where the control gives a warning. Set where a name RESOLVES to
+    /// this local, which is every read and every assignment's left side -
+    /// deliberately both, because a local only ever assigned to is a local
+    /// nobody uses and gcc does not warn about it, so warning there would be a
+    /// warning the control does not give.
+    pub used: bool,
     /// Offset from the frame pointer, filled in by codegen.
     pub offset: i64,
     pub is_param: bool,
@@ -803,6 +898,20 @@ pub struct Local {
     /// got. That makes `sizeof` of a VLA an expression, which is exactly what
     /// C99 says it is.
     pub vla_size: Option<usize>,
+    /// THE ALIGNMENT THE PROGRAM ASKED FOR, when it asked.
+    ///
+    /// `_Alignas(16) int n;` is C11 6.7.5, and it is a request a frame slot
+    /// has to honour rather than a diagnostic: a program that writes it is
+    /// usually about to hand the address to something that requires it - an
+    /// SSE load, a DMA descriptor, a cache line it does not want shared. A
+    /// compiler that reads the keyword and lays the object out at its natural
+    /// alignment anyway has accepted the program and broken it, which is worse
+    /// than refusing the keyword.
+    ///
+    /// `None` is the ordinary case: the type's own alignment. A value here is
+    /// a FLOOR and never a ceiling - `_Alignas(1) double d;` cannot make a
+    /// double byte-aligned, so codegen takes the larger of the two.
+    pub align: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -843,6 +952,21 @@ pub struct Function {
     /// linked together: `multiple definition of ...`. The C front end never
     /// sets this; C has no such entities.
     pub is_comdat: bool,
+    /// WHERE EACH LOCAL AN AUTHOR WROTE WAS DECLARED, by index into
+    /// `locals`.
+    ///
+    /// `locals` holds three different kinds of thing - the parameters, the
+    /// variables the program declared, and the temporaries this compiler
+    /// makes for itself (`.Lcl3`, `.Lrv7`, a bound operand) - and only the
+    /// middle kind has a line in the file. This list is what tells them
+    /// apart BY PROVENANCE: an entry here means the parser read a declaration
+    /// and nothing else puts one in, so no reader has to filter on a leading
+    /// dot, which would be a rule about spelling rather than about where a
+    /// name came from. `parse::warn_unused_locals` has used it for exactly
+    /// that since G-37; G-36 needed it to survive past the end of the body,
+    /// because `DW_AT_decl_line` on a variable is this and there is nowhere
+    /// else to get it.
+    pub declared_at: Vec<(Loc, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -869,6 +993,10 @@ pub struct Global {
     /// A weak comdat group - see `Function::is_comdat`. A vtable is the
     /// object this matters for.
     pub is_comdat: bool,
+    /// `_Alignas` on an object with static storage. `Local::align` says why
+    /// it is a floor and not a ceiling; here it becomes the `.align` directive
+    /// in front of the label.
+    pub align: Option<u64>,
 }
 
 /// One row of the PUBLISHED SURFACE: a declaration, every name a unit could
@@ -982,4 +1110,17 @@ pub struct Unit {
     /// identifier that appears for any reason counts as mentioned, so the seed
     /// can only be too large.
     pub mentions: Vec<String>,
+    /// SYMBOLS TO CALL BEFORE `main`, in the order they are to run.
+    ///
+    /// Each one is emitted as a pointer in `.init_array`, which the linker
+    /// gathers from every object into one table and the C runtime walks before
+    /// it calls `main`. `crate::elf` has grouped those sections from input
+    /// objects all along; nothing in this tree produced one.
+    ///
+    /// C has no need of it. C++ does: a namespace-scope object with a
+    /// constructor has to be built before anything can use it, and this is the
+    /// only place that can happen. Without it, `S g;` at file scope left the
+    /// object as zeroes - which was G-52, and the worst kind of wrong, because
+    /// zero is a plausible value and the program ran.
+    pub init_array: Vec<String>,
 }

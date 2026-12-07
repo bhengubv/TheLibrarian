@@ -42,7 +42,7 @@
 //! is REFUSED by name - never skipped, never guessed at - so the limit is
 //! visible at the point somebody hits it rather than in this comment.
 
-use crate::lowering::{Op, StackProgram};
+use crate::lowering::{Caught, Op, StackProgram};
 pub use crate::tokens::{describe, Token};
 
 /// The punctuation a Java program in this subset uses.
@@ -55,11 +55,46 @@ pub use crate::tokens::{describe, Token};
 /// `@` IS THE ANNOTATION SIGIL, and it is the character G-04 of the gap
 /// register named: the lexer stopped on it, so a class with
 /// `@SuppressWarnings` over it stopped before `public`.
-pub const PUNCT: &str = "{}();[].+-*/,=@<&|!";
+/// EVERY CHARACTER THE LANGUAGE HAS, added 2026-12-06, and the reason the set
+/// grew from the handful above. The gap register's rows G-01 to G-07 ask that
+/// each front end READ A REAL FILE out of somebody else's tree, and a real
+/// file uses the whole punctuation of its language on its first few lines: a
+/// generic's angle brackets, a ternary's `?`, a bitwise `^`, a `;` nobody
+/// needed in a four-line test. Each of those stopped a file dead at the
+/// lexer, which is the least informative place to stop.
+///
+/// THIS IS NOT THE GENEROSITY THE MODULE HEADER WARNS ABOUT. Every character
+/// here is this language's own - the set is still per-language, and a `#` is
+/// still Rust's and not Java's. What a PARSER does with a character it has no
+/// production for is refuse it by name, which is a message naming the
+/// construct instead of a message naming a byte.
+pub const PUNCT: &str = "{}()[]+-*/%&|^<>=!:;,.@?~";
+
+/// THE ESCAPES Java HAS, and no others.
+///
+/// The set in the Java Language Specification's section 3.10.6, minus the
+/// octal form. NO `\x` AND NO `\v`: `javac` refuses both, where C and Go have
+/// them - which is the whole reason this is a per-language constant.
+///
+/// `\u` IS FOUR HEX DIGITS AND MAY NAME HALF A CHARACTER, which Java writes
+/// as a surrogate pair of two escapes; [`crate::tokens::escape_at`] reads the
+/// pair as one character and refuses half of one.
+pub const ESCAPES: &str = "btnfr\"'\\u0";
+
+/// Java's dialect.
+fn dialect() -> crate::tokens::Dialect<'static> {
+    crate::tokens::Dialect {
+        punct: PUNCT,
+        escapes: ESCAPES,
+        quotes: crate::tokens::Quotes::Char,
+        comments: crate::tokens::Comments::Slashes,
+        layout: crate::tokens::Layout::Braces,
+    }
+}
 
 /// Turn Java source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    crate::tokens::lex(src, PUNCT)
+    crate::tokens::lex_dialect(src, &dialect()).map(|(t, _)| t)
 }
 
 /// What a comparison across the two types is told.
@@ -76,11 +111,38 @@ comparable";
 enum Ty {
     Int,
     Str,
+    /// A `double`.
+    ///
+    /// THE THIRD, AND JAVA'S NUMERIC PROMOTION IS WHY IT CANNOT BE FOLDED
+    /// INTO `Int`: `3 + 3.5` is 6.5 there, so the binder has to know which
+    /// operand is which to put the conversion in - and a front end that
+    /// called both of them numbers would emit an integer addition over a
+    /// double's two halves, which the verifier refuses and which no reader of
+    /// the program would suspect.
+    Float,
+}
+
+impl Ty {
+    /// How a Java programmer spells this type.
+    fn word(self) -> &'static str {
+        match self {
+            Ty::Int => "int",
+            Ty::Str => "String",
+            Ty::Float => "double",
+        }
+    }
 }
 
 /// The parser and the binder, over one token list.
 struct Reader<'a> {
     t: &'a [Token],
+    /// The source line each of `t` was written on, same index, same length.
+    ///
+    /// BESIDE THE TOKENS RATHER THAN INSIDE THEM, which is the shape
+    /// [`crate::tokens::lex_located`] hands over: `self.at` indexes both, so
+    /// the line of the token about to be read is one lookup and no arm of
+    /// any match below changes.
+    lines: &'a [u32],
     at: usize,
     /// The operations, appended as expressions are bound. The stack form is
     /// close enough to an expression tree that lowering is walking it, which
@@ -92,11 +154,39 @@ struct Reader<'a> {
     /// that calls `nextInt` on anything else is refused by name rather than
     /// read as a read.
     scanner: Option<String>,
+    /// Every method this class declares, with its parameter names and types
+    /// and what it hands back.
+    ///
+    /// COLLECTED BEFORE ANY BODY IS READ. Java puts no order on a class's
+    /// members - a method may call one declared below it, and the program
+    /// G-10 of the register asks for is written that way round - so a
+    /// one-pass reader would be inventing a rule the language has not got.
+    funcs: std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>,
+    /// HOW LONG EACH ARRAY IS, by the name declared for it.
+    ///
+    /// A JAVA ARRAY CARRIES ITS LENGTH AT RUN TIME and this one does not,
+    /// which is the narrowing G-11 leaves in place: `xs.length`, `new int[n]`
+    /// and a variable index are all refused by name. The length is kept here
+    /// so a constant index can be checked where it is written - Java checks
+    /// it at run time and throws `ArrayIndexOutOfBoundsException`, and there
+    /// is no run time here to throw in.
+    ///
+    /// SEPARATE FROM `vars` AND NOT A `Ty`: the kind an array holds comes
+    /// from the stack form, where `Op::NewArray` pushes it and `Op::Store`
+    /// binds it - so the type is already decided underneath, and what this
+    /// front end still needs is the one thing the stack form does not keep
+    /// by name, the length.
+    arrays: std::collections::BTreeMap<String, usize>,
 }
 
 impl<'a> Reader<'a> {
     fn peek(&self) -> Option<&Token> {
         self.t.get(self.at)
+    }
+
+    /// The source line the next token was written on, or 0 past the end.
+    fn line(&self) -> u32 {
+        self.lines.get(self.at).copied().unwrap_or(0)
     }
 
     fn word(&mut self, want: &str) -> Result<(), String> {
@@ -189,6 +279,86 @@ opened and never closed"
     }
 
     /// A primary: a literal, or a parenthesised expression.
+    /// The constant inside `xs[...]`, checked against the length.
+    fn index(&mut self, name: &str) -> Result<usize, String> {
+        let at = match self.peek().cloned() {
+            Some(Token::Int(v)) if v >= 0 => {
+                self.at += 1;
+                v as usize
+            }
+            other => {
+                return Err(format!(
+                    "`{name}[` wants a number this compiler can read now, and found {}. Java \
+throws `ArrayIndexOutOfBoundsException` at run time; this form has nothing to throw with, so \
+the index has to be one that can be checked here",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        let len = self.arrays[name];
+        if at >= len {
+            return Err(format!(
+                "`{name}[{at}]` and `{name}` holds {len}. Java would throw \
+`ArrayIndexOutOfBoundsException` here; this is the same answer, earlier"
+            ));
+        }
+        Ok(at)
+    }
+
+    /// `{3, 4}` - the elements, each stored into the array by its index.
+    ///
+    /// THE ARRAY IS MADE AND STORED FIRST and the elements written into it
+    /// afterwards, which is what the stack form can express: an element is a
+    /// value on the stack and `Op::SetIndexOf` names the array it goes into,
+    /// so the name has to be bound before the first element is pushed. The
+    /// JVM would build it with `dup` and no local at all; the stack form here
+    /// has no `dup`, and a local is what both of the other two encoders over
+    /// this shape already have.
+    fn array_literal(&mut self, name: &str) -> Result<usize, String> {
+        self.punct('{')?;
+        let mut items: Vec<Vec<Op>> = Vec::new();
+        loop {
+            if matches!(self.peek(), Some(Token::Punct('}'))) {
+                break;
+            }
+            if !items.is_empty() {
+                self.punct(',')?;
+                if matches!(self.peek(), Some(Token::Punct('}'))) {
+                    // A TRAILING COMMA IS JAVA'S OWN. `{3, 4,}` is an array
+                    // of two there, so it is two here.
+                    break;
+                }
+            }
+            let mark = self.ops.len();
+            let t = self.expr()?;
+            if t != Ty::Int {
+                return Err(format!(
+                    "`{name}` is given a {} in its literal, and it is an `int[]`",
+                    t.word()
+                ));
+            }
+            items.push(self.ops.split_off(mark));
+        }
+        self.punct('}')?;
+        if items.is_empty() {
+            return Err(format!(
+                "`int[] {name} = {{}}`. Java takes an array of nothing and this form has no \
+length to give it"
+            ));
+        }
+        let len = items.len();
+        self.ops.push(Op::NewArray { len });
+        self.ops.push(Op::Store(name.to_string()));
+        for (at, ops) in items.into_iter().enumerate() {
+            self.ops.extend(ops);
+            self.ops.push(Op::SetIndexOf {
+                name: name.to_string(),
+                at,
+            });
+        }
+        Ok(len)
+    }
+
     fn primary(&mut self) -> Result<Ty, String> {
         // `in.nextInt()` AND `in.next()`, WHICH IS HOW JAVA READS. The
         // receiver has to be the Scanner this program declared: either method
@@ -217,6 +387,73 @@ opened and never closed"
                 }
             }
         }
+        // A CALL ON A METHOD OF THIS CLASS. `seven()` and not `G.seven()`,
+        // which is how Java writes a call to a static method of the class
+        // the call is in.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if let Some((want, ret)) = self.funcs.get(&w).cloned() {
+                self.at += 1;
+                self.punct('(')?;
+                let mut given = 0usize;
+                while !matches!(self.peek(), Some(Token::Punct(')'))) {
+                    if given > 0 {
+                        self.punct(',')?;
+                    }
+                    let ty = self.expr()?;
+                    match want.get(given) {
+                        Some((pname, k)) if *k == ty => {
+                            let _ = pname;
+                        }
+                        Some((pname, k)) => {
+                            return Err(format!(
+                                "`{w}`'s parameter `{pname}` wants {} and is \
+given {}",
+                                (*k).word(),
+                                ty.word()
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "`{w}` takes {} argument(s) and is given more",
+                                want.len()
+                            ))
+                        }
+                    }
+                    given += 1;
+                }
+                self.punct(')')?;
+                if given != want.len() {
+                    return Err(format!(
+                        "`{w}` takes {} argument(s) and is given {given}",
+                        want.len()
+                    ));
+                }
+                self.ops.push(Op::CallHere {
+                    name: w,
+                    args: given,
+                });
+                return Ok(ret);
+            }
+        }
+        // `xs[0]`, AND `xs` ON ITS OWN REFUSED. An array's name is not in
+        // `vars`, so neither reaches the plain load below; what this arm adds
+        // is the message, since `xs` alone would otherwise be read as a name
+        // the program never declared.
+        if let Some(Token::Word(w)) = self.peek().cloned() {
+            if self.arrays.contains_key(&w) {
+                if !matches!(self.t.get(self.at + 1), Some(Token::Punct('['))) {
+                    return Err(format!(
+                        "`{w}` is an array and this subset has nothing that takes a whole \
+one - no `{w}.length`, no `Arrays.toString`, no `for (int v : {w})`. Index it: `{w}[0]`"
+                    ));
+                }
+                self.at += 2;
+                let at = self.index(&w)?;
+                self.punct(']')?;
+                self.ops.push(Op::IndexOf { name: w, at });
+                return Ok(Ty::Int);
+            }
+        }
         if let Some(Token::Word(w)) = self.peek().cloned() {
             if let Some(ty) = self.vars.get(&w).copied() {
                 self.at += 1;
@@ -235,7 +472,40 @@ opened and never closed"
                 self.ops.push(Op::Str(s));
                 Ok(Ty::Str)
             }
+            Some(Token::Float(v)) => {
+                self.at += 1;
+                self.ops.push(Op::Float(v));
+                Ok(Ty::Float)
+            }
             Some(Token::Punct('(')) => {
+                // `(int) EXPR` AND `(double) EXPR`, WHICH ARE NOT
+                // PARENTHESISED EXPRESSIONS. A cast and a bracket open with
+                // the same character, and what tells them apart is the two
+                // tokens after it: a type name and a `)`. Reading `(int) d`
+                // as a bracket would look for an expression and find the
+                // keyword, so the error would be about `int` rather than
+                // about a cast nobody had implemented.
+                let cast = match (self.t.get(self.at + 1), self.t.get(self.at + 2)) {
+                    (Some(Token::Word(w)), Some(Token::Punct(')'))) if w == "int" => {
+                        Some(Ty::Int)
+                    }
+                    (Some(Token::Word(w)), Some(Token::Punct(')'))) if w == "double" => {
+                        Some(Ty::Float)
+                    }
+                    _ => None,
+                };
+                if let Some(to) = cast {
+                    self.at += 3;
+                    // A CAST BINDS TIGHTER THAN `*`, so its operand is a
+                    // unary expression and not a whole one: `(int) d * 2` is
+                    // `((int) d) * 2` in Java. Reading `self.expr()` here
+                    // would take the multiplication inside the cast and
+                    // convert the product instead of the operand - the same
+                    // answer for this row's program and a different one as
+                    // soon as the operand is not whole.
+                    let from = self.primary()?;
+                    return self.convert(from, to);
+                }
                 self.at += 1;
                 let t = self.expr()?;
                 self.punct(')')?;
@@ -246,6 +516,63 @@ opened and never closed"
 literals and `+` and nothing else",
                 describe(other.as_ref())
             )),
+        }
+    }
+
+    /// A cast's conversion, with the operand already on the stack.
+    ///
+    /// FOUR CASES AND TWO OF THEM EMIT NOTHING. `(int) n` on an int and
+    /// `(double) d` on a double are legal Java and emit no operation, which
+    /// is what javac does too; the other two are the conversions the form
+    /// carries. A cast of a STRING is refused by name - Java has no such
+    /// cast, and `(int) s` there is `incompatible types`, so accepting it
+    /// would compile a program javac does not.
+    fn convert(&mut self, from: Ty, to: Ty) -> Result<Ty, String> {
+        match (from, to) {
+            (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => {}
+            (Ty::Float, Ty::Int) => self.ops.push(Op::FloatToInt),
+            (Ty::Int, Ty::Float) => self.ops.push(Op::IntToFloat),
+            (Ty::Str, _) => {
+                return Err(format!(
+                    "`({})` is applied to a string, and Java has no cast from String to a \
+number either - it is `incompatible types` there",
+                    to.word()
+                ))
+            }
+            (_, Ty::Str) => {
+                return Err("`(String)` is a reference cast and this subset has no references \
+to cast between".into())
+            }
+        }
+        Ok(to)
+    }
+
+    /// Make both operands doubles when one of them is, leaving the stack as
+    /// an arithmetic operation wants it.
+    ///
+    /// JAVA'S BINARY NUMERIC PROMOTION, AND THE SIDE IT IS ON DECIDES WHERE
+    /// THE CONVERSION GOES. An int on the RIGHT is on top of the stack and
+    /// converts where it lies; an int on the LEFT is underneath, so the
+    /// conversion is inserted at `mark`, where that operand's operations
+    /// began. That is the same problem [`Op::IntToStr`] has in `additive`
+    /// below and it has the same answer - and the wrong way round converts
+    /// the wrong operand, which for `3 + 3.5` means adding an integer to the
+    /// two halves of a double.
+    ///
+    /// `None` MEANS NEITHER WAS A DOUBLE, so the caller carries on with its
+    /// own rule rather than being told a type it has to interpret.
+    fn promote(&mut self, left: Ty, right: Ty, mark: usize) -> Option<Ty> {
+        match (left, right) {
+            (Ty::Float, Ty::Float) => Some(Ty::Float),
+            (Ty::Float, Ty::Int) => {
+                self.ops.push(Op::IntToFloat);
+                Some(Ty::Float)
+            }
+            (Ty::Int, Ty::Float) => {
+                self.ops.insert(mark, Op::IntToFloat);
+                Some(Ty::Float)
+            }
+            _ => None,
         }
     }
 
@@ -267,7 +594,15 @@ literals and `+` and nothing else",
                 _ => break,
             };
             self.at += 1;
+            let mark = self.ops.len();
             let right = self.primary()?;
+            // DOUBLES FIRST, because an int beside a double is a double
+            // multiplication in Java and not an integer one.
+            if let Some(Ty::Float) = self.promote(left, right, mark) {
+                self.ops.push(if star { Op::MulFloat } else { Op::DivFloat });
+                left = Ty::Float;
+                continue;
+            }
             if left != Ty::Int || right != Ty::Int {
                 return Err("`*` or `/` is given something that is not an \
 integer. `+` is the only operator Java overloads for strings"
@@ -309,6 +644,11 @@ integer. `+` is the only operator Java overloads for strings"
             // `+` below: there is nothing for the binder to decide, so a
             // string operand is a refusal rather than a choice.
             if !plus {
+                if let Some(Ty::Float) = self.promote(left, right, mark) {
+                    self.ops.push(Op::SubFloat);
+                    left = Ty::Float;
+                    continue;
+                }
                 if left != Ty::Int || right != Ty::Int {
                     return Err("`-` is given something that is not an \
 integer. Java does not subtract strings"
@@ -325,6 +665,28 @@ integer. Java does not subtract strings"
                 (Ty::Int, Ty::Int) => {
                     self.ops.push(Op::AddInt);
                     Ty::Int
+                }
+                // A DOUBLE ON EITHER SIDE AND NO STRING: an addition, with
+                // the other operand promoted if it was an int.
+                (Ty::Float, Ty::Float) | (Ty::Float, Ty::Int) | (Ty::Int, Ty::Float) => {
+                    self.promote(left, right, mark)
+                        .expect("one of the two is a double");
+                    self.ops.push(Op::AddFloat);
+                    Ty::Float
+                }
+                // AND A DOUBLE BESIDE A STRING IS A CONCATENATION, the same
+                // shape the integer pair below has and the same trap: the
+                // operand on TOP converts where it lies and the one
+                // UNDERNEATH has to be converted where it was produced.
+                (Ty::Str, Ty::Float) => {
+                    self.ops.push(Op::FloatToStr);
+                    self.ops.push(Op::Concat);
+                    Ty::Str
+                }
+                (Ty::Float, Ty::Str) => {
+                    self.ops.insert(mark, Op::FloatToStr);
+                    self.ops.push(Op::Concat);
+                    Ty::Str
                 }
                 (Ty::Str, Ty::Int) => {
                     // The integer is on top, which is where the conversion
@@ -636,13 +998,189 @@ can be converted from"
         Ok(())
     }
 
+    /// `try { ... } catch (CLASS NAME) { ... }`.
+    ///
+    /// ONE CLAUSE AND NO `finally`, and both of those are refused by name
+    /// rather than read as this - a `finally` runs on BOTH paths and is a
+    /// third list the form does not carry, and a second `catch` is a second
+    /// table entry tried in order.
+    ///
+    /// THE CLASS IS READ AND THEN TRANSLATED INTO A KIND, which is where the
+    /// two names this accepts come from. [`crate::lowering::Caught`] says why
+    /// a kind rather than the name: the three machines share no exception
+    /// hierarchy, so `"ArithmeticException"` handed to the CPython encoder is
+    /// a class it cannot look up. `ArithmeticException` is what `7 / 0` throws
+    /// on this machine and `Throwable` is the root, so those two are exactly
+    /// the form's two kinds.
+    ///
+    /// `catch (Exception e)` IS REFUSED, and that is the interesting refusal
+    /// rather than the obvious one. It would be easy to write it as the
+    /// catch-all, and it is NOT one: `Exception` is a sibling of `Error`
+    /// under `Throwable`, so a program catching it does not catch an
+    /// `OutOfMemoryError` or a `StackOverflowError`. An encoder that wrote
+    /// `catch_type = 0` for it would produce a class that handles strictly
+    /// more than the Java source does - a wrong answer that runs, prints and
+    /// passes every test with no error in it.
+    ///
+    /// THE CAUGHT VARIABLE IS READ AND DROPPED. Java's syntax requires the
+    /// name; this form has no kind for a reference, so nothing can be done
+    /// with it - said here and in [`crate::lowering::Op::Try`] rather than
+    /// left for a reader to find out by using it.
+    fn try_statement(&mut self) -> Result<(), String> {
+        self.word("try")?;
+        let body = self.block()?;
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "finally") {
+            return Err("a `finally` runs on the path that threw AND on the \
+path that did not, so it is a third list of operations and not a second \
+handler. The stack form carries a body and one handler, and writing the \
+block once would run it on one of the two paths - which is a program that \
+silently skips its cleanup"
+                .into());
+        }
+        self.word("catch")?;
+        self.punct('(')?;
+        let class = self
+            .name()
+            .map_err(|e| format!("`catch` wants an exception class, {e}"))?;
+        let caught = match class.as_str() {
+            "ArithmeticException" => Caught::DivideByZero,
+            "Throwable" => Caught::Any,
+            other => {
+                return Err(format!(
+                    "`catch ({other} ...)` is not one of the two things this \
+form can express. It carries a KIND and not a class name, because the three \
+machines underneath share no exception hierarchy - so the kinds are the ones \
+all of them have: the arithmetic fault a division by zero raises, which is \
+`ArithmeticException` here, and everything, which is `Throwable`. \
+`catch (Exception e)` looks like the second and is not: `Exception` is a \
+sibling of `Error`, so writing it as the catch-all would produce a class that \
+handles more than the Java program does"
+                ))
+            }
+        };
+        self.name()
+            .map_err(|e| format!("`catch` wants a name for the exception, {e}"))?;
+        self.punct(')')?;
+        let handler = self.block()?;
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "catch") {
+            return Err("a second `catch` is a second exception table entry, \
+tried after the first. The stack form carries one handler per `try`, and a \
+second clause read as part of the first would catch what the program meant \
+to let through"
+                .into());
+        }
+        self.ops.push(Op::Try { body, caught, handler });
+        Ok(())
+    }
+
+    /// `throw new RuntimeException(EXPR);`.
+    ///
+    /// THE MESSAGE IS AN EXPRESSION AND NOT A LITERAL, which costs nothing
+    /// here and is what makes [`crate::lowering::Op::Throw`] take its message
+    /// off the stack: `throw new RuntimeException("n was " + n)` is the form a
+    /// real program uses, and an operation carrying a `String` field could not
+    /// express it.
+    ///
+    /// `RuntimeException` AND NOT `Exception`, because `Exception` is CHECKED:
+    /// a method that can throw one has to declare it, and `main` here does
+    /// not. javac refuses the program this would be compiling.
+    fn throw_statement(&mut self) -> Result<(), String> {
+        self.word("throw")?;
+        self.word("new")?;
+        self.word("RuntimeException").map_err(|e| {
+            format!(
+                "`throw new` wants `RuntimeException`, {e}. `Exception` is \
+checked - a `main` that can throw one has to declare it - and this front end \
+builds the unchecked one, which is what a `throw` with no declaration means"
+            )
+        })?;
+        self.punct('(')?;
+        let t = self.expr()?;
+        if t != Ty::Str {
+            return Err(format!(
+                "`new RuntimeException` is given {} and the constructor this \
+calls takes a string message",
+                t.word()
+            ));
+        }
+        self.punct(')')?;
+        self.punct(';')?;
+        self.ops.push(Op::Throw);
+        Ok(())
+    }
+
     /// One statement.
     ///
     /// A METHOD RATHER THAN A LOOP BODY, because a block is a list of
     /// statements and a statement can be a block - which is the shape control
     /// flow has in every language here, and the reason this could not stay
     /// inline in `compile`.
+    /// The body of a method that hands a value back.
+    ///
+    /// `return EXPR;` IS REQUIRED AND JAVA REQUIRES IT TOO: a method with a
+    /// result whose body can reach the closing brace is `missing return
+    /// statement` there. So the rule is the language's rather than a
+    /// narrowing.
+    fn method_body(&mut self, ret: Ty) -> Result<(), String> {
+        self.punct('{')?;
+        loop {
+            match self.peek() {
+                None => return Err("the program ends inside a method".into()),
+                Some(Token::Punct('}')) => {
+                    return Err("a method with a result ends without one. Java \
+refuses that too - `missing return statement`"
+                        .into())
+                }
+                Some(Token::Word(w)) if w == "return" => {
+                    // THE LINE THE `return` IS ON, recorded the way every
+                    // other statement here records one: the attribute maps a
+                    // bytecode offset to a source line, and a method whose
+                    // only statement had no marker would put its whole body
+                    // on the line before it.
+                    let line = self.lines.get(self.at).copied().unwrap_or(1);
+                    self.at += 1;
+                    let mark = self.ops.len();
+                    let ty = self.expr()?;
+                    if ty != ret {
+                        return Err(format!(
+                            "this method hands back {} and declares {}",
+                            ty.word(),
+                            ret.word()
+                        ));
+                    }
+                    self.punct(';')?;
+                    self.ops.insert(mark, Op::Line(line));
+                    self.ops.push(Op::ReturnValue);
+                    self.punct('}')?;
+                    return Ok(());
+                }
+                _ => self.statement()?,
+            }
+        }
+    }
+
     fn statement(&mut self) -> Result<(), String> {
+        let line = self.line();
+        let mark = self.ops.len();
+        self.one_statement()?;
+        // THE MARKER GOES IN FRONT OF WHAT THE STATEMENT EMITTED, and only
+        // when it emitted something. A `Scanner` declaration produces no
+        // operations at all, and a marker in front of nothing would attribute
+        // the NEXT statement's bytes to this line - and `compile` below counts
+        // operations to decide whether `main` does anything, so a marker there
+        // would also make an empty method look like a program.
+        //
+        // INSERTED RATHER THAN PUSHED FIRST, because the line is known before
+        // the statement is read but whether anything came of it is known only
+        // after.
+        if self.ops.len() > mark && line > 0 {
+            self.ops.insert(mark, Op::Line(line));
+        }
+        Ok(())
+    }
+
+    /// One statement, without the position in front of it.
+    fn one_statement(&mut self) -> Result<(), String> {
         // `Scanner NAME = new Scanner(System.in);` - declared once, which
         // is what the encoder does underneath for the same reason: a Scanner
         // buffers, so two of them on `System.in` means the first swallows
@@ -675,16 +1213,60 @@ than compiled into a program that reads one number and then throws"
         let declared = match self.peek() {
             Some(Token::Word(w)) if w == "int" => Some(Ty::Int),
             Some(Token::Word(w)) if w == "String" => Some(Ty::Str),
+            Some(Token::Word(w)) if w == "double" => Some(Ty::Float),
             _ => None,
         };
+        // `int[] NAME = {3, 4};` - AN ARRAY DECLARATION, read before the
+        // plain one because `int` starts both and the brackets are what tell
+        // them apart. `int NAME[]` is the other spelling Java allows and is
+        // refused by name below rather than read as this one.
+        if declared == Some(Ty::Int)
+            && matches!(self.t.get(self.at + 1), Some(Token::Punct('[')))
+            && matches!(self.t.get(self.at + 2), Some(Token::Punct(']')))
+        {
+            self.at += 3;
+            let name = self
+                .name()
+                .map_err(|e| format!("`int[]` wants a name, {e}"))?;
+            if self.vars.contains_key(&name) || self.arrays.contains_key(&name) {
+                return Err(format!(
+                    "`{name}` is declared a second time. Java refuses that by name - \
+`variable {name} is already defined`"
+                ));
+            }
+            self.punct('=')?;
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "new") {
+                return Err(format!(
+                    "`int[] {name} = new int[...]`. This form has the literal `{{3, 4}}` and \
+no `new`: a `new int[n]` is a length decided at run time and a run of zeroes, and neither \
+the length nor the zeroing is something this shape carries"
+                ));
+            }
+            let len = self.array_literal(&name)?;
+            self.punct(';')?;
+            self.arrays.insert(name, len);
+            return Ok(());
+        }
         if let Some(want) = declared {
-            let keyword = if want == Ty::Int { "int" } else { "String" };
+            let keyword = want.word();
             self.at += 1;
             let name = self
                 .name()
                 .map_err(|e| format!("`{keyword}` wants a name, {e}"))?;
             self.punct('=')?;
+            let mark = self.ops.len();
             let ty = self.expr()?;
+            // `double d = 7;` IS LEGAL JAVA, and this is the widening that
+            // makes it so. The narrowing the other way is NOT - `int n = 3.5;`
+            // is `possible lossy conversion` there and needs a cast - so only
+            // this direction is taken, and the refusal below catches the
+            // other.
+            let ty = if want == Ty::Float && ty == Ty::Int {
+                self.ops.insert(mark, Op::IntToFloat);
+                Ty::Float
+            } else {
+                ty
+            };
             if ty != want {
                 return Err(format!(
                     "a `{keyword}` is given something that is not one. Java \
@@ -701,6 +1283,12 @@ refuses that too"
         }
         if matches!(self.peek(), Some(Token::Word(w)) if w == "while") {
             return self.while_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "try") {
+            return self.try_statement();
+        }
+        if matches!(self.peek(), Some(Token::Word(w)) if w == "throw") {
+            return self.throw_statement();
         }
         // `NAME = EXPR;` - AN ASSIGNMENT. A Java local is storage and this
         // writes it: the stack form already has [`Op::Store`], which is what
@@ -722,8 +1310,8 @@ refuses that too"
                 if ty != want {
                     return Err(format!(
                         "`{w}` is a {} and is assigned a {}. Java refuses that too",
-                        if want == Ty::Int { "int" } else { "String" },
-                        if ty == Ty::Int { "number" } else { "string" }
+                        want.word(),
+                        ty.word()
                     ));
                 }
                 self.punct(';')?;
@@ -754,16 +1342,213 @@ This front end has one overload and does not choose between them"
     }
 }
 
+/// The type a Java type name means here, or nothing for one outside the set.
+///
+/// `void` IS NOT ONE OF THEM AND IS NOT AN ERROR EITHER: a method handing
+/// nothing back is `main`, which is read on its own, and any other such
+/// method cannot be called from an expression - which is the only place a
+/// program in this subset calls anything.
+fn type_named(w: &str) -> Option<Ty> {
+    match w {
+        "int" => Some(Ty::Int),
+        "double" => Some(Ty::Float),
+        "String" => Some(Ty::Str),
+        _ => None,
+    }
+}
+
+/// Whether this word is a modifier a member may carry.
+///
+/// READ AND THEN IGNORED, and what makes that honest is that none of them
+/// changes the program this encoder writes: every method it emits is
+/// `public static`, because a class with no instances has nothing else to be.
+/// `final` on a method forbids overriding and there is no subclass here;
+/// `private` hides it from other classes and there is one class.
+fn modifier(w: &str) -> bool {
+    matches!(w, "public" | "private" | "protected" | "static" | "final")
+}
+
+/// Every method the class declares, with its parameters and its result.
+///
+/// A PASS OVER THE TOKENS BEFORE ANY BODY IS READ, and the DEPTH is what
+/// makes it a pass over MEMBERS: a member sits at depth one, inside the
+/// class's braces and outside any method's, so the scan knows a declaration
+/// from a call without parsing either. `System.out.println(` at depth two is
+/// not a member, and a scan that looked only for `WORD WORD (` would have
+/// taken it for one.
+fn signatures(
+    t: &[Token],
+) -> Result<std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < t.len() {
+        match &t[i] {
+            Token::Punct('{') => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Token::Punct('}') => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth != 1 {
+            i += 1;
+            continue;
+        }
+        // AN ANNOTATION SITS ABOVE THE MEMBER IT IS ON, so it is read past
+        // here and read properly by the parser - this pass is only after the
+        // signature.
+        let mut j = i;
+        while matches!(t.get(j), Some(Token::Punct('@'))) {
+            j += 2;
+            if matches!(t.get(j), Some(Token::Punct('('))) {
+                let mut d = 0i32;
+                while j < t.len() {
+                    match t[j] {
+                        Token::Punct('(') => d += 1,
+                        Token::Punct(')') => {
+                            d -= 1;
+                            if d == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+        }
+        while matches!(t.get(j), Some(Token::Word(w)) if modifier(w)) {
+            j += 1;
+        }
+        let kind = match t.get(j) {
+            Some(Token::Word(w)) => w.clone(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        j += 1;
+        // `String[] args` IS A TYPE WITH BRACKETS, and `main`'s is the only
+        // one in this subset: an array is a type this form has no kind for,
+        // so it is read where `main` declares it and refused anywhere else.
+        while matches!(t.get(j), Some(Token::Punct('['))) {
+            j += 2;
+        }
+        let name = match t.get(j) {
+            Some(Token::Word(w)) => w.clone(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        j += 1;
+        if !matches!(t.get(j), Some(Token::Punct('('))) {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut bad = false;
+        while !matches!(t.get(j), Some(Token::Punct(')'))) {
+            if j >= t.len() {
+                return Err(format!("`{name}`'s parameters are never closed"));
+            }
+            if !params.is_empty() {
+                if !matches!(t.get(j), Some(Token::Punct(','))) {
+                    return Err(format!(
+                        "`{name}`'s parameters want `,`, found {}",
+                        describe(t.get(j))
+                    ));
+                }
+                j += 1;
+            }
+            let pty = match t.get(j) {
+                Some(Token::Word(w)) => w.clone(),
+                other => {
+                    return Err(format!(
+                        "`{name}`'s parameter wants a type, found {}",
+                        describe(other)
+                    ))
+                }
+            };
+            j += 1;
+            let array = matches!(t.get(j), Some(Token::Punct('[')));
+            while matches!(t.get(j), Some(Token::Punct('['))) {
+                j += 2;
+            }
+            let pname = match t.get(j) {
+                Some(Token::Word(w)) => w.clone(),
+                other => {
+                    return Err(format!(
+                        "`{name}`'s parameter wants a name, found {}",
+                        describe(other)
+                    ))
+                }
+            };
+            j += 1;
+            if name == "main" {
+                // `main`'s parameter is `String[] args` and nothing reads it.
+                bad = true;
+                params.push((pname, Ty::Str));
+                continue;
+            }
+            if array {
+                return Err(format!(
+                    "`{name}`'s parameter `{pname}` is an array, which this \
+form has no kind for"
+                ));
+            }
+            let k = type_named(&pty).ok_or_else(|| {
+                format!(
+                    "`{pty}` is not a type this reads. `int`, `double` and \
+`String` are, and the rest are refused by name rather than read as the nearest \
+one - a width, a sign or a class this form has no kind for"
+                )
+            })?;
+            params.push((pname, k));
+        }
+        j += 1;
+        if name == "main" {
+            let _ = bad;
+            i = j;
+            continue;
+        }
+        let ret = type_named(&kind).ok_or_else(|| {
+            if kind == "void" {
+                format!(
+                    "`{name}` hands nothing back. A `void` method cannot be \
+called from an expression, and an expression is the only place a program in \
+this subset calls anything"
+                )
+            } else {
+                format!("`{kind}` is not a type this reads")
+            }
+        })?;
+        if out.insert(name.clone(), (params, ret)).is_some() {
+            return Err(format!("`{name}` is declared twice. Java would call \
+that an overload, and this form tells methods apart by name alone"));
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
 /// Read a Java program and produce the stack form.
+///
+/// ONE CLASS, AND AS MANY STATIC METHODS IN IT AS THE FILE DECLARES. What
+/// used to be here read `public static void main` and nothing else, which is
+/// the whole of what G-10 of the register was about.
 pub fn compile(src: &str) -> Result<StackProgram, String> {
-    let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
-        ops: Vec::new(),
-        vars: std::collections::BTreeMap::new(),
-        scanner: None,
-    };
+    let (tokens, lines) = crate::tokens::lex_dialect(src, &dialect())?;
+    let funcs = signatures(&tokens)?;
+    let mut r = reader(&tokens, &lines, 0, &funcs);
 
     // `import java.util.Scanner;`, WHICH JAVA REQUIRES for the short name
     // used below. Nothing is resolved out of it - the encoder knows the class
@@ -790,57 +1575,154 @@ pub fn compile(src: &str) -> Result<StackProgram, String> {
     let name = r.name()?;
     r.punct('{')?;
 
-    // AND THE ONES ON THE METHOD, which is the other position: an annotation
-    // is written above the member it is on, and `main` is the only member
-    // here.
-    r.annotations()?;
+    let mut at = r.at;
+    let mut entry: Option<(Vec<Op>, usize)> = None;
+    let mut others: Vec<crate::lowering::StackFunc> = Vec::new();
 
-    // public static void main(String[] args) {
-    r.word("public")?;
-    r.word("static")?;
-    r.word("void")?;
-    r.word("main")?;
-    r.punct('(')?;
-    r.word("String")?;
-    r.punct('[')?;
-    r.punct(']')?;
-    let _args = r.name()?;
-    r.punct(')')?;
-    r.punct('{')?;
+    while !matches!(tokens.get(at), Some(Token::Punct('}'))) {
+        if at >= tokens.len() {
+            return Err("the program ends inside the class".into());
+        }
+        let mut m = reader(&tokens, &lines, at, &funcs);
+        // AND THE ANNOTATIONS ON THE MEMBER, which is the other position: an
+        // annotation is written above the member it is on.
+        m.annotations()?;
+        while matches!(m.peek(), Some(Token::Word(w)) if modifier(w)) {
+            m.at += 1;
+        }
+        let kind = match m.peek().cloned() {
+            Some(Token::Word(w)) => {
+                m.at += 1;
+                w
+            }
+            other => {
+                return Err(format!(
+                    "a member wants a type, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        while matches!(m.peek(), Some(Token::Punct('['))) {
+            m.at += 2;
+        }
+        let member = m.name()?;
+        if member == "main" {
+            if kind != "void" {
+                return Err(format!(
+                    "`main` hands back `{kind}`, and a runtime starts the one \
+that hands back nothing"
+                ));
+            }
+            m.punct('(')?;
+            m.word("String")?;
+            m.punct('[')?;
+            m.punct(']')?;
+            let _args = m.name()?;
+            m.punct(')')?;
+            m.punct('{')?;
+            // Statements, until the method closes.
+            let mut statements = 0usize;
+            while !matches!(m.peek(), Some(Token::Punct('}'))) {
+                if m.peek().is_none() {
+                    return Err("the program ends inside `main`".into());
+                }
+                let before = m.ops.len();
+                m.statement()?;
+                // A `Scanner` DECLARATION EMITS NOTHING, which is why this
+                // counts operations rather than statements: the check below
+                // asks whether the program does anything, and a program that
+                // only declares a Scanner does not.
+                if m.ops.len() > before {
+                    statements += 1;
+                }
+            }
+            m.punct('}')?;
+            at = m.at;
+            let mut ops = m.ops;
+            ops.push(Op::Return);
+            if entry.replace((ops, statements)).is_some() {
+                return Err("`main` is declared twice".into());
+            }
+            continue;
+        }
 
-    // Statements, until the method closes.
-    let mut statements = 0usize;
-    while !matches!(r.peek(), Some(Token::Punct('}'))) {
-        if r.peek().is_none() {
-            return Err("the program ends inside `main`".into());
+        let (want, ret) = funcs
+            .get(&member)
+            .cloned()
+            .ok_or_else(|| format!("`{member}` was not collected by the first pass"))?;
+        m.punct('(')?;
+        for (i, (pname, k)) in want.iter().enumerate() {
+            if i > 0 {
+                m.punct(',')?;
+            }
+            m.at += 2; // the type and the name, read by the first pass
+            if m.vars.insert(pname.clone(), *k).is_some() {
+                return Err(format!(
+                    "`{member}` declares two parameters called `{pname}`"
+                ));
+            }
         }
-        let before = r.ops.len();
-        r.statement()?;
-        // A `Scanner` DECLARATION EMITS NOTHING, which is why this counts
-        // operations rather than statements: the check below asks whether the
-        // program does anything, and a program that only declares a Scanner
-        // does not.
-        if r.ops.len() > before {
-            statements += 1;
-        }
+        m.punct(')')?;
+        m.method_body(ret)?;
+        at = m.at;
+        others.push(crate::lowering::StackFunc {
+            name: member,
+            params: want.iter().map(|(n, k)| (n.clone(), kind_of(*k))).collect(),
+            returns: Some(kind_of(ret)),
+            ops: m.ops,
+        });
     }
-    r.punct('}')?;
-    r.punct('}')?;
-    if r.at != tokens.len() {
+    at += 1; // the class's closing brace
+    if at != tokens.len() {
         return Err(format!(
             "{} token(s) after the class closes",
-            tokens.len() - r.at
+            tokens.len() - at
         ));
     }
+
+    let (ops, statements) = entry.ok_or(
+        "this class declares no `main`, so there is nothing for a runtime to \
+start",
+    )?;
     if statements == 0 {
         return Err("`main` is empty, so the program prints nothing and the \
 row it would satisfy asks what it printed"
             .into());
     }
 
-    let mut ops = r.ops;
-    ops.push(Op::Return);
-    Ok(StackProgram { name, ops })
+    Ok(StackProgram {
+        name,
+        ops,
+        functions: others,
+    })
+}
+
+/// What the stack form calls a value of this type.
+fn kind_of(t: Ty) -> crate::lowering::Kind {
+    match t {
+        Ty::Int => crate::lowering::Kind::Int,
+        Ty::Str => crate::lowering::Kind::Str,
+        Ty::Float => crate::lowering::Kind::Float,
+    }
+}
+
+/// A reader over `t` from `at`.
+fn reader<'a>(
+    t: &'a [Token],
+    lines: &'a [u32],
+    at: usize,
+    funcs: &std::collections::BTreeMap<String, (Vec<(String, Ty)>, Ty)>,
+) -> Reader<'a> {
+    Reader {
+        t,
+        lines,
+        at,
+        ops: Vec::new(),
+        vars: std::collections::BTreeMap::new(),
+        scanner: None,
+        funcs: funcs.clone(),
+        arrays: std::collections::BTreeMap::new(),
+    }
 }
 
 /// The program the Java row of `tools/emitter.sh` compiles.
@@ -921,6 +1803,12 @@ System.out.println(\"\" + n); } }",
         assert_eq!(
             p.ops,
             vec![
+                // THE POSITION COMES FIRST AND THE DEMO'S ONE STATEMENT IS ON
+                // LINE 3, which is asserted rather than skipped past: a
+                // marker carrying the wrong number writes a
+                // `LineNumberTable` that sends a stack trace to the wrong
+                // statement, and nothing downstream can tell.
+                Op::Line(3),
                 Op::Str("librarian ".into()),
                 Op::Int(3),
                 Op::Int(4),
@@ -967,6 +1855,8 @@ System.out.println(1 + \"x\"); } }",
         assert_eq!(
             p.ops,
             vec![
+                // One line, because the whole program is written on one.
+                Op::Line(1),
                 Op::Int(1),
                 Op::IntToStr,
                 Op::Str("x".into()),
@@ -1168,4 +2058,65 @@ main(String[] a) {{ System.out.println(\"x\"); }} }}"
             );
         }
     }
+
+    /// `catch (Exception e)` IS REFUSED, AND THAT IS THE INTERESTING REFUSAL.
+    /// It would be easy to write as the catch-all and it is NOT one:
+    /// `Exception` is a sibling of `Error` under `Throwable`, so a program
+    /// catching it does not catch an `OutOfMemoryError`. An encoder that
+    /// wrote a zero catch type for it would produce a class handling strictly
+    /// more than the Java source does - which runs, prints, and is wrong.
+    #[test]
+    fn a_catch_names_a_class_and_the_two_it_can_mean_are_the_two_kinds() {
+        let p = compile(
+            "public class T { public static void main(String[] a) { int n = 0; \
+try { n = 7 / 0; } catch (ArithmeticException e) { n = 3 + 4; } \
+System.out.println(\"librarian \" + n); } }\n",
+        )
+        .expect("the arithmetic clause compiles");
+        let tries = p
+            .ops
+            .iter()
+            .filter(|o| matches!(o, Op::Try { caught: Caught::DivideByZero, .. }))
+            .count();
+        assert_eq!(tries, 1, "no try for the arithmetic kind: {:?}", p.ops);
+
+        let any = compile(
+            "public class T { public static void main(String[] a) { int n = 0; \
+try { throw new RuntimeException(\"x\"); } catch (Throwable t) { n = 7; } \
+System.out.println(\"librarian \" + n); } }\n",
+        )
+        .expect("`Throwable` and a throw compile");
+        assert!(
+            any.ops
+                .iter()
+                .any(|o| matches!(o, Op::Try { caught: Caught::Any, .. })),
+            "`catch (Throwable t)` is not the catch-all: {:?}",
+            any.ops
+        );
+
+        for (src, want) in [
+            (
+                "public class T { public static void main(String[] a) { \
+try { int n = 1; } catch (Exception e) { } } }\n",
+                "sibling of `Error`",
+            ),
+            (
+                "public class T { public static void main(String[] a) { \
+try { int n = 1; } finally { } } }\n",
+                "third list",
+            ),
+            (
+                "public class T { public static void main(String[] a) { \
+try { int n = 1; } catch (Throwable t) { } catch (Throwable u) { } } }\n",
+                "second `catch`",
+            ),
+        ] {
+            let why = compile(src).err().unwrap_or_default();
+            assert!(
+                why.contains(want),
+                "the refusal does not say {want:?}: {why:?}"
+            );
+        }
+    }
+
 }

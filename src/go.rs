@@ -56,11 +56,50 @@ use crate::tokens::{describe, Token};
 /// most files. The language's other colons - a label, a map literal, a slice
 /// bound, a struct tag - have no production here, so a bare `:` reaches the
 /// parser and is refused there rather than read as half of something.
-pub const PUNCT: &str = "{}()+-*/,.&=:<|!";
+/// `[` AND `]` ARRIVED WITH THE SLICE. Go writes `[]int{3, 4}` - the
+/// brackets are part of the TYPE and the braces hold the elements, which is
+/// the one literal among the seven where those are two different pairs. G-11
+/// of the register stopped on the opening bracket.
+/// EVERY CHARACTER THE LANGUAGE HAS, added 2026-12-06, and the reason the set
+/// grew from the handful above. The gap register's rows G-01 to G-07 ask that
+/// each front end READ A REAL FILE out of somebody else's tree, and a real
+/// file uses the whole punctuation of its language on its first few lines: a
+/// generic's angle brackets, a ternary's `?`, a bitwise `^`, a `;` nobody
+/// needed in a four-line test. Each of those stopped a file dead at the
+/// lexer, which is the least informative place to stop.
+///
+/// THIS IS NOT THE GENEROSITY THE MODULE HEADER WARNS ABOUT. Every character
+/// here is this language's own - the set is still per-language, and a `#` is
+/// still Rust's and not Java's. What a PARSER does with a character it has no
+/// production for is refuse it by name, which is a message naming the
+/// construct instead of a message naming a byte.
+pub const PUNCT: &str = "{}()[]+-*/%&|^<>=!:;,.~";
+
+/// THE ESCAPES Go HAS, and no others.
+///
+/// The set in the Go specification's section on rune and string literals,
+/// minus the octal form - `\101` is three digits after the backslash and the
+/// others here are a letter, so it needs its own reader and no real file has
+/// wanted one yet. NO LINE CONTINUATION: a backslash before a line break is
+/// not an escape in Go, and `gofmt` refuses one.
+///
+/// `'` OPENS A RUNE, which is the character G-03 of the register stopped on.
+/// `shell.go` writes `'\'` on its third line.
+pub const ESCAPES: &str = "abfnrtv\\\"'xuU0";
 
 /// Turn Go source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    crate::tokens::lex(src, PUNCT)
+    crate::tokens::lex_dialect(
+        src,
+        &crate::tokens::Dialect {
+            punct: PUNCT,
+            escapes: ESCAPES,
+            quotes: crate::tokens::Quotes::Char,
+            comments: crate::tokens::Comments::Slashes,
+            layout: crate::tokens::Layout::Braces,
+        },
+    )
+    .map(|(t, _)| t)
 }
 
 /// What an expression evaluates to.
@@ -68,6 +107,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
 enum Ty {
     Int,
     Str,
+    /// A `float64`.
+    ///
+    /// GO IS THE STRICTEST OF THE TEN ABOUT THIS. `3 + 3.5` compiles there -
+    /// an UNTYPED CONSTANT takes the type it is used with - but `n + 3.5` for
+    /// an `n` of type `int` does not, and neither does `var d float64 = 7`
+    /// where the 7 came from a variable. This subset reads the second rule
+    /// and not the first: a literal keeps the type it was written with, so a
+    /// mixed operation is a refusal here where real Go would fold the
+    /// constant. Said rather than hidden, since the difference shows only on
+    /// a program that mixes a literal with a variable.
+    Float,
 }
 
 struct Reader<'a> {
@@ -87,6 +137,41 @@ struct Reader<'a> {
     imported_fmt: bool,
     /// How many statements printed something.
     statements: usize,
+    /// Where this function's format string goes. v0 in `main`, and above the
+    /// parameters inside a function - see [`crate::rustfe`], which has the
+    /// same field for the same collision.
+    fmt: Reg,
+    /// Every function this file declares, with its parameter types and what
+    /// it hands back.
+    ///
+    /// COLLECTED BEFORE ANY BODY IS READ. Go has no forward declaration and
+    /// no order rule at package scope - `main` above the function it calls is
+    /// the ordinary arrangement - so a one-pass reader would be inventing a
+    /// rule the language has not got.
+    funcs: std::collections::BTreeMap<String, (Vec<Ty>, Ty)>,
+    /// HOW LONG EACH SLICE IS, by the name bound to it.
+    ///
+    /// A GO SLICE GROWS AND THIS ONE DOES NOT, which is the narrowing G-11
+    /// leaves in place: `append`, `len`, a re-slice and a variable index are
+    /// all refused by name. The length is kept here so a constant index can
+    /// be checked - Go's compiler checks a constant index against a known
+    /// length too, and says `invalid argument: index 2 out of bounds`.
+    arrays: std::collections::BTreeMap<String, usize>,
+}
+
+/// The type a Go type name means here, or nothing for one outside the set.
+///
+/// THREE NAMES AND EVERY OTHER REFUSED BY NAME. `int32`, `int64`, `uint`,
+/// `float32`, `rune` and `byte` are real types with real widths, and this
+/// form has three kinds; reading `uint` as `int` would compile a program
+/// whose arithmetic wraps differently from the one on the page.
+fn type_named(w: &str) -> Option<Ty> {
+    match w {
+        "int" => Some(Ty::Int),
+        "float64" => Some(Ty::Float),
+        "string" => Some(Ty::Str),
+        _ => None,
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -124,12 +209,173 @@ impl<'a> Reader<'a> {
     }
 
     /// A primary, leaving its value in a fresh register.
+    /// The constant inside `xs[...]`, checked against the length.
+    fn index(&mut self, name: &str) -> Result<usize, String> {
+        let at = match self.peek().cloned() {
+            Some(Token::Int(v)) if v >= 0 => {
+                self.at += 1;
+                v as usize
+            }
+            other => {
+                return Err(format!(
+                    "`{name}[` wants a number this compiler can read now, and found {}. \
+Go panics on an out-of-range index at run time; this form has no panic to \
+reach, so the index has to be one that can be checked here",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        let len = *self.arrays.get(name).ok_or_else(|| {
+            format!("`{name}` is indexed and is not a slice this program bound")
+        })?;
+        if at >= len {
+            return Err(format!(
+                "`{name}[{at}]` and `{name}` holds {len}. Go refuses this one \
+at compile time too, for a literal whose length it knows"
+            ));
+        }
+        Ok(at)
+    }
+
+    /// `[]int{3, 4}` - the elements into a run of registers, then their
+    /// address. The `[]` and the type name are already read when this starts.
+    ///
+    /// THE RUN IS RESERVED BEFORE THE ELEMENTS ARE READ, for the reason
+    /// [`crate::rustfe`] gives: an element whose expression needs registers
+    /// of its own gets them above the array rather than inside it.
+    fn slice_literal(&mut self, name: &str) -> Result<(Reg, usize), String> {
+        self.punct('{')?;
+        let len = {
+            let mut i = self.at;
+            let mut depth = 0usize;
+            let mut n = 1usize;
+            let mut empty = true;
+            loop {
+                match self.t.get(i) {
+                    Some(Token::Punct('{')) => depth += 1,
+                    Some(Token::Punct('}')) if depth == 0 => break,
+                    Some(Token::Punct('}')) => depth -= 1,
+                    Some(Token::Punct(',')) if depth == 0 => n += 1,
+                    None => return Err(format!("`{name}`'s literal has no closing `}}`")),
+                    _ => {}
+                }
+                empty = false;
+                i += 1;
+            }
+            if empty {
+                return Err(format!(
+                    "`{name} := []int{{}}`. Go takes an empty literal and this \
+form has no length to give it, and nothing that would grow one"
+                ));
+            }
+            n
+        };
+        let base = self.next;
+        for _ in 0..len {
+            self.fresh()?;
+        }
+        for k in 0..len {
+            if k > 0 {
+                self.punct(',')?;
+            }
+            let (src, ty) = self.expr()?;
+            if ty != Ty::Int {
+                return Err(format!(
+                    "`{name}`'s literal holds {}, and the type says `int`",
+                    name_of(ty)
+                ));
+            }
+            self.ops.push(RegOp::Move {
+                dst: base + k as Reg,
+                src,
+            });
+        }
+        self.punct('}')?;
+        let dst = self.fresh()?;
+        self.ops.push(RegOp::Array { dst, base, len });
+        Ok((dst, len))
+    }
+
     fn primary(&mut self) -> Result<(Reg, Ty), String> {
         match self.peek().cloned() {
+            // A CALL ON A FUNCTION THIS FILE DECLARES. Positional, unlike
+            // Swift's: Go writes no argument labels.
+            Some(Token::Word(w)) if self.funcs.contains_key(&w) => {
+                self.at += 1;
+                let (want, ret) = self.funcs[&w].clone();
+                self.punct('(')?;
+                let mut args = Vec::new();
+                while !matches!(self.peek(), Some(Token::Punct(')'))) {
+                    if !args.is_empty() {
+                        self.punct(',')?;
+                    }
+                    let (r, ty) = self.expr()?;
+                    let at = args.len();
+                    match want.get(at) {
+                        Some(k) if *k == ty => {}
+                        Some(k) => {
+                            return Err(format!(
+                                "`{w}`'s argument {} is {} and the declaration \
+says {}",
+                                at + 1,
+                                name_of(ty),
+                                name_of(*k)
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "`{w}` takes {} argument(s) and is given more",
+                                want.len()
+                            ))
+                        }
+                    }
+                    args.push(r);
+                }
+                self.punct(')')?;
+                if args.len() != want.len() {
+                    return Err(format!(
+                        "`{w}` takes {} argument(s) and is given {}",
+                        want.len(),
+                        args.len()
+                    ));
+                }
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::CallHere {
+                    dst,
+                    name: w,
+                    args,
+                });
+                return Ok((dst, ret));
+            }
+            // `xs[0]`, BEFORE THE PLAIN BINDING ARM: a slice's name is in
+            // `vars` as well, holding the register with its ADDRESS, and
+            // reading it as a plain binding would hand an address to the
+            // arithmetic.
+            Some(Token::Word(w))
+                if self.arrays.contains_key(&w)
+                    && matches!(self.t.get(self.at + 1), Some(Token::Punct('['))) =>
+            {
+                self.at += 2;
+                let at = self.index(&w)?;
+                self.punct(']')?;
+                let base = self.vars[&w].0;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Index { dst, base, at });
+                return Ok((dst, Ty::Int));
+            }
+            // A SLICE WITH NOTHING AFTER IT. Go prints one with `%v` and asks
+            // for `len`; this form has no operation over a whole slice, so it
+            // says so here rather than handing an address to something that
+            // wants a number.
+            Some(Token::Word(w)) if self.arrays.contains_key(&w) => {
+                return Err(format!(
+                    "`{w}` is a slice and this subset has nothing that takes a whole one - \
+no `len`, no `append`, no `%v`. Index it: `{w}[0]`"
+                ))
+            }
             Some(Token::Word(w)) if self.vars.contains_key(&w) => {
                 self.at += 1;
                 let (reg, ty) = self.vars[&w];
-                self.at -= 0;
                 return Ok((reg, ty));
             }
             Some(Token::Int(value)) => {
@@ -137,6 +383,47 @@ impl<'a> Reader<'a> {
                 let dst = self.fresh()?;
                 self.ops.push(RegOp::Int { dst, value });
                 Ok((dst, Ty::Int))
+            }
+            Some(Token::Float(value)) => {
+                self.at += 1;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Float { dst, value });
+                Ok((dst, Ty::Float))
+            }
+            // `int(EXPR)` AND `float64(EXPR)`, WHICH GO CALLS A CONVERSION
+            // AND NOT A CAST, and which it REQUIRES: there is no `(int) d`
+            // syntax and no implicit widening anywhere in the language, so
+            // these two spellings are the only way a number changes type in
+            // a Go program. The type name in the call position is what tells
+            // them from an ordinary call, which this subset has none of.
+            Some(Token::Word(w)) if (w == "int" || w == "float64")
+                && matches!(self.t.get(self.at + 1), Some(Token::Punct('('))) =>
+            {
+                let to = if w == "int" { Ty::Int } else { Ty::Float };
+                self.at += 2;
+                let (src, from) = self.expr()?;
+                self.punct(')')?;
+                let dst = self.fresh()?;
+                match (from, to) {
+                    // A CONVERSION TO THE TYPE IT ALREADY HAS IS LEGAL GO and
+                    // emits a copy rather than nothing, for the reason
+                    // `RegOp::Move` exists: the result has to be storage the
+                    // caller can keep.
+                    (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => {
+                        self.ops.push(RegOp::Move { dst, src })
+                    }
+                    (Ty::Float, Ty::Int) => self.ops.push(RegOp::FloatToInt { dst, src }),
+                    (Ty::Int, Ty::Float) => self.ops.push(RegOp::IntToFloat { dst, src }),
+                    (Ty::Str, _) => {
+                        return Err(format!(
+                            "`{w}(` round a string. Go converts a string to a number through \
+`strconv.Atoi`, which returns two values and needs a package this subset does not import - \
+`{w}(s)` on a string is not that conversion and does not compile in Go either"
+                        ))
+                    }
+                    (_, Ty::Str) => unreachable!("`to` is int or float64"),
+                }
+                Ok((dst, to))
             }
             Some(Token::Str(text)) => {
                 self.at += 1;
@@ -197,6 +484,26 @@ impl<'a> Reader<'a> {
             };
             self.at += if which == '<' { 2 } else { 1 };
             let (b, tb) = self.primary()?;
+            if ta == Ty::Float && tb == Ty::Float {
+                let dst = self.fresh()?;
+                self.ops.push(match which {
+                    '*' => RegOp::MulF { dst, a, b },
+                    '/' => RegOp::DivF { dst, a, b },
+                    // `<<` AND `&` ON TWO float64s ARE NOT OPERATORS GO HAS.
+                    // Its shifts and masks are on the integer types only, so
+                    // this is a refusal and not a bit pattern.
+                    _ => {
+                        return Err(
+                            "a shift or a mask on two `float64`s, which Go has no operator \
+for - the bitwise operators are on the integer types"
+                                .into(),
+                        )
+                    }
+                });
+                a = dst;
+                ta = Ty::Float;
+                continue;
+            }
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
             self.ops.push(match which {
@@ -258,6 +565,21 @@ two bitwise ones"
             };
             self.at += 1;
             let (b, tb) = self.term()?;
+            if ta == Ty::Float && tb == Ty::Float {
+                let dst = self.fresh()?;
+                self.ops.push(match which {
+                    '+' => RegOp::AddF { dst, a, b },
+                    '-' => RegOp::SubF { dst, a, b },
+                    _ => {
+                        return Err(
+                            "`|` on two `float64`s, which Go has no operator for either".into()
+                        )
+                    }
+                });
+                a = dst;
+                ta = Ty::Float;
+                continue;
+            }
             self.ints(ta, tb)?;
             let dst = self.fresh()?;
             self.ops.push(match which {
@@ -516,6 +838,47 @@ conversion to one, so this does not compile there either",
 
     /// One statement: a `var`, a `:=`, a `fmt.Scan`, an `if`, a `for`, an
     /// assignment or a `print`.
+    /// The body of a function that hands a value back.
+    ///
+    /// `return EXPR` IS REQUIRED AND GO REQUIRES IT TOO: a function with a
+    /// result whose body can reach the closing brace is `missing return`
+    /// there, which is one of the few things that language is stricter about
+    /// than its neighbours. So the rule here is the language's and not a
+    /// narrowing - there is no tail expression to read, because Go has none.
+    fn func_body(&mut self, ret: Ty) -> Result<(), String> {
+        self.punct('{')?;
+        loop {
+            match self.peek() {
+                None => return Err("the program ends inside a function".into()),
+                Some(Token::Punct('}')) => {
+                    return Err("a function with a result ends without one. Go \
+refuses that too - `missing return`"
+                        .into())
+                }
+                Some(Token::Word(w)) if w == "return" => {
+                    self.at += 1;
+                    self.ops.clear();
+                    let (src, ty) = self.expr()?;
+                    if ty != ret {
+                        return Err(format!(
+                            "this function hands back {} and declares {}",
+                            name_of(ty),
+                            name_of(ret)
+                        ));
+                    }
+                    if matches!(self.peek(), Some(Token::Punct(';'))) {
+                        self.at += 1;
+                    }
+                    self.flush();
+                    self.out.push(RegOp::ReturnValue { src });
+                    self.punct('}')?;
+                    return Ok(());
+                }
+                _ => self.statement()?,
+            }
+        }
+    }
+
     fn statement(&mut self) -> Result<(), String> {
         if matches!(self.peek(), Some(Token::Word(w)) if w == "if") {
             return self.if_statement();
@@ -534,10 +897,11 @@ conversion to one, so this does not compile there either",
             let ty = match self.peek().cloned() {
                 Some(Token::Word(t)) if t == "int" => Ty::Int,
                 Some(Token::Word(t)) if t == "string" => Ty::Str,
+                Some(Token::Word(t)) if t == "float64" => Ty::Float,
                 other => {
                     return Err(format!(
-                        "`var {name}` wants `int` or `string`, found {}. \
-Those are the two types this subset has",
+                        "`var {name}` wants `int`, `string` or `float64`, found {}. \
+Those are the three types this subset has",
                         describe(other.as_ref())
                     ))
                 }
@@ -550,6 +914,9 @@ Those are the two types this subset has",
                     dst,
                     text: String::new(),
                 },
+                // GO'S ZERO VALUE FOR A float64 IS 0.0 and not whatever the
+                // frame held, the same guarantee it gives the other two.
+                Ty::Float => RegOp::Float { dst, value: 0.0 },
             });
             self.vars.insert(name, (dst, ty));
             if matches!(self.peek(), Some(Token::Punct(';'))) {
@@ -571,6 +938,15 @@ and so does this"
             }
             self.at += 1;
             self.punct('.')?;
+            // `fmt.Println(...)`, WHICH IS HOW GO ACTUALLY PRINTS. The
+            // builtin `print` this front end started with is a runtime
+            // function that writes to standard ERROR and is not what any Go
+            // program uses; `Println` is, and the two differ in what they put
+            // between their operands - see `print_statement`.
+            if matches!(self.peek(), Some(Token::Word(w)) if w == "Println") {
+                self.at += 1;
+                return self.print_statement(true);
+            }
             self.word("Scan")?;
             self.punct('(')?;
             self.punct('&')?;
@@ -585,6 +961,18 @@ and so does this"
             self.out.push(match ty {
                 Ty::Int => RegOp::ReadInt { dst },
                 Ty::Str => RegOp::ReadStr { dst },
+                // READING A float64 IS `%lf` TO `scanf`, which the register
+                // form has no operation for: `ReadInt` and `ReadStr` are the
+                // two it carries, and a third would have to reach the
+                // encoders as well as this front end. Named rather than read
+                // as an integer, which would store 7 where the program asked
+                // for 7.5 and print a plausible wrong answer.
+                Ty::Float => {
+                    return Err(format!(
+                        "`fmt.Scan(&{name})` reads into a `float64`, and the register form \
+carries a read for an integer and a read for a word and not one for a double"
+                    ))
+                }
             });
             return Ok(());
         }
@@ -616,6 +1004,70 @@ assignment that writes it"
                 }
                 self.at += 3;
                 self.ops.clear();
+                // `xs := []int{3, 4}`, WHICH BINDS A LENGTH AS WELL AS A
+                // REGISTER. The `[]` is read here because the type name
+                // after it is part of the literal and not an expression.
+                if matches!(self.peek(), Some(Token::Punct('['))) {
+                    self.at += 1;
+                    // `[]int{...}` IS A SLICE AND `[2]int{...}` IS AN ARRAY,
+                    // AND GO MEANS TWO DIFFERENT THINGS BY THEM: the first is
+                    // a header over storage somewhere else and grows, the
+                    // second is the storage, a value, copied when it is
+                    // assigned. BOTH ARE READ HERE, because both are written
+                    // in real Go - and the difference between them is not one
+                    // this form can express: it has the fixed run either way,
+                    // so the slice is the NARROWER of the two readings and
+                    // that is what the row records.
+                    let declared = match self.peek().cloned() {
+                        Some(Token::Punct(']')) => None,
+                        Some(Token::Int(n)) if n > 0 => {
+                            self.at += 1;
+                            Some(n as usize)
+                        }
+                        other => {
+                            return Err(format!(
+                                "`{w} := [` wants `]` for a slice or a length for an array, \
+and found {}. `[...]int{{3, 4}}` counts the elements itself and is a third spelling this \
+form has not got",
+                                describe(other.as_ref())
+                            ))
+                        }
+                    };
+                    self.punct(']')?;
+                    match self.peek().cloned() {
+                        Some(Token::Word(ty)) if ty == "int" => self.at += 1,
+                        other => {
+                            return Err(format!(
+                                "`{w} := []` wants `int` here, and found {}. This form has \
+an array of numbers and no other",
+                                describe(other.as_ref())
+                            ))
+                        }
+                    }
+                    let (dst, len) = self.slice_literal(&w)?;
+                    // THE DECLARED LENGTH IS CHECKED AGAINST THE ELEMENTS,
+                    // because Go checks it: `[2]int{3, 4, 5}` is
+                    // `index 2 out of bounds` there. FEWER THAN DECLARED is
+                    // legal Go - the rest are zeroes - and this form has
+                    // nothing that zeroes a slot, so a length that disagrees
+                    // is refused by name rather than filled.
+                    if let Some(n) = declared {
+                        if n != len {
+                            return Err(format!(
+                                "`{w} := [{n}]int` and its literal holds {len}. Go takes the \
+shorter one and zeroes the rest; this form writes every element from the literal and has \
+nothing that zeroes a slot, so a length that disagrees is refused where it is written"
+                            ));
+                        }
+                    }
+                    self.flush();
+                    self.vars.insert(w.clone(), (dst, Ty::Int));
+                    self.arrays.insert(w, len);
+                    if matches!(self.peek(), Some(Token::Punct(';'))) {
+                        self.at += 1;
+                    }
+                    return Ok(());
+                }
                 let (src, ty) = self.expr()?;
                 let dst = self.fresh()?;
                 self.flush();
@@ -665,11 +1117,27 @@ implicit conversion between them",
             }
         }
         self.word("print")?;
+        self.print_statement(false)
+    }
+
+    /// The operands of a `print` or a `fmt.Println`, from the `(` onwards.
+    ///
+    /// `spaced` IS THE WHOLE DIFFERENCE BETWEEN THE TWO, and it is a real one
+    /// rather than a detail: `fmt.Println("librarian", 7)` prints
+    /// `librarian 7` and `print("librarian", 7)` prints `librarian7`, because
+    /// the builtin puts a space between two operands only when NEITHER is a
+    /// string and `Println` puts one between every pair. A front end that
+    /// read one as the other would compile a program whose output differs by
+    /// a character from the one on the page.
+    fn print_statement(&mut self, spaced: bool) -> Result<(), String> {
         self.punct('(')?;
         self.ops.clear();
         let mut format = String::new();
         let mut args: Vec<Reg> = Vec::new();
         loop {
+            if spaced && !args.is_empty() {
+                format.push(' ');
+            }
             let (reg, ty) = self.expr()?;
             // THE FORMAT IS BUILT FROM THE TYPES, which is what a `print`
             // with no format has to do - Go's own builtin does the same
@@ -677,6 +1145,21 @@ implicit conversion between them",
             format.push_str(match ty {
                 Ty::Int => "%d",
                 Ty::Str => "%s",
+                Ty::Float => {
+                    return Err("printing a double through `printf` would \
+print the wrong digits. Rust, Swift and Go all format a double by SHORTEST \
+ROUND TRIP - the fewest digits that read back as the same bits, which is why \
+`0.1 + 0.2` prints `0.30000000000000004` and 7.0 prints `7` - and printf has \
+no conversion that does it: `%g` rounds to six significant digits and \
+`%.17g` pads 7.0 out to `7.0000000000000000`. The three runtime front ends \
+get it right because the JVM, CPython and Ark each carry that algorithm; a \
+native binary would need it compiled in. `RegOp::Call` also passes every \
+argument in a general-purpose register and zeroes `%al`, so the SSE half of \
+the System V convention is unwritten too - but the format is the harder half \
+and the reason this is named rather than approximated. Convert first; the \
+conversion is written and runs"
+                        .into())
+                }
             });
             args.push(reg);
             if matches!(self.peek(), Some(Token::Punct(','))) {
@@ -691,11 +1174,11 @@ implicit conversion between them",
         }
         format.push('\n');
         self.out.push(RegOp::Str {
-            dst: 0,
+            dst: self.fmt,
             text: format,
         });
         self.flush();
-        let mut call_args = vec![0u8];
+        let mut call_args = vec![self.fmt];
         call_args.extend(args);
         self.out.push(RegOp::Call {
             name: "printf".into(),
@@ -724,38 +1207,132 @@ fn name_of(t: Ty) -> &'static str {
     match t {
         Ty::Int => "number",
         Ty::Str => "string",
+        Ty::Float => "float64",
     }
 }
 
+/// Every `func` the file declares, with its parameter types and its result.
+///
+/// A PASS OVER THE TOKENS BEFORE ANY BODY IS READ, for the reason
+/// [`crate::rustfe::signatures`] gives.
+fn signatures(t: &[Token]) -> Result<std::collections::BTreeMap<String, (Vec<Ty>, Ty)>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < t.len() {
+        match &t[i] {
+            Token::Punct('{') => depth += 1,
+            Token::Punct('}') => depth -= 1,
+            Token::Word(w) if w == "func" && depth == 0 => {
+                let name = match t.get(i + 1) {
+                    Some(Token::Word(n)) => n.clone(),
+                    other => {
+                        return Err(format!("`func` wants a name, found {}", describe(other)))
+                    }
+                };
+                i += 2;
+                if !matches!(t.get(i), Some(Token::Punct('('))) {
+                    return Err(format!(
+                        "`func {name}` wants `(`, found {}",
+                        describe(t.get(i))
+                    ));
+                }
+                i += 1;
+                let mut params = Vec::new();
+                while !matches!(t.get(i), Some(Token::Punct(')'))) {
+                    if !params.is_empty() {
+                        if !matches!(t.get(i), Some(Token::Punct(','))) {
+                            return Err(format!(
+                                "`func {name}`'s parameters want `,`, found {}",
+                                describe(t.get(i))
+                            ));
+                        }
+                        i += 1;
+                    }
+                    // `NAME TYPE`, WITH NO COLON, which is Go's own spelling
+                    // and the one thing about this declaration that differs
+                    // from the other six here.
+                    if !matches!(t.get(i), Some(Token::Word(_))) {
+                        return Err(format!(
+                            "`func {name}`'s parameter wants a name, found {}",
+                            describe(t.get(i))
+                        ));
+                    }
+                    i += 1;
+                    let ty = match t.get(i) {
+                        Some(Token::Word(w)) => type_named(w).ok_or_else(|| {
+                            format!(
+                                "`{w}` is not a type this reads. `int`, `float64` \
+and `string` are, and the rest are refused by name rather than read as the \
+nearest one - a width or a sign this form has no kind for"
+                            )
+                        })?,
+                        other => {
+                            return Err(format!(
+                                "`func {name}`'s parameter wants a type, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    params.push(ty);
+                }
+                i += 1;
+                // THE RESULT TYPE, WITH NO ARROW AND NO PARENTHESES. Go
+                // writes `func seven() int`, and a function with no result
+                // type has none - which this subset has no kind for and no
+                // place to call from.
+                let ret = match t.get(i) {
+                    Some(Token::Word(w)) if type_named(w).is_some() => {
+                        let ty = type_named(w).expect("just checked");
+                        i += 1;
+                        ty
+                    }
+                    _ if name == "main" => Ty::Int,
+                    other => {
+                        return Err(format!(
+                            "`func {name}` declares no result, and found {}. A \
+function handing nothing back cannot be called from an expression, and an \
+expression is the only place a program in this subset calls anything",
+                            describe(other)
+                        ))
+                    }
+                };
+                if name != "main" && out.insert(name.clone(), (params, ret)).is_some() {
+                    return Err(format!("`{name}` is declared twice"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Read a Go program and produce the register form.
+///
+/// `package main`, AN OPTIONAL IMPORT, AND AS MANY `func` DECLARATIONS AS THE
+/// FILE HAS, IN ANY ORDER. What used to be here read `func main` and nothing
+/// else, which is the whole of what G-10 of the register was about.
 pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
-        ops: Vec::new(),
-        // v0 is the format string the call needs; see below.
-        next: 1,
-        vars: std::collections::BTreeMap::new(),
-        out: Vec::new(),
-        labels: 0,
-        imported_fmt: false,
-        statements: 0,
-    };
-
-    r.word("package")?;
-    r.word("main")?;
+    let funcs = signatures(&tokens)?;
+    let mut head = reader(&tokens, 0, &funcs, 0);
+    head.word("package")?;
+    head.word("main")?;
     // `import "fmt"`, WHICH A GO PROGRAM THAT READS HAS TO HAVE. Nothing is
     // resolved out of it - `fmt.Scan` is recognised below and lowered to the
     // C library's `scanf` - but a Go file calling `fmt.Scan` without the
     // import does not compile in Go, so one that leaves it out should not
     // compile here either.
-    if matches!(r.peek(), Some(Token::Word(w)) if w == "import") {
-        r.at += 1;
-        match r.peek().cloned() {
-            Some(Token::Str(p)) if p == "fmt" => {
-                r.at += 1;
-                r.imported_fmt = true;
+    let mut imported_fmt = false;
+    if matches!(head.peek(), Some(Token::Word(w)) if w == "import") {
+        head.at += 1;
+        match head.peek().cloned() {
+            Some(Token::Str(path)) if path == "fmt" => {
+                head.at += 1;
+                imported_fmt = true;
             }
             other => {
                 return Err(format!(
@@ -765,45 +1342,139 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
             }
         }
     }
-    r.word("func")?;
-    r.word("main")?;
-    r.punct('(')?;
-    r.punct(')')?;
-    r.punct('{')?;
 
-    // ONE CALL PER STATEMENT, and a statement may now be a block - so
-    // `statement` is a method on the reader rather than this loop's body: an
-    // `if` arm is a list of statements and one of those can be another `if`.
-    //
-    // THE FORMAT STRING STILL LIVES IN v0, rebuilt per statement and written
-    // there again, and because the operations run in order each call reads it
-    // straight after the `Str` that wrote it.
-    while !matches!(r.peek(), Some(Token::Punct('}'))) {
-        if r.peek().is_none() {
-            return Err("the program ends inside `main`".into());
+    let mut at = head.at;
+    let mut entry: Option<(Vec<RegOp>, usize)> = None;
+    let mut others: Vec<crate::lowering::Func> = Vec::new();
+
+    while at < tokens.len() {
+        let mut r = reader(&tokens, at, &funcs, 0);
+        r.imported_fmt = imported_fmt;
+        r.word("func")?;
+        let name = match r.peek().cloned() {
+            Some(Token::Word(w)) => {
+                r.at += 1;
+                w
+            }
+            other => {
+                return Err(format!(
+                    "`func` wants a name, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        if name == "main" {
+            r.punct('(')?;
+            r.punct(')')?;
+            r.punct('{')?;
+            // ONE CALL PER STATEMENT, and a statement may be a block - so
+            // `statement` is a method on the reader rather than this loop's
+            // body: an `if` arm is a list of statements and one of those can
+            // be another `if`.
+            //
+            // THE FORMAT STRING IS REBUILT PER STATEMENT AND WRITTEN AGAIN,
+            // and because the operations run in order each call reads it
+            // straight after the `Str` that wrote it.
+            while !matches!(r.peek(), Some(Token::Punct('}'))) {
+                if r.peek().is_none() {
+                    return Err("the program ends inside `main`".into());
+                }
+                r.statement()?;
+            }
+            r.punct('}')?;
+            at = r.at;
+            let mut ops = r.out;
+            ops.push(RegOp::Return { status: 0 });
+            if entry.replace((ops, r.statements)).is_some() {
+                return Err("`main` is declared twice".into());
+            }
+            continue;
         }
-        r.statement()?;
+
+        let (want, ret) = funcs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("`{name}` was not collected by the first pass"))?;
+        // THE PARAMETERS ARE THE LOWEST REGISTERS, IN ORDER, which is what
+        // the register form's `params` means: the caller writes them before
+        // the body starts.
+        let params = want.len() as Reg;
+        let here = r.at;
+        r = reader(&tokens, here, &funcs, params);
+        r.imported_fmt = imported_fmt;
+        r.punct('(')?;
+        for (i, ty) in want.iter().enumerate() {
+            if i > 0 {
+                r.punct(',')?;
+            }
+            let pname = match r.peek().cloned() {
+                Some(Token::Word(w)) => {
+                    r.at += 1;
+                    w
+                }
+                other => {
+                    return Err(format!(
+                        "a parameter wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.at += 1; // its type, read by the first pass
+            if r.vars.insert(pname.clone(), (i as Reg, *ty)).is_some() {
+                return Err(format!(
+                    "`{name}` declares two parameters called `{pname}`"
+                ));
+            }
+        }
+        r.punct(')')?;
+        r.at += 1; // the result type, read by the first pass
+        r.func_body(ret)?;
+        at = r.at;
+        others.push(crate::lowering::Func {
+            name,
+            params,
+            ops: r.out,
+        });
     }
-    r.punct('}')?;
-    if r.at != tokens.len() {
-        return Err(format!(
-            "{} token(s) after `main` closes",
-            tokens.len() - r.at
-        ));
-    }
-    if r.statements == 0 {
+
+    let (ops, statements) = entry.ok_or(
+        "this file declares no `func main`, so there is nothing for a runtime \
+to start",
+    )?;
+    if statements == 0 {
         return Err("`main` is empty, so the program prints nothing and the \
 row it would satisfy asks what it printed"
             .into());
     }
 
-    let mut ops = r.out;
-    ops.push(RegOp::Return { status: 0 });
-
     Ok(RegisterProgram {
         name: "main".into(),
         ops,
+        functions: others,
     })
+}
+
+/// A reader over `t` from `at`, for a function with `params` parameters.
+fn reader<'a>(
+    t: &'a [Token],
+    at: usize,
+    funcs: &std::collections::BTreeMap<String, (Vec<Ty>, Ty)>,
+    params: Reg,
+) -> Reader<'a> {
+    Reader {
+        t,
+        at,
+        ops: Vec::new(),
+        next: params + 1,
+        vars: std::collections::BTreeMap::new(),
+        out: Vec::new(),
+        labels: 0,
+        imported_fmt: false,
+        statements: 0,
+        fmt: params,
+        funcs: funcs.clone(),
+        arrays: std::collections::BTreeMap::new(),
+    }
 }
 
 /// The program the Go row of `tools/emitter.sh` compiles.
@@ -922,9 +1593,13 @@ System.out.println(\"a\" + 1); } }",
         let e = compile("package main\nfunc main() { }").expect_err("prints nothing");
         assert!(e.contains("prints nothing"), "{e}");
 
+        // TRAILING JUNK IS NOW `expected `func``, and it used to be
+        // "after `main` closes": a Go file holds as many declarations as it
+        // has, so what follows a closing brace is the next declaration or
+        // nothing at all.
         let e = compile("package main\nfunc main() { print(\"x\") } extra")
             .expect_err("trailing");
-        assert!(e.contains("after `main` closes"), "{e}");
+        assert!(e.contains("expected `func`"), "{e}");
     }
 
     /// WHAT `fmt.Scan` READS FOLLOWS THE VARIABLE'S TYPE, which is what
@@ -944,12 +1619,36 @@ fmt.Scan(&n)\n var op string\n fmt.Scan(&op)\n print(op, n)\n}\n",
         assert!(p.ops.iter().any(|o| matches!(o, RegOp::Int { value: 0, .. })));
         assert!(p.ops.iter().any(|o| matches!(o, RegOp::Str { text, .. } if text.is_empty())));
 
+        // A TYPE THIS SUBSET HAS NOT GOT. `float64` USED TO BE THIS TEST'S
+        // EXAMPLE and G-19 closing took it away: it is a type here now, so
+        // the example moved to one that is still outside and the old
+        // assertion would have passed on a message about the wrong thing.
         let e = compile(
-            "package main\nimport \"fmt\"\nfunc main() {\n var x float64\n \
+            "package main\nimport \"fmt\"\nfunc main() {\n var x bool\n \
 fmt.Scan(&x)\n print(x)\n}\n",
         )
-        .expect_err("two types, and that is not one of them");
-        assert!(e.contains("`int` or `string`"), "{e}");
+        .expect_err("three types, and that is not one of them");
+        assert!(e.contains("`int`, `string` or `float64`"), "{e}");
+
+        // AND A READ INTO A `float64` IS REFUSED BY NAME, which is what G-19
+        // left behind rather than what it closed: the arithmetic and the
+        // conversions are written, and the register form carries a read for
+        // an integer and a read for a word and no third one.
+        let e = compile(
+            "package main\nimport \"fmt\"\nfunc main() {\n var x float64\n \
+fmt.Scan(&x)\n print(int(x))\n}\n",
+        )
+        .expect_err("no read for a double");
+        assert!(e.contains("not one for a double"), "{e}");
+
+        // THE SAME PROGRAM WITHOUT THE READ COMPILES, which is the control
+        // for the assertion above: it has to be the read that is refused and
+        // not the declaration or the conversion.
+        compile(
+            "package main\n\nfunc main() {\n var x float64\n x = 3.5 + 3.5\n \
+print(int(x))\n}\n",
+        )
+        .expect("a double declared, assigned and converted");
     }
 
     /// GO REFUSES CONVERSION AND NOT COMPARISON, which is worth a test beside

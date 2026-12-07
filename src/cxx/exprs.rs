@@ -24,6 +24,7 @@ use crate::cc::lex::{FileId, Loc};
 use super::ast as x;
 use super::body::{score, Val, OP_DELETE, OP_DELETE_ARRAY, OP_NEW, OP_NEW_ARRAY};
 use super::lower::{rank, Lower, Sym};
+use super::mangle::Mangler;
 use super::ty::{self, MemberVar, Rank, Ty};
 
 fn nowhere() -> Loc {
@@ -114,6 +115,21 @@ impl<'a> Lower<'a> {
             offset: 0,
             is_param,
             vla_size: None,
+            align: None,
+            // G-37 is the C front end's row and the C++ front end does not ask
+            // the question yet, so this is the honest starting value rather
+            // than a `true` that would silently suppress the answer if it ever
+            // did. Nothing reads it on this path: the unused-local report walks
+            // a list of DECLARED locals that only the C parser fills in.
+            used: false,
+            // AND `volatile` IS NOT CARRIED EITHER, for a reason worth
+            // naming rather than leaving to the `false`: the C++ parser has
+            // no qualifier on a local declaration at all yet, so there is
+            // nothing here to read. A `volatile` C++ local therefore gets the
+            // promoter and the peephole applied to it, which is wrong - and
+            // it is wrong in `cxx` and not in `cc`, where the qualifier now
+            // reaches codegen. G-13 is the row that will meet this.
+            is_volatile: false,
         });
         self.refs.push(t.is_ref());
         self.local_ty.push(t.clone());
@@ -281,6 +297,33 @@ impl<'a> Lower<'a> {
     /// it did, as "cannot convert void* to int*" on every `new`.
     pub(crate) fn cast_to(&mut self, v: Val, to: &Ty) -> Val {
         let v = self.rvalue(v);
+        // A WRITTEN CAST BETWEEN RELATED CLASS POINTERS ADJUSTS, in whichever
+        // direction it goes. `(B *)&c` and `static_cast<C *>(pb)` are the
+        // same conversion the compiler performs on its own for an assignment,
+        // and leaving the explicit form unadjusted meant the two forms of one
+        // conversion disagreed: `B *p = &c;` was right and `B *p = (B *)&c;`
+        // was four bytes early.
+        //
+        // A DOWNCAST SUBTRACTS, and it is the programmer's assertion that the
+        // object really is a `C` - `static_cast` with no check is what C++
+        // defines it as, and `dynamic_cast`, which would check, is refused by
+        // name elsewhere.
+        if let (Ty::Ptr(a), Ty::Ptr(b)) = (v.ty.bare().clone(), to.bare().clone()) {
+            if let (Some(x), Some(y)) = (a.class_of(), b.class_of()) {
+                if x != y {
+                    if self.classes.derives(x, y) {
+                        return self.to_base_ptr(v, x, y, to);
+                    }
+                    if self.classes.derives(y, x) {
+                        let off = self.base_offset(y, x).unwrap_or(0);
+                        if off != 0 {
+                            let loc = v.e.loc;
+                            return self.shift_ptr(v, -(off as i64), to, loc);
+                        }
+                    }
+                }
+            }
+        }
         let cty = self.to_c(to, nowhere());
         let loc = v.e.loc;
         Val {
@@ -324,6 +367,25 @@ impl<'a> Lower<'a> {
         // A reference parameter takes the ADDRESS rather than a copy.
         if to.is_ref() {
             let want = to.deref_ref().clone();
+            // A REFERENCE TO A BASE NAMES THE BASE SUBOBJECT. `B &r = c;`
+            // where `B` is `C`'s second base has to adjust, exactly as a
+            // pointer does; taking the address of the `C` and calling it a
+            // `B&` would read `C`'s own first member as `B`'s.
+            if let (Some(d), Some(bb)) = (v.ty.deref_ref().class_of(), want.class_of()) {
+                if d != bb && self.classes.derives(d, bb) {
+                    let sub = self.base_place(v, d, bb);
+                    let a = self.addr_of(sub);
+                    let cty = self.to_c(to, nowhere());
+                    return Val {
+                        e: c::Expr {
+                            kind: c::ExprKind::Cast(Box::new(a.e)),
+                            ty: cty,
+                            loc: nowhere(),
+                        },
+                        ty: to.clone(),
+                    };
+                }
+            }
             if v.ty.deref_ref().bare() == want.bare() || v.ty.deref_ref().class_of().is_some() {
                 let a = self.addr_of(v);
                 let cty = self.to_c(to, nowhere());
@@ -335,12 +397,29 @@ impl<'a> Lower<'a> {
             let a = self.addr_of(v);
             return Val { e: a.e, ty: to.clone() };
         }
+        // A CAPTURE-LESS LAMBDA AS A PLAIN FUNCTION POINTER.
+        if let Some(ci) = v.ty.deref_ref().bare().class_of() {
+            if self.is_closure(ci) && to.target().and_then(|t| t.as_func()).is_some() {
+                if let Some(p) = self.closure_as_fn_ptr(ci, to, nowhere()) {
+                    return p;
+                }
+            }
+        }
         let v = self.rvalue(v);
         if v.ty.bare() == to.bare() {
             return v;
         }
-        // Up the hierarchy a pointer needs no instruction: the subobject is
-        // at offset zero.
+        // UP THE HIERARCHY A POINTER MAY NEED AN ADJUSTMENT. For the primary
+        // base it is nothing - the subobject is at offset zero - and for any
+        // other base it is the offset of the subobject, which `to_base_ptr`
+        // takes from the layout rather than computing a second time.
+        if let (Ty::Ptr(a), Ty::Ptr(b)) = (v.ty.bare().clone(), to.bare().clone()) {
+            if let (Some(d), Some(bb)) = (a.class_of(), b.class_of()) {
+                if d != bb && self.classes.derives(d, bb) {
+                    return self.to_base_ptr(v, d, bb, to);
+                }
+            }
+        }
         let cty = self.to_c(to, nowhere());
         let loc = v.e.loc;
         if rank(&self.classes, &v.ty, to).is_none() {
@@ -422,16 +501,20 @@ impl<'a> Lower<'a> {
         if from == to {
             return obj;
         }
+        // THE ROUTE IS LOOKED UP, NOT GUESSED. With several bases there is no
+        // "the base": each one has its own field index, which `layout_class`
+        // recorded in `base_slots`, and an index is not an offset - a second
+        // base can be at offset zero too, when the first one is empty.
+        let Some(path) = self.classes.base_path(from, to) else {
+            return obj;
+        };
         let mut at = obj;
         let mut cur = from;
-        while cur != to {
-            let Some(next) = self.classes.list[cur].bases.first().copied() else {
+        for next in path {
+            let Some(k) = self.classes.list[cur].bases.iter().position(|b| *b == next) else {
                 return at;
             };
-            // The base is the field after the vtable pointer where the class
-            // has one of its own, and the first field otherwise.
-            let idx = usize::from(!self.classes.list[cur].vslots.is_empty()
-                && self.classes.list[cur].bases.is_empty());
+            let idx = self.classes.list[cur].base_slots.get(k).copied().unwrap_or(0);
             let t = Ty::Class(next);
             let cty = self.to_c(&t, nowhere());
             at = Val {
@@ -445,6 +528,82 @@ impl<'a> Lower<'a> {
             cur = next;
         }
         at
+    }
+
+    /// A POINTER TO A BASE SUBOBJECT, FROM A POINTER TO A DERIVED ONE.
+    ///
+    /// With one base this was nothing at all: the subobject is at offset
+    /// zero, so the two pointers are the same address and the conversion was
+    /// a cast that emitted no instruction. A SECOND base is not at offset
+    /// zero, and the adjustment is the whole of what makes multiple
+    /// inheritance work - a `B*` that still pointed at the top of a `C`
+    /// would read `C`'s first bytes as `B`'s members.
+    ///
+    /// IT IS NOT ARITHMETIC HERE. Dereferencing and walking to the subobject
+    /// with `base_place`, then taking its address, puts the offset where the
+    /// record layout already knows it. Writing the number in by hand would
+    /// be a second copy of the layout rules, and the two would part company
+    /// the first time a base gained a member.
+    pub(crate) fn to_base_ptr(&mut self, v: Val, d: usize, b: usize, to: &Ty) -> Val {
+        let loc = v.e.loc;
+        let off = self.base_offset(d, b).unwrap_or(0);
+        let cty = self.to_c(to, loc);
+        if off == 0 {
+            return Val {
+                e: c::Expr { kind: c::ExprKind::Cast(Box::new(v.e)), ty: cty, loc },
+                ty: to.clone(),
+            };
+        }
+        self.shift_ptr(v, off as i64, to, loc)
+    }
+
+    /// A POINTER MOVED BY A BASE SUBOBJECT'S OFFSET, AND A NULL LEFT NULL.
+    ///
+    /// The second half is not decoration: C++ says a null pointer converts to
+    /// a null pointer, so `B *p = (C *)0;` must be null and not the offset of
+    /// `B` inside `C` - which would be a small non-zero address that every
+    /// `if (p)` in the program accepts.
+    fn shift_ptr(&mut self, v: Val, by: i64, to: &Ty, loc: Loc) -> Val {
+        let cty = self.to_c(to, loc);
+        let cht = self.types.char_t();
+        let ch = self.types.ptr(cht);
+        let as_bytes = c::Expr { kind: c::ExprKind::Cast(Box::new(v.e.clone())), ty: ch, loc };
+        let long = self.types.long_t();
+        let k = c::Expr { kind: c::ExprKind::Int(by), ty: long, loc };
+        let moved = c::Expr {
+            kind: c::ExprKind::Bin(c::BinOp::Add, Box::new(as_bytes), Box::new(k)),
+            ty: ch,
+            loc,
+        };
+        let moved = c::Expr { kind: c::ExprKind::Cast(Box::new(moved)), ty: cty, loc };
+        let zero = c::Expr { kind: c::ExprKind::Int(0), ty: cty, loc };
+        Val {
+            e: c::Expr {
+                kind: c::ExprKind::Cond(Box::new(v.e), Box::new(moved), Box::new(zero)),
+                ty: cty,
+                loc,
+            },
+            ty: to.clone(),
+        }
+    }
+
+    /// WHERE `b`'s SUBOBJECT SITS INSIDE AN OBJECT OF `d`, in bytes.
+    ///
+    /// Taken from the record layout, step by step down the path, so there is
+    /// one copy of the offsets in this compiler and not two.
+    pub(crate) fn base_offset(&mut self, d: usize, b: usize) -> Option<u64> {
+        let path = self.classes.base_path(d, b)?;
+        let mut off = 0u64;
+        let mut cur = d;
+        for next in path {
+            let k = self.classes.list[cur].bases.iter().position(|x| *x == next)?;
+            let idx = self.classes.list[cur].base_slots.get(k).copied()?;
+            let id = self.classes.list[cur].record?;
+            let c::TyKind::Record(r) = *self.types.kind(id) else { return None };
+            off += self.types.records[r].fields.get(idx)?.offset;
+            cur = next;
+        }
+        Some(off)
     }
 
     pub(crate) fn find_field(&self, ci: usize, name: &str) -> Option<MemberVar> {
@@ -472,13 +631,60 @@ impl<'a> Lower<'a> {
             .clone();
         let base = self.base_place(obj, ci, owner);
         let cty = self.to_c(&f.ty, nowhere());
+        let slot = c::Expr {
+            kind: c::ExprKind::Member(Box::new(base.e), f.slot),
+            ty: cty,
+            loc: nowhere(),
+        };
+        // A REFERENCE MEMBER'S SLOT HOLDS A POINTER, AND THE PLACE IT NAMES IS
+        // WHAT THE POINTER POINTS AT - exactly as `local_place` says for a
+        // reference local. This did not, which was half of G-51: `s.r` was the
+        // slot itself, so reading an `int &r` gave the low half of an address.
+        // The two had to agree, because a member and a local differ in where
+        // the storage is and in nothing else.
+        if f.ty.is_ref() {
+            let inner = f.ty.deref_ref().clone();
+            let ity = self.to_c(&inner, nowhere());
+            let load = c::Expr { kind: c::ExprKind::Load(Box::new(slot)), ty: cty, loc: nowhere() };
+            return Some(Val {
+                e: c::Expr { kind: c::ExprKind::Deref(Box::new(load)), ty: ity, loc: nowhere() },
+                ty: inner,
+            });
+        }
+        Some(Val { e: slot, ty: f.ty })
+    }
+
+    /// The place a reference MEMBER itself occupies, for binding it.
+    ///
+    /// The counterpart of [`Self::ref_slot_place`] for a member, and needed
+    /// for the same reason: `field_place` is the place the reference names, so
+    /// a constructor's `: r(x)` would store the address THROUGH an
+    /// uninitialised pointer instead of into the slot. That was the other half
+    /// of G-51, and it is the worse half - the local version of this mistake
+    /// once wrote sixteen bytes into a caller's stack frame.
+    pub(crate) fn ref_field_slot_place(&mut self, obj: Val, ci: usize, name: &str) -> Option<Val> {
+        let owner = self
+            .classes
+            .chain(ci)
+            .into_iter()
+            .find(|cj| self.classes.list[*cj].fields.iter().any(|f| f.name == name))?;
+        let f = self.classes.list[owner]
+            .fields
+            .iter()
+            .find(|f| f.name == name)?
+            .clone();
+        if !f.ty.is_ref() {
+            return None;
+        }
+        let base = self.base_place(obj, ci, owner);
+        let cty = self.to_c(&f.ty, nowhere());
         Some(Val {
             e: c::Expr {
                 kind: c::ExprKind::Member(Box::new(base.e), f.slot),
                 ty: cty,
                 loc: nowhere(),
             },
-            ty: f.ty,
+            ty: Ty::Ptr(Box::new(f.ty.deref_ref().clone())),
         })
     }
 
@@ -739,11 +945,24 @@ impl<'a> Lower<'a> {
         let slot = f.vslot.expect("a virtual function has a slot");
         let ci = f.owner.expect("a virtual function is a member");
         let loc = f.loc;
-        let root = *self.classes.chain(ci).last().expect("in its own chain");
+        // WHICH TABLE CARRIES THE SLOT. For almost every function it is its
+        // own class's; for an override of a SECONDARY base's virtual function
+        // it is that base's, because that is the table a caller holding a
+        // pointer to the base will read - see `ty::Func::vbase`.
+        let holder = f.vbase.unwrap_or(ci);
+        let root = self.vptr_owner(holder);
         let obj_ci = obj.ty.class_of().unwrap_or(ci);
-        let this = self.addr_of(obj.clone());
         // The vptr lives at field 0 of the root subobject.
-        let rootp = self.base_place(obj, obj_ci, root);
+        let rootp = self.base_place(obj.clone(), obj_ci, root);
+        // AND `this` IS THAT SUBOBJECT'S ADDRESS, not the object's. They are
+        // the same for the primary chain, which is why passing the object's
+        // own address was right for as long as there was one chain; for a
+        // second base they differ by the subobject's offset, and the entry in
+        // that base's table is a thunk that expects the base's address and
+        // moves it back itself. Handing it the derived address would make it
+        // subtract the offset twice.
+        let recv = self.base_place(obj, obj_ci, root);
+        let this = self.addr_of(recv);
         let vp = self.types.ptr(c::VOID);
         let vpp = self.types.ptr(vp);
         let vptr_place = c::Expr {
@@ -824,7 +1043,10 @@ impl<'a> Lower<'a> {
             x::ExprKind::Bool(b) => self.int_val(i64::from(*b), Ty::Bool),
             x::ExprKind::Char(c) => self.int_val(*c as i64, Ty::Char),
             x::ExprKind::NullPtr => {
-                let t = Ty::Ptr(Box::new(Ty::Void));
+                // `std::nullptr_t`, not `void *` - `cxx::ty::Ty::NullPtr` says
+                // why at length. The VALUE is still a zero of pointer width,
+                // which is what the ABI says a null pointer is.
+                let t = Ty::NullPtr;
                 let cty = self.to_c(&t, loc);
                 Val {
                     e: c::Expr { kind: c::ExprKind::Int(0), ty: cty, loc },
@@ -868,6 +1090,7 @@ impl<'a> Lower<'a> {
                 }
             }
             x::ExprKind::Name(steps) => self.name(steps, loc),
+            x::ExprKind::Lambda(l) => self.lambda(l, loc),
             x::ExprKind::Member { .. } => self.member_value(e),
             x::ExprKind::Index(base, idx) => {
                 let b = self.expr(base);
@@ -951,15 +1174,15 @@ impl<'a> Lower<'a> {
                     ty: bt,
                 }
             }
+            // `(T)e`, `static_cast<T>(e)` and `T(e)`, all of which go
+            // through `cast_to` - which is where a conversion between related
+            // class pointers adjusts. It did not, and the result was that
+            // `B *p = &c;` and `B *p = (B *)&c;` gave different addresses for
+            // one conversion.
             x::ExprKind::Cast(t, inner) => {
                 let want = self.resolve(t, loc);
                 let v = self.expr(inner);
-                let v = self.rvalue(v);
-                let cty = self.to_c(&want, loc);
-                Val {
-                    e: c::Expr { kind: c::ExprKind::Cast(Box::new(v.e)), ty: cty, loc },
-                    ty: want,
-                }
+                self.cast_to(v, &want)
             }
             x::ExprKind::Reinterpret(t, inner) => {
                 let want = self.resolve(t, loc);
@@ -1833,6 +2056,30 @@ impl<'a> Lower<'a> {
     }
 
     fn indirect_call(&mut self, f: Val, args: Vec<Val>, loc: Loc) -> Val {
+        // A CALLABLE OBJECT IS CALLED THROUGH `operator()`. `f(7)` where `f`
+        // is a class - a lambda's closure, or any class with the operator -
+        // is a member call on `f` and not a jump through a function pointer,
+        // and every path that reaches a call with something that is not a
+        // name or a member comes through here. Deciding it in one place is
+        // why `f(7)`, `pair.second(7)` and `make()(7)` all work.
+        if let Some(ci) = f.ty.deref_ref().class_of() {
+            let cands = self.methods_named(ci, "operator()");
+            if !cands.is_empty() {
+                let recv = Some(f.ty.deref_ref().is_const());
+                if let Some(fi) = self.pick_on(&cands, &args, true, recv) {
+                    return self.call_method(fi, f, args, loc);
+                }
+                self.fail(
+                    loc,
+                    format!(
+                        "no `{}::operator()` takes ({})",
+                        self.classes.list[ci].qualified(),
+                        args.iter().map(|v| ty::name_of(&v.ty)).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+                return self.int_val(0, Ty::Int);
+            }
+        }
         let v = self.rvalue(f);
         let Some(fty) = v.ty.as_func().cloned() else {
             self.fail(loc, format!("{} is not callable", ty::name_of(&v.ty)));
@@ -1899,6 +2146,516 @@ impl<'a> Lower<'a> {
             },
             ty: t,
         }
+    }
+
+    // --------------------------------------------------------------- lambdas
+
+    /// A LAMBDA IS A CLASS, AND THAT IS NOT A SHORTCUT - IT IS THE DEFINITION.
+    ///
+    /// The standard says `[x](int a) { return x + a; }` means a unique class
+    /// with a member `x`, a member function `operator()(int) const` holding
+    /// the body, and one object of it. Every piece of that already exists in
+    /// this compiler: classes, const member functions, and reference members
+    /// that hold a pointer and read through it. So there is no closure
+    /// machinery to invent; the work is to BUILD the class.
+    ///
+    /// THREE THINGS THE PARSER COULD NOT DO AND THIS CAN:
+    ///
+    ///   - THE NAME. A closure type is unique per lambda, and it has to be
+    ///     the SAME name in every unit that reads the same inline function or
+    ///     the linker sees two types where there is one. It is built from the
+    ///     enclosing function's mangled symbol and a counter, so two units
+    ///     compiling one header agree and two different functions never
+    ///     collide.
+    ///   - WHAT `[=]` AND `[&]` CAPTURE: whatever the body names and the
+    ///     enclosing function owns. That needs the symbol table.
+    ///   - THE RETURN TYPE, with no `-> R` written: the type of the first
+    ///     `return`, which means binding the body to find out. See
+    ///     `deduce_ret`.
+    pub(crate) fn lambda(&mut self, l: &x::Lambda, loc: Loc) -> Val {
+        let pnames: Vec<String> = l.params.iter().filter_map(|p| p.name.clone()).collect();
+        let mut used: Vec<String> = Vec::new();
+        for st in &l.body {
+            names_in_stmt(st, &mut used);
+        }
+        // (name, by reference, where it was written)
+        let mut want: Vec<(String, bool, Loc)> = Vec::new();
+        for c in &l.captures {
+            if c.is_this {
+                self.fail(
+                    c.loc,
+                    "a capture of `this` is not implemented: the body is bound as a member \
+                     function of the CLOSURE, so `this` inside it is the closure, and reaching \
+                     the enclosing object would mean rewriting every member access in the body \
+                     to go through a captured pointer",
+                );
+                return self.int_val(0, Ty::Int);
+            }
+            if want.iter().any(|w| w.0 == c.name) {
+                self.fail(c.loc, format!("`{}` is captured twice", c.name));
+                return self.int_val(0, Ty::Int);
+            }
+            want.push((c.name.clone(), c.by_ref, c.loc));
+        }
+        // A DEFAULT CAPTURES WHAT THE BODY NAMES AND THE ENCLOSING FUNCTION
+        // OWNS, and nothing else: a global, a type, an enumerator and a
+        // function are all named the same way in a body and none of them is
+        // captured. Only `Sym::Local` is.
+        if let Some(d) = l.default {
+            for n in &used {
+                if pnames.contains(n) || want.iter().any(|w| w.0 == *n) {
+                    continue;
+                }
+                if !matches!(self.lookup_pub(n), Some(Sym::Local(_))) {
+                    continue;
+                }
+                want.push((n.clone(), d == x::CaptureDefault::Ref, loc));
+            }
+        }
+        // A MEMBER OF THE ENCLOSING CLASS NEEDS `this`, WHICH IS REFUSED
+        // ABOVE - so say that here rather than letting the body fail to bind
+        // with a message about an undeclared name. This is also what catches
+        // a nested lambda reaching for the outer lambda's own capture: the
+        // outer closure is the enclosing class.
+        if let Some(ci) = self.current.and_then(|i| self.funcs[i].owner) {
+            for n in &used {
+                if pnames.contains(n) || want.iter().any(|w| w.0 == *n) {
+                    continue;
+                }
+                if matches!(self.lookup_pub(n), Some(Sym::Local(_))) {
+                    continue;
+                }
+                let member = self.find_field(ci, n).is_some()
+                    || self
+                        .methods_named(ci, n)
+                        .iter()
+                        .any(|m| !self.funcs[*m].is_static);
+                if member {
+                    let owner = self.classes.list[ci].qualified();
+                    self.fail(
+                        loc,
+                        format!(
+                            "this lambda names `{n}`, which belongs to `{owner}` and so needs a \
+                             capture of `this` - and that is not implemented, for the reason a \
+                             written `[this]` gives"
+                        ),
+                    );
+                    return self.int_val(0, Ty::Int);
+                }
+            }
+        }
+        // THE CAPTURED VARIABLES' TYPES, AND HOW EACH IS HELD.
+        let mut fields: Vec<MemberVar> = Vec::new();
+        let mut from: Vec<usize> = Vec::new();
+        for (n, by_ref, cloc) in &want {
+            let Some(Sym::Local(slot)) = self.lookup_pub(n).cloned() else {
+                self.fail(
+                    *cloc,
+                    format!(
+                        "`{n}` is not a variable of the enclosing function, so there is nothing \
+                         to capture"
+                    ),
+                );
+                return self.int_val(0, Ty::Int);
+            };
+            // CAPTURING A REFERENCE CAPTURES WHAT IT NAMES. `int &r = n;`
+            // captured by copy is a copy of `n`, not of the pointer.
+            let t = self.local_ty[slot].deref_ref().clone();
+            if !*by_ref && matches!(t.bare(), Ty::Array(..)) {
+                self.fail(
+                    *cloc,
+                    format!(
+                        "capturing the array `{n}` by copy is not implemented: an array member \
+                         is copied element by element and `store_raw` of one would move the \
+                         first element only"
+                    ),
+                );
+                return self.int_val(0, Ty::Int);
+            }
+            let held = if *by_ref {
+                Ty::Ref(Box::new(t))
+            } else {
+                // `const` COMES OFF A BY-COPY CAPTURE'S MEMBER. The copy is
+                // the closure's own object; whether it can be written is the
+                // business of `mutable`, which is on `operator()`.
+                t.bare().clone()
+            };
+            fields.push(MemberVar {
+                name: n.clone(),
+                ty: held,
+                hidden: false,
+                slot: 0,
+                default_init: None,
+            });
+            from.push(slot);
+        }
+        // THE CLOSURE'S TYPE.
+        let n = self.lambdas;
+        self.lambdas += 1;
+        let outer = self
+            .current
+            .map(|i| self.funcs[i].symbol.clone())
+            .unwrap_or_else(|| "_".into());
+        let cname = format!("__lambda_{outer}_{n}");
+        let idx = self.classes.list.len();
+        self.classes.list.push(ty::Class {
+            name: cname,
+            scope: self.path_pub().to_vec(),
+            parent: None,
+            bases: Vec::new(),
+            base_slots: Vec::new(),
+            fields,
+            methods: Vec::new(),
+            is_union: false,
+            complete: true,
+            targs: Vec::new(),
+            tparams: Vec::new(),
+            template: None,
+            vslots: Vec::new(),
+            secondary: Vec::new(),
+            record: None,
+            as_base: None,
+            pod_layout: false,
+        });
+        self.layout_class_pub(idx, loc);
+        // ITS `operator()`. `this` is the first parameter, as it is for every
+        // non-static member here, and `const` unless the lambda said
+        // `mutable`.
+        let written = l.ret.as_ref().map(|t| self.resolve(t, loc));
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        let mut defaults: Vec<Option<x::Expr>> = Vec::new();
+        let this = if l.mutable {
+            Ty::Class(idx)
+        } else {
+            Ty::Const(Box::new(Ty::Class(idx)))
+        };
+        params.push(("this".into(), Ty::Ptr(Box::new(this))));
+        defaults.push(None);
+        for (k, p) in l.params.iter().enumerate() {
+            let t = self.resolve(&p.ty, loc).decay();
+            params.push((p.name.clone().unwrap_or_else(|| format!("<p{k}>")), t));
+            defaults.push(p.default.clone());
+        }
+        let fi = self.funcs.len();
+        // A LAMBDA IN AN INLINE FUNCTION IS ITSELF EMITTED BY EVERY UNIT that
+        // reads it, and merged by the linker on the strength of the name
+        // above. One in an ordinary function is emitted once, by this unit.
+        let inline = self.current.map(|i| self.funcs[i].inline).unwrap_or(false);
+        let mut g = ty::Func {
+            name: "operator()".into(),
+            scope: self.path_pub().to_vec(),
+            owner: Some(idx),
+            ret: written.clone().unwrap_or(Ty::Void),
+            params,
+            defaults,
+            variadic: l.variadic,
+            is_static: false,
+            is_virtual: false,
+            is_ctor: false,
+            is_dtor: false,
+            konst: !l.mutable,
+            extern_c: false,
+            inline,
+            body: None,
+            symbol: String::new(),
+            vslot: None,
+            vbase: None,
+            tparams: Vec::new(),
+            targs: Vec::new(),
+            pat_ret: None,
+            pat_params: None,
+            inits: Vec::new(),
+            loc,
+        };
+        g.symbol = Mangler::new(&self.classes).function(&g);
+        self.funcs.push(g);
+        self.classes.list[idx].methods.push(fi);
+        // THE RETURN TYPE, DEDUCED WHERE IT WAS NOT WRITTEN. The mangled name
+        // of an ordinary member function does not carry the return type, so
+        // this needs no second mangle - the ABI writes it only for a
+        // template, which a lambda is not.
+        let ret = match written {
+            Some(t) => t,
+            None => {
+                let t = self.deduce_ret(fi, &l.body);
+                if t.class_of().is_some_and(|c| self.is_closure(c)) {
+                    self.fail(
+                        loc,
+                        "a lambda that returns another lambda is not implemented: the closure \
+                         built while the return type was being deduced is not the one the body \
+                         goes on to build, so the two would be different types with one name",
+                    );
+                    return self.int_val(0, Ty::Int);
+                }
+                t
+            }
+        };
+        self.funcs[fi].ret = ret;
+        // THE BODY IS NOT INSTALLED WHILE A RETURN TYPE IS BEING DEDUCED.
+        // Deduction binds a body speculatively and throws the result away; a
+        // lambda met during it must leave nothing behind to emit, or the unit
+        // carries a function nothing calls - with a name that differs from the
+        // real one only by the counter.
+        if self.deduce.is_none() {
+            self.funcs[fi].body = Some(l.body.clone());
+        }
+        // THE OBJECT: one local, one store per capture, and the local as the
+        // value - the same shape `temp_object` uses for `C(1)`.
+        let t = Ty::Class(idx);
+        let slot = self.add_local("<closure>", &t, false);
+        let place = self.local_place(slot);
+        let mut pre: Vec<c::Stmt> = Vec::new();
+        for (k, (n, by_ref, _)) in want.iter().enumerate() {
+            let src = self.local_place(from[k]);
+            if *by_ref {
+                // A REFERENCE MEMBER'S SLOT TAKES AN ADDRESS, and writing
+                // through `field_place` instead would store it through an
+                // uninitialised pointer - G-51's worse half, in a new place.
+                let Some(dst) = self.ref_field_slot_place(place.clone(), idx, n) else {
+                    self.fail(loc, format!("the capture `{n}` has no member"));
+                    return self.int_val(0, Ty::Int);
+                };
+                let a = self.addr_of(src);
+                let st = self.assign_to(dst, a, loc);
+                pre.extend(st);
+                continue;
+            }
+            let Some(dst) = self.field_place(place.clone(), idx, n) else {
+                self.fail(loc, format!("the capture `{n}` has no member"));
+                return self.int_val(0, Ty::Int);
+            };
+            let st = self.assign_to(dst, src, loc);
+            pre.extend(st);
+        }
+        if pre.is_empty() {
+            return place;
+        }
+        let cty = place.e.ty;
+        Val {
+            e: c::Expr {
+                kind: c::ExprKind::StmtExpr(pre, Box::new(place.e)),
+                ty: cty,
+                loc,
+            },
+            ty: t,
+        }
+    }
+
+    /// THE CLASS WHOSE SUBOBJECT HOLDS THE VTABLE POINTER `ci` USES.
+    ///
+    /// It is the deepest POLYMORPHIC class in `ci`'s primary chain: that one
+    /// introduced the pointer, every class derived from it shares it, and the
+    /// ABI puts it at offset zero so the address is the object's own.
+    ///
+    /// It used to be the last class in `chain(ci)` - the most-base class,
+    /// polymorphic or not. That is the same class whenever every base is
+    /// polymorphic, which was every case a single-inheritance compiler could
+    /// build; `struct D : Plain { virtual void f(); }` is the first shape
+    /// where it differs, and there the pointer was read out of `Plain`'s
+    /// first member. A virtual call then jumped to whatever integer the
+    /// program had put there, which is a segmentation fault at the best and
+    /// an arbitrary jump at the worst.
+    pub(crate) fn vptr_owner(&self, ci: usize) -> usize {
+        self.classes
+            .primary_chain(ci)
+            .into_iter()
+            .filter(|c| self.classes.is_polymorphic(*c))
+            .next_back()
+            .unwrap_or(ci)
+    }
+
+    /// A CAPTURE-LESS CLOSURE AS A PLAIN FUNCTION POINTER.
+    ///
+    /// `int (*fp)(int) = [](int a) { return a + 1; };` is legal C++ and it is
+    /// how a lambda reaches a C callback - `qsort`, a signal handler, a
+    /// window procedure. The language allows it only for a lambda that
+    /// captures nothing, and the reason is visible in the lowering: the
+    /// closure's `operator()` takes `this` first, and a plain function
+    /// pointer has nowhere to put it. With no captures there is nothing in
+    /// the closure to read, so a small function that calls the operator with
+    /// a null `this` has exactly the right signature and exactly the right
+    /// behaviour. That is what the ABI's own `_FUN` member does, and this
+    /// writes the same thing under a name derived from the operator's.
+    ///
+    /// `None` where the signature does not line up, so `coerce` falls through
+    /// to its ordinary refusal and the reader is told which types did not
+    /// match rather than handed a pointer to the wrong function.
+    fn closure_as_fn_ptr(&mut self, ci: usize, to: &Ty, loc: Loc) -> Option<Val> {
+        let op = self
+            .classes
+            .list[ci]
+            .methods
+            .iter()
+            .copied()
+            .find(|m| self.funcs[*m].name == "operator()")?;
+        if !self.classes.list[ci].fields.is_empty() {
+            return None;
+        }
+        let want = to.target()?.as_func()?.clone();
+        let f = self.funcs[op].clone();
+        let have: Vec<Ty> = f.params.iter().skip(1).map(|p| p.1.clone()).collect();
+        if want.params.len() != have.len() {
+            return None;
+        }
+        if want.ret.bare() != f.ret.bare() {
+            return None;
+        }
+        if want
+            .params
+            .iter()
+            .zip(&have)
+            .any(|(a, b)| a.bare() != b.bare())
+        {
+            return None;
+        }
+        let sym = format!("{}_FUN", f.symbol);
+        // ONCE PER CLOSURE, however many times the conversion is written.
+        if !self.unit.functions.iter().any(|g| g.name == sym) {
+            let saved_locals = std::mem::take(&mut self.locals);
+            let saved_refs = std::mem::take(&mut self.refs);
+            let saved_ty = std::mem::take(&mut self.local_ty);
+            let mut cparams: Vec<c::Param> = Vec::new();
+            let this_ty = f.params[0].1.clone();
+            let this_cty = self.to_c(&this_ty, loc);
+            let mut args = vec![c::Expr {
+                kind: c::ExprKind::Cast(Box::new(c::Expr {
+                    kind: c::ExprKind::Int(0),
+                    ty: this_cty,
+                    loc,
+                })),
+                ty: this_cty,
+                loc,
+            }];
+            for (name, t) in f.params.iter().skip(1) {
+                let slot = self.add_local(name, t, true);
+                let cty = self.to_c(t, loc);
+                cparams.push(c::Param { name: Some(name.clone()), ty: cty });
+                let p = c::Expr { kind: c::ExprKind::Local(slot), ty: cty, loc };
+                args.push(c::Expr { kind: c::ExprKind::Load(Box::new(p)), ty: cty, loc });
+            }
+            let ret = self.to_c(&f.ret, loc);
+            let cty = self.types.add(c::TyKind::Func(c::FuncTy {
+                ret,
+                params: cparams,
+                variadic: false,
+                has_proto: true,
+            }));
+            let fty = self.fn_c_type_of(op);
+            let pty = self.types.ptr(fty);
+            let g = c::Expr { kind: c::ExprKind::Global(f.symbol.clone()), ty: fty, loc };
+            let callee = c::Expr { kind: c::ExprKind::Addr(Box::new(g)), ty: pty, loc };
+            let call = c::Expr {
+                kind: c::ExprKind::Call(Box::new(callee), args),
+                ty: ret,
+                loc,
+            };
+            let body = if matches!(f.ret, Ty::Void) {
+                vec![c::Stmt::Expr(call), c::Stmt::Return(None)]
+            } else {
+                vec![c::Stmt::Return(Some(call))]
+            };
+            let nparams = self.locals.len();
+            self.unit.functions.push(c::Function {
+            // THE C++ FRONT END RECORDS NO DECLARATION SITE FOR A LOCAL,
+            // so this is empty and the debug information for a C++ unit
+            // describes its functions and not their variables. Named in
+            // G-36's entry rather than filled with the function's own line,
+            // which would point every local at the signature.
+            declared_at: Vec::new(),
+                is_comdat: true,
+                aliases: Vec::new(),
+                name: sym.clone(),
+                ty: cty,
+                locals: std::mem::take(&mut self.locals),
+                params: nparams,
+                body,
+                is_static: false,
+                stack_size: 0,
+                loc,
+                mentions: Vec::new(),
+                from_header: false,
+            });
+            self.unit.mentions.push(sym.clone());
+            self.locals = saved_locals;
+            self.refs = saved_refs;
+            self.local_ty = saved_ty;
+        }
+        let cty = self.to_c(to, loc);
+        let fty = self.fn_c_type_of(op);
+        let g = c::Expr { kind: c::ExprKind::Global(sym), ty: fty, loc };
+        let addr = c::Expr { kind: c::ExprKind::Addr(Box::new(g)), ty: cty, loc };
+        Some(Val { e: addr, ty: to.clone() })
+    }
+
+    /// Whether a class is one of this module's own closure types.
+    pub(crate) fn is_closure(&self, ci: usize) -> bool {
+        self.classes.list[ci].name.starts_with("__lambda_")
+    }
+
+    /// THE TYPE OF A LAMBDA'S FIRST `return`, FOUND BY BINDING THE BODY.
+    ///
+    /// There is no way around binding it. `return x + a;` has a type only
+    /// once `x` is known to be a member of the closure and `a` a parameter,
+    /// and that is what binding does - so the body is bound here, the type is
+    /// taken, and everything the binding touched is put back. The real pass
+    /// over the same body happens later, in `define_all`, with the return type
+    /// now known.
+    ///
+    /// WHAT IS SAVED AND RESTORED IS EVERY PIECE OF PER-FUNCTION STATE, and
+    /// the list is exactly `define`'s: the locals, which function is being
+    /// bound, the scopes, the pending destructors, the open switches and
+    /// loops. What is NOT restored is the type arena and the class and
+    /// function tables, because a body may legitimately instantiate a
+    /// template and the instantiation is wanted either way. Errors ARE rolled
+    /// back: a body that fails to bind here will fail again in the real pass,
+    /// and reporting it twice would make one mistake look like two.
+    fn deduce_ret(&mut self, fi: usize, body: &[x::Stmt]) -> Ty {
+        let locals = std::mem::take(&mut self.locals);
+        let refs = std::mem::take(&mut self.refs);
+        let local_ty = std::mem::take(&mut self.local_ty);
+        let scopes = std::mem::take(&mut self.scopes);
+        let dtors = std::mem::take(&mut self.dtors);
+        let cases = std::mem::take(&mut self.cases);
+        let default = std::mem::take(&mut self.default);
+        let marks = std::mem::take(&mut self.loop_marks);
+        let current = self.current;
+        let labels = self.labels;
+        let was = self.deduce.take();
+        let errs = self.errors.len();
+
+        self.scopes.push(std::collections::BTreeMap::new());
+        self.deduce = Some(None);
+        self.set_current(fi);
+        self.push();
+        let f = self.funcs[fi].clone();
+        if let Some(ci) = f.owner {
+            self.open_class_scope(ci);
+            self.open_class(ci);
+        }
+        for (name, t) in &f.params {
+            let slot = self.add_local(name, t, true);
+            self.declare_name(name, Sym::Local(slot));
+        }
+        for st in body {
+            let _ = self.stmt(st);
+        }
+        // NO `return` AT ALL IS `void`, and that is the language's rule
+        // rather than a fallback: `[]{ }` is a lambda returning void.
+        let got = self.deduce.take().flatten().unwrap_or(Ty::Void);
+
+        self.locals = locals;
+        self.refs = refs;
+        self.local_ty = local_ty;
+        self.scopes = scopes;
+        self.dtors = dtors;
+        self.cases = cases;
+        self.default = default;
+        self.loop_marks = marks;
+        self.current = current;
+        self.labels = labels;
+        self.deduce = was;
+        self.errors.truncate(errs);
+        got
     }
 
     fn new_expr(
@@ -2035,6 +2792,37 @@ impl<'a> Lower<'a> {
                         },
                         ty: inner,
                     };
+                    // A VIRTUAL DESTRUCTOR IS CALLED THROUGH ITS DELETING
+                    // SLOT, and that slot frees the storage itself.
+                    //
+                    // Running the destructor and then freeing THE POINTER WE
+                    // HOLD is right only while every subobject shares the
+                    // object's address. `delete b`, where `b` points at a
+                    // second base, holds an address partway into the object -
+                    // so the free was handed a pointer the allocator never
+                    // returned, and glibc aborted with `free(): invalid
+                    // pointer`. The ABI's deleting destructor exists for
+                    // exactly this: it is reached through the same table the
+                    // caller can see, and the thunk in that slot moves `this`
+                    // back to the top of the object before freeing it.
+                    if self.funcs[d].is_virtual && !array {
+                        let call = self.delete_through_vtable(d, obj, loc);
+                        return Val {
+                            e: c::Expr {
+                                kind: c::ExprKind::StmtExpr(
+                                    vec![c::Stmt::Expr(call.e)],
+                                    Box::new(c::Expr {
+                                        kind: c::ExprKind::Int(0),
+                                        ty: c::VOID,
+                                        loc,
+                                    }),
+                                ),
+                                ty: c::VOID,
+                                loc,
+                            },
+                            ty: Ty::Void,
+                        };
+                    }
                     let call = self.call_method(d, obj, Vec::new(), loc);
                     sts.push(c::Stmt::Expr(call.e));
                 }
@@ -2048,6 +2836,56 @@ impl<'a> Lower<'a> {
         Val {
             e: c::Expr {
                 kind: c::ExprKind::StmtExpr(sts, Box::new(zero)),
+                ty: c::VOID,
+                loc,
+            },
+            ty: Ty::Void,
+        }
+    }
+
+    /// THE DELETING DESTRUCTOR, THROUGH THE VTABLE: slot `vslot + 1`, which
+    /// `assign_vslots` reserved beside the complete-object one.
+    ///
+    /// It takes the receiver and returns nothing, and it is the one call in
+    /// this compiler that both destroys and frees - so nothing follows it.
+    fn delete_through_vtable(&mut self, d: usize, obj: Val, loc: Loc) -> Val {
+        let f = self.funcs[d].clone();
+        let ci = f.owner.expect("a destructor is a member");
+        let slot = f.vslot.expect("a virtual destructor has a slot") + 1;
+        let holder = f.vbase.unwrap_or(ci);
+        let root = self.vptr_owner(holder);
+        let obj_ci = obj.ty.class_of().unwrap_or(ci);
+        let rootp = self.base_place(obj.clone(), obj_ci, root);
+        let recv = self.base_place(obj, obj_ci, root);
+        let this = self.addr_of(recv);
+        let vp = self.types.ptr(c::VOID);
+        let vpp = self.types.ptr(vp);
+        let vptr_place = c::Expr {
+            kind: c::ExprKind::Member(Box::new(rootp.e), 0),
+            ty: vpp,
+            loc,
+        };
+        let table = c::Expr { kind: c::ExprKind::Load(Box::new(vptr_place)), ty: vpp, loc };
+        let long = self.types.long_t();
+        let off = c::Expr { kind: c::ExprKind::Int(8 * slot as i64), ty: long, loc };
+        let at = c::Expr {
+            kind: c::ExprKind::Bin(c::BinOp::Add, Box::new(table), Box::new(off)),
+            ty: vpp,
+            loc,
+        };
+        let cell = c::Expr { kind: c::ExprKind::Deref(Box::new(at)), ty: vp, loc };
+        let raw = c::Expr { kind: c::ExprKind::Load(Box::new(cell)), ty: vp, loc };
+        let fr = self.types.add(c::TyKind::Func(c::FuncTy {
+            ret: c::VOID,
+            params: vec![c::Param { name: None, ty: this.e.ty }],
+            variadic: false,
+            has_proto: true,
+        }));
+        let frp = self.types.ptr(fr);
+        let callee = c::Expr { kind: c::ExprKind::Cast(Box::new(raw)), ty: frp, loc };
+        Val {
+            e: c::Expr {
+                kind: c::ExprKind::Call(Box::new(callee), vec![this.e]),
                 ty: c::VOID,
                 loc,
             },
@@ -2232,4 +3070,227 @@ fn is_place(k: &c::ExprKind) -> bool {
             | c::ExprKind::Deref(_)
             | c::ExprKind::Member(..)
     )
+}
+
+/// EVERY UNQUALIFIED NAME A STATEMENT WRITES, first use first, no repeats.
+///
+/// What a capture default captures is decided from this: `[&]` holds whatever
+/// the body names and the enclosing function owns, so the names come from the
+/// syntax and the ownership from the symbol table. A QUALIFIED name - `C::k`,
+/// `std::cout` - is left out, because nothing qualified is a local variable
+/// and a default capture never reaches one.
+fn names_in_stmt(s: &x::Stmt, out: &mut Vec<String>) {
+    match s {
+        x::Stmt::Expr(e) => names_in_expr(e, out),
+        x::Stmt::DoWhile { body, cond } => {
+            names_in_stmt(body, out);
+            names_in_expr(cond, out);
+        }
+        x::Stmt::Local { init, ty, .. } => {
+            names_in_type(ty, out);
+            match init {
+                Some(x::Init::Eq(e)) => names_in_expr(e, out),
+                Some(x::Init::Paren(v)) | Some(x::Init::Brace(v)) => {
+                    for e in v {
+                        names_in_expr(e, out);
+                    }
+                }
+                None => {}
+            }
+        }
+        x::Stmt::Return(e) => {
+            if let Some(e) = e {
+                names_in_expr(e, out);
+            }
+        }
+        x::Stmt::If { cond, then, other } => {
+            names_in_stmt(cond, out);
+            names_in_stmt(then, out);
+            if let Some(o) = other {
+                names_in_stmt(o, out);
+            }
+        }
+        x::Stmt::While { cond, body } => {
+            names_in_stmt(cond, out);
+            names_in_stmt(body, out);
+        }
+        x::Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init {
+                names_in_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                names_in_expr(c, out);
+            }
+            if let Some(st) = step {
+                names_in_expr(st, out);
+            }
+            names_in_stmt(body, out);
+        }
+        x::Stmt::RangeFor { over, body, ty, .. } => {
+            names_in_type(ty, out);
+            names_in_expr(over, out);
+            names_in_stmt(body, out);
+        }
+        x::Stmt::Switch { on, body } => {
+            names_in_expr(on, out);
+            names_in_stmt(body, out);
+        }
+        x::Stmt::Case(e, body) => {
+            if let Some(e) = e {
+                names_in_expr(e, out);
+            }
+            names_in_stmt(body, out);
+        }
+        x::Stmt::Block(v) | x::Stmt::Decls(v) => {
+            for st in v {
+                names_in_stmt(st, out);
+            }
+        }
+        x::Stmt::Label(_, body) => names_in_stmt(body, out),
+        x::Stmt::Try { body, catches } => {
+            for st in body {
+                names_in_stmt(st, out);
+            }
+            for c in catches {
+                for st in &c.body {
+                    names_in_stmt(st, out);
+                }
+            }
+        }
+        x::Stmt::Break | x::Stmt::Continue | x::Stmt::Goto(_) | x::Stmt::Empty
+        | x::Stmt::Deferred(..) => {}
+    }
+}
+
+/// A TYPE CAN NAME A VARIABLE TOO: `decltype(n)` and `int a[n]` both do, and a
+/// capture default that missed them would leave the body naming something the
+/// closure does not hold.
+fn names_in_type(t: &x::TypeExpr, out: &mut Vec<String>) {
+    match t {
+        x::TypeExpr::Ptr(i)
+        | x::TypeExpr::Ref(i)
+        | x::TypeExpr::RvalueRef(i)
+        | x::TypeExpr::Const(i)
+        | x::TypeExpr::Volatile(i) => names_in_type(i, out),
+        x::TypeExpr::Array(i, n) => {
+            names_in_type(i, out);
+            if let Some(n) = n {
+                names_in_expr(n, out);
+            }
+        }
+        x::TypeExpr::DeclType(e) | x::TypeExpr::Value(e) => names_in_expr(e, out),
+        x::TypeExpr::Func { ret, params, .. } => {
+            names_in_type(ret, out);
+            for p in params {
+                names_in_type(p, out);
+            }
+        }
+        x::TypeExpr::Path(steps) => {
+            for st in steps {
+                for a in &st.args {
+                    names_in_type(a, out);
+                }
+            }
+        }
+        x::TypeExpr::Builtin(_) | x::TypeExpr::Auto => {}
+    }
+}
+
+fn names_in_expr(e: &x::Expr, out: &mut Vec<String>) {
+    match &e.kind {
+        x::ExprKind::Name(steps) => {
+            if steps.len() == 1 && !out.contains(&steps[0].name) {
+                out.push(steps[0].name.clone());
+            }
+            for st in steps {
+                for a in &st.args {
+                    names_in_type(a, out);
+                }
+            }
+        }
+        x::ExprKind::Paren(i)
+        | x::ExprKind::Unary(_, i)
+        | x::ExprKind::PostIncDec(_, i)
+        | x::ExprKind::SizeofExpr(i)
+        | x::ExprKind::Delete { of: i, .. } => names_in_expr(i, out),
+        x::ExprKind::Binary(_, a, b)
+        | x::ExprKind::Assign(_, a, b)
+        | x::ExprKind::Comma(a, b)
+        | x::ExprKind::Index(a, b) => {
+            names_in_expr(a, out);
+            names_in_expr(b, out);
+        }
+        x::ExprKind::Cond(a, b, c) => {
+            names_in_expr(a, out);
+            names_in_expr(b, out);
+            names_in_expr(c, out);
+        }
+        x::ExprKind::Call(f, args) => {
+            names_in_expr(f, out);
+            for a in args {
+                names_in_expr(a, out);
+            }
+        }
+        x::ExprKind::Member { of, args, .. } => {
+            names_in_expr(of, out);
+            for a in args {
+                names_in_type(a, out);
+            }
+        }
+        x::ExprKind::Cast(t, i) | x::ExprKind::Reinterpret(t, i) => {
+            names_in_type(t, out);
+            names_in_expr(i, out);
+        }
+        x::ExprKind::SizeofType(t) => names_in_type(t, out),
+        x::ExprKind::New { ty, args, count, place } => {
+            names_in_type(ty, out);
+            for a in args {
+                names_in_expr(a, out);
+            }
+            if let Some(c) = count {
+                names_in_expr(c, out);
+            }
+            if let Some(p) = place {
+                names_in_expr(p, out);
+            }
+        }
+        x::ExprKind::Braced(v) => {
+            for i in v {
+                names_in_expr(i, out);
+            }
+        }
+        x::ExprKind::Throw(i) => {
+            if let Some(i) = i {
+                names_in_expr(i, out);
+            }
+        }
+        // A NESTED LAMBDA'S BODY COUNTS. `[&]{ return [&]{ return n; }(); }`
+        // captures `n` in the outer lambda too, because the inner one can
+        // only reach it through the outer closure's member.
+        x::ExprKind::Lambda(l) => {
+            for st in &l.body {
+                names_in_stmt(st, out);
+            }
+            for p in &l.params {
+                names_in_type(&p.ty, out);
+            }
+            if let Some(r) = &l.ret {
+                names_in_type(r, out);
+            }
+            for c in &l.captures {
+                if !c.is_this && !out.contains(&c.name) {
+                    out.push(c.name.clone());
+                }
+            }
+        }
+        x::ExprKind::Int(_)
+        | x::ExprKind::IntSuffixed(..)
+        | x::ExprKind::UInt(_)
+        | x::ExprKind::Float(..)
+        | x::ExprKind::Str(_)
+        | x::ExprKind::Char(_)
+        | x::ExprKind::Bool(_)
+        | x::ExprKind::NullPtr
+        | x::ExprKind::This => {}
+    }
 }

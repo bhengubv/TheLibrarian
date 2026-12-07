@@ -1195,7 +1195,7 @@ const OWN_PARSE_RULES: &str = "own-parse-v2-publish-rows-macros-tested-bodies";
 /// different compilation with different rules, so if that is ever wanted it
 /// has to be asked for rather than inferred - and it would be a fact in the
 /// key, not a quiet switch.
-fn is_cxx(source: &Path) -> bool {
+pub fn is_cxx(source: &Path) -> bool {
     matches!(
         source
             .extension()
@@ -1236,6 +1236,83 @@ pub struct Ours {
 }
 
 impl Ours {
+    /// THE SYSTEM INCLUDE PATH, ASKED OF THE TOOLCHAIN STANDING NEXT TO US.
+    ///
+    /// `--key-isystem` exists because this path is a fact in the key and a
+    /// guessed `/usr/include` is a wrong fact in every key - `src/cc/sysinclude.sh`
+    /// says that at length, and none of it has changed. What changed is the
+    /// default route: G-24 wired own-parse, which needs this path, and a default
+    /// that refuses every plain `build-c` until the caller runs a shell script
+    /// and pastes its output back is a default in name only.
+    ///
+    /// So the path is MEASURED rather than guessed, by the one thing that knows
+    /// it: `<cc> -E -Wp,-v -x c -`, the same question `src/cc/sysinclude.sh`
+    /// asks, put to the toolchain named after `--` on this very command line.
+    /// Asking the compiler that will do the work is not ambient state - it is
+    /// the compiler's own answer about itself, and it goes into the key exactly
+    /// as a declared one would.
+    ///
+    /// Reading stdin (`-`) rather than `/dev/null`, because this call may cross
+    /// a Windows/distro boundary through a `.cmd` shim and a path there needs
+    /// translating while a dash does not. Stdin is closed, so the compiler sees
+    /// an empty translation unit.
+    ///
+    /// Returns an empty list when there is nothing to be had - an MSVC driver,
+    /// a toolchain that is not there, output in a shape this does not know. The
+    /// caller then refuses, with the message it always had.
+    pub fn asked_of(cc: &str, cxx: bool) -> Vec<PathBuf> {
+        let out = match std::process::Command::new(cc)
+            .args(["-E", "-Wp,-v", "-x", if cxx { "c++" } else { "c" }, "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        };
+        // The list is on stderr whether or not the compile succeeded, and this
+        // one does succeed: an empty unit is a legal one.
+        let text = String::from_utf8_lossy(&out.stderr);
+        let mut dirs = Vec::new();
+        let mut inside = false;
+        let root = crate::elf::declared_root();
+        for line in text.lines() {
+            if line.contains("#include <...> search starts here") {
+                inside = true;
+                continue;
+            }
+            if line.contains("End of search list") {
+                break;
+            }
+            if !inside {
+                continue;
+            }
+            // Indented one space by gcc and clang both. A line that is not
+            // indented is not a directory, and taking it would put a sentence
+            // in the key.
+            if !line.starts_with(' ') {
+                continue;
+            }
+            // UNDER A DECLARED ROOT IF THIS HOST DOES NOT HAVE IT AS WRITTEN,
+            // which is the one shape this question comes in here: the compiler
+            // answering is gcc in the distro, naming `/usr/include`, and the
+            // binary reading the answer is a Windows one that has no such
+            // directory. `crate::elf::rooted` is the existing answer to exactly
+            // that - as written always wins, so a host that really has the path
+            // is untouched - and `LIBRARIAN_ROOT` is already set by
+            // `tools/librarian-via-windows.sh` for the linker's sake.
+            let raw = PathBuf::from(line.trim());
+            let d = crate::elf::rooted(&raw, root.as_deref());
+            // Only directories that are there. gcc names a few that are not
+            // (a `-fixed` directory it did not install), and a path that
+            // cannot be read changes no compilation.
+            if d.is_dir() {
+                dirs.push(d);
+            }
+        }
+        dirs
+    }
     /// The driver arguments these facts amount to.
     fn args(&self) -> Vec<String> {
         let mut out = Vec::new();

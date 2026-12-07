@@ -1020,6 +1020,7 @@ mod tests {
             name: "C".into(),
             scope: Vec::new(),
             bases: Vec::new(),
+            base_slots: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             parent: None,
@@ -1029,12 +1030,16 @@ mod tests {
             tparams: Vec::new(),
             template: None,
             vslots: Vec::new(),
+            secondary: Vec::new(),
             record: None,
+            as_base: None,
+            pod_layout: false,
         });
         c.list.push(Class {
             name: "Box".into(),
             scope: vec!["ns".into()],
             bases: Vec::new(),
+            base_slots: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             parent: None,
@@ -1044,7 +1049,10 @@ mod tests {
             tparams: vec![TParamTy { name: "T".into(), ty: None }],
             template: Some("Box".into()),
             vslots: Vec::new(),
+            secondary: Vec::new(),
             record: None,
+            as_base: None,
+            pod_layout: false,
         });
         c.enums.push(EnumDef {
             name: "Colour".into(),
@@ -1073,6 +1081,7 @@ mod tests {
             body: None,
             symbol: String::new(),
             vslot: None,
+            vbase: None,
             tparams: Vec::new(),
             targs: Vec::new(),
             pat_ret: None,

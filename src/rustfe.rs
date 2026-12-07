@@ -50,17 +50,63 @@ use crate::tokens::{describe, Token};
 /// lexer stopped on it before the parser saw anything. The brackets come with
 /// it - an attribute is `#[...]` and there is nothing else in this subset that
 /// indexes.
-pub const PUNCT: &str = "{}();!+-*/%,.:=&#[]<|";
+/// `>` IS THE SECOND HALF OF `->`, which is how Rust writes a return type.
+/// G-10 of the register stopped here: the lexer refused `>` on line 1 of
+/// `fn seven() -> i32`, so the row about declarations was answered by a
+/// character.
+/// EVERY CHARACTER THE LANGUAGE HAS, added 2026-12-06, and the reason the set
+/// grew from the handful above. The gap register's rows G-01 to G-07 ask that
+/// each front end READ A REAL FILE out of somebody else's tree, and a real
+/// file uses the whole punctuation of its language on its first few lines: a
+/// generic's angle brackets, a ternary's `?`, a bitwise `^`, a `;` nobody
+/// needed in a four-line test. Each of those stopped a file dead at the
+/// lexer, which is the least informative place to stop.
+///
+/// THIS IS NOT THE GENEROSITY THE MODULE HEADER WARNS ABOUT. Every character
+/// here is this language's own - the set is still per-language, and a `#` is
+/// still Rust's and not Java's. What a PARSER does with a character it has no
+/// production for is refuse it by name, which is a message naming the
+/// construct instead of a message naming a byte.
+pub const PUNCT: &str = "{}()[]+-*/%&|^<>=!:;,.#?@$~";
+
+/// THE ESCAPES Rust HAS, and no others.
+///
+/// Rust's set, which is the SMALLEST of the seven: no `\a`, no `\f`, no `\v`,
+/// no `\e`, no `\U`. `rustc` refuses every one of them, so reading them here
+/// would compile a file that compiles nowhere else - and a lexer generous
+/// across languages is exactly the fault the module header names.
+///
+/// AND A BACKSLASH BEFORE A LINE BREAK IS AN ESCAPE HERE. Rust joins the two
+/// lines and eats the next line's leading whitespace, which is why the
+/// newline is in this string: see the note on it in [`crate::tokens::Dialect`].
+pub const ESCAPES: &str = "nrt\\\"'0xu\n";
 
 /// Turn Rust source into tokens.
 pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    crate::tokens::lex(src, PUNCT)
+    crate::tokens::lex_dialect(
+        src,
+        &crate::tokens::Dialect {
+            punct: PUNCT,
+            escapes: ESCAPES,
+            quotes: crate::tokens::Quotes::Char,
+            comments: crate::tokens::Comments::Slashes,
+            layout: crate::tokens::Layout::Braces,
+        },
+    )
+    .map(|(t, _)| t)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
     Int,
     Str,
+    /// An `f64`.
+    ///
+    /// AND RUST PROMOTES NOTHING, which makes this the strictest of the
+    /// seven: `3 + 3.5` is `cannot add {float} to {integer}` there, so a
+    /// mixed operation is a refusal here rather than a conversion. Java and
+    /// Kotlin both compile the same characters.
+    Float,
 }
 
 /// What a type is called in a message.
@@ -68,6 +114,7 @@ fn name_of(t: Ty) -> &'static str {
     match t {
         Ty::Int => "number",
         Ty::Str => "string",
+        Ty::Float => "f64",
     }
 }
 
@@ -102,6 +149,42 @@ struct Reader<'a> {
     out: Vec<RegOp>,
     /// The next unused label number.
     labels: u32,
+    /// HOW LONG EACH ARRAY IS, by the name bound to it.
+    ///
+    /// The register form carries the length too - that is what makes a
+    /// constant index provable - and this is the front end's copy, which is
+    /// what turns `xs[2]` on an array of two into a message in Rust's terms
+    /// rather than one about virtual registers.
+    arrays: std::collections::BTreeMap<String, usize>,
+    /// WHERE THIS FUNCTION'S FORMAT STRING GOES, which used to be v0 for
+    /// every program here. A function's parameters are v0 upwards - that is
+    /// what the register form's `params` means - so a one-argument function
+    /// whose `println!` wrote v0 would print over its own argument. One
+    /// field, and the collision cannot happen.
+    fmt: Reg,
+    /// Every function this unit declares, with its parameter types and what
+    /// it hands back.
+    ///
+    /// COLLECTED BEFORE ANY BODY IS READ, because Rust puts no constraint on
+    /// the order: `fn main` may call `fn seven` declared below it, and the
+    /// probe program for G-10 is written the other way round. A one-pass
+    /// parser would be inventing a rule the language has not got.
+    funcs: std::collections::BTreeMap<String, (Vec<Ty>, Ty)>,
+}
+
+/// The type a Rust type name means here, or nothing for one outside the set.
+///
+/// THREE NAMES AND EVERY OTHER REFUSED BY NAME. `u8`, `usize`, `f32`, `&str`
+/// and the rest are real types with real rules - a width, a sign, a borrow -
+/// and this form has three kinds. Reading `-> u8` as `-> i32` would compile a
+/// function whose result wraps at 256 in Rust and does not here.
+fn type_named(w: &str) -> Option<Ty> {
+    match w {
+        "i32" => Some(Ty::Int),
+        "f64" => Some(Ty::Float),
+        "String" => Some(Ty::Str),
+        _ => None,
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -138,6 +221,103 @@ impl<'a> Reader<'a> {
         Ok(r)
     }
 
+    /// The constant inside `[...]`, checked against the array's length.
+    ///
+    /// A LITERAL AND NOT AN EXPRESSION. See
+    /// [`crate::lowering::RegOp::Index`]: this form has no bounds check to
+    /// emit and nothing to panic with, so an index it cannot prove is inside
+    /// the array is refused where it is written. Rust itself panics with a
+    /// message naming the length; that machinery is a runtime this compiler
+    /// does not link.
+    fn index(&mut self, name: &str) -> Result<usize, String> {
+        let at = match self.peek().cloned() {
+            Some(Token::Int(v)) if v >= 0 => {
+                self.at += 1;
+                v as usize
+            }
+            other => {
+                return Err(format!(
+                    "`{name}[` wants a number this compiler can read now, and found {}. \
+Rust checks an index at run time and panics with the length; this form has \
+no panic to reach, so the index has to be one that can be checked here",
+                    crate::tokens::describe(other.as_ref())
+                ))
+            }
+        };
+        let len = *self.arrays.get(name).ok_or_else(|| {
+            format!("`{name}` is indexed and is not an array this program bound")
+        })?;
+        if at >= len {
+            return Err(format!(
+                "`{name}[{at}]` and `{name}` holds {len}. Rust refuses this one \
+at compile time too, for an array whose length it knows"
+            ));
+        }
+        Ok(at)
+    }
+
+    /// `[3, 4]` - the elements into a run of registers, then their address.
+    ///
+    /// THE RUN IS RESERVED BEFORE THE ELEMENTS ARE READ, so an element whose
+    /// expression needs registers of its own gets them above the array rather
+    /// than inside it. Each element is then MOVED into its slot, which is one
+    /// instruction more than writing it there directly and the only way that
+    /// does not depend on what an element's expression happens to allocate.
+    fn array_literal(&mut self, name: &str) -> Result<(Reg, usize), String> {
+        self.punct('[')?;
+        // HOW MANY, COUNTED OFF THE TOKENS FIRST, because the run has to be
+        // reserved before the first element is read and its length is what
+        // says how big the run is.
+        let len = {
+            let mut i = self.at;
+            let mut depth = 0usize;
+            let mut n = 1usize;
+            let mut empty = true;
+            loop {
+                match self.t.get(i) {
+                    Some(Token::Punct('[')) => depth += 1,
+                    Some(Token::Punct(']')) if depth == 0 => break,
+                    Some(Token::Punct(']')) => depth -= 1,
+                    Some(Token::Punct(',')) if depth == 0 => n += 1,
+                    None => return Err(format!("`{name}`'s literal has no closing `]`")),
+                    _ => {}
+                }
+                empty = false;
+                i += 1;
+            }
+            if empty {
+                return Err(format!(
+                    "`let {name} = [];`. Rust cannot infer the element type of \
+an empty array either, and this form has no length to give it"
+                ));
+            }
+            n
+        };
+        let base = self.next;
+        for _ in 0..len {
+            self.fresh()?;
+        }
+        for k in 0..len {
+            if k > 0 {
+                self.punct(',')?;
+            }
+            let (src, ty) = self.expr()?;
+            if ty != Ty::Int {
+                return Err(format!(
+                    "`{name}`'s literal holds {}. This form has an array of \
+numbers and no other",
+                    name_of(ty)
+                ));
+            }
+            let dst = base + k as Reg;
+            self.ops.push(RegOp::Move { dst, src });
+        }
+        self.punct(']')?;
+        let dst = self.fresh()?;
+        self.ops.push(RegOp::Array { dst, base, len });
+        Ok((dst, len))
+    }
+
     /// The next unused label number.
     fn label(&mut self) -> u32 {
         let n = self.labels;
@@ -153,15 +333,100 @@ impl<'a> Reader<'a> {
                 self.ops.push(RegOp::Int { dst, value });
                 Ok((dst, Ty::Int))
             }
+            Some(Token::Float(value)) => {
+                self.at += 1;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Float { dst, value });
+                Ok((dst, Ty::Float))
+            }
             Some(Token::Str(text)) => {
                 self.at += 1;
                 let dst = self.fresh()?;
                 self.ops.push(RegOp::Str { dst, text });
                 Ok((dst, Ty::Str))
             }
+            // `xs[0]`, BEFORE THE PLAIN BINDING ARM: an array's name is in
+            // `vars` as well, holding the register with its ADDRESS, and
+            // reading it as a plain binding would hand an address to the
+            // arithmetic.
+            Some(Token::Word(w))
+                if self.arrays.contains_key(&w)
+                    && matches!(self.t.get(self.at + 1), Some(Token::Punct('['))) =>
+            {
+                self.at += 2;
+                let at = self.index(&w)?;
+                self.punct(']')?;
+                let base = self.vars[&w].0;
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::Index { dst, base, at });
+                Ok((dst, Ty::Int))
+            }
+            // AN ARRAY WITH NOTHING AFTER IT. Rust would print it with `{:?}`
+            // and compare two with `==`; this form has no operation over a
+            // whole array, so it says so here rather than handing an address
+            // to something that wants a number.
+            Some(Token::Word(w)) if self.arrays.contains_key(&w) => Err(format!(
+                "`{w}` is an array and this subset has nothing that takes a whole one - no \
+`len()`, no slice, no `{{:?}}`. Index it: `{w}[0]`"
+            )),
             Some(Token::Word(w)) if self.vars.contains_key(&w) => {
                 self.at += 1;
                 Ok(self.vars[&w])
+            }
+            // A CALL ON A FUNCTION THIS UNIT DECLARES.
+            //
+            // THE ARGUMENTS ARE CHECKED AGAINST THE DECLARATION HERE, by
+            // count and by type, because this is where both are known. The
+            // register form checks the count again when it checks the unit -
+            // which is not a duplicate: that check is about what an encoder
+            // can be asked to emit, and this one is about what the language
+            // accepts, and it is the one that can name the parameter.
+            Some(Token::Word(w)) if self.funcs.contains_key(&w) => {
+                self.at += 1;
+                let (want, ret) = self.funcs[&w].clone();
+                self.punct('(')?;
+                let mut args = Vec::new();
+                while !matches!(self.peek(), Some(Token::Punct(')'))) {
+                    if !args.is_empty() {
+                        self.punct(',')?;
+                    }
+                    let (r, ty) = self.expr()?;
+                    let at = args.len();
+                    match want.get(at) {
+                        Some(k) if *k == ty => {}
+                        Some(k) => {
+                            return Err(format!(
+                                "`{w}`'s argument {} is {} and the declaration \
+says {}",
+                                at + 1,
+                                name_of(ty),
+                                name_of(*k)
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "`{w}` takes {} argument(s) and is given more",
+                                want.len()
+                            ))
+                        }
+                    }
+                    args.push(r);
+                }
+                self.punct(')')?;
+                if args.len() != want.len() {
+                    return Err(format!(
+                        "`{w}` takes {} argument(s) and is given {}",
+                        want.len(),
+                        args.len()
+                    ));
+                }
+                let dst = self.fresh()?;
+                self.ops.push(RegOp::CallHere {
+                    dst,
+                    name: w,
+                    args,
+                });
+                Ok((dst, ret))
             }
             Some(Token::Punct('(')) => {
                 self.at += 1;
@@ -188,8 +453,63 @@ impl<'a> Reader<'a> {
     /// TWO FUNCTIONS AND NOT ONE LOOP, because that is what precedence IS. A
     /// single loop over all four operators reads `7 + 5 * 2` as `(7 + 5) * 2`
     /// and gets 24 where Rust gets 17 - and both numbers look like answers.
-    fn term(&mut self) -> Result<(Reg, Ty), String> {
+    /// `EXPR as i32` and `EXPR as f64`, which bind TIGHTER than `*`.
+    ///
+    /// RUST'S OWN PRECEDENCE, and the reason this is a rung of its own rather
+    /// than something `primary` does: `d as i32 * 2` is `(d as i32) * 2`
+    /// there, and a cast that swallowed the multiplication would convert the
+    /// product instead of the operand. Rust's reference puts `as` directly
+    /// above the arithmetic, which is where this sits.
+    ///
+    /// TWO TYPE NAMES ONLY. `as u8`, `as f32`, `as usize` and the rest are
+    /// real casts with real truncation rules and this form has no kind for
+    /// any of them, so each is refused BY NAME - reading `as f32` as `as f64`
+    /// would change the precision of everything after it, which no output of
+    /// these programs would show.
+    fn casts(&mut self) -> Result<(Reg, Ty), String> {
         let (mut a, mut ta) = self.primary()?;
+        while matches!(self.peek(), Some(Token::Word(w)) if w == "as") {
+            self.at += 1;
+            let to = match self.peek().cloned() {
+                Some(Token::Word(w)) if w == "i32" => Ty::Int,
+                Some(Token::Word(w)) if w == "f64" => Ty::Float,
+                other => {
+                    return Err(format!(
+                        "`as` is read before `i32` and `f64` here, and found {}. Every other \
+numeric type has a truncation rule of its own and this form has no kind for it",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            self.at += 1;
+            let dst = self.fresh()?;
+            match (ta, to) {
+                // A CAST TO THE SAME TYPE IS LEGAL RUST AND EMITS A MOVE
+                // RATHER THAN NOTHING, because this form hands a register
+                // back and the caller may write to it.
+                (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => {
+                    self.ops.push(RegOp::Move { dst, src: a })
+                }
+                // `d as i32` TRUNCATES TOWARD ZERO, and Rust goes further
+                // than the instruction does: a value outside `i32` SATURATES
+                // there rather than being undefined, which `cvttsd2si` does
+                // not do - it produces the indefinite integer. Said rather
+                // than hidden; the programs this row compiles are in range.
+                (Ty::Float, Ty::Int) => self.ops.push(RegOp::FloatToInt { dst, src: a }),
+                (Ty::Int, Ty::Float) => self.ops.push(RegOp::IntToFloat { dst, src: a }),
+                (Ty::Str, _) | (_, Ty::Str) => {
+                    return Err("`as` between a string and a number is not a cast Rust has \
+either - a `&str` to a number is `parse()`, which returns a `Result` this subset cannot hold".into())
+                }
+            }
+            a = dst;
+            ta = to;
+        }
+        Ok((a, ta))
+    }
+
+    fn term(&mut self) -> Result<(Reg, Ty), String> {
+        let (mut a, mut ta) = self.casts()?;
         loop {
             let op = match self.peek() {
                 Some(Token::Punct('*')) => '*',
@@ -198,7 +518,24 @@ impl<'a> Reader<'a> {
                 _ => break,
             };
             self.at += 1;
-            let (b, tb) = self.primary()?;
+            let (b, tb) = self.casts()?;
+            // TWO f64 OPERANDS ARE A DOUBLE OPERATION, and one of each is a
+            // refusal rather than a promotion: Rust has no implicit numeric
+            // conversion, so `d * 2` there is an error asking for `2.0`.
+            if ta == Ty::Float && tb == Ty::Float {
+                let dst = self.fresh()?;
+                self.ops.push(match op {
+                    '*' => RegOp::MulF { dst, a, b },
+                    '%' => {
+                        return Err("`%` on two `f64` is `fmod`, a library call rather than an \
+instruction, and this form has no call to it".into())
+                    }
+                    _ => RegOp::DivF { dst, a, b },
+                });
+                a = dst;
+                ta = Ty::Float;
+                continue;
+            }
             self.ints(ta, tb, op)?;
             let dst = self.fresh()?;
             self.ops.push(match op {
@@ -251,6 +588,17 @@ subset cannot make"
             };
             self.at += 1;
             let (b, tb) = self.term()?;
+            if ta == Ty::Float && tb == Ty::Float {
+                let dst = self.fresh()?;
+                self.ops.push(if op == '+' {
+                    RegOp::AddF { dst, a, b }
+                } else {
+                    RegOp::SubF { dst, a, b }
+                });
+                a = dst;
+                ta = Ty::Float;
+                continue;
+            }
             self.ints(ta, tb, op)?;
             let dst = self.fresh()?;
             self.ops.push(if op == '+' {
@@ -630,6 +978,86 @@ either"
         Ok(())
     }
 
+    /// The body of a function that hands a value back.
+    ///
+    /// A TAIL EXPRESSION IS ONE WITH NO SEMICOLON AFTER IT, which is Rust's
+    /// own rule and the whole of what makes `fn seven() -> i32 { 3 + 4 }` a
+    /// function and not an error. It is read by TRYING, and that is not
+    /// laziness: `if c { 1 } else { 0 }` begins a statement and begins an
+    /// expression with the same token, and the thing that tells them apart is
+    /// the `;` that is or is not after the WHOLE of it. So the expression is
+    /// attempted from a saved position and undone if what follows is not the
+    /// closing brace.
+    ///
+    /// `return EXPR;` IS READ TOO, because Rust has it and a programmer uses
+    /// it - and six of the other front ends here have nothing else.
+    fn func_body(&mut self, ret: Ty) -> Result<(), String> {
+        self.punct('{')?;
+        loop {
+            match self.peek() {
+                None => return Err("the program ends inside a function".into()),
+                Some(Token::Punct('}')) => {
+                    return Err(
+                        "a function declaring a result ends without handing one \
+back. Rust refuses that too - `expected i32, found ()`"
+                            .into(),
+                    )
+                }
+                Some(Token::Word(w)) if w == "return" => {
+                    self.at += 1;
+                    self.ops.clear();
+                    let (src, ty) = self.expr()?;
+                    if ty != ret {
+                        return Err(format!(
+                            "this function hands back {} and declares {}",
+                            name_of(ty),
+                            name_of(ret)
+                        ));
+                    }
+                    self.punct(';')?;
+                    self.flush();
+                    self.out.push(RegOp::ReturnValue { src });
+                    self.punct('}')?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let save = (
+                self.at,
+                self.ops.clone(),
+                self.next,
+                self.out.len(),
+                self.labels,
+            );
+            self.ops.clear();
+            if let Ok((src, ty)) = self.expr() {
+                if matches!(self.peek(), Some(Token::Punct('}'))) {
+                    if ty != ret {
+                        return Err(format!(
+                            "this function hands back {} and declares {}",
+                            name_of(ty),
+                            name_of(ret)
+                        ));
+                    }
+                    self.at += 1;
+                    self.flush();
+                    self.out.push(RegOp::ReturnValue { src });
+                    return Ok(());
+                }
+            }
+            // NOT THE TAIL AFTER ALL, so everything the attempt did is put
+            // back: the position, the expression's registers, the label
+            // numbers it took, and anything it had already landed in the
+            // program.
+            self.at = save.0;
+            self.ops = save.1;
+            self.next = save.2;
+            self.out.truncate(save.3);
+            self.labels = save.4;
+            self.statement()?;
+        }
+    }
+
     /// One statement.
     fn statement(&mut self) -> Result<(), String> {
         // AN ATTRIBUTE CAN SIT ON A STATEMENT TOO - `#[allow(unused)] let x =
@@ -770,6 +1198,17 @@ either"
                 let name = self.binding("`let`")?;
                 self.punct('=')?;
                 self.ops.clear();
+                // `let xs = [3, 4];` - READ HERE AND NOT BY `expr`, because
+                // what it produces is a run of registers and an address
+                // rather than one value. See `array_literal`.
+                if matches!(self.peek(), Some(Token::Punct('['))) {
+                    let (dst, len) = self.array_literal(&name)?;
+                    self.punct(';')?;
+                    self.flush();
+                    self.vars.insert(name.clone(), (dst, Ty::Int));
+                    self.arrays.insert(name, len);
+                    return Ok(());
+                }
                 let (src, ty) = self.expr()?;
                 self.punct(';')?;
                 let dst = self.fresh()?;
@@ -1022,6 +1461,21 @@ Rust checks this at compile time and so does this",
             format.push_str(match ty {
                 Ty::Int => "%d",
                 Ty::Str => "%s",
+                Ty::Float => {
+                    return Err("printing a double through `printf` would \
+print the wrong digits. Rust, Swift and Go all format a double by SHORTEST \
+ROUND TRIP - the fewest digits that read back as the same bits, which is why \
+`0.1 + 0.2` prints `0.30000000000000004` and 7.0 prints `7` - and printf has \
+no conversion that does it: `%g` rounds to six significant digits and \
+`%.17g` pads 7.0 out to `7.0000000000000000`. The three runtime front ends \
+get it right because the JVM, CPython and Ark each carry that algorithm; a \
+native binary would need it compiled in. `RegOp::Call` also passes every \
+argument in a general-purpose register and zeroes `%al`, so the SSE half of \
+the System V convention is unwritten too - but the format is the harder half \
+and the reason this is named rather than approximated. Convert first; the \
+conversion is written and runs"
+                        .into())
+                }
             });
             rest = &rest[at + 2..];
         }
@@ -1031,7 +1485,7 @@ Rust checks this at compile time and so does this",
         format.push('\n');
 
         self.out.push(RegOp::Str {
-            dst: 0,
+            dst: self.fmt,
             text: format,
         });
         self.flush();
@@ -1045,68 +1499,288 @@ Rust checks this at compile time and so does this",
     }
 }
 
+/// Every `fn` the file declares, with its parameter types and its result.
+///
+/// A PASS OVER THE TOKENS AND NOT OVER THE SYNTAX TREE, because what it is
+/// for is to exist before the first body is read: Rust puts no constraint on
+/// the order of declarations, and the program G-10 asks for declares the
+/// helper above `main`. Reading signatures as it went would have worked for
+/// that file and refused the other arrangement, which is a rule the language
+/// has not got.
+///
+/// THE DEPTH COUNT IS WHAT MAKES IT A TOP-LEVEL PASS. A `fn` nested inside
+/// another function's body is legal Rust, and this subset has no way to
+/// compile one - so it is left to the parser to refuse rather than collected
+/// here as if it were a sibling.
+fn signatures(t: &[Token]) -> Result<std::collections::BTreeMap<String, (Vec<Ty>, Ty)>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < t.len() {
+        match &t[i] {
+            Token::Punct('{') => depth += 1,
+            Token::Punct('}') => depth -= 1,
+            Token::Word(w) if w == "fn" && depth == 0 => {
+                let name = match t.get(i + 1) {
+                    Some(Token::Word(n)) => n.clone(),
+                    other => {
+                        return Err(format!("`fn` wants a name, found {}", describe(other)))
+                    }
+                };
+                i += 2;
+                if !matches!(t.get(i), Some(Token::Punct('('))) {
+                    return Err(format!(
+                        "`fn {name}` wants `(`, found {}",
+                        describe(t.get(i))
+                    ));
+                }
+                i += 1;
+                let mut params = Vec::new();
+                while !matches!(t.get(i), Some(Token::Punct(')'))) {
+                    if !params.is_empty() {
+                        if !matches!(t.get(i), Some(Token::Punct(','))) {
+                            return Err(format!(
+                                "`fn {name}`'s parameters want `,`, found {}",
+                                describe(t.get(i))
+                            ));
+                        }
+                        i += 1;
+                    }
+                    // `NAME: TYPE`, and the name is the body's business.
+                    if !matches!(t.get(i), Some(Token::Word(_))) {
+                        return Err(format!(
+                            "`fn {name}`'s parameter wants a name, found {}",
+                            describe(t.get(i))
+                        ));
+                    }
+                    i += 1;
+                    if !matches!(t.get(i), Some(Token::Punct(':'))) {
+                        return Err(format!(
+                            "`fn {name}`'s parameter wants `:` and its type, found {}",
+                            describe(t.get(i))
+                        ));
+                    }
+                    i += 1;
+                    let ty = match t.get(i) {
+                        Some(Token::Word(w)) => type_named(w).ok_or_else(|| {
+                            format!(
+                                "`{w}` is not a type this reads. `i32`, `f64` and \
+`String` are, and the rest are refused by name rather than read as the nearest \
+one - a width or a borrow this form has no kind for"
+                            )
+                        })?,
+                        other => {
+                            return Err(format!(
+                                "`fn {name}`'s parameter wants a type, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    params.push(ty);
+                }
+                i += 1;
+                // `-> TYPE`, AND ITS ABSENCE MEANS `()`, which this subset
+                // has no kind for: a function that hands nothing back cannot
+                // be called from an expression, and an expression is the only
+                // place these programs call anything.
+                let ret = if matches!(t.get(i), Some(Token::Punct('-')))
+                    && matches!(t.get(i + 1), Some(Token::Punct('>')))
+                {
+                    i += 2;
+                    let ty = match t.get(i) {
+                        Some(Token::Word(w)) => type_named(w).ok_or_else(|| {
+                            format!("`{w}` is not a type this reads")
+                        })?,
+                        other => {
+                            return Err(format!(
+                                "`fn {name} ->` wants a type, found {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                    i += 1;
+                    ty
+                } else if name == "main" {
+                    // `fn main` HANDS BACK NOTHING AND IS NOT CALLED, so it
+                    // is not in this table at all - the entry point is read
+                    // by `compile` and the type below is never used.
+                    Ty::Int
+                } else {
+                    return Err(format!(
+                        "`fn {name}` declares no result. A function handing \
+nothing back cannot be called from an expression, and an expression is the \
+only place a program in this subset calls anything"
+                    ));
+                };
+                if name != "main" && out.insert(name.clone(), (params, ret)).is_some() {
+                    return Err(format!("`{name}` is declared twice"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Read a Rust program and produce the register form.
+///
+/// ONE `fn main` AND AS MANY OTHER FUNCTIONS AS THE FILE DECLARES, IN ANY
+/// ORDER. What used to be here read `fn main` and nothing else, which is the
+/// whole of what G-10 of the register was about.
 pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     let tokens = lex(src)?;
-    let mut r = Reader {
-        t: &tokens,
-        at: 0,
+    let funcs = signatures(&tokens)?;
+    let mut at = 0usize;
+    let mut entry: Option<Vec<RegOp>> = None;
+    let mut others: Vec<crate::lowering::Func> = Vec::new();
+
+    while at < tokens.len() {
+        let mut r = reader(&tokens, at, &funcs, 0);
+        // THE ATTRIBUTES AT THE TOP OF THE FILE AND ON EACH `fn`, before
+        // anything else is read: `#![allow(...)]` applies to the crate and
+        // `#[allow(...)]` to the item below it, and both are written here.
+        // This is the position G-01 of the register is about - line 1 of
+        // nearly every real `.rs`.
+        r.attributes()?;
+        r.word("fn")?;
+        let name = match r.peek().cloned() {
+            Some(Token::Word(w)) => {
+                r.at += 1;
+                w
+            }
+            other => {
+                return Err(format!(
+                    "`fn` wants a name, found {}",
+                    describe(other.as_ref())
+                ))
+            }
+        };
+        if name == "main" {
+            r.punct('(')?;
+            r.punct(')')?;
+            // ONE STATEMENT AT A TIME UNTIL `main` CLOSES, and a statement
+            // may be a block: `statement` is a method on the reader rather
+            // than this loop's body, because an `if` arm is a list of
+            // statements and one of those can be another `if`.
+            //
+            // THE FORMAT STRING IS REUSED PER STATEMENT. The operations run
+            // in order and each `Call` reads it immediately after the `Str`
+            // that wrote it, so one slot serves every line; `fresh` starts
+            // above it and the argument registers are never reused, which
+            // keeps `check` able to say that nothing reads an unwritten
+            // register.
+            r.punct('{')?;
+            while !matches!(r.peek(), Some(Token::Punct('}'))) {
+                if r.peek().is_none() {
+                    return Err("the program ends inside `main`".into());
+                }
+                r.statement()?;
+            }
+            r.punct('}')?;
+            at = r.at;
+            let mut ops = r.out;
+            if ops.is_empty() {
+                return Err("`main` has no statements, so this program prints \
+nothing and a gate over its output would pass on an empty file"
+                    .into());
+            }
+            ops.push(RegOp::Return { status: 0 });
+            if entry.replace(ops).is_some() {
+                return Err("`main` is declared twice".into());
+            }
+            continue;
+        }
+
+        let (want, ret) = funcs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("`{name}` was not collected by the first pass"))?;
+        // THE PARAMETERS ARE THE LOWEST REGISTERS, IN ORDER, which is what
+        // the register form's `params` means: the caller writes them before
+        // the body starts. So the reader is built with its format slot above
+        // them and its names already bound.
+        let params = want.len() as Reg;
+        r = reader(&tokens, r.at, &funcs, params);
+        r.punct('(')?;
+        let mut i = 0usize;
+        while !matches!(r.peek(), Some(Token::Punct(')'))) {
+            if i > 0 {
+                r.punct(',')?;
+            }
+            let pname = match r.peek().cloned() {
+                Some(Token::Word(w)) => {
+                    r.at += 1;
+                    w
+                }
+                other => {
+                    return Err(format!(
+                        "a parameter wants a name, found {}",
+                        describe(other.as_ref())
+                    ))
+                }
+            };
+            r.punct(':')?;
+            r.at += 1; // the type, already read by the first pass
+            if r.vars.insert(pname.clone(), (i as Reg, want[i])).is_some() {
+                return Err(format!("`{name}` declares two parameters called `{pname}`"));
+            }
+            i += 1;
+        }
+        r.punct(')')?;
+        if matches!(r.peek(), Some(Token::Punct('-'))) {
+            r.at += 2;
+            r.at += 1; // the result type, already read by the first pass
+        }
+        r.func_body(ret)?;
+        at = r.at;
+        others.push(crate::lowering::Func {
+            name: name.clone(),
+            params,
+            ops: r.out,
+        });
+    }
+
+    let ops = entry.ok_or(
+        "this file declares no `fn main`, so there is nothing for a runtime to \
+start",
+    )?;
+    Ok(RegisterProgram {
+        name: "main".into(),
+        ops,
+        functions: others,
+    })
+}
+
+/// A reader over `t` from `at`, for a function with `params` parameters.
+///
+/// THE FORMAT SLOT SITS JUST ABOVE THE PARAMETERS and the first free register
+/// above that. For `main` the parameters are none, so the format string is v0
+/// and this is exactly what the three register-form front ends did before -
+/// which is why the one-function programs come out byte for byte as they did.
+fn reader<'a>(
+    t: &'a [Token],
+    at: usize,
+    funcs: &std::collections::BTreeMap<String, (Vec<Ty>, Ty)>,
+    params: Reg,
+) -> Reader<'a> {
+    Reader {
+        t,
+        at,
         ops: Vec::new(),
-        next: 1,
+        next: params + 1,
         vars: std::collections::BTreeMap::new(),
         mutable: std::collections::BTreeSet::new(),
         declared: std::collections::BTreeMap::new(),
         buffers: std::collections::BTreeMap::new(),
         out: Vec::new(),
         labels: 0,
-    };
-
-    // THE ATTRIBUTES AT THE TOP OF THE FILE, before anything else is read:
-    // `#![allow(...)]` applies to the crate and `#[allow(...)]` to the `fn`
-    // below, and both are written here. This is the position G-01 of the
-    // register is about - line 1 of nearly every real `.rs`.
-    r.attributes()?;
-    r.word("fn")?;
-    r.word("main")?;
-    r.punct('(')?;
-    r.punct(')')?;
-    r.punct('{')?;
-
-    // ONE STATEMENT AT A TIME UNTIL `main` CLOSES, and a statement may now
-    // be a block: `statement` is a method on the reader rather than this
-    // loop's body, because an `if` arm is a list of statements and one of
-    // those can be another `if`.
-    //
-    // REGISTER 0 IS THE FORMAT STRING, REUSED PER STATEMENT. The operations
-    // run in order and each `Call` reads 0 immediately after the `Str` that
-    // wrote it, so one slot serves every line; `fresh` starts at 1 and the
-    // argument registers are never reused, which keeps `check` able to say
-    // that nothing reads an unwritten register.
-    while !matches!(r.peek(), Some(Token::Punct('}'))) {
-        if r.peek().is_none() {
-            return Err("the program ends inside `main`".into());
-        }
-        r.statement()?;
+        fmt: params,
+        funcs: funcs.clone(),
+        arrays: std::collections::BTreeMap::new(),
     }
-    r.punct('}')?;
-    if r.at != tokens.len() {
-        return Err(format!(
-            "{} token(s) after `main` closes",
-            tokens.len() - r.at
-        ));
-    }
-    let mut ops = r.out;
-    if ops.is_empty() {
-        return Err("`main` has no statements, so this program prints nothing \
-and a gate over its output would pass on an empty file"
-            .into());
-    }
-    ops.push(RegOp::Return { status: 0 });
-
-    Ok(RegisterProgram {
-        name: "main".into(),
-        ops,
-    })
 }
 
 /// The program the Rust row of `tools/emitter.sh` compiles.
@@ -1309,8 +1983,19 @@ println!(\"b\");\n } else {\n println!(\"c\");\n }\n}\n",
 
     #[test]
     fn anything_outside_the_subset_is_refused_and_says_what_it_found() {
-        let e = compile("fn other() { println!(\"a\"); }").expect_err("not main");
-        assert!(e.contains("expected `main`"), "{e}");
+        // A FUNCTION HANDING NOTHING BACK IS THE REFUSAL NOW, and it used
+        // to be `expected `main``: this file reads as many declarations as
+        // it has, so `fn other` is no longer the wrong NAME - it is a
+        // function with no result, which this subset has no kind for and
+        // nowhere to call from. Rust itself takes the file and fails at the
+        // link with `main function not found`, so the refusal is a narrowing
+        // and says which one it is.
+        let e = compile("fn other() { println!(\"a\"); }").expect_err("no result");
+        assert!(e.contains("declares no result"), "{e}");
+        // AND A FILE WITH A DECLARATION AND NO `main` IS STILL REFUSED, by
+        // the thing that is actually missing.
+        let e = compile("fn seven() -> i32 { 3 + 4 }").expect_err("no main");
+        assert!(e.contains("no `fn main`"), "{e}");
         let e = compile("fn main() { println!(\"{}\", \"a\" + \"b\"); }")
             .expect_err("string addition");
         assert!(e.contains("two integers"), "{e}");

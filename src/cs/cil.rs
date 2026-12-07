@@ -237,6 +237,21 @@ pub struct Emitter<'a> {
     spec_refs: BTreeMap<(u32, String, Vec<u8>), u32>,
     /// The AssemblyRef row every TypeRef resolves through.
     corlib: u32,
+    /// WHICH TYPEDEF OF THIS MODULE IS A VALUE TYPE, by the same
+    /// declaration-order index `type_def_row` uses.
+    ///
+    /// A signature has to say `VALUETYPE` for a struct and `CLASS` for a
+    /// class, and the two are different types to the runtime -
+    /// `is_value_type` says so for types from another assembly and nothing
+    /// said it for our own, so every `struct` this compiler declared was
+    /// written as a class in every signature it appeared in. That was half of
+    /// G-53: `P p; p.A = 3;` gave a NullReferenceException, because `p` was a
+    /// null object reference rather than four plus four bytes on the stack.
+    ///
+    /// Filled by the driver from the binder before any body is emitted, which
+    /// is where the kinds are known; empty means "no module types", and a
+    /// missing index is a class, which is what it was before this existed.
+    pub def_is_struct: Vec<bool>,
     /// One AssemblyRef row per referenced assembly, created on demand.
     ///
     /// One row is not enough, and the runtime says so precisely: with
@@ -257,6 +272,7 @@ impl<'a> Emitter<'a> {
             type_specs: BTreeMap::new(),
             method_specs: BTreeMap::new(),
             spec_refs: BTreeMap::new(),
+            def_is_struct: Vec::new(),
             corlib,
             assembly_refs: BTreeMap::new(),
         }
@@ -281,6 +297,9 @@ impl<'a> Emitter<'a> {
                 | "EqualityComparer`1" | "Comparer`1",
             ) => "System.Collections",
             ("System", "Math") => "System.Runtime",
+            // Every LINQ extension method is a static member of this one
+            // type, and it is not forwarded through System.Runtime.
+            ("System.Linq", "Enumerable") => "System.Linq",
             _ => "System.Runtime",
         }
     }
@@ -315,6 +334,21 @@ impl<'a> Emitter<'a> {
         let key = (ns.to_string(), name.to_string());
         if let Some(r) = self.type_refs.get(&key) {
             return *r;
+        }
+        // A NESTED TYPE'S REFERENCE IS SCOPED TO ITS ENCLOSING TypeRef and
+        // carries no namespace of its own, which is the schema's rule and not
+        // a convenience. Written here as `Outer/Nested`, because `Ty::Ref`
+        // holds one name and a nested type has two.
+        if let Some((outer, nested)) = name.split_once('/') {
+            let parent = self.type_ref(ns, outer);
+            let no = self.a.strings.add(nested.as_bytes());
+            let empty = self.a.strings.add(b"");
+            let mut r = RowBuilder::new(self.a);
+            // ResolutionScope tag 3 of 4 is TypeRef.
+            r.table((parent << 2) | 3).string(no).string(empty);
+            let row = self.a.push(T_TYPEREF, r.done());
+            self.type_refs.insert(key, row);
+            return row;
         }
         let scope = self.assembly_ref(Self::home(ns, name));
         let nso = self.a.strings.add(ns.as_bytes());
@@ -395,8 +429,13 @@ impl<'a> Emitter<'a> {
             Ty::Def(i) => {
                 // A declared type is a TypeDef in this module; its row is
                 // assigned before any body is emitted.
+                //
+                // AND IT IS A VALUE TYPE IF IT WAS DECLARED AS ONE. Writing
+                // `CLASS` for a struct of our own was half of G-53; see
+                // `def_is_struct`.
                 let row = self.type_def_row(*i);
-                let mut b = vec![et::CLASS];
+                let value = self.def_is_struct.get(*i).copied().unwrap_or(false);
+                let mut b = vec![if value { et::VALUETYPE } else { et::CLASS }];
                 b.extend(type_def_or_ref(T_TYPEDEF, row));
                 b
             }
@@ -467,6 +506,8 @@ impl<'a> Emitter<'a> {
                 | ("System.Runtime.CompilerServices", "AsyncValueTaskMethodBuilder`1")
                 | ("System.Runtime.CompilerServices", "TaskAwaiter")
                 | ("System.Runtime.CompilerServices", "TaskAwaiter`1")
+                | ("System.Runtime.CompilerServices", "YieldAwaitable")
+                | ("System.Runtime.CompilerServices", "YieldAwaitable/YieldAwaiter")
                 | ("System.Runtime.CompilerServices", "ValueTaskAwaiter`1")
                 | ("System.Threading.Tasks", "ValueTask`1")
                 | ("System.Collections.Generic", "KeyValuePair`2")
@@ -1140,6 +1181,17 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            BExpr::Seq { before, value, .. } => {
+                // THE EFFECTS AS STATEMENTS, THEN THE VALUE. The binder has
+                // already said which of them leave something on the stack -
+                // `BStmt::Pop` against `BStmt::Expr` - and that is knowledge
+                // this layer does not have: an assignment's type is the type
+                // assigned and it pushes nothing.
+                for st in before {
+                    self.stmt(b, c, st);
+                }
+                self.expr(b, c, value);
+            }
             BExpr::Binary { op: o, l, r, .. } => self.binary(b, c, o, l, r),
             BExpr::Ternary { cond, then, other, .. } => {
                 self.expr(b, c, cond);
@@ -1174,7 +1226,19 @@ impl<'a> Emitter<'a> {
                         let tok = self.field_token.get(*field).copied().unwrap_or(0);
                         match of {
                             Some(o) => {
-                                self.expr(b, c, o);
+                                // THROUGH `receiver`, BECAUSE A STORE NEEDS AN
+                                // ADDRESS. `stfld` takes an object reference or
+                                // a managed pointer; it does NOT take a value
+                                // type instance, unlike `ldfld`, which is why
+                                // reading `p.A` worked and writing it did not.
+                                //
+                                // Pushing the struct's value here was half of
+                                // G-53: `P p; p.A = 3;` compiled and the
+                                // runtime threw NullReferenceException, which
+                                // reads like a missing object and was really
+                                // invalid IL. Storing into a copy could not
+                                // have worked even if it had run.
+                                self.receiver(b, c, o);
                                 self.expr(b, c, value);
                                 c.push(op::STFLD);
                                 c.u32(tok);

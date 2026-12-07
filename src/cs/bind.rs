@@ -16,9 +16,17 @@
 //! - **Overloads are selected by arity and exact-or-widening type.** Not the
 //!   standard's better-conversion algorithm. Where two candidates tie, the
 //!   first declared wins and that is recorded as a limit.
-//! - **Generics are parsed and refused.** A generic type or method reaches
-//!   here and produces an error naming itself, rather than being emitted
-//!   wrongly.
+//! - **Generics are emitted.** A declared generic type gets its GenericParam
+//!   rows, a member of a constructed one is reached through a TypeSpec, and a
+//!   generic method call carries a MethodSpec. Constraints are parsed and not
+//!   checked, which is said out loud because it accepts a program csc
+//!   refuses.
+//! - **A base list is split here, because only a lookup can split it.** C#
+//!   writes the base class and the interfaces as one comma-separated list and
+//!   marks neither; which is which depends on what the names resolve to. So
+//!   the parser keeps them undistinguished, this decides, and this is also
+//!   where a method is marked as implementing an interface member - the
+//!   runtime matches one only against `virtual newslot final`.
 //!
 //! What a bound tree carries that the syntax tree does not: every expression's
 //! type, every name's target, and for every call the exact token the emitter
@@ -435,6 +443,160 @@ fn element_of(t: &Ty) -> Option<Ty> {
     }
 }
 
+/// Where every LINQ extension method lives.
+const LINQ_NS: &str = "System.Linq";
+const LINQ_TY: &str = "Enumerable";
+const GEN_NS: &str = "System.Collections.Generic";
+
+/// `IEnumerable<T>`.
+fn seq_of(elem: &Ty) -> Ty {
+    Ty::Inst(
+        Box::new(Ty::Ref(GEN_NS.into(), "IEnumerable`1".into())),
+        vec![elem.clone()],
+    )
+}
+
+/// What a value can be enumerated AS, which is wider than what `foreach`
+/// walks: an array and a string are sequences and neither is a constructed
+/// generic type.
+fn sequence_elem(t: &Ty) -> Option<Ty> {
+    match t {
+        Ty::Array(of) => Some((**of).clone()),
+        Ty::String => Some(Ty::Char),
+        _ => element_of(t),
+    }
+}
+
+/// The sequence interfaces a type satisfies with no base list of its own.
+///
+/// An array implements `IEnumerable<T>` and four more, and the runtime
+/// provides that rather than any metadata saying so - which is why it cannot
+/// come out of [`Binder::supers`], and why `xs.Sum()` on an `int[]` needs it:
+/// the extension method's parameter is `IEnumerable<int>`.
+fn seq_supers(t: &Ty) -> Vec<Ty> {
+    let Some(e) = sequence_elem(t) else {
+        return Vec::new();
+    };
+    let names: &[&str] = match t {
+        Ty::Array(_) => &[
+            "IEnumerable`1",
+            "ICollection`1",
+            "IList`1",
+            "IReadOnlyCollection`1",
+            "IReadOnlyList`1",
+        ],
+        Ty::Inst(def, _) => match &**def {
+            Ty::Ref(_, n) if n == "List`1" => &[
+                "IEnumerable`1",
+                "ICollection`1",
+                "IList`1",
+                "IReadOnlyCollection`1",
+                "IReadOnlyList`1",
+            ],
+            _ => &["IEnumerable`1"],
+        },
+        _ => &["IEnumerable`1"],
+    };
+    names
+        .iter()
+        .map(|n| Ty::Inst(Box::new(Ty::Ref(GEN_NS.into(), (*n).into())), vec![e.clone()]))
+        .collect()
+}
+
+/// One LINQ method, written in the form metadata keeps it in.
+///
+/// `(type arguments, return, parameters)`, where the return and the
+/// parameters are the DEFINITION's - `!!0` where the method's own type
+/// parameter stands - because that is what the MemberRef signature has to
+/// say and the MethodSpec supplies the rest. Writing the CLOSED type there
+/// instead is the kind of mistake that looks right: the compile succeeds, the
+/// token is well formed, and the runtime reports `MissingMethodException` for
+/// a method the platform certainly has.
+///
+/// The receiver is the first parameter and nothing else: an extension method
+/// is a static method called with the receiver in front, which is why this
+/// needs no new call shape and no new instruction.
+fn linq_method(name: &str, elem: &Ty, extra: usize) -> Option<(Vec<Ty>, Ty, Vec<Ty>)> {
+    let m = Ty::MVar(0);
+    let open = seq_of(&m);
+    let closed = seq_of(elem);
+    let gen = |ret: Ty, ps: Vec<Ty>| Some((vec![elem.clone()], ret, ps));
+    // The numeric reductions are NOT generic: the platform declares one
+    // overload per arithmetic type, because no constraint exists that would
+    // let a single generic one add its elements.
+    let numeric = matches!(elem, Ty::Int | Ty::Long | Ty::Double);
+    match (name, extra) {
+        ("Sum", 0) | ("Max", 0) | ("Min", 0) if numeric => {
+            Some((Vec::new(), elem.clone(), vec![closed]))
+        }
+        ("Average", 0) if numeric => Some((Vec::new(), Ty::Double, vec![closed])),
+        ("Count", 0) => gen(Ty::Int, vec![open]),
+        ("First", 0) | ("Last", 0) | ("Single", 0) => gen(m.clone(), vec![open]),
+        ("ElementAt", 1) => gen(m.clone(), vec![open, Ty::Int]),
+        ("Any", 0) => gen(Ty::Bool, vec![open]),
+        ("Contains", 1) => gen(Ty::Bool, vec![open, m.clone()]),
+        ("ToArray", 0) => gen(Ty::Array(Box::new(m.clone())), vec![open]),
+        ("ToList", 0) => gen(
+            Ty::Inst(Box::new(Ty::Ref(GEN_NS.into(), "List`1".into())), vec![m.clone()]),
+            vec![open],
+        ),
+        ("Reverse", 0) | ("Distinct", 0) => gen(open.clone(), vec![open]),
+        ("Skip", 1) | ("Take", 1) => gen(open.clone(), vec![open, Ty::Int]),
+        ("Concat", 1) | ("Union", 1) | ("Intersect", 1) | ("Except", 1) => {
+            gen(open.clone(), vec![open.clone(), open])
+        }
+        // The predicate forms. Their delegate is fully determined by the
+        // element type, so a lambda written for one has somewhere to get its
+        // parameter from.
+        ("Where", 1) | ("TakeWhile", 1) | ("SkipWhile", 1) => {
+            gen(open.clone(), vec![open, pred_of(&m)])
+        }
+        ("Any", 1) | ("All", 1) => gen(Ty::Bool, vec![open, pred_of(&m)]),
+        ("Count", 1) => gen(Ty::Int, vec![open, pred_of(&m)]),
+        ("First", 1) | ("Last", 1) | ("Single", 1) => gen(m.clone(), vec![open, pred_of(&m)]),
+        _ => None,
+    }
+}
+
+/// A LINQ method this compiler declines, named rather than left to produce
+/// the lambda binder's own message about having no context.
+///
+/// Every one of these takes a SELECTOR rather than a predicate, and a
+/// selector's result type is a second type parameter that only the lambda's
+/// own body decides. Inferring it means binding the body before its target
+/// exists and reading the type back out - the same two-pass shape a C++
+/// `auto` return needs - and this compiler does not do it here. A guess
+/// would compile: `Func<int, object>` accepts any body and boxes the result,
+/// so `xs.Select(x => x + 1).Sum()` would then fail further on, about
+/// something else.
+fn linq_selector(name: &str, extra: usize) -> bool {
+    matches!(
+        (name, extra),
+        ("Select", 1)
+            | ("SelectMany", 1)
+            | ("OrderBy", 1)
+            | ("OrderByDescending", 1)
+            | ("ThenBy", 1)
+            | ("ThenByDescending", 1)
+            | ("GroupBy", 1)
+            | ("Aggregate", 1 | 2)
+            | ("ToDictionary", 1 | 2)
+            | ("Zip", 2)
+            | ("Sum", 1)
+            | ("Max", 1)
+            | ("Min", 1)
+            | ("Average", 1)
+    )
+}
+
+/// `Func<T, bool>`.
+fn pred_of(elem: &Ty) -> Ty {
+    Ty::Inst(
+        Box::new(Ty::Ref("System".into(), "Func`2".into())),
+        vec![elem.clone(), Ty::Bool],
+    )
+}
+
 /// The signature of a type's `Invoke`, where it is a delegate.
 ///
 /// This is what makes a lambda bindable: `x => x + 1` says nothing about what
@@ -479,6 +641,18 @@ fn task_member(tn: &str, member: &str, nargs: usize) -> Option<(bool, Ty, Vec<Ty
     match (tn, member, nargs) {
         ("Task", "Delay", 1) => Some((true, task(), vec![Ty::Int])),
         ("Task", "get_CompletedTask", 0) => Some((true, task(), Vec::new())),
+        // `Task.Yield()` does NOT return a task. It returns a
+        // `YieldAwaitable`, a struct with its own awaiter, which is why
+        // awaiting one needs the awaiter worked out from the awaited type
+        // rather than assumed to be `TaskAwaiter`.
+        ("Task", "Yield", 0) => Some((
+            true,
+            Ty::Ref(
+                "System.Runtime.CompilerServices".into(),
+                "YieldAwaitable".into(),
+            ),
+            Vec::new(),
+        )),
         ("Task", "GetAwaiter", 0) => Some((
             false,
             Ty::Ref("System.Runtime.CompilerServices".into(), "TaskAwaiter".into()),
@@ -610,9 +784,18 @@ pub struct MethodSym {
     /// A body the RUNTIME provides: a delegate's `.ctor` and `Invoke`. It has
     /// no IL and is not abstract, and those are different things in metadata.
     pub runtime: bool,
-    /// Whether the method implements an interface member, which the runtime
-    /// only matches when it is `virtual newslot final`.
+    /// Whether the method has a vtable slot at all.
     pub virtual_: bool,
+    /// Whether it INTRODUCES that slot rather than reusing a base's.
+    ///
+    /// This is the whole of what `override` means in metadata, and getting
+    /// it wrong is a wrong answer rather than a refusal: an override written
+    /// `newslot` gets a slot of its own, so a call through a variable of the
+    /// base type reaches the base's body and the program quietly does the
+    /// older thing.
+    pub newslot: bool,
+    /// Whether nothing may override it in turn.
+    pub final_: bool,
     pub is_ctor: bool,
     /// Filled in when the method is laid out, 1-based.
     pub token: u32,
@@ -638,6 +821,13 @@ pub struct TypeSym {
     /// runtime checks at type load. Dropping them meant a type that said it
     /// implemented something and did not.
     pub interfaces: Vec<Ty>,
+    /// What this type derives from, where the source says so.
+    ///
+    /// `None` means the default: `System.Object` for a class, `ValueType`
+    /// for a struct, nothing for an interface. A base list in the source is
+    /// ONE list of names and only a lookup tells a class from an interface,
+    /// so the split happens here and not in the parser.
+    pub base: Option<Ty>,
     /// For a generated type - a display class or a state machine - the type
     /// its code was written in. A STATIC method of that type is reachable
     /// from here, and the captured `this` cannot say so because a static
@@ -678,6 +868,28 @@ pub enum BExpr {
         ty: Ty,
     },
     New { method: usize, args: Vec<BExpr>, ty: Ty },
+    /// SOME EXPRESSIONS RUN FOR THEIR EFFECT, THEN ONE FOR ITS VALUE.
+    ///
+    /// The shape an object or collection initialiser needs and the one thing
+    /// missing for it: `new List<int> { 3, 4 }` is a `new`, two `Add` calls
+    /// and then the object, which is three statements and a value where the
+    /// grammar has an expression. csc lowers it exactly this way, through a
+    /// temporary nobody can name.
+    ///
+    /// Without it the binder had nowhere to put the `Add` calls, so it
+    /// dropped the braces: the list was built empty, `l[0]` threw
+    /// ArgumentOutOfRangeException, and the compiler had said yes. That was
+    /// half of G-53.
+    ///
+    /// `before` is STATEMENTS AND NOT EXPRESSIONS, which is the difference
+    /// between a valid program and an `InvalidProgramException`. Whether an
+    /// expression leaves a value on the CIL stack is not its type's business
+    /// - an assignment's type is what was assigned and it leaves nothing -
+    /// and `BStmt::Expr` against `BStmt::Pop` is where this compiler already
+    /// records the answer. Deciding it here from `ty()` emitted a `pop`
+    /// after an assignment that had pushed nothing, and the runtime refused
+    /// the method.
+    Seq { before: Vec<BStmt>, value: Box<BExpr>, ty: Ty },
     Binary { op: String, l: Box<BExpr>, r: Box<BExpr>, ty: Ty },
     Unary { op: String, of: Box<BExpr>, ty: Ty },
     Assign { target: Box<BExpr>, value: Box<BExpr>, ty: Ty },
@@ -755,6 +967,7 @@ impl BExpr {
             | BExpr::CallDef { ty, .. }
             | BExpr::CallRef { ty, .. }
             | BExpr::New { ty, .. }
+            | BExpr::Seq { ty, .. }
             | BExpr::Binary { ty, .. }
             | BExpr::Unary { ty, .. }
             | BExpr::Assign { ty, .. }
@@ -844,6 +1057,8 @@ pub struct BoundMethod {
 // -------------------------------------------------------------- the binder --
 
 pub struct Binder {
+    /// The generated entry point that drives an `async Main`.
+    pub async_entry: Option<usize>,
     pub types: Vec<TypeSym>,
     pub methods: Vec<MethodSym>,
     pub fields: Vec<FieldSym>,
@@ -942,6 +1157,7 @@ impl Binder {
             async_resume: Vec::new(),
             pending_stmts: Vec::new(),
             errors: Vec::new(),
+            async_entry: None,
         }
     }
 
@@ -958,12 +1174,235 @@ impl Binder {
             }
         }
         let ns = unit.namespace.join(".");
+        // TWO PASSES OVER THE TYPES, AND THE SECOND IS WHAT MAKES A NAME
+        // MEAN ANYTHING.
+        //
+        // `resolve` finds a declared type by searching `self.types`, so a
+        // member - or a base list - naming a type declared LATER in the file
+        // searched a table that did not hold it yet and got back a guessed
+        // reference into whatever namespace `plain_home` suggested. A base
+        // list hits that every time the interface is written after the class
+        // implementing it, which is the ordinary way round. So the first
+        // pass pushes every type's NAME, nested ones included, and the
+        // second fills in the members once every name resolves.
+        let mut order: Vec<(usize, String, TypeDecl)> = Vec::new();
         for t in &unit.types {
-            self.declare_type(&ns, t);
+            self.declare_shell(&ns, t, &mut order);
+        }
+        for (idx, tns, t) in order {
+            self.declare_members(idx, &tns, &t);
+        }
+        self.mark_implementations();
+        self.wrap_async_entry();
+    }
+
+    /// A `static async Task Main` is not an entry point the runtime accepts.
+    ///
+    /// The CLI requires the entry point to return `void`, `int` or `uint`.
+    /// `Task` is none of those, so the image loads and then dies at startup
+    /// with `MethodAccessException: Entry point must have a return type of
+    /// void, int or unsigned int` - which names the rule and not the method,
+    /// and is the kind of failure that looks like a bad image rather than a
+    /// language feature. csc does not relax the rule: it writes a SECOND
+    /// method, which IS the entry point, and that method calls the async one
+    /// and blocks on its awaiter. So does this.
+    fn wrap_async_entry(&mut self) {
+        let Some(main) = self
+            .methods
+            .iter()
+            .position(|m| m.name == "Main" && m.static_ && m.is_async)
+        else {
+            return;
+        };
+        let owner = self.methods[main].owner;
+        let aty = self.methods[main].ret.clone();
+        let cs = "System.Runtime.CompilerServices";
+        let inner = aty.type_args().first().cloned();
+        let generic = matches!(aty.definition(), Ty::Ref(_, n) if n.starts_with("Task`"));
+        let (awaiter_ty, result) = if generic {
+            (
+                Ty::Inst(
+                    Box::new(Ty::Ref(cs.into(), "TaskAwaiter`1".into())),
+                    vec![inner.clone().unwrap_or(Ty::Object)],
+                ),
+                inner.clone().unwrap_or(Ty::Object),
+            )
+        } else {
+            (Ty::Ref(cs.into(), "TaskAwaiter".into()), Ty::Void)
+        };
+        // An entry point returning anything but void or int is the same
+        // refusal one layer along, so say so here instead.
+        if result != Ty::Void && result != Ty::Int {
+            self.err(format!(
+                "async Main returning Task<{}>: an entry point may return void or int",
+                self.show(&result)
+            ));
+            return;
+        }
+        let call_main = BExpr::CallDef {
+            method: main,
+            this: None,
+            args: Vec::new(),
+            ty: aty.clone(),
+        };
+        let get_awaiter = if generic {
+            BExpr::CallInst {
+                owner: aty.clone(),
+                member: "GetAwaiter".into(),
+                static_: false,
+                is_ctor: false,
+                this: Some(Box::new(call_main)),
+                args: Vec::new(),
+                def_ret: Ty::Inst(
+                    Box::new(Ty::Ref(cs.into(), "TaskAwaiter`1".into())),
+                    vec![Ty::Var(0)],
+                ),
+                def_params: Vec::new(),
+                targs: Vec::new(),
+                def_method: None,
+                ty: awaiter_ty.clone(),
+            }
+        } else {
+            BExpr::CallRef {
+                namespace: "System.Threading.Tasks".into(),
+                type_name: "Task".into(),
+                member: "GetAwaiter".into(),
+                static_: false,
+                this: Some(Box::new(call_main)),
+                args: Vec::new(),
+                param_tys: Vec::new(),
+                ty: awaiter_ty.clone(),
+            }
+        };
+        // The awaiter is a struct and `GetResult` is an instance method on
+        // it, so it needs an address - which needs a local.
+        let slot = BExpr::Local { slot: 0, ty: awaiter_ty.clone() };
+        let get_result = if generic {
+            BExpr::CallInst {
+                owner: awaiter_ty.clone(),
+                member: "GetResult".into(),
+                static_: false,
+                is_ctor: false,
+                this: Some(Box::new(BExpr::AddrOf(Box::new(slot.clone())))),
+                args: Vec::new(),
+                def_ret: Ty::Var(0),
+                def_params: Vec::new(),
+                targs: Vec::new(),
+                def_method: None,
+                ty: result.clone(),
+            }
+        } else {
+            BExpr::CallRef {
+                namespace: cs.into(),
+                type_name: "TaskAwaiter".into(),
+                member: "GetResult".into(),
+                static_: false,
+                this: Some(Box::new(BExpr::AddrOf(Box::new(slot.clone())))),
+                args: Vec::new(),
+                param_tys: Vec::new(),
+                ty: Ty::Void,
+            }
+        };
+        let mi = self.methods.len();
+        self.methods.push(MethodSym {
+            name: "<Main>".into(),
+            type_params: Vec::new(),
+            owner,
+            static_: true,
+            ret: result.clone(),
+            params: Vec::new(),
+            body: Some(Vec::new()),
+            iterator: None,
+            move_next: None,
+            is_async: false,
+            async_of: None,
+            generated: true,
+            runtime: false,
+            virtual_: false,
+            newslot: false,
+            final_: false,
+            is_ctor: false,
+            token: 0,
+        });
+        self.types[owner].methods.push(mi);
+        let mut body = vec![BStmt::Expr(BExpr::Assign {
+            target: Box::new(slot),
+            value: Box::new(get_awaiter),
+            ty: awaiter_ty.clone(),
+        })];
+        if result == Ty::Void {
+            // `Expr` and not `Pop`: `GetResult` on a non-generic awaiter
+            // returns void, so there is nothing on the stack to drop.
+            body.push(BStmt::Expr(get_result));
+            body.push(BStmt::Return(None));
+        } else {
+            body.push(BStmt::Return(Some(get_result)));
+        }
+        self.prebound.push(BoundMethod {
+            method: mi,
+            locals: vec![awaiter_ty],
+            body,
+        });
+        self.async_entry = Some(mi);
+    }
+
+    /// A method that implements an interface member has to SAY it does.
+    ///
+    /// The runtime matches an interface slot against a method only when that
+    /// method is `virtual newslot final`; an ordinary `public int V()` is
+    /// none of those, so a class could carry the InterfaceImpl row, carry a
+    /// method of exactly the right name and signature, and still fail to
+    /// load. Written here rather than at each declaration because it is not a
+    /// property of the method: it depends on what the type's base list says,
+    /// and that is only complete once every type is declared.
+    fn mark_implementations(&mut self) {
+        for ti in 0..self.types.len() {
+            if self.types[ti].kind == TypeKind::Interface {
+                continue;
+            }
+            // Every interface member in reach, by name and parameter count.
+            let mut wanted: Vec<(String, usize)> = Vec::new();
+            for up in self.supers(&Ty::Def(ti)) {
+                let Ty::Def(j) = up.definition() else { continue };
+                if self.types[*j].kind != TypeKind::Interface {
+                    continue;
+                }
+                for m in &self.types[*j].methods {
+                    let ms = &self.methods[*m];
+                    wanted.push((ms.name.clone(), ms.params.len()));
+                }
+            }
+            if wanted.is_empty() {
+                continue;
+            }
+            for t in self.def_scope(ti) {
+                for m in self.types[t].methods.clone() {
+                    let ms = &self.methods[m];
+                    if ms.static_ || ms.is_ctor {
+                        continue;
+                    }
+                    if wanted.contains(&(ms.name.clone(), ms.params.len())) && !ms.virtual_ {
+                        // A plain method that happens to satisfy an interface
+                        // gets a slot of its own and is sealed in it. One
+                        // already declared `virtual`, `override` or
+                        // `abstract` keeps the slot arrangement its own
+                        // modifiers gave it.
+                        self.methods[m].virtual_ = true;
+                        self.methods[m].newslot = true;
+                        self.methods[m].final_ = true;
+                    }
+                }
+            }
         }
     }
 
-    fn declare_type(&mut self, ns: &str, t: &TypeDecl) {
+    /// A type's name and nothing else, so the second pass can resolve it.
+    fn declare_shell(
+        &mut self,
+        ns: &str,
+        t: &TypeDecl,
+        order: &mut Vec<(usize, String, TypeDecl)>,
+    ) {
         let idx = self.types.len();
         // A generic type's name carries its arity, because that is its
         // identity: `Box<T>` and `Box<T,U>` are two types with one source
@@ -978,15 +1417,65 @@ impl Binder {
             name,
             type_params: t.type_params.clone(),
             interfaces: Vec::new(),
+            base: None,
             outer: None,
             kind: t.kind.clone(),
             methods: Vec::new(),
             fields: Vec::new(),
             token: 0,
         });
+        order.push((idx, ns.to_string(), t.clone()));
+        let inner_ns = if ns.is_empty() {
+            t.name.clone()
+        } else {
+            format!("{ns}.{}", t.name)
+        };
+        for m in &t.members {
+            if let Member::Type(nested) = m {
+                self.declare_shell(&inner_ns, nested, order);
+            }
+        }
+    }
+
+    fn declare_members(&mut self, idx: usize, _ns: &str, t: &TypeDecl) {
         // Every member's type is resolved below, so the parameters have to be
         // in scope for all of it.
         let outer = std::mem::replace(&mut self.type_scope, t.type_params.clone());
+        // ---- the base list, split ----
+        //
+        // The source writes one comma-separated list and C# does not mark
+        // which entry is the base class; the rule is that a class may name at
+        // most one and it must come first. Only a LOOKUP tells the two apart,
+        // which is why the parser left them undistinguished and this is the
+        // first place that can do it.
+        for b in &t.bases {
+            let bt = self.resolve(b);
+            let is_iface = match &bt {
+                Ty::Def(i) => self.types[*i].kind == TypeKind::Interface,
+                Ty::Inst(d, _) => match &**d {
+                    Ty::Def(i) => self.types[*i].kind == TypeKind::Interface,
+                    Ty::Ref(_, n) => n.starts_with('I'),
+                    _ => false,
+                },
+                Ty::Ref(_, n) => n.starts_with('I'),
+                _ => false,
+            };
+            if is_iface {
+                self.types[idx].interfaces.push(bt);
+            } else if self.types[idx].base.is_some() {
+                self.err(format!(
+                    "{}: a class may name only one base class",
+                    t.name
+                ));
+            } else if t.kind == TypeKind::Interface {
+                // An interface's base list is all interfaces by definition,
+                // so anything here that did not look like one is a name this
+                // compiler got wrong rather than a base class.
+                self.types[idx].interfaces.push(bt);
+            } else {
+                self.types[idx].base = Some(bt);
+            }
+        }
         // A delegate has exactly two methods and the runtime writes both.
         if t.kind == TypeKind::Delegate {
             let (ret, params) = t
@@ -1026,6 +1515,8 @@ impl Binder {
                     async_of: None,
                     generated: false,
                     virtual_: false,
+                    newslot: false,
+                    final_: false,
                     is_ctor,
                     token: 0,
                 });
@@ -1093,6 +1584,14 @@ impl Binder {
                         _ => None,
                     };
                     let mi = self.methods.len();
+                    // `virtual`, `override` and `abstract` WERE PARSED AND
+                    // DROPPED, and the cost of that was not a refusal: a
+                    // class overriding a base method got an ordinary
+                    // non-virtual one, so `B b = new D(); b.V()` ran B's
+                    // body and printed the older answer. `override` is the
+                    // one that must NOT be newslot - reusing the base's slot
+                    // is the whole of what it means.
+                    let is_virt = mods.virtual_ || mods.override_ || mods.abstract_;
                     self.methods.push(MethodSym {
                         name: name.clone(),
                         type_params: type_params.clone(),
@@ -1103,7 +1602,9 @@ impl Binder {
                         is_async: mods.async_,
                         async_of: None,
                         generated: false,
-                        virtual_: false,
+                        virtual_: is_virt,
+                        newslot: is_virt && !mods.override_,
+                        final_: false,
                         static_: mods.static_,
                         ret: r,
                         params: ps,
@@ -1131,6 +1632,8 @@ impl Binder {
                         async_of: None,
                         generated: false,
                         virtual_: false,
+                        newslot: false,
+                        final_: false,
                         static_: mods.static_,
                         ret: Ty::Void,
                         params: ps,
@@ -1173,6 +1676,8 @@ impl Binder {
                             async_of: None,
                             generated: false,
                             virtual_: false,
+                            newslot: false,
+                            final_: false,
                             static_: mods.static_,
                             ret: pty.clone(),
                             params: Vec::new(),
@@ -1202,6 +1707,8 @@ impl Binder {
                             async_of: None,
                             generated: false,
                             virtual_: false,
+                            newslot: false,
+                            final_: false,
                             static_: mods.static_,
                             ret: Ty::Void,
                             params: vec![("value".to_string(), pty.clone())],
@@ -1212,14 +1719,9 @@ impl Binder {
                         self.types[idx].methods.push(mi);
                     }
                 }
-                Member::Type(nested) => {
-                    let inner_ns = if ns.is_empty() {
-                        t.name.clone()
-                    } else {
-                        format!("{ns}.{}", t.name)
-                    };
-                    self.declare_type(&inner_ns, nested);
-                }
+                // A nested type was declared by the shell pass; its members
+                // come round in the same list this loop is inside.
+                Member::Type(_) => {}
             }
         }
         // A class with no constructor gets the implicit one, because a `new`
@@ -1241,6 +1743,8 @@ impl Binder {
                 async_of: None,
                 generated: false,
                 virtual_: false,
+                newslot: false,
+                final_: false,
                 static_: false,
                 ret: Ty::Void,
                 params: Vec::new(),
@@ -1301,6 +1805,8 @@ impl Binder {
                 async_of: None,
                 generated: false,
                 virtual_: false,
+                newslot: false,
+                final_: false,
                 static_: true,
                 ret: Ty::Void,
                 params: Vec::new(),
@@ -1373,6 +1879,117 @@ impl Binder {
                 let ns = path[..path.len() - 1].join(".");
                 Ty::Ref(ns, last)
             }
+        }
+    }
+
+    // ------------------------------------------------- the declared chain --
+
+    /// Every type a value of `t` may be USED as: the base classes it derives
+    /// from and every interface in reach, nearest first.
+    ///
+    /// `Ty::assignable_to` cannot answer this, and that is not an oversight:
+    /// it is a method on the type and the answer lives in the type TABLE. A
+    /// base list that nothing reads is a class that says it implements an
+    /// interface and does not, so this walk is what makes `I i = new C();`
+    /// mean anything. The type arguments of an instantiation are substituted
+    /// on the way, because `Box<int>` implements `IThing<int>` and the base
+    /// list records `IThing<!0>`.
+    pub fn supers(&self, t: &Ty) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let start = match t {
+            Ty::Def(i) => (*i, Vec::new()),
+            Ty::Inst(d, a) => match &**d {
+                Ty::Def(i) => (*i, a.clone()),
+                _ => return out,
+            },
+            _ => return out,
+        };
+        let mut queue = vec![start];
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some((cur, args)) = queue.pop() {
+            if seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            let ups: Vec<Ty> = self.types[cur]
+                .interfaces
+                .iter()
+                .chain(self.types[cur].base.iter())
+                .cloned()
+                .collect();
+            for u in ups {
+                let up = subst(&u, &args, &[]);
+                if !out.contains(&up) {
+                    out.push(up.clone());
+                }
+                if let Ty::Def(j) = up.definition() {
+                    queue.push((*j, up.type_args().to_vec()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The declared types a member lookup on `ti` searches: itself, then what
+    /// it derives from, then the interfaces it implements.
+    fn def_scope(&self, ti: usize) -> Vec<usize> {
+        let mut out = vec![ti];
+        for up in self.supers(&Ty::Def(ti)) {
+            if let Ty::Def(j) = up.definition() {
+                if !out.contains(j) {
+                    out.push(*j);
+                }
+            }
+        }
+        out
+    }
+
+    /// A field of a declared type or of anything it derives from.
+    fn field_in(&self, ti: usize, name: &str) -> Option<usize> {
+        self.def_scope(ti).into_iter().find_map(|t| {
+            self.types[t]
+                .fields
+                .iter()
+                .copied()
+                .find(|f| self.fields[*f].name == name)
+        })
+    }
+
+    /// Every method of that name reachable from a declared type, its own
+    /// first - so an override is picked before the member it overrides.
+    fn methods_in(&self, ti: usize, name: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for t in self.def_scope(ti) {
+            for m in &self.types[t].methods {
+                if self.methods[*m].name == name {
+                    out.push(*m);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a value of `from` can be used where `to` is wanted, knowing
+    /// the declared types as well as the built-in conversions.
+    pub fn can_assign(&self, from: &Ty, to: &Ty) -> bool {
+        from.assignable_to(to)
+            || self.supers(from).iter().any(|s| s == to)
+            || seq_supers(from).iter().any(|s| s == to)
+    }
+
+    /// A type's name as a person reads it. `Ty::name` prints a declared type
+    /// as `#3`, because a type does not know the table it is a row of, and a
+    /// message naming a type by its index tells the reader nothing.
+    pub fn show(&self, t: &Ty) -> String {
+        match t {
+            Ty::Def(i) => unmangle(&self.types[*i].name).to_string(),
+            Ty::Array(of) => format!("{}[]", self.show(of)),
+            Ty::ByRef(of) => format!("ref {}", self.show(of)),
+            Ty::Inst(d, a) => {
+                let inner: Vec<String> = a.iter().map(|x| self.show(x)).collect();
+                format!("{}<{}>", self.show(d), inner.join(","))
+            }
+            other => other.name(),
         }
     }
 
@@ -1597,6 +2214,7 @@ impl Binder {
             name: format!("{DISPLAY}{idx}"),
             type_params: params.clone(),
             interfaces: Vec::new(),
+            base: None,
             outer: Some(owner),
             kind: TypeKind::Class,
             methods: Vec::new(),
@@ -1619,6 +2237,8 @@ impl Binder {
             async_of: None,
             generated: false,
             virtual_: false,
+            newslot: false,
+            final_: false,
             is_ctor: true,
             token: 0,
         });
@@ -1875,6 +2495,9 @@ impl Binder {
         match s {
             Stmt::Empty => Vec::new(),
             Stmt::Block(b) => vec![BStmt::Block(self.block(b))],
+            // No scope and no block: the declarators belong to the statement
+            // list they were written in.
+            Stmt::Decls(b) => b.iter().flat_map(|d| self.stmt(d)).collect(),
             Stmt::Local { ty, name, init } => {
                 // The written type comes first where there is one, because a
                 // lambda initialiser needs it to know its own parameters.
@@ -2675,6 +3298,7 @@ impl Binder {
             type_params: tparams.clone(),
             outer: Some(owner),
             interfaces: vec![Ty::Ref(cs.into(), "IAsyncStateMachine".into())],
+            base: None,
             kind: TypeKind::Class,
             methods: Vec::new(),
             fields: Vec::new(),
@@ -2947,18 +3571,38 @@ impl Binder {
         let cs = "System.Runtime.CompilerServices";
         let inner = aty.type_args().first().cloned();
         let generic = matches!(aty.definition(), Ty::Ref(_, n) if n.starts_with("Task`"));
+        // THE AWAITER COMES FROM THE AWAITED TYPE, and it was assumed to be
+        // `TaskAwaiter` for everything that was not a `Task<T>`. That is true
+        // of a `Task` and of nothing else: `Task.Yield()` hands back a
+        // `YieldAwaitable`, whose awaiter is a nested struct of its own, so
+        // the assumption would have called `TaskAwaiter::GetResult` on it.
         let awaiter_ty = if generic {
             Ty::Inst(
                 Box::new(Ty::Ref(cs.into(), "TaskAwaiter`1".into())),
                 vec![inner.clone().unwrap_or(Ty::Object)],
             )
         } else {
-            Ty::Ref(cs.into(), "TaskAwaiter".into())
+            match &aty {
+                Ty::Ref(_, n) if n == "YieldAwaitable" => {
+                    Ty::Ref(cs.into(), "YieldAwaitable/YieldAwaiter".into())
+                }
+                _ => Ty::Ref(cs.into(), "TaskAwaiter".into()),
+            }
         };
         let result = if generic {
             inner.clone().unwrap_or(Ty::Object)
         } else {
             Ty::Void
+        };
+        // Where `GetAwaiter` is declared, and where the awaiter's own members
+        // are: both follow from the two types rather than being written down.
+        let (await_ns, await_tn) = match &aty {
+            Ty::Ref(ns, n) => (ns.clone(), n.clone()),
+            _ => ("System.Threading.Tasks".to_string(), "Task".to_string()),
+        };
+        let (aw_ns, aw_tn) = match &awaiter_ty {
+            Ty::Ref(ns, n) => (ns.clone(), n.clone()),
+            _ => (cs.to_string(), "TaskAwaiter".to_string()),
         };
 
         // `e.GetAwaiter()`
@@ -2981,8 +3625,8 @@ impl Binder {
             }
         } else {
             BExpr::CallRef {
-                namespace: "System.Threading.Tasks".into(),
-                type_name: "Task".into(),
+                namespace: await_ns,
+                type_name: await_tn,
                 member: "GetAwaiter".into(),
                 static_: false,
                 this: Some(Box::new(awaited)),
@@ -3021,8 +3665,8 @@ impl Binder {
             member(self, &awaiter_ty, "get_IsCompleted", Ty::Bool, Ty::Bool)
         } else {
             BExpr::CallRef {
-                namespace: cs.into(),
-                type_name: "TaskAwaiter".into(),
+                namespace: aw_ns.clone(),
+                type_name: aw_tn.clone(),
                 member: "get_IsCompleted".into(),
                 static_: false,
                 this: Some(Box::new(BExpr::AddrOf(Box::new(awaiter.clone())))),
@@ -3089,8 +3733,8 @@ impl Binder {
             member(self, &awaiter_ty, "GetResult", Ty::Var(0), result)
         } else {
             BExpr::CallRef {
-                namespace: cs.into(),
-                type_name: "TaskAwaiter".into(),
+                namespace: aw_ns,
+                type_name: aw_tn,
                 member: "GetResult".into(),
                 static_: false,
                 this: Some(Box::new(BExpr::AddrOf(Box::new(awaiter)))),
@@ -3173,6 +3817,7 @@ impl Binder {
                 ienumerable_t.clone(),
                 ienumerable.clone(),
             ],
+            base: None,
             kind: TypeKind::Class,
             methods: Vec::new(),
             fields: Vec::new(),
@@ -3401,6 +4046,8 @@ impl Binder {
             generated: true,
             runtime: false,
             virtual_,
+            newslot: virtual_,
+            final_: virtual_,
             is_ctor,
             token: 0,
         });
@@ -3614,6 +4261,296 @@ impl Binder {
         self.labels
     }
 
+    /// The braces after a `new`: an object initialiser or a collection one.
+    ///
+    /// `new List<int> { 3, 4 }` is `t = new List<int>(); t.Add(3); t.Add(4);
+    /// t`, and `new P { A = 3 }` is `t = new P(); t.A = 3; t` - one lowering
+    /// with two spellings, told apart by whether the item is an assignment.
+    /// Both go through a temporary nobody can name, because the object has to
+    /// be named three times and the source names it none.
+    ///
+    /// DROPPING THE BRACES WAS G-53. The binder read them, had nowhere to put
+    /// the calls, and bound the `new` alone: `new List<int> { 3, 4 }` built an
+    /// empty list, `l[0]` threw ArgumentOutOfRangeException at run time, and
+    /// the compiler had accepted the program. A refusal would have cost a
+    /// workaround; this cost a wrong answer that ran.
+    ///
+    /// A nested initialiser - `new D { { 1, 2 } }`, a dictionary - arrives
+    /// FLATTENED by the parser, which says it reads them pairwise. Nothing
+    /// here does, so such a list becomes single-argument `Add` calls and
+    /// fails to find a method rather than guessing: a dictionary literal is
+    /// its own piece of work and this says so instead of half-doing it.
+    fn with_initialisers(&mut self, made: BExpr, init: &[Expr]) -> BExpr {
+        let ty = made.ty();
+        let slot = self.temp("init", ty.clone());
+        let place = BExpr::Local { slot, ty: ty.clone() };
+        let mut before = vec![BStmt::Store { slot, value: made }];
+        for item in init {
+            match item {
+                // AN OBJECT INITIALISER: `A = 3` sets a member of the object
+                // just made, so the target is bound against it rather than
+                // looked up as a name in this scope - `A` means `t.A` here
+                // and nothing else.
+                Expr::Assign { op, target, value } if op == "=" => {
+                    let name = match &**target {
+                        Expr::Name(n) => n.clone(),
+                        other => {
+                            let _ = other;
+                            self.err(
+                                "an object initialiser sets a member by name".into(),
+                            );
+                            continue;
+                        }
+                    };
+                    let v = self.expr(value);
+                    match self.member_of(&place, &name, v) {
+                        // An assignment leaves nothing on the stack.
+                        Some(st) => before.push(BStmt::Expr(st)),
+                        None => self.err(format!(
+                            "{} has no member `{name}` to initialise",
+                            ty.name()
+                        )),
+                    }
+                }
+                // A COLLECTION INITIALISER: every other item is an element,
+                // and an element is an `Add` call. That is the language's own
+                // rule - the braces mean `Add` whatever the type is - so a
+                // type without one is refused by name here.
+                other => {
+                    let v = self.expr(other);
+                    match self.add_call(&place, v) {
+                        // `List<T>.Add` returns void and `HashSet<T>.Add`
+                        // returns bool, so which of the two this is has to be
+                        // asked rather than assumed.
+                        Some(call) => {
+                            let leaves = call.ty() != Ty::Void;
+                            before.push(if leaves {
+                                BStmt::Pop(call)
+                            } else {
+                                BStmt::Expr(call)
+                            });
+                        }
+                        None => self.err(format!(
+                            "{} has no `Add` method taking one argument, so it cannot be built from a collection initialiser",
+                            ty.name()
+                        )),
+                    }
+                }
+            }
+        }
+        BExpr::Seq { before, value: Box::new(place), ty }
+    }
+
+    /// `t.Add(v)`, on whatever kind of type `t` is.
+    fn add_call(&mut self, place: &BExpr, v: BExpr) -> Option<BExpr> {
+        let ty = place.ty();
+        match &ty {
+            Ty::Inst(..) => self.inst_member(&ty, Some(place.clone()), "Add", vec![v]),
+            Ty::Def(i) => {
+                let m = *self.types[*i]
+                    .methods
+                    .iter()
+                    .find(|m| self.methods[**m].name == "Add" && self.methods[**m].params.len() == 1)?;
+                let want = self.methods[m].params[0].1.clone();
+                let arg = self.coerce(v, &want);
+                let ret = self.methods[m].ret.clone();
+                Some(BExpr::CallDef {
+                    method: m,
+                    this: Some(Box::new(place.clone())),
+                    args: vec![arg],
+                    ty: ret,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `t.Name = v`, for an object initialiser.
+    fn member_of(&mut self, place: &BExpr, name: &str, v: BExpr) -> Option<BExpr> {
+        let ty = place.ty();
+        let Ty::Def(i) = &ty else { return None };
+        let f = *self.types[*i].fields.iter().find(|f| self.fields[**f].name == name)?;
+        let fty = self.fields[f].ty.clone();
+        let value = self.coerce(v, &fty);
+        Some(BExpr::Assign {
+            target: Box::new(BExpr::Field {
+                of: Some(Box::new(place.clone())),
+                field: f,
+                ty: fty.clone(),
+            }),
+            value: Box::new(value),
+            ty: fty,
+        })
+    }
+
+    /// Bind a `new T(args)`, without its initialiser braces.
+    ///
+    /// Lifted out of the expression match so that `with_initialisers` has
+    /// something to wrap: every `return` in here used to return from the
+    /// whole of `expr`, which is why the braces had nowhere to go.
+    fn new_object(&mut self, ty: &TypeRef, args: &[Arg]) -> BExpr {
+            let t = self.resolve(ty);
+            let bound: Vec<BExpr> = args.iter().map(|a| self.expr(&a.value)).collect();
+            if let Ty::Inst(..) = &t {
+                match self.inst_member(&t, None, ".ctor", bound.clone()) {
+                    Some(c) => return c,
+                    None => {
+                        self.err(format!(
+                            "new {}: no constructor takes {} argument{}",
+                            t.name(),
+                            bound.len(),
+                            if bound.len() == 1 { "" } else { "s" }
+                        ));
+                        return BExpr::Null;
+                    }
+                }
+            }
+            if let Ty::Def(i) = t {
+                let ctor = self.types[i]
+                    .methods
+                    .iter()
+                    .copied()
+                    .find(|m| self.methods[*m].is_ctor && self.methods[*m].params.len() == bound.len());
+                match ctor {
+                    Some(m) => {
+                        let want: Vec<Ty> =
+                            self.methods[m].params.iter().map(|p| p.1.clone()).collect();
+                        let args = bound
+                            .into_iter()
+                            .zip(want)
+                            .map(|(a, w)| self.coerce(a, &w))
+                            .collect();
+                        return BExpr::New { method: m, args, ty: Ty::Def(i) };
+                    }
+                    None => {
+                        self.err(format!("{}: no constructor takes {} arguments", t.name(), bound.len()));
+                    }
+                }
+            } else if let Ty::Object = &t {
+                if bound.is_empty() {
+                    return BExpr::NewRef {
+                        namespace: "System".into(),
+                        type_name: "Object".into(),
+                        args: Vec::new(),
+                        param_tys: Vec::new(),
+                        ty: Ty::Object,
+                    };
+                }
+                self.err("new object takes no arguments".into());
+            } else if let Ty::Ref(ns, tn) = &t {
+                let row = PROVIDED.iter().find(|(n, t2, m, _, _, ps)| {
+                    *n == ns && *t2 == tn && *m == ".ctor" && ps.len() == bound.len()
+                });
+                match row {
+                    Some(row) => {
+                        let want = row.5.to_vec();
+                        let args = bound
+                            .into_iter()
+                            .zip(want.clone())
+                            .map(|(a, w)| self.coerce(a, &w))
+                            .collect();
+                        return BExpr::NewRef {
+                            namespace: ns.clone(),
+                            type_name: tn.clone(),
+                            args,
+                            param_tys: want,
+                            ty: t.clone(),
+                        };
+                    }
+                    None => self.err(format!(
+                        "new {}: no constructor taking {} argument{} is in the provided table",
+                        t.name(),
+                        bound.len(),
+                        if bound.len() == 1 { "" } else { "s" }
+                    )),
+                }
+            } else {
+                self.err(format!("new {} is not a type this compiler constructs", t.name()));
+            }
+            BExpr::Null
+    }
+
+    /// `xs.Sum()` as what it actually is: `Enumerable.Sum(xs)`.
+    ///
+    /// An extension method is not a member of its receiver. It is a STATIC
+    /// method of another type, brought into scope by a `using`, called with
+    /// the receiver as its first argument - so this builds an ordinary static
+    /// call and there is no new instruction, no new call shape and nothing in
+    /// the emitter to change. `using System.Linq;` has to be there: without
+    /// it the name is not in scope and C# says so, and accepting it anyway
+    /// would compile a program csc refuses.
+    fn linq_call(&mut self, recv: &BExpr, name: &str, extra: Vec<BExpr>) -> Option<BExpr> {
+        if !self.opens.iter().any(|o| o == LINQ_NS) {
+            return None;
+        }
+        let rty = recv.ty();
+        let elem = sequence_elem(&rty)?;
+        let Some((targs, def_ret, def_params)) = linq_method(name, &elem, extra.len()) else {
+            if linq_selector(name, extra.len()) {
+                self.err(format!(
+                    "Enumerable.{name} takes a selector, and inferring its result type from \
+                     the lambda's body is not implemented: write the loop, or use a form \
+                     that takes a predicate"
+                ));
+            }
+            return None;
+        };
+        // The receiver goes to the first parameter, which is the one the
+        // `this` modifier is on, and a sequence of the right element type
+        // reaches it without a conversion of its own.
+        let want: Vec<Ty> = def_params.iter().map(|p| subst(p, &[], &targs)).collect();
+        let mut args = vec![self.coerce(recv.clone(), &want[0])];
+        for (a, w) in extra.into_iter().zip(want.iter().skip(1)) {
+            let c = self.coerce(a, w);
+            args.push(c);
+        }
+        let ty = subst(&def_ret, &[], &targs);
+        Some(BExpr::CallInst {
+            owner: Ty::Ref(LINQ_NS.into(), LINQ_TY.into()),
+            member: name.to_string(),
+            static_: true,
+            is_ctor: false,
+            this: None,
+            args,
+            def_ret,
+            def_params,
+            targs,
+            def_method: None,
+            ty,
+        })
+    }
+
+    /// Whether the name would have been a LINQ method had the namespace been
+    /// open, which is the whole of what the reader needs to know.
+    fn linq_needs_using(&self, recv: &Ty, name: &str, extra: usize) -> Option<String> {
+        if self.opens.iter().any(|o| o == LINQ_NS) {
+            return None;
+        }
+        let elem = sequence_elem(recv)?;
+        linq_method(name, &elem, extra)?;
+        Some(format!(
+            "{}.{name}: `Enumerable.{name}` is an extension method, and `using System.Linq;` is not in this file",
+            self.show(recv)
+        ))
+    }
+
+    /// The written arguments a LINQ method wants, so a lambda among them has
+    /// a delegate type before it is bound.
+    fn linq_wanted(&mut self, recv: &Ty, name: &str, argc: usize) -> Option<Vec<Ty>> {
+        if !self.opens.iter().any(|o| o == LINQ_NS) {
+            return None;
+        }
+        let elem = sequence_elem(recv)?;
+        let (targs, _, def_params) = linq_method(name, &elem, argc)?;
+        Some(
+            def_params
+                .iter()
+                .skip(1)
+                .map(|p| subst(p, &[], &targs))
+                .collect(),
+        )
+    }
+
     /// A local nothing in the source can name, for a lowering that needs one.
     fn temp(&mut self, what: &str, ty: Ty) -> u16 {
         self.temps += 1;
@@ -3627,10 +4564,10 @@ impl Binder {
         if &from == to || *to == Ty::Void {
             return e;
         }
-        if from.assignable_to(to) {
+        if self.can_assign(&from, to) {
             return BExpr::Convert { of: Box::new(e), from, to: to.clone() };
         }
-        self.err(format!("cannot convert {} to {}", from.name(), to.name()));
+        self.err(format!("cannot convert {} to {}", self.show(&from), self.show(to)));
         e
     }
 
@@ -3661,24 +4598,25 @@ impl Binder {
         if let Some(e) = self.in_chain(name) {
             return Some(e);
         }
-        // A field of the enclosing type.
-        for f in &self.types[self.current_type].fields {
-            if self.fields[*f].name == name {
-                let fs = &self.fields[*f];
-                let of = if fs.static_ {
-                    None
-                } else {
-                    Some(Box::new(BExpr::This(Ty::Def(self.current_type))))
-                };
-                return Some(BExpr::Field { of, field: *f, ty: fs.ty.clone() });
-            }
+        // A field of the enclosing type OR OF A TYPE IT DERIVES FROM. An
+        // inherited field is reached by its bare name inside a derived
+        // method, and searching only the method's own type reported it as
+        // undeclared.
+        if let Some(f) = self.field_in(self.current_type, name) {
+            let fs = &self.fields[f];
+            let of = if fs.static_ {
+                None
+            } else {
+                Some(Box::new(BExpr::This(Ty::Def(self.current_type))))
+            };
+            return Some(BExpr::Field { of, field: f, ty: fs.ty.clone() });
         }
         // A property of the enclosing type, written without `this.`. Its
         // backing field is named `<P>k__BackingField`, so a search for the
         // field alone never found it and the name read as undeclared.
         let getter = format!("get_{name}");
-        for m in &self.types[self.current_type].methods {
-            if self.methods[*m].name == getter && self.methods[*m].params.is_empty() {
+        for m in &self.methods_in(self.current_type, &getter) {
+            if self.methods[*m].params.is_empty() {
                 let ms = &self.methods[*m];
                 let this = if ms.static_ {
                     None
@@ -3802,10 +4740,7 @@ impl Binder {
         if self.scope.iter().any(|s| s.contains_key(name)) || self.params.contains_key(name) {
             return true;
         }
-        self.types[self.current_type]
-            .fields
-            .iter()
-            .any(|f| self.fields[*f].name == name)
+        self.field_in(self.current_type, name).is_some()
     }
 
     /// Bind an expression where the type it must produce is known.
@@ -3970,6 +4905,8 @@ impl Binder {
             async_of: None,
             generated: false,
             virtual_: false,
+            newslot: false,
+            final_: false,
             is_ctor: false,
             token: 0,
         });
@@ -4116,6 +5053,37 @@ impl Binder {
                     let base = self.expr(of);
                     if let Ty::Inst(..) = base.ty() {
                         let owner = base.ty();
+                        // A FIELD FIRST, BECAUSE A FIELD IS NOT A PROPERTY.
+                        // `b.V = 7` on a `Box<int>` is a store; this path
+                        // went straight to `set_V`, found none, and reported
+                        // a missing setter for something that never had one.
+                        if let Ty::Def(ti) = owner.definition() {
+                            if let Some(f) = self.field_in(*ti, name) {
+                                let fty = subst(&self.fields[f].ty, owner.type_args(), &[]);
+                                let place = BExpr::Field {
+                                    of: Some(Box::new(base)),
+                                    field: f,
+                                    ty: fty.clone(),
+                                };
+                                let v = if op == "=" {
+                                    let b = self.expr(value);
+                                    self.coerce(b, &fty)
+                                } else {
+                                    let rhs = self.expr(value);
+                                    BExpr::Binary {
+                                        op: op.trim_end_matches('=').to_string(),
+                                        l: Box::new(place.clone()),
+                                        r: Box::new(rhs),
+                                        ty: fty.clone(),
+                                    }
+                                };
+                                return BExpr::Assign {
+                                    target: Box::new(place),
+                                    value: Box::new(v),
+                                    ty: fty,
+                                };
+                            }
+                        }
                         let v = if op == "=" {
                             self.expr(value)
                         } else {
@@ -4133,9 +5101,9 @@ impl Binder {
                         match self.inst_member(&owner, Some(base), &set, vec![v]) {
                             Some(c) => return c,
                             None => {
+                                let shown = self.show(&owner);
                                 self.err(format!(
-                                    "{}.{name} cannot be assigned: no setter",
-                                    owner.name()
+                                    "{shown}.{name} cannot be assigned: no setter"
                                 ));
                                 return BExpr::Null;
                             }
@@ -4207,86 +5175,16 @@ impl Binder {
                 self.member_value(e)
             }
             Expr::Call { callee, args } => self.call(callee, args),
-            Expr::New { ty, args, .. } => {
-                let t = self.resolve(ty);
-                let bound: Vec<BExpr> = args.iter().map(|a| self.expr(&a.value)).collect();
-                if let Ty::Inst(..) = &t {
-                    match self.inst_member(&t, None, ".ctor", bound.clone()) {
-                        Some(c) => return c,
-                        None => {
-                            self.err(format!(
-                                "new {}: no constructor takes {} argument{}",
-                                t.name(),
-                                bound.len(),
-                                if bound.len() == 1 { "" } else { "s" }
-                            ));
-                            return BExpr::Null;
-                        }
-                    }
-                }
-                if let Ty::Def(i) = t {
-                    let ctor = self.types[i]
-                        .methods
-                        .iter()
-                        .copied()
-                        .find(|m| self.methods[*m].is_ctor && self.methods[*m].params.len() == bound.len());
-                    match ctor {
-                        Some(m) => {
-                            let want: Vec<Ty> =
-                                self.methods[m].params.iter().map(|p| p.1.clone()).collect();
-                            let args = bound
-                                .into_iter()
-                                .zip(want)
-                                .map(|(a, w)| self.coerce(a, &w))
-                                .collect();
-                            return BExpr::New { method: m, args, ty: Ty::Def(i) };
-                        }
-                        None => {
-                            self.err(format!("{}: no constructor takes {} arguments", t.name(), bound.len()));
-                        }
-                    }
-                } else if let Ty::Object = &t {
-                    if bound.is_empty() {
-                        return BExpr::NewRef {
-                            namespace: "System".into(),
-                            type_name: "Object".into(),
-                            args: Vec::new(),
-                            param_tys: Vec::new(),
-                            ty: Ty::Object,
-                        };
-                    }
-                    self.err("new object takes no arguments".into());
-                } else if let Ty::Ref(ns, tn) = &t {
-                    let row = PROVIDED.iter().find(|(n, t2, m, _, _, ps)| {
-                        *n == ns && *t2 == tn && *m == ".ctor" && ps.len() == bound.len()
-                    });
-                    match row {
-                        Some(row) => {
-                            let want = row.5.to_vec();
-                            let args = bound
-                                .into_iter()
-                                .zip(want.clone())
-                                .map(|(a, w)| self.coerce(a, &w))
-                                .collect();
-                            return BExpr::NewRef {
-                                namespace: ns.clone(),
-                                type_name: tn.clone(),
-                                args,
-                                param_tys: want,
-                                ty: t.clone(),
-                            };
-                        }
-                        None => self.err(format!(
-                            "new {}: no constructor taking {} argument{} is in the provided table",
-                            t.name(),
-                            bound.len(),
-                            if bound.len() == 1 { "" } else { "s" }
-                        )),
-                    }
+            Expr::New { ty, args, init } => {
+                let made = self.new_object(ty, args);
+                // AND THE BRACES, WHICH USED TO BE DROPPED. An object or
+                // collection initialiser is part of the expression, not
+                // decoration on it: see `with_initialisers`, and G-53.
+                if init.is_empty() {
+                    made
                 } else {
-                    self.err(format!("new {} is not a type this compiler constructs", t.name()));
+                    self.with_initialisers(made, init)
                 }
-                BExpr::Null
             }
             Expr::NewArray { of, sizes, items } => {
                 let ety = match of {
@@ -4529,20 +5427,42 @@ impl Binder {
                 }
             }
         }
+        // A STATIC PROPERTY OF A REFERENCED TYPE, read rather than called.
+        //
+        // `Task.CompletedTask` is a property, so nothing in the call path
+        // ever sees it, and binding `Task` as a value reported it as an
+        // undeclared local - a message about the type's name when the thing
+        // missing was the member.
+        if let Expr::Name(qual) = &**of {
+            if self.lookup(qual).is_none() && !self.types.iter().any(|t| &t.name == qual) {
+                let getter = format!("get_{name}");
+                if let Some(c) = self.pick_ref(qual, &getter, &[]) {
+                    return c;
+                }
+            }
+        }
         let base = self.expr(of);
         if let Ty::Inst(..) = base.ty() {
             let owner = base.ty();
             // A field of a constructed type, then its property.
             if let Ty::Def(ti) = owner.definition() {
                 let ti = *ti;
-                if let Some(f) = self.types[ti]
-                    .fields
-                    .iter()
-                    .copied()
-                    .find(|f| self.fields[*f].name == *name)
-                {
+                if let Some(f) = self.field_in(ti, name) {
                     let ty = subst(&self.fields[f].ty, owner.type_args(), &[]);
                     return BExpr::Field { of: Some(Box::new(base)), field: f, ty };
+                }
+                if let Some(m) = self
+                    .methods_in(ti, &format!("get_{name}"))
+                    .into_iter()
+                    .next()
+                {
+                    let ty = subst(&self.methods[m].ret, owner.type_args(), &[]);
+                    return BExpr::CallDef {
+                        method: m,
+                        this: Some(Box::new(base)),
+                        args: Vec::new(),
+                        ty,
+                    };
                 }
             }
             if let Some(c) =
@@ -4552,20 +5472,14 @@ impl Binder {
             }
         }
         if let Ty::Def(ti) = base.ty() {
-            if let Some(f) = self.types[ti]
-                .fields
-                .iter()
-                .copied()
-                .find(|f| self.fields[*f].name == *name)
-            {
+            if let Some(f) = self.field_in(ti, name) {
                 let ty = self.fields[f].ty.clone();
                 return BExpr::Field { of: Some(Box::new(base)), field: f, ty };
             }
-            if let Some(m) = self.types[ti]
-                .methods
-                .iter()
-                .copied()
-                .find(|m| self.methods[*m].name == format!("get_{name}"))
+            if let Some(m) = self
+                .methods_in(ti, &format!("get_{name}"))
+                .into_iter()
+                .next()
             {
                 let ty = self.methods[m].ret.clone();
                 return BExpr::CallDef {
@@ -4618,7 +5532,8 @@ impl Binder {
                 };
             }
         }
-        self.err(format!("{}.{name} is not a member this compiler knows", base.ty().name()));
+        let shown = self.show(&base.ty());
+        self.err(format!("{shown}.{name} is not a member this compiler knows"));
         BExpr::Null
     }
 
@@ -4636,6 +5551,28 @@ impl Binder {
         } else {
             None
         };
+        // A LINQ SELECTOR IS REFUSED BY NAME HERE AND NOT FURTHER ON.
+        //
+        // Nothing can give the lambda a delegate type, so binding it reports
+        // that it has no context - which is true and tells the reader
+        // nothing about which method it was writing. Said here, before the
+        // argument is bound, because this is the last place that still knows
+        // the method's name.
+        if has_lambda && want.is_none() {
+            if let Expr::Member { of, name } = callee {
+                if linq_selector(name, args.len()) {
+                    let probe = self.errors.len();
+                    let rty = self.expr(of).ty();
+                    self.errors.truncate(probe);
+                    if sequence_elem(&rty).is_some() {
+                        self.err(format!(
+                            "Enumerable.{name} takes a selector, and inferring its result type from the lambda's body is not implemented: write the loop, or use a form that takes a predicate"
+                        ));
+                        return BExpr::Null;
+                    }
+                }
+            }
+        }
         let bound: Vec<BExpr> = args
             .iter()
             .enumerate()
@@ -4705,14 +5642,16 @@ impl Binder {
                 let base = self.expr(of);
                 let ty = base.ty();
                 let targs = ty.type_args().to_vec();
-                match ty.definition() {
+                let own = match ty.definition() {
                     Ty::Def(ti) => declared(self, *ti, name, &targs),
-                    Ty::Ref(_, dn) => {
-                        let (_, _, ps) = generic_member(dn, name, argc)?;
-                        Some(ps.iter().map(|p| subst(p, &targs, &[])).collect())
-                    }
+                    Ty::Ref(_, dn) => generic_member(dn, name, argc)
+                        .map(|(_, _, ps)| ps.iter().map(|p| subst(p, &targs, &[])).collect()),
                     _ => None,
-                }
+                };
+                // An extension method is not a member, so nothing above
+                // finds it - and a lambda argument needs its delegate type
+                // from here or it has nowhere to get one.
+                own.or_else(|| self.linq_wanted(&ty, name, argc))
             }
             _ => None,
         }
@@ -4729,12 +5668,7 @@ impl Binder {
                         return c;
                     }
                 }
-                let cands: Vec<usize> = self.types[self.current_type]
-                    .methods
-                    .iter()
-                    .copied()
-                    .filter(|m| self.methods[*m].name == *name)
-                    .collect();
+                let cands = self.methods_in(self.current_type, name);
                 if let Some(m) = self.pick(&cands, &bound) {
                     if !self.methods[m].type_params.is_empty() {
                         let this = if self.methods[m].static_ {
@@ -4794,12 +5728,7 @@ impl Binder {
                     if self.lookup(qual).is_none() {
                         // A declared type.
                         if let Some(ti) = self.types.iter().position(|t| &t.name == qual) {
-                            let cands: Vec<usize> = self.types[ti]
-                                .methods
-                                .iter()
-                                .copied()
-                                .filter(|m| self.methods[*m].name == *name)
-                                .collect();
+                            let cands = self.methods_in(ti, name);
                             if let Some(m) = self.pick(&cands, &bound) {
                                 if !self.methods[m].type_params.is_empty() {
                                     return self.call_generic(m, None, bound);
@@ -4831,16 +5760,19 @@ impl Binder {
                     {
                         return c;
                     }
-                    self.err(format!("{}.{name} is not a member this compiler knows", bty.name()));
+                    if let Some(c) = self.linq_call(&base, name, bound.clone()) {
+                        return c;
+                    }
+                    if let Some(e) = self.linq_needs_using(&bty, name, bound.len()) {
+                        self.err(e);
+                        return BExpr::Null;
+                    }
+                    let shown = self.show(&bty);
+                    self.err(format!("{shown}.{name} is not a member this compiler knows"));
                     return BExpr::Null;
                 }
                 if let Ty::Def(ti) = bty {
-                    let cands: Vec<usize> = self.types[ti]
-                        .methods
-                        .iter()
-                        .copied()
-                        .filter(|m| self.methods[*m].name == *name)
-                        .collect();
+                    let cands = self.methods_in(ti, name);
                     if let Some(m) = self.pick(&cands, &bound) {
                         let want: Vec<Ty> =
                             self.methods[m].params.iter().map(|p| p.1.clone()).collect();
@@ -4880,6 +5812,13 @@ impl Binder {
                             ty: p.4.clone(),
                         };
                     }
+                }
+                if let Some(c) = self.linq_call(&base, name, bound.clone()) {
+                    return c;
+                }
+                if let Some(e) = self.linq_needs_using(&bty, name, bound.len()) {
+                    self.err(e);
+                    return BExpr::Null;
                 }
                 // A delegate held in a field or a property, invoked by
                 // naming it: `this.handler(x)`.
@@ -4956,8 +5895,8 @@ impl Binder {
             }
         }
         for m in &right_arity {
-            let ps = &self.methods[*m].params;
-            if ps.iter().zip(args).all(|((_, p), a)| a.ty().assignable_to(p)) {
+            let ps = self.methods[*m].params.clone();
+            if ps.iter().zip(args).all(|((_, p), a)| self.can_assign(&a.ty(), p)) {
                 return Some(*m);
             }
         }
@@ -4966,6 +5905,34 @@ impl Binder {
 
     /// The same selection against the referenced table.
     fn pick_ref(&mut self, qual: &str, name: &str, args: &[BExpr]) -> Option<BExpr> {
+        // `Task.FromResult<T>(v)` is a GENERIC static method, and the table
+        // above has no column for a method's own type arguments - every row
+        // in it is either non-generic or a member of a generic TYPE. So it
+        // is built here, where the argument that decides `T` is in hand.
+        if qual == "Task" && name == "FromResult" && args.len() == 1 {
+            let t = args[0].ty();
+            let tasks = "System.Threading.Tasks";
+            let closed = Ty::Inst(
+                Box::new(Ty::Ref(tasks.into(), "Task`1".into())),
+                vec![t.clone()],
+            );
+            return Some(BExpr::CallInst {
+                owner: Ty::Ref(tasks.into(), "Task".into()),
+                member: "FromResult".into(),
+                static_: true,
+                is_ctor: false,
+                this: None,
+                args: args.to_vec(),
+                def_ret: Ty::Inst(
+                    Box::new(Ty::Ref(tasks.into(), "Task`1".into())),
+                    vec![Ty::MVar(0)],
+                ),
+                def_params: vec![Ty::MVar(0)],
+                targs: vec![t],
+                def_method: None,
+                ty: closed,
+            });
+        }
         if let Some((st, ret, ps)) = task_member(qual, name, args.len()) {
             if st {
                 let args = args
@@ -5001,7 +5968,7 @@ impl Binder {
                 best = Some(row);
                 break;
             }
-            if best.is_none() && ps.iter().zip(args).all(|(p, a)| a.ty().assignable_to(p)) {
+            if best.is_none() && ps.iter().zip(args).all(|(p, a)| self.can_assign(&a.ty(), p)) {
                 best = Some(row);
             }
         }
@@ -5027,9 +5994,13 @@ impl Binder {
 
     /// The method the emitter should use as the entry point.
     pub fn entry_point(&self) -> Option<usize> {
-        self.methods
-            .iter()
-            .position(|m| m.name == "Main" && m.static_)
+        // The wrapper, where `Main` is async: it is the method the runtime
+        // can actually start at.
+        self.async_entry.or_else(|| {
+            self.methods
+                .iter()
+                .position(|m| m.name == "Main" && m.static_)
+        })
     }
 }
 
@@ -5173,7 +6144,7 @@ fn walk_stmt_all(s: &Stmt, f: &mut impl FnMut(&Stmt)) {
             }
             walk_stmt_all(body, f);
         }
-        Stmt::Block(b) => {
+        Stmt::Block(b) | Stmt::Decls(b) => {
             for st in b {
                 walk_stmt_all(st, f);
             }
@@ -5263,7 +6234,7 @@ fn walk_stmt(s: &Stmt, f: &mut impl FnMut(&Expr)) {
             walk_expr(init, f);
             walk_stmt(body, f);
         }
-        Stmt::Block(b) => {
+        Stmt::Block(b) | Stmt::Decls(b) => {
             for st in b {
                 walk_stmt(st, f);
             }

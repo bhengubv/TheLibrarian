@@ -121,6 +121,28 @@ pub struct Lower<'a> {
     /// which scopes' destructors it is leaving.
     pub(crate) loop_marks: Vec<usize>,
     pub(crate) labels: usize,
+    /// NAMESPACE-SCOPE OBJECTS THAT HAVE TO BE CONSTRUCTED BEFORE `main`, in
+    /// the order they were declared, as `(symbol, class, constructor
+    /// arguments)`.
+    ///
+    /// Collected while the globals are lowered and turned into one function
+    /// per translation unit by `emit_static_init`, whose symbol goes into
+    /// `c::Unit::init_array`. The order matters within a unit and the standard
+    /// leaves it unspecified between units, so this records what it can
+    /// promise and nothing more.
+    pub(crate) static_ctors: Vec<(String, usize, Vec<x::Expr>)>,
+    /// HOW MANY CLOSURE TYPES THIS UNIT HAS BUILT, which is what makes each
+    /// one's name unique within its enclosing function - see `exprs::lambda`.
+    pub(crate) lambdas: usize,
+    /// SET WHILE A LAMBDA'S RETURN TYPE IS BEING DEDUCED, holding the type of
+    /// the first `return` once one has been bound.
+    ///
+    /// The outer `Option` is the mode and the inner one the answer. In this
+    /// mode a `return` binds its expression and records the type instead of
+    /// converting the value to a return type that is not known yet, and the
+    /// statement itself produces nothing: the pass is speculative and
+    /// `exprs::deduce_ret` throws its output away.
+    pub(crate) deduce: Option<Option<Ty>>,
     pub errors: Vec<String>,
 }
 
@@ -155,6 +177,9 @@ impl<'a> Lower<'a> {
             default: Vec::new(),
             loop_marks: Vec::new(),
             labels: 0,
+            static_ctors: Vec::new(),
+            lambdas: 0,
+            deduce: None,
             errors: Vec::new(),
         }
     }
@@ -335,6 +360,9 @@ impl<'a> Lower<'a> {
     pub fn run(&mut self, unit: &x::Unit) -> Result<(), Error> {
         self.declare_items(&unit.items);
         self.define_all();
+        // AFTER the bodies, because the constructors this calls have to exist
+        // as functions before anything can call them.
+        self.emit_static_init();
         Ok(())
     }
 
@@ -469,6 +497,7 @@ impl<'a> Lower<'a> {
             scope: self.path.clone(),
             parent: None,
             bases: Vec::new(),
+            base_slots: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             is_union,
@@ -477,7 +506,10 @@ impl<'a> Lower<'a> {
             tparams: Vec::new(),
             template: None,
             vslots: Vec::new(),
+            secondary: Vec::new(),
             record: None,
+            as_base: None,
+            pod_layout: false,
         });
         self.declare(name, Sym::Type(Ty::Class(idx)));
         idx
@@ -610,6 +642,7 @@ impl<'a> Lower<'a> {
                     scope: self.path.clone(),
                     parent: None,
                     bases: Vec::new(),
+            base_slots: Vec::new(),
                     fields: Vec::new(),
                     methods: Vec::new(),
                     is_union: d.is_union,
@@ -618,7 +651,10 @@ impl<'a> Lower<'a> {
                     tparams: Vec::new(),
                     template,
                     vslots: Vec::new(),
+            secondary: Vec::new(),
                     record: None,
+            as_base: None,
+            pod_layout: false,
                 });
                 self.declare(&d.name, Sym::Type(Ty::Class(i)));
                 i
@@ -667,15 +703,44 @@ impl<'a> Lower<'a> {
                 None => self.fail(d.loc, "a base class must be a class"),
             }
         }
+        // THE PRIMARY BASE HAS TO BE THE ONE WRITTEN FIRST.
+        //
+        // The ABI puts the primary base - the first base that has a vtable -
+        // at offset zero, ahead of every other base, so that a pointer to it
+        // and a pointer to the object are the same address and one vtable
+        // pointer serves both. This compiler lays bases out IN THE ORDER
+        // WRITTEN, which agrees with the ABI in every case but one: a
+        // polymorphic base written after a non-polymorphic one. There the ABI
+        // reorders and this does not, so the two would disagree about where
+        // every member of both bases lives - and an object built by one and
+        // read by the other would read the wrong bytes with nothing to say
+        // so. It is refused instead, and the program can swap the two bases.
         if self.classes.list[idx].bases.len() > 1 {
-            self.fail(
-                d.loc,
-                "multiple inheritance is not implemented: a second base's subobject is at a \
-                 non-zero offset and every conversion to it has to adjust the pointer",
-            );
-            self.classes.list[idx].bases.truncate(1);
+            let bases = self.classes.list[idx].bases.clone();
+            let first_poly = bases.iter().position(|b| self.classes.is_polymorphic(*b));
+            if let Some(k) = first_poly {
+                if k != 0 {
+                    let name = self.classes.list[bases[k]].qualified();
+                    self.fail(
+                        d.loc,
+                        format!(
+                            "`{name}` has virtual functions and is not the first base, which is not implemented: \
+                             the ABI places the primary base at offset zero, ahead of the bases \
+                             written before it, and this compiler lays them out in the order \
+                             written - write `{name}` first"
+                        ),
+                    );
+                }
+            }
         }
 
+        // THE ACCESS IN EFFECT, which starts at the keyword's default -
+        // private for `class`, public for `struct` and `union` - and changes
+        // at every `public:` or `private:`. It is read for one reason: a
+        // private or protected non-static data member stops the class being
+        // a POD, and a non-POD base's tail padding is reusable by whatever
+        // derives from it. See `ty::Class::as_base`.
+        let mut access = if d.is_class { x::Access::Private } else { x::Access::Public };
         // Fields, then methods: a method's signature may name a field's type.
         for m in &d.members {
             match m {
@@ -691,6 +756,7 @@ impl<'a> Lower<'a> {
                         self.unit.globals.push(c::Global {
                             // A static data member has ONE definition.
                             is_comdat: false,
+                            align: None,
                             name: sym.clone(),
                             ty: cty,
                             init: c::Init::None,
@@ -704,7 +770,11 @@ impl<'a> Lower<'a> {
                     self.classes.list[idx].fields.push(MemberVar {
                         name: name.clone(),
                         ty: t,
+                        hidden: access != x::Access::Public,
                         slot: 0,
+                        // KEPT, not dropped. See `MemberVar::default_init`:
+                        // dropping it here was G-49.
+                        default_init: init.clone(),
                     });
                 }
                 x::Member::Class(inner) => {
@@ -741,7 +811,8 @@ impl<'a> Lower<'a> {
                     let t = self.resolve(ty, d.loc);
                     self.declare(name, Sym::Type(t));
                 }
-                x::Member::Method(_) | x::Member::Access => {}
+                x::Member::Access(a) => access = *a,
+                x::Member::Method(_) => {}
             }
         }
         for m in &d.members {
@@ -781,8 +852,15 @@ impl<'a> Lower<'a> {
         }
         self.pop();
         self.assign_vslots(idx);
+        // BEFORE `implicit_ctor`, which declares a constructor - and a class
+        // with a constructor is not a POD, so asking afterwards would answer
+        // about a class the program did not write.
+        self.set_pod_layout(idx);
         self.implicit_ctor(idx, d.loc);
         self.layout_class(idx, d.loc);
+        // AFTER THE LAYOUT, because where a secondary group's base sits in
+        // the object is a question only the layout can answer.
+        self.place_secondaries(idx);
         self.classes.list[idx].complete = true;
         idx
     }
@@ -795,11 +873,29 @@ impl<'a> Lower<'a> {
     /// class in it differs - so the comparison is on the source name and the
     /// parameter types.
     fn assign_vslots(&mut self, idx: usize) {
-        let base = self.classes.list[idx].bases.first().copied();
+        let bases = self.classes.list[idx].bases.clone();
+        let base = bases.first().copied().filter(|b| self.classes.is_polymorphic(*b));
         let mut slots: Vec<usize> = match base {
             Some(b) => self.classes.list[b].vslots.clone(),
             None => Vec::new(),
         };
+        // ONE SECONDARY GROUP PER POLYMORPHIC BASE AFTER THE PRIMARY ONE,
+        // each starting as a copy of that base's own table. An override found
+        // below replaces the entry in the group it belongs to, and the entries
+        // it does not touch stay the base's - which are already right for a
+        // receiver that is a pointer to that base.
+        let mut groups: Vec<ty::Secondary> = Vec::new();
+        for b in bases.iter().skip(1).copied() {
+            if !self.classes.is_polymorphic(b) {
+                continue;
+            }
+            groups.push(ty::Secondary {
+                base: b,
+                offset: 0,
+                slots: self.classes.list[b].vslots.clone(),
+                at: 0,
+            });
+        }
         let methods = self.classes.list[idx].methods.clone();
         for m in methods {
             // AN OVERRIDE IS VIRTUAL WHETHER OR NOT IT SAYS SO. C++ makes a
@@ -841,6 +937,61 @@ impl<'a> Lower<'a> {
                 ((g.is_dtor && is_dtor) || (g.name == name && g.konst == konst))
                     && gsig == sig
             });
+            // THE SAME QUESTION, ASKED OF EACH SECONDARY GROUP. A method
+            // that overrides one of a second base's virtual functions keeps
+            // THAT base's slot number, and the entry in that group becomes
+            // this function - reached through a thunk, because a caller
+            // holding a pointer to the second base is pointing into the
+            // middle of the object and the override expects the top of it.
+            //
+            // A DESTRUCTOR IS NOT ONE OF THESE CASES, even though it matches
+            // in every group. Its slot is the primary table's, because a
+            // `delete` through a pointer to the most-derived type dispatches
+            // there; the secondary groups get the same destructor through a
+            // thunk, which the loop at the end of this function installs. So
+            // the groups are not searched for it at all.
+            let mut in_group: Vec<(usize, usize)> = Vec::new();
+            for (g, grp) in groups.iter().enumerate().filter(|_| !is_dtor) {
+                let hit = grp.slots.iter().position(|s| {
+                    let gf = &self.funcs[*s];
+                    let gsig: Vec<Ty> = gf
+                        .params
+                        .iter()
+                        .skip(usize::from(!gf.is_static))
+                        .map(|p| p.1.clone())
+                        .collect();
+                    ((gf.is_dtor && is_dtor) || (gf.name == name && gf.konst == konst))
+                        && gsig == sig
+                });
+                if let Some(k) = hit {
+                    in_group.push((g, k));
+                }
+            }
+            // OVERRIDING THE SAME FUNCTION IN TWO BASES NEEDS TWO SLOTS FOR
+            // ONE FUNCTION, and `Func::vslot` holds one. The ABI's answer is
+            // a second entry and a second thunk; this compiler's is to say so
+            // rather than pick a base and dispatch the other one wrongly.
+            if in_group.len() > 1 || (found.is_some() && !in_group.is_empty()) {
+                let qn = self.classes.list[idx].qualified();
+                self.fail(
+                    self.funcs[m].loc,
+                    format!(
+                        "`{qn}::{name}` overrides a virtual function in more than one base, which is not implemented: each base's table wants its own slot for it and a function here records one"
+                    ),
+                );
+            }
+            if found.is_none() {
+                if let Some((g, k)) = in_group.first().copied() {
+                    groups[g].slots[k] = m;
+                    if is_dtor && k + 1 < groups[g].slots.len() {
+                        groups[g].slots[k + 1] = m;
+                    }
+                    self.funcs[m].vslot = Some(k);
+                    self.funcs[m].vbase = Some(groups[g].base);
+                    self.funcs[m].is_virtual = true;
+                    continue;
+                }
+            }
             match found {
                 Some(k) => {
                     slots[k] = m;
@@ -874,10 +1025,95 @@ impl<'a> Lower<'a> {
                 None => {}
             }
         }
+        // A VIRTUAL DESTRUCTOR REACHES EVERY GROUP. A class whose primary
+        // base has a virtual destructor destroys the whole object through
+        // that slot, and a caller that holds a pointer to the SECOND base and
+        // writes `delete p` goes through the second group's destructor slots -
+        // which must run the same destructor, through a thunk.
+        if let Some(d) = slots
+            .iter()
+            .copied()
+            .find(|f| self.funcs[*f].is_dtor)
+        {
+            for g in groups.iter_mut() {
+                for k in 0..g.slots.len() {
+                    if self.funcs[g.slots[k]].is_dtor {
+                        g.slots[k] = d;
+                    }
+                }
+            }
+        }
         // A class with a virtual base is polymorphic even with no virtual
         // function of its own, and its destructor must be virtual if the
         // base's is - which `slots` already carries.
         self.classes.list[idx].vslots = slots;
+        self.classes.list[idx].secondary = groups;
+    }
+
+    /// WHETHER THIS CLASS IS A POD FOR THE PURPOSE OF LAYOUT.
+    ///
+    /// C++03's definition, which is the one the ABI uses whatever the
+    /// dialect, because the answer decides a SIZE and a size cannot change
+    /// between standard versions without breaking every object file compiled
+    /// against the old one.
+    ///
+    /// What it is for: a POD's tail padding is NOT reusable by a class that
+    /// derives from it, because C++03 promised that copying `sizeof(T)` bytes
+    /// of a POD copied the object and nothing else. A non-POD makes no such
+    /// promise, so the derived class may put its own members in the padding -
+    /// which is why `struct A { int n; virtual void f(); }` is sixteen bytes
+    /// alone and twelve as a base.
+    fn set_pod_layout(&mut self, idx: usize) {
+        let cl = self.classes.list[idx].clone();
+        let mut pod = cl.bases.is_empty() && cl.vslots.is_empty();
+        if pod {
+            pod = !cl.methods.iter().any(|m| {
+                let g = &self.funcs[*m];
+                g.is_ctor || g.is_dtor || g.name == "operator="
+            });
+        }
+        if pod {
+            pod = !cl.fields.iter().any(|f| f.hidden);
+        }
+        if pod {
+            for f in &cl.fields {
+                // THROUGH AN ARRAY, because `T a[4]` is a POD member exactly
+                // when `T` is one.
+                let mut t = f.ty.bare().clone();
+                while let Ty::Array(e, _) = t {
+                    t = e.bare().clone();
+                }
+                if let Some(cj) = t.class_of() {
+                    if !self.classes.list[cj].pod_layout {
+                        pod = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.classes.list[idx].pod_layout = pod;
+    }
+
+    /// WHERE EACH SECONDARY GROUP SITS - in the vtable object, and in the
+    /// object whose base it serves.
+    ///
+    /// The vtable object is one symbol holding the primary group and then each
+    /// secondary group, every group being an offset-to-top, a typeinfo
+    /// pointer and then its function pointers. A base's own vtable POINTER has
+    /// to point at the function pointers, past those two, which is what `at`
+    /// records; `offset` is where that base's subobject starts, and a thunk
+    /// subtracts it to get back to the top of the object.
+    fn place_secondaries(&mut self, idx: usize) {
+        let mut at = 16 + 8 * self.classes.list[idx].vslots.len() as u64;
+        let groups = self.classes.list[idx].secondary.clone();
+        let mut out = Vec::with_capacity(groups.len());
+        for mut g in groups {
+            g.offset = self.base_offset(idx, g.base).unwrap_or(0);
+            g.at = at + 16;
+            at = g.at + 8 * g.slots.len() as u64;
+            out.push(g);
+        }
+        self.classes.list[idx].secondary = out;
     }
 
     /// THE IMPLICIT DEFAULT CONSTRUCTOR, where one is needed and none is
@@ -903,9 +1139,8 @@ impl<'a> Lower<'a> {
         }
         let needs_base = cl
             .bases
-            .first()
-            .map(|b| self.find_ctor(*b, 0).is_some())
-            .unwrap_or(false);
+            .iter()
+            .any(|b| self.find_ctor(*b, 0).is_some());
         // A MEMBER WITH A CONSTRUCTOR ALSO NEEDS ONE GENERATED. Without
         // this a class whose only reason to have a constructor is a member
         // got none, so `Doc d;` left that member's fields as whatever was on
@@ -916,7 +1151,14 @@ impl<'a> Lower<'a> {
                 .map(|cj| self.find_ctor(cj, 0).is_some())
                 .unwrap_or(false)
         });
-        if cl.vslots.is_empty() && !needs_base && !needs_member {
+        // AND A MEMBER WITH A DEFAULT INITIALISER NEEDS ONE TOO, which was
+        // the second half of G-49. `struct B { int a = 3; };` declares no
+        // constructor and needs none by the old reasons - no base, no vtable,
+        // no member that is itself a class - so no constructor was generated,
+        // and there was nowhere for `= 3` to run even once the field carried
+        // it. An `int` member with an initialiser is a reason on its own.
+        let needs_default_init = cl.fields.iter().any(|f| f.default_init.is_some());
+        if cl.vslots.is_empty() && !needs_base && !needs_member && !needs_default_init {
             return;
         }
         let mi = self.funcs.len();
@@ -940,6 +1182,7 @@ impl<'a> Lower<'a> {
             body: Some(Vec::new()),
             symbol: String::new(),
             vslot: None,
+            vbase: None,
             tparams: Vec::new(),
             targs: Vec::new(),
             pat_ret: None,
@@ -954,14 +1197,34 @@ impl<'a> Lower<'a> {
 
     /// The class's record in the C tree: a vtable pointer where it is
     /// polymorphic, then the base subobject, then the declared fields.
+    pub(crate) fn layout_class_pub(&mut self, idx: usize, loc: Loc) {
+        self.layout_class(idx, loc)
+    }
+
+    /// The namespace path being declared into, for a closure type's scope.
+    pub(crate) fn path_pub(&self) -> &[String] {
+        &self.path
+    }
+
     fn layout_class(&mut self, idx: usize, loc: Loc) {
         let cl = self.classes.list[idx].clone();
         let mut fields: Vec<c::Field> = Vec::new();
-        if !cl.vslots.is_empty() && cl.bases.is_empty() {
-            // ONLY THE ROOT OF A HIERARCHY CARRIES THE POINTER. A derived
-            // class inherits it inside the base subobject, which is at offset
-            // zero - which is what makes a derived pointer usable as a base
-            // pointer with no adjustment.
+        let inherits_vptr = cl.bases.iter().any(|b| self.classes.is_polymorphic(*b));
+        if !cl.vslots.is_empty() && !inherits_vptr {
+            // ONLY THE CLASS THAT INTRODUCES THE POINTER CARRIES IT. A class
+            // whose base already has one inherits it inside that base's
+            // subobject, which is at offset zero - which is what makes a
+            // derived pointer usable as a base pointer with no adjustment.
+            //
+            // THE TEST IS WHETHER A BASE IS POLYMORPHIC, not whether there is
+            // a base at all. `struct C : A { virtual void f(); };` with a
+            // plain `A` has a vtable that no base supplies, and the condition
+            // that asked only about `bases.is_empty()` gave it no pointer
+            // field: `install_vptr` then wrote the table's address over `A`'s
+            // first member, and the first virtual call jumped through an
+            // integer. It needed two bases to be reached often, which is why
+            // it surfaced with this row and not with the one that added
+            // vtables - but it was wrong for single inheritance too.
             let vp = self.types.ptr(c::VOID);
             let vpp = self.types.ptr(vp);
             fields.push(c::Field {
@@ -973,16 +1236,26 @@ impl<'a> Lower<'a> {
                 align: None,
             });
         }
-        if let Some(b) = cl.bases.first().copied() {
-            let bty = match self.classes.list[b].record {
+        // ONE SUBOBJECT PER BASE, IN THE ORDER WRITTEN. The first one shares
+        // the object's address; every one after it sits past the last, which
+        // is what makes a conversion to it an ADJUSTMENT and not a cast.
+        let mut base_slots: Vec<usize> = Vec::new();
+        for b in cl.bases.iter().copied() {
+            // THE AS-BASE TYPE WHERE THERE IS ONE, which is the base
+            // without its tail padding - see `ty::Class::as_base`. Using the
+            // full record here put every derived member past padding that the
+            // ABI says is the derived class's to use, so every such size
+            // differed from every other compiler's.
+            let bty = match self.classes.list[b].as_base.or(self.classes.list[b].record) {
                 Some(r) => r,
                 None => {
                     self.fail(loc, "a base class must be complete");
                     c::VOID
                 }
             };
+            base_slots.push(fields.len());
             fields.push(c::Field {
-                name: "<base>".into(),
+                name: format!("<base {}>", self.classes.list[b].name),
                 ty: bty,
                 offset: 0,
                 bit_width: None,
@@ -990,6 +1263,7 @@ impl<'a> Lower<'a> {
                 align: None,
             });
         }
+        self.classes.list[idx].base_slots = base_slots;
         let first_field = fields.len();
         for f in &cl.fields {
             let ty = self.to_c(&f.ty, loc);
@@ -1027,6 +1301,49 @@ impl<'a> Lower<'a> {
             self.types.records[r].size = 1;
             self.types.records[r].align = 1;
         }
+        self.make_as_base(idx, r);
+    }
+
+    /// THE AS-BASE RECORD: the same fields, the tail padding taken off.
+    ///
+    /// Built for two kinds of class and no others:
+    ///
+    ///   - an EMPTY one, which occupies no storage as a base however POD it
+    ///     is. `struct E {}; struct D : E { int n; };` is four bytes in every
+    ///     compiler, and it was eight here because the one byte an empty
+    ///     class occupies ON ITS OWN was also given to it as a base.
+    ///   - a NON-POD one, whose tail padding the derived class may use.
+    ///
+    /// A POD with padding keeps its full size, because C++03 promised that
+    /// `sizeof` bytes of it were the whole object.
+    ///
+    /// Giving the subobject a TYPE of this size, rather than computing
+    /// offsets by hand, means the ordinary layout rules produce the right
+    /// answer AND a byte copy of a base subobject copies the right number of
+    /// bytes. The second half is not a detail: a copy that wrote the padding
+    /// would overwrite the derived class's first member every time a base was
+    /// assigned to, silently, with the program's own data.
+    fn make_as_base(&mut self, idx: usize, r: usize) {
+        let fields = self.types.records[r].fields.clone();
+        let size = self.types.records[r].size;
+        let align = self.types.records[r].align;
+        let mut dsize = 0u64;
+        for f in &fields {
+            dsize = dsize.max(f.offset + self.types.size_of(f.ty));
+        }
+        let empty = fields.is_empty();
+        let pod = self.classes.list[idx].pod_layout;
+        if !(empty || !pod) || dsize >= size {
+            return;
+        }
+        let name = format!("{} as a base", self.classes.list[idx].qualified());
+        let ab = self.types.new_record(Some(name), self.classes.list[idx].is_union);
+        self.types.records[ab].fields = fields;
+        self.types.records[ab].size = dsize;
+        self.types.records[ab].align = align;
+        self.types.records[ab].complete = true;
+        let id = self.types.add(c::TyKind::Record(ab));
+        self.classes.list[idx].as_base = Some(id);
     }
 
     /// Declare one function and hand back its index.
@@ -1148,6 +1465,7 @@ impl<'a> Lower<'a> {
             body: f.body.clone(),
             symbol: String::new(),
             vslot: None,
+            vbase: None,
             tparams: tps,
             targs: Vec::new(),
             pat_ret: None,
@@ -1261,17 +1579,42 @@ impl<'a> Lower<'a> {
             }
         };
         let cty = self.to_c(&t, loc);
-        // A GLOBAL WITH A CONSTRUCTOR NEEDS CODE RUN BEFORE MAIN, and there
-        // is no `.init_array` emission here - so it is refused rather than
-        // left silently uninitialised.
-        if t.is_class() && init.is_some() {
-            self.fail(
-                loc,
-                format!(
-                    "`{name}` is a namespace-scope object with a constructor, which needs a \
-                     static initialiser this compiler does not emit"
-                ),
-            );
+        // A GLOBAL WITH A CONSTRUCTOR IS CONSTRUCTED BEFORE `main`, which is
+        // what `.init_array` is for and what this compiler now emits.
+        //
+        // This used to be a refusal, and the refusal was written for the case
+        // that HAS an initialiser - `S g(3);` - so `S g;` fell through it and
+        // was left as zeroes with nothing said. That was G-52: a default
+        // constructor that set a field to 7 left it 0, the program ran, and
+        // zero is a plausible enough value that nothing looked wrong.
+        //
+        // A `static` object is recorded the same way: its constructor runs
+        // before `main` whether or not its name is visible outside this unit.
+        // An `extern` declaration with no initialiser defines nothing here and
+        // is left alone.
+        if t.is_class() && !(is_extern && init.is_none()) {
+            if let Some(ci) = t.class_of() {
+                let args: Vec<x::Expr> = match init {
+                    Some(Init::Paren(a)) | Some(Init::Brace(a)) => a.clone(),
+                    Some(Init::Eq(e)) => vec![e.clone()],
+                    None => Vec::new(),
+                };
+                // ONLY IF THERE IS SOMETHING TO CALL. A plain aggregate with
+                // no constructor is initialised by its bytes, which
+                // `static_aggregate` below already writes, and giving it an
+                // entry here would emit a call to nothing.
+                let has = if args.is_empty() {
+                    self.find_ctor(ci, 0).is_some()
+                } else {
+                    self.classes.list[ci]
+                        .methods
+                        .iter()
+                        .any(|m| self.funcs[*m].is_ctor)
+                };
+                if has {
+                    self.static_ctors.push((sym.clone(), ci, args));
+                }
+            }
         }
         let cinit = match init {
             Some(Init::Eq(e)) => self.static_scalar(e, &t, cty, name, loc),
@@ -1288,6 +1631,7 @@ impl<'a> Lower<'a> {
         self.unit.globals.push(c::Global {
             // An INLINE VARIABLE is a comdat like an inline function.
             is_comdat: inline,
+            align: None,
             name: sym.clone(),
             ty: cty,
             init: cinit,
@@ -1718,6 +2062,16 @@ impl<'a> Lower<'a> {
     pub fn to_c(&mut self, t: &Ty, loc: Loc) -> c::TypeId {
         match t.bare() {
             Ty::Void => c::VOID,
+            // `std::nullptr_t` IS A POINTER IN THE OBJECT CODE and a type of
+            // its own in the language - the same shape as `T&`, three lines
+            // above. `void *` is the right C type for it: the size and the
+            // alignment are a pointer's, which is all codegen needs, and the
+            // language's own rules about where it may go were settled in
+            // `rank` before anything got here.
+            Ty::NullPtr => {
+                let v = c::VOID;
+                self.types.ptr(v)
+            }
             Ty::Bool => self.types.int(c::IntKind::Bool, false),
             Ty::Char => self.types.int(c::IntKind::Char, true),
             Ty::SChar => self.types.int(c::IntKind::Char, true),
@@ -2361,6 +2715,19 @@ pub fn rank(classes: &Classes, from: &Ty, to: &Ty) -> Option<Rank> {
     if from.bare() == to {
         return Some(Rank::Exact);
     }
+    // A CAPTURE-LESS LAMBDA CONVERTS TO A PLAIN FUNCTION POINTER, which is
+    // what lets one be handed to a C callback - the commonest thing anybody
+    // does with a lambda that captures nothing. It has to be here as well as
+    // in `coerce`, because overload resolution asks this function first and a
+    // `None` here means the call is refused before any conversion runs.
+    if let (Some(ci), Some(_)) = (from.deref_ref().bare().class_of(), to.target()) {
+        if to.target().and_then(|t| t.as_func()).is_some()
+            && classes.list[ci].name.starts_with("__lambda_")
+            && classes.list[ci].fields.is_empty()
+        {
+            return Some(Rank::Convert);
+        }
+    }
     // A pointer conversion up the hierarchy, and to `void*`.
     if let (Ty::Ptr(a), Ty::Ptr(b)) = (from.bare(), to) {
         if a.bare() == b.bare() {
@@ -2382,6 +2749,32 @@ pub fn rank(classes: &Classes, from: &Ty, to: &Ty) -> Option<Rank> {
     // A null pointer goes to any pointer.
     if matches!(from.bare(), Ty::Int) && to.is_ptr() {
         return Some(Rank::Convert);
+    }
+    // AND SO DOES `std::nullptr_t`, WHICH IS THE WHOLE OF WHAT IT IS FOR.
+    //
+    // Its conversions are exactly three - to any pointer, to any
+    // pointer-to-member this compiler does not have, and to `bool` - and
+    // nothing else, which is what makes `int n = nullptr;` an error in C++ and
+    // `int n = 0;` fine. Ranked `Convert` like the literal-zero case above, so
+    // an overload set of `f(int)` and `f(char *)` picks the pointer: the `int`
+    // candidate does not rank at all.
+    if matches!(from.bare(), Ty::NullPtr) {
+        if to.is_ptr() {
+            return Some(Rank::Exact);
+        }
+        if matches!(to, Ty::Bool) {
+            return Some(Rank::Convert);
+        }
+        if matches!(to, Ty::NullPtr) {
+            return Some(Rank::Exact);
+        }
+        return None;
+    }
+    // A POINTER CONVERTS TO `std::nullptr_t` NOWHERE, and saying so here keeps
+    // the error on the program rather than on a later stage: `nullptr_t p = q;`
+    // is not C++.
+    if matches!(to, Ty::NullPtr) {
+        return None;
     }
     if from.is_arithmetic() && to.is_arithmetic() {
         // A promotion keeps the value; anything else is an ordinary

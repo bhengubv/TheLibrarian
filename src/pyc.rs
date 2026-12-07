@@ -55,6 +55,19 @@ pub enum Layout {
     /// 3.11, 3.12, 3.13 - qualname, localsplusnames, localspluskinds and
     /// exceptiontable all present, in that order.
     Py311To313,
+    /// 3.8, 3.9, 3.10 - G-47.
+    ///
+    /// FOUR FIELDS THIS ONE HAS AND THE OTHER DOES NOT, and three the other
+    /// has and this one does not, so the two orders agree only as far as the
+    /// third word. `nlocals` sits between `kwonlyargcount` and `stacksize`;
+    /// the single `localsplusnames` is three tuples here - `varnames`,
+    /// `freevars`, `cellvars` - with no kinds bytes beside them; there is no
+    /// `qualname`; and there is no `exceptiontable`, because 3.10 has no
+    /// zero-cost exceptions and keeps its handlers on a block stack instead.
+    ///
+    /// Confirmed against a reference marshal from CPython 3.10.11 on this
+    /// machine, the same way the other one was confirmed against 3.12.3.
+    Py38To310,
 }
 
 /// How the file decides it is stale.
@@ -72,7 +85,13 @@ pub enum Invalidation {
 }
 
 /// A code object, in the fields the marshal format wants.
-#[derive(Debug)]
+///
+/// CLONE BECAUSE A FUNCTION'S CODE OBJECT IS WRITTEN ONCE AND MAY BE EMITTED
+/// TWICE: `crate::pycode` writes a body narrow and then again wide when a
+/// jump did not reach, and the second pass has to put the same constants in
+/// the same places. Rebuilding the function instead would mean writing it
+/// twice over, which is the same bytes for more work.
+#[derive(Clone, Debug)]
 pub struct CodeObject {
     pub argcount: u32,
     pub posonlyargcount: u32,
@@ -98,12 +117,17 @@ pub struct CodeObject {
 /// `co_consts`. A float or a complex would be two more arms and neither
 /// appears in anything this writes yet, so they are absent rather than
 /// written wrongly.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Const {
     None,
     True,
     False,
     Int(i32),
+    /// A float. HELD AS THE f64 and written as its eight bytes.
+    ///
+    /// Python's `float` IS a double, so there is one kind here rather than
+    /// the two a language with both would need.
+    Float(f64),
     Str(String),
     Bytes(Vec<u8>),
     Tuple(Vec<Const>),
@@ -116,6 +140,15 @@ const TYPE_NONE: u8 = b'N';
 const TYPE_FALSE: u8 = b'F';
 const TYPE_TRUE: u8 = b'T';
 const TYPE_INT: u8 = b'i';
+/// `TYPE_BINARY_FLOAT`, the eight-byte IEEE 754 form.
+///
+/// AND NOT `TYPE_FLOAT`, WHICH IS A DECIMAL STRING. marshal has both: `f` is
+/// a length byte followed by the number written out in text, which CPython
+/// has not produced since version 1 of the format, and `g` is the bytes.
+/// Writing the text form would make the constant depend on how many digits
+/// were printed - and a double has no exact short decimal, so a round trip
+/// through 17 digits is a different number from the one on the page.
+const TYPE_BINARY_FLOAT: u8 = b'g';
 const TYPE_BYTES: u8 = b's';
 const TYPE_SMALL_TUPLE: u8 = b')';
 const TYPE_SHORT_ASCII: u8 = b'z';
@@ -157,6 +190,15 @@ fn w_const(out: &mut Vec<u8>, c: &Const, layout: Layout) {
         Const::False => out.push(TYPE_FALSE),
         Const::Int(v) => {
             out.push(TYPE_INT);
+            out.extend(v.to_le_bytes());
+        }
+        // LITTLE-ENDIAN, which marshal's `g` is on every platform CPython
+        // supports - `w_float_bin` writes the bytes through `PyFloat_Pack8`
+        // with `le=1`. The `i` above is little-endian for the same reason,
+        // and the class file next door is big-endian for all of it: two
+        // containers, two answers, and neither is a default.
+        Const::Float(v) => {
+            out.push(TYPE_BINARY_FLOAT);
             out.extend(v.to_le_bytes());
         }
         Const::Str(s) => w_str(out, s),
@@ -206,26 +248,88 @@ fn w_tuple_strs(out: &mut Vec<u8>, items: &[String]) {
 /// localsplusnames, localspluskinds, filename, name, qualname, firstlineno,
 /// linetable, exceptiontable.
 fn w_code(out: &mut Vec<u8>, c: &CodeObject, layout: Layout) {
-    match layout {
-        Layout::Py311To313 => {}
-    }
     out.push(TYPE_CODE);
     w_u32(out, c.argcount);
     w_u32(out, c.posonlyargcount);
     w_u32(out, c.kwonlyargcount);
+    // 3.10 COUNTS THE LOCALS IN A FIELD OF ITS OWN, where 3.11 derives the
+    // number from `localsplusnames` and its kinds. Every name this writer
+    // puts in that list is a plain fast local - there are no cells and no
+    // free variables, because nothing it compiles nests a function - so the
+    // count is the length and that is exact rather than an approximation.
+    if layout == Layout::Py38To310 {
+        w_u32(out, c.localsplusnames.len() as u32);
+    }
     w_u32(out, c.stacksize);
     w_u32(out, c.flags);
     w_bytes(out, &c.code);
     w_tuple_consts(out, &c.consts, layout);
     w_tuple_strs(out, &c.names);
-    w_tuple_strs(out, &c.localsplusnames);
-    w_bytes(out, &c.localspluskinds);
+    match layout {
+        Layout::Py311To313 => {
+            w_tuple_strs(out, &c.localsplusnames);
+            w_bytes(out, &c.localspluskinds);
+        }
+        // THREE TUPLES AND NO KINDS. The second and third are empty for the
+        // reason the count above is exact: a closure needs a cell and nothing
+        // this compiles has one. Writing `localsplusnames` into `varnames`
+        // and two empty tuples after it is therefore the whole conversion,
+        // and not a lossy one - `localspluskinds` is checked below so that it
+        // staying all-`CO_FAST_LOCAL` is a fact and not an assumption.
+        Layout::Py38To310 => {
+            w_tuple_strs(out, &c.localsplusnames);
+            w_tuple_strs(out, &[]);
+            w_tuple_strs(out, &[]);
+        }
+    }
     w_str(out, &c.filename);
     w_str(out, &c.name);
-    w_str(out, &c.qualname);
+    if layout == Layout::Py311To313 {
+        w_str(out, &c.qualname);
+    }
     w_u32(out, c.firstlineno);
     w_bytes(out, &c.linetable);
-    w_bytes(out, &c.exceptiontable);
+    if layout == Layout::Py311To313 {
+        w_bytes(out, &c.exceptiontable);
+    }
+}
+
+/// Whether this code object can be written in `layout` at all.
+///
+/// REFUSED BY NAME RATHER THAN WRITTEN WITHOUT THE FIELD, which is the whole
+/// point of [`Layout`] being declared. A 3.10 code object has nowhere to put
+/// an exception table and nowhere to put a cell variable's kind, so a body
+/// that has either is a body this writer cannot produce for 3.10 - and
+/// dropping the field would give a file that imports, runs, and then does not
+/// handle the exception it was written to handle.
+pub fn fits(c: &CodeObject, layout: Layout) -> Result<(), String> {
+    if layout != Layout::Py38To310 {
+        return Ok(());
+    }
+    if !c.exceptiontable.is_empty() {
+        return Err(format!(
+            "`{}` has an exception table, and 3.8 to 3.10 have no field for one: those \
+releases keep handlers on a BLOCK STACK - `SETUP_FINALLY`, `POP_BLOCK`, \
+`JUMP_IF_NOT_EXC_MATCH` - which is a different machine from 3.11's zero-cost exceptions \
+and not a different encoding of the same thing. Writing the body without the table would \
+give a file that imports, runs, and silently handles nothing",
+            c.name
+        ));
+    }
+    if c.localspluskinds.iter().any(|k| *k != CO_FAST_LOCAL) {
+        return Err(format!(
+            "`{}` has a local that is not a plain fast local, and the 3.8-to-3.10 layout \
+has no kinds table to say so: it splits the names into `varnames`, `freevars` and \
+`cellvars` instead, and this writer has only ever produced the first",
+            c.name
+        ));
+    }
+    for k in &c.consts {
+        if let Const::Code(inner) = k {
+            fits(inner, layout)?;
+        }
+    }
+    Ok(())
 }
 
 /// The marshalled payload on its own, without the header.
@@ -351,6 +455,14 @@ pub const DEMO_SOURCE: &[u8] =
 
 /// CPython 3.12's magic number.
 pub const MAGIC_312: [u8; 4] = [203, 13, 13, 10];
+
+/// CPython 3.10's magic number - G-47.
+///
+/// `importlib.util.MAGIC_NUMBER` on a real 3.10.11 on this machine, not a
+/// number from a table: the low word is 3439 and the two bytes after it are
+/// the carriage return and newline every magic carries, which are there so a
+/// text-mode transfer stops being valid rather than becoming subtly wrong.
+pub const MAGIC_310: [u8; 4] = [111, 13, 13, 10];
 
 /// A module that defines a function, calls it, and prints the result.
 ///
