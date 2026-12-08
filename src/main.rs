@@ -55,8 +55,10 @@ mod catalogue;
 mod cs;
 mod cxx;
 mod declared;
+mod dictionary;
 mod citations;
 mod gaps;
+mod grammars;
 /// A failing test per gap. Test-only: see src/missing/mod.rs.
 #[cfg(test)]
 mod missing;
@@ -466,6 +468,21 @@ librarian read <language> <file>
 
   C, C++ and C# are refused here by name: `cc -fsyntax-only`,
   `cxx -fsyntax-only` and `cs --parse-only` have asked this of them all along.
+
+librarian dictionary [<language>]
+
+  What each of the ten languages CONSISTS OF, and how much of it this tree
+  reads. Every entry carries a smallest whole file that uses the feature, and
+  its mark is produced by running that file through the front end rather than
+  by anybody writing it down: `cargo test` fails when a mark and the compiler
+  disagree.
+
+  `read: true` means the file was read - lexed, parsed and lowered. It does
+  NOT mean the feature works. Reading a `trait` declaration is not
+  implementing traits, and a dictionary that blurred the two would be a green
+  tick over an unimplemented language.
+
+  With no language, one row each and the total.
 
 librarian gaps [--tsv]
 
@@ -1055,6 +1072,18 @@ fn dispatch() {
                 std::process::exit(2);
             };
             if let Err(e) = reading::read_cmd(lang, std::path::Path::new(path)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // AND THE QUESTION UNDER BOTH OF THEM: what is this language made
+        // of, and how much of it can we read at all? `read` and `emit` ask
+        // about a FILE; until this existed nothing in the tree could be
+        // asked about a LANGUAGE, so the only way to find out what the seven
+        // small front ends accept was to run one and see where it stopped.
+        "dictionary" => {
+            if let Err(e) = dictionary::cmd(args.get(1).map(String::as_str)) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
