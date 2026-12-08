@@ -1310,12 +1310,16 @@ expression is the only place a program in this subset calls anything",
     Ok(out)
 }
 
-/// Read a Go program and produce the register form.
+/// Read a Go file: every declaration in it, and nothing required of the whole.
 ///
 /// `package main`, AN OPTIONAL IMPORT, AND AS MANY `func` DECLARATIONS AS THE
 /// FILE HAS, IN ANY ORDER. What used to be here read `func main` and nothing
 /// else, which is the whole of what G-10 of the register was about.
-pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::RegisterReading`] for why the question was split. G-03
+/// is measured here.
+pub fn read(src: &str) -> Result<crate::lowering::RegisterReading, String> {
     let tokens = lex(src)?;
     let funcs = signatures(&tokens)?;
     let mut head = reader(&tokens, 0, &funcs, 0);
@@ -1437,7 +1441,21 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
         });
     }
 
-    let (ops, statements) = entry.ok_or(
+    Ok(crate::lowering::RegisterReading {
+        entry,
+        functions: others,
+    })
+}
+
+/// Read a Go file AND require a program of it.
+///
+/// The two requirements below are what tells this from [`read`], and both
+/// are the ones this function has always made: a runtime needs something to
+/// start, and a gate over what a program printed must not pass on a file
+/// that prints nothing.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let file = read(src)?;
+    let (ops, statements) = file.entry.ok_or(
         "this file declares no `func main`, so there is nothing for a runtime \
 to start",
     )?;
@@ -1450,7 +1468,7 @@ row it would satisfy asks what it printed"
     Ok(RegisterProgram {
         name: "main".into(),
         ops,
-        functions: others,
+        functions: file.functions,
     })
 }
 

@@ -37,15 +37,22 @@ colour cost. A green run means this page is empty.
 
 ## Where it stands, 2026-12-06
 
-**64 gaps. 52 closed.** Fifty-five of them were here when this page was asked a
+**66 gaps. 52 closed.** Fifty-five of them were here when this page was asked a
 different question — whether the *tests* had missed anything. They had, in five
 ways; fixing them changed twelve probes, corrected fifteen marks and added six
 rows. Each new row and each tightened criterion was run on 2026-11-29 before it
 was written down. **The suite has now been run end to end against the
-sixty-four-row register**, last on 2026-12-07 with nothing else on the machine:
-`tools/gaps.sh` reads **52 closed, 12 open**, and `cargo test` reads 1061 passed
-of 1091. **Three of those rows were added on 2026-12-07 and none of them was
-open before, because none of them was a row** - G-62, G-63 and G-64 came out of
+sixty-five-row register**, last on 2026-12-07 with nothing else on the machine:
+`tools/gaps.sh` reads **52 closed, 14 open**, and `cargo test` reads 1073 passed
+of 1105. **G-65 is the newest row and it went in at 2026-12-07 with the question
+it was split out of G-01 to G-07 to keep** - those seven demanded a runnable
+artifact from a file that is a library six times in seven, which is a criterion
+a right answer cannot satisfy; they ask `librarian read` now and nothing was
+loosened to let them. **The split closed nothing: all seven ran OPEN the same
+day with the refusals they already had**, and the count moved from 12 open to 13
+because G-65 itself is open at 0 of 7. **Three other rows were added on
+2026-12-07 and none of them was open before, because none of them was a row** -
+G-62, G-63 and G-64 came out of
 a bug in somebody else's tree, `ggml`, whose GPU path got about twenty-five
 times slower while no command here would have printed a different number for
 it. A register complete over what this compiler DOES and silent about the thing
@@ -127,7 +134,17 @@ G-33 and G-43 left that list by closing. **G-34 and G-13 are open rows whose
 in-process tests PASS**, because what cargo can ask about each is narrower than
 what the row claims: G-13's test asks for the unnamed template parameter, which
 reads now, while the row asks for five libstdc++ headers, which stop three files
-deeper on a conversion operator. **What those thirteen are waiting on changed on
+deeper on a conversion operator. **Enumerated again on 2026-12-07, after G-01
+to G-07 were split onto `librarian read` and G-65 went in: 31 failures of
+1,095, of which 25 are `missing::` rows and the same 6 are `emitter::` tests
+that want a `cc` on PATH.** Of the 25, **twelve are open rows** — G-01 to
+G-07, G-34, and G-62 to G-65 — and the other **thirteen are rows the shell
+suite has CLOSED beside the toolchain** (G-12, G-15, G-23, G-24, G-27, G-28,
+G-35, G-49, G-50, G-51, G-52, G-56, G-57). **The failure count went up by one,
+and that one is G-65's own test:** the split added four tests — three in
+`src/reading.rs`, which pass, and G-65's, which does not — and closed nothing.
+That is what making a criterion answerable looks like, as against work
+landing. **What those thirteen are waiting on changed on
 2026-12-05 and their error messages with it:** it used to be that there is no
 `as` on the Windows PATH, and the assembler is ours now, so what they are
 waiting on is the LINK - an ELF link needs the platform's own startup files
@@ -275,11 +292,41 @@ file of each language from this disk, median-sized, from
 | G-14 | C# | aether-protocol `CallControlsTests.cs` | **closed 2026-12-04: all 142 lines read** - 2 types, 24 methods, 12 fields declared. It used to read 37 and stop at line 38: `expected a name, found keyword "event"`. What it refuses now is `CancellationToken is not a type this compiler knows`, which is G-11 | unchanged |
 | G-01 | Rust | craft-libs `geometry.rs` | `` `#` is not a character this reads `` | **reads every byte** as of 2026-12-06 and stops in the PARSER: `` `Rect` is not a type this reads ``. `i32`, `f64` and `String` are; a user-defined name needs a type system that records a declaration |
 | G-02 | Swift | xtool `AnisetteDataProvider.swift` | `` `:` is not a character this reads `` | **the lexer refuses nothing in the file** as of 2026-12-06 and the parser answers: `` expected `print`, found `import` ``. Still on top of G-10 — `import`, `class` and `func` are declarations this subset has nowhere to put |
-| G-03 | Go | the Go toolchain's `shell.go` | `` `:` is not a character this reads `` | ASKABLE since G-08 closed, and now in the PARSER: `` `func usage` declares no result, and found `{` ``. A function handing nothing back is the commonest shape in real Go and the subset has no form for it |
+| G-03 | Go | the Go toolchain's `fiat/p256.go` | `` `:` is not a character this reads `` | ASKABLE since G-08 closed, and now in the PARSER: `` `func` wants a name, found `(` ``. **The file moved on 2026-12-07** when `testdata` left the candidate walk — it was `shell.go` and `` `func usage` declares no result ``, which is G-65's Go answer now. A **method**, `func (e *P256Element) Add`, is the commonest declaration in real Go and the subset has no form for it at all |
 | G-04 | Java | AOSP Dialer's `VoicemailQueryHandler.java` | `` `@` is not a character this reads `` | ASKABLE since G-08 closed, and now in the PARSER: `` `markAllNewVoicemailsAsOld`'s parameter wants a name, found `@` ``. The annotation reader is reached on a real file; an annotation **on a parameter** is not read |
 | G-05 | Kotlin | kotlin-stdlib `Charsets.kt` | `` `:` is not a character this reads `` | ASKABLE since the stdlib **sources artefact was fetched** on 2026-12-06 — G-08 — and now in the PARSER: `` `Charset` is not a type this reads ``. Same shape as the Rust row |
 | G-06 | Python | AnyPS5 `stubgen.py` | `` `\u` is not an escape this reads `` | **reads every byte** as of 2026-12-06 — one escape reader now serves all ten languages — and stops in the PARSER: `` `raw` of `def strip_nid_token` has no `: int`, `: float` or `: str` ``. Python makes the annotation optional, so this needs **inference** and not a reader |
 | G-07 | ArkTS | Huawei's `@ohos.arkui.advanced.ExceptionPrompt.d.ets` | `` `:` is not a character this reads `` | ASKABLE since G-08 closed, and now in the PARSER: `` expected `print`, found `export` ``. Two halves: a parser that reads no declaration form, and a corpus holding **nothing but** declarations |
+
+**2026-12-07: these seven rows were measured on a criterion a right answer
+cannot satisfy, and the criterion was split in two.** The probe ran `librarian
+emit <language> <file>` and required an exit of 0, and an exit of 0 from `emit`
+means a **runnable artifact** — which needs a program: an entry point, with at
+least one statement in it. **Six of the seven files above are library or
+declaration modules.** `geometry.rs` is `pub enum` and `impl` over
+`use egui::Rect`; `AnisetteDataProvider.swift` is a `public protocol` and two
+extensions; `VoicemailQueryHandler.java` is a class of callbacks;
+`Charsets.kt` is an `object` of `@JvmField` constants; `ExceptionPrompt.d.ets`
+is `export declare` and no code at all. None of them declares an entry point
+and none of them ever will — that is what a library is — while the rows' own
+sentences said **READS EVERY BYTE OF A REAL FILE**. That is the mirror of the
+criterion-a-wrong-answer-satisfies defect the 2026-11-29 audit took out of
+eleven probes, and it is the reason `librarian read` exists:
+
+- **`librarian read <language> <file>`** — every token of the file consumed by
+  a reader that understood it, every declaration parsed **and lowered**, and
+  nothing required of the whole. This is what G-01 to G-07 ask now.
+- **`librarian emit <language> <file> -o <artifact>`** — that, and then a
+  program out of it. **Unchanged, both refusals included:** no entry point, and
+  an entry point with nothing in it. The artifact question over a real program
+  is **G-65**, which is where it went.
+
+**Nothing was loosened to split them.** The zero-statement refusal is the one
+that stops a gate over a program's output from passing on an empty file, and it
+sits exactly where it sat, in each front end's `compile`. **And the split
+closed nothing:** all seven rows ran OPEN the day it went in, with the same
+refusals they had the day before, because not one of these files ever reached
+the entry-point gate. `src/reading.rs` carries the whole of it.
 
 **The file column moves and the refusal column moves with it**, because the
 probe takes the median-sized file of that language in the corpus rather than a
@@ -609,6 +656,30 @@ cannot come back, because it was never here.
   is named, on files written here to ask it; this one asks it of the corpus,
   which is where this project's front ends are supposed to be measured.
   Closing it is a front end, not a decision about this disk.
+
+- **G-65. Nothing in this tree turns somebody else's whole program into
+  something that runs. Measured 2026-12-07: 0 of 7.** This row was **split out
+  of G-01 to G-07** the same day, and it is where the artifact question went
+  when those seven moved to `librarian read`. The seven failures are not one
+  kind:
+
+  | Language | The program | What it said |
+  | --- | --- | --- |
+  | Rust | craft-launcher `xtask/src/main.rs` (4 of 52 `.rs` carry `fn main(`) | `` a character literal is opened and never closed `` — a **lexer** refusal, lower than anything G-01 still reports |
+  | Swift | xtool `Sources/xtool/XTool.swift` (9 of 156) | `` expected `print`, found `import` `` — the sentence G-02 carries, because a Swift program's top level begins with declarations too |
+  | Go | `cmd/test2json/main.go` (171 of 6,595) | `` `func usage` declares no result, and found `{` `` — the refusal **G-03 itself carried** until `testdata` left the candidate walk and its median moved |
+  | Python | AnyPS5 `tools/stubgen.py` | `` `raw` of `def strip_nid_token` has no `: int`, `: float` or `: str` `` — **the same file G-06 is measured over**, because a Python module runs the moment it is imported |
+  | Java | — | no `.java` in AOSP's Dialer carries a `static void main`: an Android application is started through **components** |
+  | Kotlin | — | no `.kt` in the Kotlin standard library carries a `fun main`: a standard library is the thing a program is **written against** |
+  | ArkTS | — | no `.ets` in Huawei's SDK carries an `@Entry`: that tree is **declarations**, which is G-07's second half |
+
+  **The three with no program are half of this row rather than an excuse for
+  it.** A test set with no runnable program of a language in it cannot answer
+  this however good the compiler gets — G-08's lesson one level up. **It is one
+  row and not seven deliberately,** which is the opposite of the choice G-01 to
+  G-07 made: those are seven different parsers, and this is one question about
+  the end of the chain. It names every language that failed and which half
+  failed, so it cannot go green on six of seven.
 
 ## 2. The three real compilers, and what stops each
 

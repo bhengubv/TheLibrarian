@@ -1927,6 +1927,69 @@ pub struct Func {
     pub ops: Vec<RegOp>,
 }
 
+/// WHAT A FILE HOLDS, WHICH IS NOT THE SAME QUESTION AS WHETHER IT IS A
+/// PROGRAM - and the two were one question until 2026-12-07.
+///
+/// Every front end in this tree had ONE entry point, `compile`, and it
+/// answered both at once: it read the file and then required of it an entry
+/// point with at least one statement in it. G-01 to G-07 are measured over a
+/// MEDIAN-SIZED FILE OUT OF SOMEBODY ELSE'S TREE, and six of the seven such
+/// files are a library or a declaration module - `geometry.rs` is `pub enum`
+/// and `impl`, `Charsets.kt` is an `object` of constants,
+/// `ExceptionPrompt.d.ets` is `export declare` and nothing else. None of them
+/// declares a `main` and none of them ever will. So those rows demanded an
+/// artifact that a right answer cannot produce, however good the parser gets,
+/// while their own sentences said `READS EVERY BYTE OF A REAL FILE`: a
+/// criterion a CORRECT answer fails, which is the mirror of the
+/// criterion-a-wrong-answer-satisfies defect the 2026-11-29 audit took out of
+/// eleven probes.
+///
+/// So the reader hands back what it read and the two gates sit above it:
+///
+/// - `read` lexes, parses and LOWERS every declaration in the file, and is
+///   `Ok` only when every token was consumed by a reader that understood it.
+///   A file with no entry point is read; it is simply read as a file with no
+///   entry point, which is what it is.
+/// - `compile` is `read` plus the two requirements a PROGRAM has to meet: an
+///   entry point exists, and it holds at least one statement. BOTH ARE
+///   UNCHANGED AND BOTH STILL REFUSE IN THEIR OWN WORDS. The second one is
+///   there so that a gate over a program's OUTPUT cannot pass on an empty
+///   file, and nothing about splitting the question weakens it - `emit` and
+///   every row that runs a program still go through `compile`.
+///
+/// Two of these because the two lowered forms share no operation: of the
+/// seven front ends written here, the three that end at a linker lower into
+/// [`RegOp`] and the four that end at a container lower into [`Op`]. One
+/// struct over both would be an enum every front end has to unwrap. The
+/// other two of the ten languages that end at a linker are C and C++, whose
+/// front end is `crate::cc` and has its own reader - see `crate::reading`.
+#[derive(Clone, Debug)]
+pub struct RegisterReading {
+    /// The entry point's instructions and how many statements went into them,
+    /// or `None` when the file declares no entry point.
+    ///
+    /// A COUNT AND NOT A BOOL, because `main` with nothing in it is a
+    /// different fact from no `main` at all and the two refusals say
+    /// different things.
+    pub entry: Option<(Vec<RegOp>, usize)>,
+    /// Every other function the file declares.
+    pub functions: Vec<Func>,
+}
+
+/// The same, for the four languages that lower into the stack form.
+#[derive(Clone, Debug)]
+pub struct StackReading {
+    /// What the entry point is called, which for Java is read OUT OF THE FILE
+    /// rather than handed in: a class declares its own name and the JVM wants
+    /// it to match the file.
+    pub name: String,
+    /// The entry point's operations and its statement count, or `None` where
+    /// the file declares none.
+    pub entry: Option<(Vec<Op>, usize)>,
+    /// Every other function the file declares.
+    pub functions: Vec<StackFunc>,
+}
+
 /// A program in the register form: an entry point, and the functions it is
 /// compiled beside.
 #[derive(Clone, Debug)]

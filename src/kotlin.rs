@@ -1326,7 +1326,8 @@ place a program in this subset calls anything"
     Ok(out)
 }
 
-/// Read a Kotlin program and produce the stack form.
+/// Read a Kotlin file: every top-level declaration in it, and nothing
+/// required of the whole.
 ///
 /// `name` is what the entry point's class will be called. Kotlin's own
 /// compiler derives it from the FILE - `main.kt` becomes `MainKt` - because
@@ -1339,7 +1340,11 @@ place a program in this subset calls anything"
 /// of the register was about - and all of them land in the one class Kotlin
 /// gives a file's top-level functions, which is why a call between them is an
 /// `invokestatic` on that class.
-pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::StackReading`] for why the question was split. G-05 is
+/// measured here.
+pub fn read(src: &str, name: &str) -> Result<crate::lowering::StackReading, String> {
     let (tokens, lines) = crate::tokens::lex_dialect(src, &dialect())?;
     let funcs = signatures(&tokens)?;
     let mut at = 0usize;
@@ -1411,7 +1416,22 @@ pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
         });
     }
 
-    let (ops, statements) = entry.ok_or(
+    Ok(crate::lowering::StackReading {
+        name: name.to_string(),
+        entry,
+        functions: others,
+    })
+}
+
+/// Read a Kotlin file AND require a program of it.
+///
+/// The two requirements below are what tells this from [`read`], and both
+/// are the ones this function has always made: a runtime needs something to
+/// start, and a gate over what a program printed must not pass on a file
+/// that prints nothing.
+pub fn compile(src: &str, name: &str) -> Result<StackProgram, String> {
+    let file = read(src, name)?;
+    let (ops, statements) = file.entry.ok_or(
         "this file declares no `fun main`, so there is nothing for a runtime \
 to start",
     )?;
@@ -1422,9 +1442,9 @@ row it would satisfy asks what it printed"
     }
 
     Ok(StackProgram {
-        name: name.to_string(),
+        name: file.name,
         ops,
-        functions: others,
+        functions: file.functions,
     })
 }
 

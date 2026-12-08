@@ -1625,16 +1625,20 @@ only place a program in this subset calls anything"
     Ok(out)
 }
 
-/// Read a Rust program and produce the register form.
+/// Read a Rust file: every item in it, and nothing required of the whole.
 ///
 /// ONE `fn main` AND AS MANY OTHER FUNCTIONS AS THE FILE DECLARES, IN ANY
 /// ORDER. What used to be here read `fn main` and nothing else, which is the
 /// whole of what G-10 of the register was about.
-pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::RegisterReading`] for why the question was split. G-01
+/// is measured here.
+pub fn read(src: &str) -> Result<crate::lowering::RegisterReading, String> {
     let tokens = lex(src)?;
     let funcs = signatures(&tokens)?;
     let mut at = 0usize;
-    let mut entry: Option<Vec<RegOp>> = None;
+    let mut entry: Option<(Vec<RegOp>, usize)> = None;
     let mut others: Vec<crate::lowering::Func> = Vec::new();
 
     while at < tokens.len() {
@@ -1673,22 +1677,24 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
             // keeps `check` able to say that nothing reads an unwritten
             // register.
             r.punct('{')?;
+            // COUNTED, AND NOT MEASURED BY THE OPERATIONS THAT CAME OUT.
+            // The gate above this one used to be `ops.is_empty()`, which
+            // asks the same thing of a statement reader that always emits -
+            // and `compile` now puts the question from outside, where it has
+            // the reader no longer.
+            let mut statements = 0usize;
             while !matches!(r.peek(), Some(Token::Punct('}'))) {
                 if r.peek().is_none() {
                     return Err("the program ends inside `main`".into());
                 }
                 r.statement()?;
+                statements += 1;
             }
             r.punct('}')?;
             at = r.at;
             let mut ops = r.out;
-            if ops.is_empty() {
-                return Err("`main` has no statements, so this program prints \
-nothing and a gate over its output would pass on an empty file"
-                    .into());
-            }
             ops.push(RegOp::Return { status: 0 });
-            if entry.replace(ops).is_some() {
+            if entry.replace((ops, statements)).is_some() {
                 return Err("`main` is declared twice".into());
             }
             continue;
@@ -1743,14 +1749,33 @@ nothing and a gate over its output would pass on an empty file"
         });
     }
 
-    let ops = entry.ok_or(
+    Ok(crate::lowering::RegisterReading {
+        entry,
+        functions: others,
+    })
+}
+
+/// Read a Rust file AND require a program of it.
+///
+/// The two requirements below are what tells this from [`read`], and both
+/// are the ones this function has always made: a runtime needs something to
+/// start, and a gate over what a program printed must not pass on a file
+/// that prints nothing.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let file = read(src)?;
+    let (ops, statements) = file.entry.ok_or(
         "this file declares no `fn main`, so there is nothing for a runtime to \
 start",
     )?;
+    if statements == 0 {
+        return Err("`main` has no statements, so this program prints \
+nothing and a gate over its output would pass on an empty file"
+            .into());
+    }
     Ok(RegisterProgram {
         name: "main".into(),
         ops,
-        functions: others,
+        functions: file.functions,
     })
 }
 

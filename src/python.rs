@@ -1337,8 +1337,13 @@ fn name_of(t: Ty) -> &'static str {
     }
 }
 
-/// Read a Python program and produce the stack form.
-pub fn compile(src: &str) -> Result<StackProgram, String> {
+/// Read a Python file: every statement and every function in it, and
+/// nothing required of the whole.
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::StackReading`] for why the question was split. G-06 is
+/// measured here.
+pub fn read(src: &str) -> Result<crate::lowering::StackReading, String> {
     use crate::lowering::Op;
     let tokens = lex(src)?;
     let funcs = signatures(&tokens)?;
@@ -1433,17 +1438,37 @@ than pick one"
         r.statement()?;
         statements += 1;
     }
+    let mut ops = r.ops;
+    ops.push(Op::Return);
+    // ALWAYS `Some`, because this language has no separate entry point:
+    // the file's top level IS the program. The statement count is what
+    // tells an empty one apart, and `compile` is where that is refused.
+    Ok(crate::lowering::StackReading {
+        name: "python".into(),
+        entry: Some((ops, statements)),
+        functions,
+    })
+}
+
+/// Read a Python file AND require a program of it.
+///
+/// The one requirement below is what tells this from [`read`], and it is
+/// the one this function has always made: a gate over what a program
+/// printed must not pass on a file that prints nothing.
+pub fn compile(src: &str) -> Result<StackProgram, String> {
+    let file = read(src)?;
+    let (ops, statements) = file
+        .entry
+        .ok_or("this language's top level is its entry point, so this cannot happen")?;
     if statements == 0 {
         return Err("the program has no statements, so it prints nothing and \
 a gate over its output would pass on an empty file"
             .into());
     }
-    let mut ops = r.ops;
-    ops.push(Op::Return);
     Ok(StackProgram {
-        name: "python".into(),
+        name: file.name,
         ops,
-        functions,
+        functions: file.functions,
     })
 }
 

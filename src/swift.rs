@@ -1214,7 +1214,8 @@ place a program in this subset calls anything"
     Ok(out)
 }
 
-/// Read a Swift program and produce the register form.
+/// Read a Swift file: every top-level statement and every declaration in it,
+/// and nothing required of the whole.
 ///
 /// TOP-LEVEL STATEMENTS AND AS MANY `func` DECLARATIONS AS THE FILE HAS. A
 /// Swift file called `main.swift` runs its top-level statements, which is why
@@ -1222,11 +1223,19 @@ place a program in this subset calls anything"
 /// statements rather than above them - the two are interleaved in the
 /// language, and the entry point's reader has to survive a declaration in the
 /// middle of it.
-pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::RegisterReading`] for why the question was split. G-02
+/// is measured here.
+pub fn read(src: &str) -> Result<crate::lowering::RegisterReading, String> {
     let tokens = lex(src)?;
     let funcs = signatures(&tokens)?;
     let mut top = reader(&tokens, 0, &funcs, 0);
     let mut others: Vec<crate::lowering::Func> = Vec::new();
+    // COUNTED WHERE THEY ARE READ. The gate that used to stand at the foot
+    // of this function asked `ops.is_empty()`, and `compile` now asks it
+    // from outside, where it has this reader no longer.
+    let mut statements = 0usize;
 
     // ONE STATEMENT OR ONE DECLARATION AT A TIME, and `statement` is a method
     // on the reader rather than this loop's body: an `if` arm is a list of
@@ -1240,6 +1249,7 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
             || matches!(top.peek(), Some(Token::Word(w)) if w == "func");
         if !is_decl {
             top.statement()?;
+            statements += 1;
             continue;
         }
         let mut r = reader(&tokens, top.at, &funcs, 0);
@@ -1293,17 +1303,37 @@ pub fn compile(src: &str) -> Result<RegisterProgram, String> {
     }
 
     let mut ops = top.out;
-    if ops.is_empty() {
+    ops.push(RegOp::Return { status: 0 });
+
+    // ALWAYS `Some`, UNLIKE THE OTHER SIX, and that is Swift: a file's top
+    // level IS the entry point, so there is no file of this language that
+    // declares none. The statement count is what tells an empty one apart.
+    Ok(crate::lowering::RegisterReading {
+        entry: Some((ops, statements)),
+        functions: others,
+    })
+}
+
+/// Read a Swift file AND require a program of it.
+///
+/// The one requirement below is what tells this from [`read`], and it is the
+/// one this function has always made: a gate over what a program printed
+/// must not pass on a file that prints nothing.
+pub fn compile(src: &str) -> Result<RegisterProgram, String> {
+    let file = read(src)?;
+    let (ops, statements) = file
+        .entry
+        .ok_or("a Swift file's top level is its entry point, so this cannot happen")?;
+    if statements == 0 {
         return Err("the program has no statements, so it prints nothing and \
 a gate over its output would pass on an empty file"
             .into());
     }
-    ops.push(RegOp::Return { status: 0 });
 
     Ok(RegisterProgram {
         name: "main".into(),
         ops,
-        functions: others,
+        functions: file.functions,
     })
 }
 

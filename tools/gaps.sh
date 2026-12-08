@@ -240,6 +240,25 @@ outside_roots() { # outside_roots <extension>
   esac
 }
 
+# Every candidate file with its size, which is the half `median_file` and
+# `median_program` have in common - so the two cannot disagree about which
+# files are in the running.
+#
+# `testdata` IS OUT FOR THE SAME REASON `test` AND `doc` ARE, and it went on
+# the list the first time `median_program` ran: the median Go file carrying a
+# `func main(` was
+# `cmd/link/internal/ld/testdata/deadcode/structof_funcof.go`, which is a
+# six-line fixture written to be fed to a linker test. A figure taken off one
+# of those would be a claim about reading somebody else's real program,
+# measured on something nobody wrote to be read.
+candidates() { # candidates <dir> <extension>
+  find "$1" -name "*.$2" -not -path '*/.git/*' \
+      -not -path '*/doc*/*' -not -path '*/Documentation/*' \
+      -not -path '*/test/*' -not -path '*/tests/*' -not -path '*/testing/*' \
+      -not -path '*/testdata/*' \
+      -printf '%s %p\n' 2>/dev/null
+}
+
 # The MEDIAN-SIZED file of an extension under a directory, or nothing.
 #
 # The median and not the largest: the largest file of a real tree is
@@ -248,11 +267,37 @@ outside_roots() { # outside_roots <extension>
 # 1254 .cpp files and a probe that spawns a process for each of them is a
 # probe nobody runs twice.
 median_file() { # median_file <dir> <extension>
-  find "$1" -name "*.$2" -not -path '*/.git/*' \
-      -not -path '*/doc*/*' -not -path '*/Documentation/*' \
-      -not -path '*/test/*' -not -path '*/tests/*' -not -path '*/testing/*' \
-      -printf '%s %p\n' 2>/dev/null \
+  candidates "$1" "$2" \
     | sort -n | awk '{a[NR]=$0} END {if (NR) print a[int(NR/2)+1]}' | cut -d' ' -f2-
+}
+
+# The median-sized file of an extension THAT IS A PROGRAM: one whose text
+# carries the language's own entry point. G-65.
+#
+# WHY THIS IS A SECOND FUNCTION AND NOT A FLAG ON THE FIRST. `median_file`
+# answers G-01 to G-07, which are about READING somebody else's file, and six
+# of the seven files it picks are libraries - `geometry.rs`, `Charsets.kt`,
+# `ExceptionPrompt.d.ets`. There is no artifact to be had from a library and
+# there never will be, so the row that asks for one has to be asked over a
+# different file, chosen by a different question.
+#
+# ONE GREP OVER THE WHOLE LIST AND NOT ONE PER FILE. The Go standard library
+# is 8,088 files and a probe that spawns a process for each of them is a probe
+# nobody runs twice - which is the same reason `candidates` uses `-printf`
+# rather than a `wc -c` per file.
+median_program() { # median_program <dir> <extension> <entry text>
+  local list=$W/program.list hits=$W/program.hits
+  candidates "$1" "$2" | sort -n > "$list" 2>/dev/null
+  [ -s "$list" ] || return 1
+  cut -d' ' -f2- "$list" | tr '\n' '\0' \
+    | xargs -0 -r grep -lF -e "$3" 2>/dev/null > "$hits"
+  [ -s "$hits" ] || return 1
+  # THE MEDIAN AMONG THE MATCHES, taken from the size-sorted list rather than
+  # re-measured: the paths are compared whole, because a path with a space in
+  # it is not `$2`.
+  awk 'NR==FNR { h[$0] = 1; next }
+       { p = $0; sub(/^[0-9]+ /, "", p); if (p in h) a[++n] = p }
+       END { if (n) print a[int(n/2)+1] }' "$hits" "$list"
 }
 
 real_file() { # real_file <extension> <app>...
@@ -276,14 +321,60 @@ EOF
   return 1
 }
 
+# The same search, for a file that is a PROGRAM - G-65. The corpus first and
+# then the roots outside it, in the same order and for the same reason, so a
+# language the corpus covers never reaches them.
+real_program() { # real_program <extension> <entry text> <app>...
+  local ext=$1 entry=$2; shift 2
+  local app f root
+  for app in "$@"; do
+    [ -d "$REF/$app" ] || continue
+    f=$(median_program "$REF/$app" "$ext" "$entry")
+    [ -n "$f" ] && { printf '%s' "$f"; return 0; }
+  done
+  while read -r root; do
+    [ -n "$root" ] && [ -d "$root" ] || continue
+    f=$(median_program "$root" "$ext" "$entry")
+    [ -n "$f" ] && { printf '%s' "$f"; return 0; }
+  done <<EOF
+$(outside_roots "$ext")
+EOF
+  return 1
+}
+
+# `read` AND NOT `emit`, SINCE 2026-12-07, AND THAT IS THE WHOLE OF WHAT
+# THESE SEVEN ROWS ASK.
+#
+# The probe ran `emit <lang> <file> -o <artifact>` and required an exit of 0,
+# which means a RUNNABLE ARTIFACT. Every one of these seven files was read
+# whole for the first time and then handed to a front end that requires a
+# PROGRAM of it - an entry point, with at least one statement in it - and SIX
+# OF THE SEVEN FILES ARE LIBRARY OR DECLARATION MODULES. `geometry.rs` is
+# `pub enum` and `impl`; `Charsets.kt` is an `object` of constants;
+# `ExceptionPrompt.d.ets` is `export declare` and no code at all. None of them
+# declares an entry point and none of them ever will: that is what a library
+# is. So the old criterion could not be met by a CORRECT answer however good
+# the parser got, while the rows' own sentences said READS EVERY BYTE OF A
+# REAL FILE - the mirror of the criterion-a-wrong-answer-satisfies defect the
+# 2026-11-29 audit took out of eleven probes.
+#
+# NOTHING WAS LOOSENED TO SPLIT IT. `librarian read` is Ok only when every
+# token of the file was consumed by a reader that understood it and every
+# declaration was parsed AND LOWERED; the two program gates are untouched in
+# each front end's `compile`, where `emit` still goes through them. The
+# artifact question is G-65, asked over a real file that IS a program.
+#
+# MEASURED THE DAY IT WENT IN: all seven rows stayed OPEN, with the same
+# refusals they had the day before, because not one of these files reaches
+# the entry-point gate. The split made the question answerable; it closed
+# nothing.
 reads_real() { # reads_real <lang> <extension> <app>...
   local lang=$1 ext=$2; shift 2
-  local f err art
+  local f err
   if ! f=$(real_file "$ext" "$@"); then
     printf 'no real %s tree in %s' "$lang" "$REF"; return 1
   fi
-  art=$(art_for "$lang")
-  if err=$("$L" emit "$lang" "$f" -o "$art" 2>&1 >/dev/null); then
+  if err=$("$L" read "$lang" "$f" 2>&1 >/dev/null); then
     printf 'read %s whole' "$(basename "$f")"; return 0
   fi
   printf '%s: %s' "$(basename "$f")" "$(first_line "$err")"
@@ -3156,6 +3247,72 @@ EOF
   fi
   printf 'the corpus holds %d accelerator sources and %d of them are neither read nor refused by what they are - the first says: %s' \
     "$total" "$(( total - read_ok - named ))" "$first"
+  return 1
+}
+
+# THE OTHER HALF OF WHAT G-01 TO G-07 USED TO ASK, split out on 2026-12-07.
+#
+# Those seven rows required `emit` to produce a runnable artifact from a
+# median-sized real file, and six of the seven files they pick are libraries -
+# so the criterion could not be met by a right answer. They ask `read` now.
+# THE ARTIFACT QUESTION DID NOT GO AWAY WITH THEM; it is this row, asked over
+# a real file that IS a program.
+#
+# IT IS ONE ROW AND NOT SEVEN, which is the opposite of the choice G-01 to
+# G-07 made, deliberately: those seven are seven different parsers and this is
+# one question about whether anything in this tree turns somebody else's whole
+# program into something that runs. It names every language that failed and
+# which half failed, so it cannot go green on six of seven.
+#
+# WHAT COUNTS AS A PROGRAM IS THE LANGUAGE'S OWN ENTRY POINT, written out per
+# language rather than guessed at: Rust, Go and Kotlin declare a `main`
+# function, Java a `static void main`, Swift marks a type `@main`, ArkTS marks
+# a component `@Entry`, and Python - which runs a module the moment it is
+# imported - is held to `if __name__`, the line a Python file written to be
+# RUN carries. A language with no such file in the corpus is HALF OF THIS ROW
+# rather than an excuse: a test set with no runnable program in it cannot
+# answer this however good the compiler gets, which is G-08's lesson one
+# level up.
+probe_G_65() {
+  local row lang ext entry apps f art err done_=0 said=""
+  # THE SAME LITERALS `src/missing/frontends.rs` LOOKS FOR, which is why they
+  # are literals and not expressions: `grep -F` here and `str::contains`
+  # there cannot drift apart, and the two halves of this row have to pick the
+  # same file or they are two rows.
+  for row in \
+    'rust:rs:fn main(:craft-libs craft-launcher' \
+    'swift:swift:@main:xtool' \
+    'go:go:func main(:.' \
+    'java:java:static void main(:.' \
+    'kotlin:kt:fun main(:.' \
+    'python:py:if __name__:AnyPS5 re2' \
+    'arkts:ets:@Entry:.'
+  do
+    IFS=: read -r lang ext entry apps <<EOF
+$row
+EOF
+    # shellcheck disable=SC2086 - the app list is a list on purpose.
+    if ! f=$(real_program "$ext" "$entry" $apps); then
+      said="$said
+  $lang: the corpus holds no $ext file with an entry point in it"
+      continue
+    fi
+    art=$(art_for "$lang")
+    rm -f "$art"
+    if err=$("$L" emit "$lang" "$f" -o "$art" 2>&1 >/dev/null) && [ -s "$art" ]; then
+      done_=$(( done_ + 1 ))
+      said="$said
+  $lang: $(basename "$f") emitted"
+      continue
+    fi
+    said="$said
+  $lang: $(basename "$f"): $(first_line "$err")"
+  done
+  if [ "$done_" -eq 7 ]; then
+    printf 'all seven emit a runnable artifact from a real program:%s' "$said"
+    return 0
+  fi
+  printf '%d of 7 real programs are emitted:%s' "$done_" "$said"
   return 1
 }
 

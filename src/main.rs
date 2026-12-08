@@ -82,6 +82,7 @@ mod jvm;
 mod kotlin;
 mod pyc;
 mod pycode;
+mod reading;
 mod report;
 mod scan;
 mod cost;
@@ -449,6 +450,22 @@ librarian harnesses [--tsv]
   tools/all.sh runs the list and compares its own count against this table.
   It takes the list from here rather than keeping one, so the two cannot
   disagree. --tsv is what it reads.
+
+librarian read <language> <file>
+
+  Read a file of one of the seven front ends written here - rust, swift, go,
+  java, kotlin, python, arkts - and say what was in it. Every token has to be
+  consumed by a reader that understood it, every declaration parsed and
+  lowered, and NOTHING is required of the whole: a file with no entry point is
+  read as a file with no entry point, which is what a library module is.
+
+  `emit` is this plus a program: an entry point, with at least one statement
+  in it. That is the command for an artifact, and it is unchanged. The two are
+  separate because G-01 to G-07 are measured over a median-sized file out of
+  somebody else's tree, and six of those seven files are libraries.
+
+  C, C++ and C# are refused here by name: `cc -fsyntax-only`,
+  `cxx -fsyntax-only` and `cs --parse-only` have asked this of them all along.
 
 librarian gaps [--tsv]
 
@@ -1016,6 +1033,28 @@ fn dispatch() {
                 }
             }
             if let Err(e) = emitter::emit_cmd_with(lang, &out, text.as_deref(), &flags) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // THE OTHER QUESTION A FRONT END CAN BE ASKED, and the one G-01 to
+        // G-07 are measured on since 2026-12-07: was every declaration in
+        // this file READ? `emit` above requires a PROGRAM of the file, and
+        // the median-sized file of somebody else's tree is a library module
+        // six times out of seven - so those rows demanded an artifact a
+        // correct answer cannot produce. `crate::reading` carries the whole
+        // of why, and what was NOT weakened to split them.
+        "read" => {
+            let Some(lang) = args.get(1) else {
+                eprintln!("error: read needs a language and a file");
+                std::process::exit(2);
+            };
+            let Some(path) = args.get(2) else {
+                eprintln!("error: read {lang} needs a file to read");
+                std::process::exit(2);
+            };
+            if let Err(e) = reading::read_cmd(lang, std::path::Path::new(path)) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

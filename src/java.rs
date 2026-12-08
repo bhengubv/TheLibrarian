@@ -1540,12 +1540,17 @@ that an overload, and this form tells methods apart by name alone"));
     Ok(out)
 }
 
-/// Read a Java program and produce the stack form.
+/// Read a Java file: the class, every member it declares, and nothing
+/// required of the whole.
 ///
 /// ONE CLASS, AND AS MANY STATIC METHODS IN IT AS THE FILE DECLARES. What
 /// used to be here read `public static void main` and nothing else, which is
 /// the whole of what G-10 of the register was about.
-pub fn compile(src: &str) -> Result<StackProgram, String> {
+///
+/// THE OTHER HALF OF WHAT `compile` USED TO BE - see
+/// [`crate::lowering::StackReading`] for why the question was split. G-04 is
+/// measured here.
+pub fn read(src: &str) -> Result<crate::lowering::StackReading, String> {
     let (tokens, lines) = crate::tokens::lex_dialect(src, &dialect())?;
     let funcs = signatures(&tokens)?;
     let mut r = reader(&tokens, &lines, 0, &funcs);
@@ -1680,7 +1685,22 @@ that hands back nothing"
         ));
     }
 
-    let (ops, statements) = entry.ok_or(
+    Ok(crate::lowering::StackReading {
+        name,
+        entry,
+        functions: others,
+    })
+}
+
+/// Read a Java file AND require a program of it.
+///
+/// The two requirements below are what tells this from [`read`], and both
+/// are the ones this function has always made: a runtime needs something to
+/// start, and a gate over what a program printed must not pass on a file
+/// that prints nothing.
+pub fn compile(src: &str) -> Result<StackProgram, String> {
+    let file = read(src)?;
+    let (ops, statements) = file.entry.ok_or(
         "this class declares no `main`, so there is nothing for a runtime to \
 start",
     )?;
@@ -1691,9 +1711,9 @@ row it would satisfy asks what it printed"
     }
 
     Ok(StackProgram {
-        name,
+        name: file.name,
         ops,
-        functions: others,
+        functions: file.functions,
     })
 }
 

@@ -94,8 +94,22 @@ and a character literal that is a character rather than a string - so the lexer 
 longer refuses anything in the file. What is left is not another character: the front \
 end reads i32, f64 and String and refuses every other type BY NAME, and reading a \
 user-defined one means a type system that records a struct declaration and checks a \
-use of it. That is the row now, and it is larger than what has been closed",
-        probe: "`emit rust` over a median-sized .rs from the reference corpus",
+use of it. That is the row now, and it is larger than what has been closed. MEASURED \
+AGAIN ON 2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which this one was \
+not. The probe ran emit and required an exit of 0, and an exit of 0 from emit means a \
+RUNNABLE ARTIFACT - which needs a program: an entry point, with at least one statement \
+in it. geometry.rs is a LIBRARY MODULE - use egui::Rect, four payload enums, their \
+impl blocks and pub(super) methods - and it declares no fn main, so no parser however \
+good could have closed this row. The row asks librarian read now: every token of the \
+file consumed by a reader that understood it, every declaration parsed AND LOWERED, \
+and nothing required of the whole. NOTHING WAS LOOSENED TO DO IT - both program gates \
+stand untouched in compile, emit still goes through them, and the artifact question is \
+G-65. AND THE SPLIT CLOSED NOTHING: the refusal on the day it went in is the refusal \
+from the day before, because this file never reached the entry-point gate to begin \
+with. It still stops on: Rect is not a type this reads.",
+        probe: "librarian read rust over a median-sized .rs from the reference corpus: every token \
+consumed by a reader that understood it and every declaration lowered. NOT emit, which \
+requires a program of a file that is a library - see G-65",
         mark: Mark::Measured,
     },
     Gap {
@@ -108,8 +122,24 @@ same day, with one decision of its own recorded in it: Swift has NO character li
 so a single quote is not a quote at all there and the lexer refuses it as punctuation, \
 where Go and Rust read it as a character and Python and ArkTS as a string. The row \
 sits on top of G-10 as it always did - this subset Swift program is top-level \
-statements, and import, class and func are declarations it has nowhere to put",
-        probe: "`emit swift` over a median-sized .swift from the reference corpus",
+statements, and import, class and func are declarations it has nowhere to put. \
+MEASURED AGAIN ON 2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which \
+this one was not. The probe ran emit and required an exit of 0, and an exit of 0 from \
+emit means a RUNNABLE ARTIFACT - which needs a program: an entry point, with at least \
+one statement in it. AnisetteDataProvider.swift is a public protocol, a Hashable \
+struct, two extensions and a DependencyKey, with not one top-level statement in it. A \
+Swift file CAN be its own entry point - that is what main.swift is - so this is the \
+one of the seven where the gate was reachable in principle and the file still has \
+nothing to run. The row asks librarian read now: every token of the file consumed by a \
+reader that understood it, every declaration parsed AND LOWERED, and nothing required \
+of the whole. NOTHING WAS LOOSENED TO DO IT - both program gates stand untouched in \
+compile, emit still goes through them, and the artifact question is G-65. AND THE \
+SPLIT CLOSED NOTHING: the refusal on the day it went in is the refusal from the day \
+before, because this file never reached the entry-point gate to begin with. It still \
+stops on: expected print, found import.",
+        probe: "librarian read swift over a median-sized .swift from the reference corpus: every token \
+consumed by a reader that understood it and every declaration lowered. NOT emit, which \
+requires a program of a file that declares only types - see G-65",
         mark: Mark::Measured,
     },
     Gap {
@@ -122,8 +152,35 @@ source under toolchains/go/src is 8,088 files, read where it already sits. The m
 one, cmd/go/internal/modfetch/codehost/shell.go, now stops on: func usage declares no \
 result, and found {. A function that hands nothing back is the commonest shape in real \
 Go and this subset has no form for it, which is what the row is now about rather than \
-:=",
-        probe: "`emit go` over a median-sized .go from the reference corpus",
+:=. MEASURED AGAIN ON 2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which \
+this one was not. The probe ran emit and required an exit of 0, and an exit of 0 from \
+emit means a RUNNABLE ARTIFACT - which needs a program: an entry point, with at least \
+one statement in it. shell.go is the one of the seven median files that HAS a func \
+main, so the artifact gate was not what stood in its way - the Go runtime is, which \
+src/go.rs says in its own words at the top: a moduledata, goroutine stacks and an ABI \
+a C-linked object does not provide. The row is split with the other six all the same, \
+because the question it asks in its own sentence is whether the file is READ. The row \
+asks librarian read now: every token of the file consumed by a reader that understood \
+it, every declaration parsed AND LOWERED, and nothing required of the whole. NOTHING \
+WAS LOOSENED TO DO IT - both program gates stand untouched in compile, emit still goes \
+through them, and the artifact question is G-65. AND THE SPLIT CLOSED NOTHING: the \
+refusal on the day it went in is the refusal from the day before, because this file \
+never reached the entry-point gate to begin with. AND THIS ROWS FILE MOVED THE SAME \
+DAY, which is worth the line because the refusal moved with it. testdata went on the \
+list of directories the candidate walk leaves out, beside test and doc, the first time \
+the new rows probe ran: the median Go file carrying a func main( was a six-line \
+deadcode fixture written to be fed to a linker test, and a figure taken off one of \
+those is a claim about reading real code measured on something nobody wrote to be \
+read. Taking 1,493 of 8,088 files out moved the median from \
+cmd/go/internal/modfetch/codehost/shell.go to \
+crypto/internal/fips140/nistec/fiat/p256.go, 3,711 bytes, which stops on: func wants a \
+name, found ( - a METHOD, func (e *P256Element) Add, which is the commonest \
+declaration in real Go and a shape this subset has no form for at all. The shell.go \
+refusal this row used to carry is now G-65s Go answer, over cmd/test2json/main.go.",
+        probe: "librarian read go over a median-sized .go from the reference corpus: every token \
+consumed by a reader that understood it and every declaration lowered. The artifact \
+this file could in principle produce is G-65, where the Go runtime is what is in the \
+way",
         mark: Mark::Measured,
     },
     Gap {
@@ -136,8 +193,23 @@ median one, VoicemailQueryHandler.java, now stops on: markAllNewVoicemailsAsOlds
 parameter wants a name, found @. So the annotation reader this row went in for is \
 reached on a real file and the refusal has moved one level up: an annotation ON A \
 PARAMETER, which is a position the subset does not read at all, rather than on the \
-type or the method where it does",
-        probe: "`emit java` over a median-sized .java from the reference corpus",
+type or the method where it does. MEASURED AGAIN ON 2026-12-07 AGAINST A CRITERION A \
+RIGHT ANSWER CAN SATISFY, which this one was not. The probe ran emit and required an \
+exit of 0, and an exit of 0 from emit means a RUNNABLE ARTIFACT - which needs a \
+program: an entry point, with at least one statement in it. VoicemailQueryHandler.java \
+is a class of callbacks - it extends AsyncQueryHandler, declares a constructor and \
+four methods and no main - so the gate demanded a program of a file that is not one. \
+The row asks librarian read now: every token of the file consumed by a reader that \
+understood it, every declaration parsed AND LOWERED, and nothing required of the \
+whole. NOTHING WAS LOOSENED TO DO IT - both program gates stand untouched in compile, \
+emit still goes through them, and the artifact question is G-65. AND THE SPLIT CLOSED \
+NOTHING: the refusal on the day it went in is the refusal from the day before, because \
+this file never reached the entry-point gate to begin with. It still stops on: \
+markAllNewVoicemailsAsOlds parameter wants a name, found @, which is an annotation ON \
+A PARAMETER.",
+        probe: "librarian read java over a median-sized .java from the reference corpus: every token \
+consumed by a reader that understood it and every member lowered. NOT emit, which \
+requires a static void main this class does not declare - see G-65",
         mark: Mark::Measured,
     },
     Gap {
@@ -150,8 +222,22 @@ search found .class and .jar files and no source. The sources artefact of the \
 installed compiler was fetched - kotlin-stdlib 2.2.21, 374 .kt files, 713 KiB, the \
 version matched to the toolchain rather than the newest - and the median file, \
 Charsets.kt, now stops on: Charset is not a type this reads. Same shape as the Rust \
-row: the annotation reader works and a user-defined type name does not",
-        probe: "`emit kotlin` over a median-sized .kt from the reference corpus",
+row: the annotation reader works and a user-defined type name does not. MEASURED AGAIN \
+ON 2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which this one was not. \
+The probe ran emit and required an exit of 0, and an exit of 0 from emit means a \
+RUNNABLE ARTIFACT - which needs a program: an entry point, with at least one statement \
+in it. Charsets.kt is an object of @JvmField constants with custom getters, and the \
+Kotlin standard library has no fun main anywhere in it: a standard library is the \
+thing a program is written against. The row asks librarian read now: every token of \
+the file consumed by a reader that understood it, every declaration parsed AND \
+LOWERED, and nothing required of the whole. NOTHING WAS LOOSENED TO DO IT - both \
+program gates stand untouched in compile, emit still goes through them, and the \
+artifact question is G-65. AND THE SPLIT CLOSED NOTHING: the refusal on the day it \
+went in is the refusal from the day before, because this file never reached the \
+entry-point gate to begin with. It still stops on: Charset is not a type this reads.",
+        probe: "librarian read kotlin over a median-sized .kt from the reference corpus: every token \
+consumed by a reader that understood it and every top-level declaration lowered. NOT \
+emit, which requires a fun main no standard library declares - see G-65",
         mark: Mark::Measured,
     },
     Gap {
@@ -165,8 +251,24 @@ e, x with two hex digits, u with four or in braces, U with eight, a surrogate pa
 joined into one character, and a backslash before a newline as a continuation - so the \
 lexer refuses nothing in the file now. It stops on: raw of def strip_nid_token has no \
 : int, : float or : str. Python makes an annotation OPTIONAL and this subset requires \
-one, so what the row needs is inference rather than a reader",
-        probe: "`emit python` over a median-sized .py from the reference corpus",
+one, so what the row needs is inference rather than a reader. MEASURED AGAIN ON \
+2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which this one was not. The \
+probe ran emit and required an exit of 0, and an exit of 0 from emit means a RUNNABLE \
+ARTIFACT - which needs a program: an entry point, with at least one statement in it. \
+stubgen.py is the ONE median file of the seven that is a program by its own languages \
+rule - nine defs, a main and if __name__ at the foot of it - so this row was the only \
+one the old criterion could ever have closed. It is split with the other six because \
+the question has to be the same question for all seven or the seven answers cannot be \
+read against each other. The row asks librarian read now: every token of the file \
+consumed by a reader that understood it, every declaration parsed AND LOWERED, and \
+nothing required of the whole. NOTHING WAS LOOSENED TO DO IT - both program gates \
+stand untouched in compile, emit still goes through them, and the artifact question is \
+G-65. AND THE SPLIT CLOSED NOTHING: the refusal on the day it went in is the refusal \
+from the day before, because this file never reached the entry-point gate to begin \
+with. It still stops on: raw of def strip_nid_token has no : int, : float or : str.",
+        probe: "librarian read python over a median-sized .py from the reference corpus: every token \
+consumed by a reader that understood it and every def lowered. The artifact this file \
+could produce is G-65, which asks for it by name",
         mark: Mark::Measured,
     },
     Gap {
@@ -180,8 +282,24 @@ are DECLARATIONS, a real grammar written by somebody else with no code in it. Th
 median one, ohos.arkui.advanced.ExceptionPrompt.d.ets, stops on: expected print, found \
 export. So the row has two halves now - a parser that reads no declaration form, and a \
 corpus that holds nothing else - and the second half needs an ArkTS SOURCE tree, which \
-is a decision about this disk and not a change to this compiler",
-        probe: "`emit arkts` over a median-sized .ets from the reference corpus",
+is a decision about this disk and not a change to this compiler. MEASURED AGAIN ON \
+2026-12-07 AGAINST A CRITERION A RIGHT ANSWER CAN SATISFY, which this one was not. The \
+probe ran emit and required an exit of 0, and an exit of 0 from emit means a RUNNABLE \
+ARTIFACT - which needs a program: an entry point, with at least one statement in it. \
+ExceptionPrompt.d.ets is DECLARATIONS AND NOTHING ELSE - export declare enum, an \
+interface of optional members, a @Component struct whose build() has no body - so the \
+old criterion asked a file with no code in it for something that runs. That is the \
+sharpest case of the defect and it is this rows second half, which has always said the \
+ArkTS corpus holds no source tree. The row asks librarian read now: every token of the \
+file consumed by a reader that understood it, every declaration parsed AND LOWERED, \
+and nothing required of the whole. NOTHING WAS LOOSENED TO DO IT - both program gates \
+stand untouched in compile, emit still goes through them, and the artifact question is \
+G-65. AND THE SPLIT CLOSED NOTHING: the refusal on the day it went in is the refusal \
+from the day before, because this file never reached the entry-point gate to begin \
+with. It still stops on: expected print, found export.",
+        probe: "librarian read arkts over a median-sized .ets from the reference corpus: every token \
+consumed by a reader that understood it and every declaration lowered. NOT emit, which \
+requires code a .d.ets file does not contain - see G-65",
         mark: Mark::Measured,
     },
     // AND THE TEST SET ITSELF IS A GAP, which only became visible when the
@@ -2064,6 +2182,49 @@ assembly on disk - or refused by a message that names what it is, GLSL, SPIR-V, 
 compute shader, CUDA, OpenCL, Metal or HIP. A refusal that calls it bad C counts for \
 neither. The probe refuses to answer, rather than closing, when the corpus holds no \
 such file",
+        mark: Mark::Measured,
+    },
+    // ------------------------------------------------- the artifact, over a real
+    // program
+    //
+    // SPLIT OUT OF G-01 TO G-07 ON 2026-12-07, and the whole of why is in
+    // `crate::reading`: those seven rows asked for a runnable artifact out of
+    // a file that is a library six times in seven, which is a criterion a
+    // CORRECT answer fails. They ask `librarian read` now and this row keeps
+    // what they were carrying badly.
+    Gap {
+        id: "G-65",
+        section: "the front ends",
+        says: "MEASURED 2026-12-07, the day it was split out of G-01 to G-07: 0 OF 7, and the seven \
+failures are not one kind. FOUR LANGUAGES HAVE A REAL PROGRAM IN THE CORPUS AND ALL \
+FOUR ARE REFUSED. Rust: craft-launcher xtask/src/main.rs, 4 of 52 .rs files carry an \
+fn main(, and it stops on a character literal is opened and never closed - a LEXER \
+refusal, which is lower than anything G-01 is still reporting, so the Rust half of \
+this row sits under its own front ends parser. Swift: xtool Sources/xtool/XTool.swift, \
+9 of 156, expected print, found import - the same sentence G-02 carries, because a \
+Swift programs top level begins with declarations whatever else it holds. Go: \
+cmd/test2json/main.go, 171 of 6,595, func usage declares no result, and found { - the \
+refusal G-03 itself carried until testdata left the candidate walk and its median \
+moved. Python: AnyPS5 tools/stubgen.py, which is THE SAME FILE G-06 is measured over, \
+because a Python module runs the moment it is imported - for that one language the two \
+questions coincide, and the row says so rather than reporting a second answer as a \
+second measurement. THE OTHER THREE HAVE NO PROGRAM TO BE ASKED ABOUT AT ALL, and that \
+is half of this row rather than an excuse for it: no .java in AOSPs Dialer carries a \
+static void main, because an Android application is started through components and not \
+through a main; no .kt in the Kotlin standard library carries a fun main, because a \
+standard library is the thing a program is written against; and no .ets in Huaweis SDK \
+carries an @Entry, because that tree is declarations, which is G-07s second half. A \
+test set with no runnable program of a language in it cannot answer this however good \
+the compiler gets, which is G-08s lesson one level up. IT IS ONE ROW AND NOT SEVEN \
+deliberately, which is the opposite of the choice G-01 to G-07 made: those are seven \
+different parsers and this is one question about the end of the chain. It names every \
+language that failed and which half failed, so it cannot go green on six of seven",
+        probe: "per language, the median-sized corpus file that carries the languages OWN entry point \
+- fn main for Rust and Kotlin, func main for Go, static void main for Java, @main for \
+Swift, @Entry for ArkTS, and if __name__ for Python, which runs a module the moment it \
+is imported - handed to emit, with the artifact required to exist and not merely be \
+reported. The row closes only when all seven produce one, and names for each of the \
+others whether the corpus held no such file or the compiler refused the one it held",
         mark: Mark::Measured,
     },
 ];

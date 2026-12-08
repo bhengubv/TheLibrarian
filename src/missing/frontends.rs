@@ -48,7 +48,41 @@ use super::*;
 /// MEDIAN rather than the largest or the first, so the question is neither a
 /// stub nor the hardest file in the tree.
 fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
-    fn walk(dir: &Path, ext: &str, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
+    median_picked(root, ext, apps, None)
+}
+
+/// The median-sized real file of the language THAT IS A PROGRAM - one whose
+/// text carries `needle`, the language's own entry point. G-65.
+///
+/// THE SAME LITERAL `probe_G_65` GREPS FOR, which is why both halves use a
+/// plain substring rather than an expression: `grep -F` there and
+/// `str::contains` here cannot drift apart, and two halves that pick
+/// different files are two rows.
+fn median_program_file(
+    root: &Path,
+    ext: &str,
+    apps: &[&str],
+    needle: &str,
+) -> Option<PathBuf> {
+    median_picked(root, ext, apps, Some(needle))
+}
+
+/// One walk, two pickers. `median_real_file` and `median_program_file` differ
+/// only in whether a candidate has to contain something, and a second copy of
+/// the walk would be a second answer to "which files are in the running".
+fn median_picked(
+    root: &Path,
+    ext: &str,
+    apps: &[&str],
+    needle: Option<&str>,
+) -> Option<PathBuf> {
+    fn walk(
+        dir: &Path,
+        ext: &str,
+        needle: Option<&str>,
+        depth: usize,
+        out: &mut Vec<(u64, PathBuf)>,
+    ) {
         // TWELVE AND NOT SIX, so that this agrees with the shell suite - G-08.
         // `real_file` in `tools/gaps.sh` uses `find`, which has no bound at
         // all, and AOSP's Dialer puts its sources at
@@ -67,13 +101,29 @@ fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
             let p = e.path();
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             if p.is_dir() {
-                if matches!(name.as_str(), ".git" | "test" | "tests" | "testing")
-                    || name.starts_with("doc")
+                // `testdata` FOR THE SAME REASON, added 2026-12-07 when
+                // `median_program_file` first ran and picked
+                // `cmd/link/internal/ld/testdata/deadcode/structof_funcof.go`
+                // - a six-line fixture written to be fed to a linker test.
+                if matches!(
+                    name.as_str(),
+                    ".git" | "test" | "tests" | "testing" | "testdata"
+                ) || name.starts_with("doc")
                 {
                     continue;
                 }
-                walk(&p, ext, depth + 1, out);
+                walk(&p, ext, needle, depth + 1, out);
             } else if p.extension().is_some_and(|x| x == ext) {
+                // THE CONTENT IS READ ONLY WHERE SOMETHING IS LOOKED FOR,
+                // because the unfiltered walk crosses 8,088 files in the Go
+                // standard library alone and reading all of them to pick one
+                // is a question nobody asks twice.
+                if let Some(n) = needle {
+                    match std::fs::read_to_string(&p) {
+                        Ok(t) if t.contains(n) => {}
+                        _ => continue,
+                    }
+                }
                 if let Ok(m) = e.metadata() {
                     out.push((m.len(), p));
                 }
@@ -84,7 +134,7 @@ fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
     for app in apps {
         let d = if *app == "." { root.to_path_buf() } else { root.join(app) };
         if d.is_dir() {
-            walk(&d, ext, 0, &mut found);
+            walk(&d, ext, needle, 0, &mut found);
         }
         if !found.is_empty() {
             break;
@@ -97,7 +147,7 @@ fn median_real_file(root: &Path, ext: &str, apps: &[&str]) -> Option<PathBuf> {
     if found.is_empty() {
         for d in outside_roots(ext) {
             if d.is_dir() {
-                walk(&d, ext, 0, &mut found);
+                walk(&d, ext, needle, 0, &mut found);
             }
             if !found.is_empty() {
                 break;
@@ -158,6 +208,18 @@ fn outside_roots(ext: &str) -> Vec<PathBuf> {
 }
 
 /// The row's own question: a real file of this language, read whole.
+///
+/// `crate::reading::read` AND NOT `front_end`, SINCE 2026-12-07. `front_end`
+/// calls each language's `compile`, which requires a PROGRAM of the file - an
+/// entry point with at least one statement in it - and six of the seven files
+/// this function picks are library or declaration modules that declare no
+/// entry point and never will. So this half asked the same unsatisfiable
+/// question the shell probe did, and `crate::reading` carries the whole of
+/// why that is the mirror of the defect the 2026-11-29 audit removed.
+///
+/// THE PROGRAM HALF IS NOT LOST, it is G-65, and the soundness half that
+/// `front_end` adds goes with it: a register read before it was written is a
+/// property of a program and this question is about a file's text.
 fn reads_a_real_file(gap: &str, language: &str, ext: &str, apps: &[&str]) {
     let root = match corpus(gap) {
         Ok(r) => r,
@@ -175,7 +237,7 @@ false green this project has had",
         Ok(s) => s,
         Err(e) => panic!("{gap} UNASKED: {} would not read: {e}", f.display()),
     };
-    if let Err(e) = front_end(language, &src) {
+    if let Err(e) = crate::reading::read(language, &src) {
         panic!(
             "{gap}: {} ({} bytes) - {}",
             f.file_name().unwrap_or_default().to_string_lossy(),
@@ -324,6 +386,74 @@ fn g_08_the_corpus_holds_a_real_tree_for_every_one_of_the_ten() {
         "G-08: no real tree under {} for: {}",
         root.display(),
         missing.join(" ")
+    );
+}
+
+/// THE ARTIFACT, OVER SOMEBODY ELSE'S WHOLE PROGRAM - split out of the seven
+/// rows above on 2026-12-07.
+///
+/// Those seven required `emit` to produce a runnable artifact from a
+/// median-sized real file, and six of the seven files they pick are library or
+/// declaration modules with no entry point in them: a criterion a CORRECT
+/// answer cannot satisfy. They ask `read` now. **This row is where the
+/// artifact question went, and it did not go away.**
+///
+/// ONE ROW AND NOT SEVEN, which is the opposite of the choice G-01 to G-07
+/// made and is deliberate: those are seven different parsers, this is one
+/// question about the end of the chain. It names every language that failed
+/// and which half failed, so it cannot go green on six of seven.
+///
+/// WHAT THIS HALF ASKS IS NARROWER THAN THE SHELL'S, and the difference is
+/// named rather than left for a reader to find: `probe_G_65` writes the
+/// artifact to disk and requires it to be there, which for Rust, Swift and Go
+/// needs an assembler. In process this asks `front_end` - the file lowered to
+/// a PROGRAM and that program sound - which is the whole of the question up
+/// to the bytes. `crate::missing` says why a narrower question is allowed
+/// where cargo cannot reach as far, and this is one of those places.
+#[test]
+fn g_65_a_real_program_out_of_the_corpus_is_lowered_whole() {
+    let root = corpus("G-65").expect("the corpus");
+    // THE LANGUAGE'S OWN ENTRY POINT, written out per language rather than
+    // guessed at. Python runs a module the moment it is imported, so what
+    // marks a Python file written to be RUN is `if __name__`.
+    let want: &[(&str, &str, &[&str], &str)] = &[
+        ("rust", "rs", &["craft-libs", "craft-launcher"], "fn main("),
+        ("swift", "swift", &["xtool"], "@main"),
+        ("go", "go", &["."], "func main("),
+        ("java", "java", &["."], "static void main("),
+        ("kotlin", "kt", &["."], "fun main("),
+        ("python", "py", &["AnyPS5", "re2"], "if __name__"),
+        ("arkts", "ets", &["."], "@Entry"),
+    ];
+    let mut open: Vec<String> = Vec::new();
+    for (language, ext, apps, needle) in want {
+        let Some(f) = median_program_file(&root, ext, apps, needle) else {
+            // HALF OF THIS ROW AND NOT AN EXCUSE FOR IT. A test set with no
+            // runnable program of a language in it cannot answer this however
+            // good the compiler gets, which is G-08's lesson one level up.
+            open.push(format!(
+                "{language}: the corpus holds no .{ext} carrying `{needle}`"
+            ));
+            continue;
+        };
+        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let src = match std::fs::read_to_string(&f) {
+            Ok(s) => s,
+            Err(e) => {
+                open.push(format!("{language}: {name} would not read: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = front_end(language, &src) {
+            open.push(format!("{language}: {name}: {}", first_line(&e)));
+        }
+    }
+    assert!(
+        open.is_empty(),
+        "G-65: {} of 7 languages do not lower a real program out of {}: {}",
+        open.len(),
+        root.display(),
+        open.join("; ")
     );
 }
 
